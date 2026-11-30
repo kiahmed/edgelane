@@ -424,6 +424,15 @@ async def record_news_signal_outcome(source_event_id: str, outcome: str, reason:
                              {"outcome": outcome, "reason": reason})
 
 
+async def get_account_settings(account_key: str) -> Optional[dict]:
+    """The torque_account_settings row for one broker account, {} if none,
+    None if the read failed."""
+    rows = await select_many("torque_account_settings", filters={"account_key": f"eq.{account_key}"})
+    if rows is None:
+        return None
+    return rows[0] if rows else {}
+
+
 async def get_recent_news_signals(limit: int = 20) -> Optional[list[dict]]:
     """The latest received news-reactor signals with Torque's outcome, newest
     first — feeds the Torque page's arrival alert."""

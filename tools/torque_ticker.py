@@ -177,9 +177,11 @@ _EXT_GLOBAL: dict = {}
 def _hours(ctx) -> tuple[str, set[str]]:
     rows = sa.run_sql(*ctx, ("select key, value from public.app_config where key in "
                              "('torque_trading_hours', 'torque_extended_hours_tickers', "
-                             "'torque_ext_stop_loss_pct', 'torque_ext_close_target_pct');"))
+                             "'torque_ext_stop_loss_pct', 'torque_ext_close_target_pct', "
+                             "'torque_reflex_max_trade_usd');"))
     kv = {r["key"]: r["value"] for r in rows}
-    _EXT_GLOBAL.update(sl=kv.get("torque_ext_stop_loss_pct"), tp=kv.get("torque_ext_close_target_pct"))
+    _EXT_GLOBAL.update(sl=kv.get("torque_ext_stop_loss_pct"), tp=kv.get("torque_ext_close_target_pct"),
+                       cap=kv.get("torque_reflex_max_trade_usd"))
     ext = {t.strip().upper() for t in str(kv.get("torque_extended_hours_tickers") or "").split(",") if t.strip()}
     return kv.get("torque_trading_hours") or "(unset — backend uses edgelane_market.config)", ext
 
@@ -237,6 +239,8 @@ def cmd_show(ctx, a) -> int:
     print(f"extended-hours tickers ({len(ext)}): {', '.join(sorted(ext)) or '(none)'}")
     print(f"extended-hours entries: stop {_EXT_GLOBAL.get('sl') or '—'}% / target {_EXT_GLOBAL.get('tp') or '—'}% "
           "(global; a ticker's ext_sl / ext_tp wins)")
+    print(f"max $ per Reflex trade: ${_EXT_GLOBAL.get('cap') or '500 (code default)'} "
+          "(global; per account: make torque-account)")
     if a.ticker:
         r = _row(ctx, _ticker(a.ticker))
         if not r:
@@ -306,6 +310,69 @@ def cmd_set(ctx, a) -> int:
     return 0
 
 
+_ACCOUNT = re.compile(r"^(live|sandbox):[A-Za-z0-9]{1,32}$")
+_CAP_RANGE = (1, 1_000_000)
+
+
+def cmd_account(ctx, a) -> int:
+    """Per-account Torque settings (torque_account_settings): list, or set the
+    Reflex max $ per trade for one account."""
+    hours, _ext = _hours(ctx)
+    glob = _EXT_GLOBAL.get("cap") or "500"
+    if not a.account:
+        rows = sa.run_sql(*ctx, (
+            "select k.account_key, s.reflex_max_trade_usd from "
+            "(select account_key from public.torque_sl_settings union select account_key from public.torque_account_settings) k "
+            "left join public.torque_account_settings s using (account_key) order by 1;"))
+        print(f"global max $ per Reflex trade: ${glob}")
+        print(sa.render([{"account": r["account_key"],
+                          "reflex_max_usd": (f"${float(r['reflex_max_trade_usd']):g}" if r.get("reflex_max_trade_usd") is not None
+                                             else f"${glob} (global)")} for r in rows]) if rows else "  (no accounts yet)")
+        return 0
+    acct = a.account.strip()
+    if not _ACCOUNT.match(acct):
+        raise SystemExit(f"ERROR not an account key (live:<id> / sandbox:<id>): {acct!r}")
+    raw_pairs = a.pairs or os.environ.get("TORQUE_SET", "").split()
+    if not raw_pairs:
+        rows = sa.run_sql(*ctx, f"select * from public.torque_account_settings where account_key = {_q(acct)};")
+        print(sa.render(rows, expanded=True) if rows else f"no override for {acct} — uses the global ${glob}")
+        return 0
+    vals = {}
+    for p in raw_pairs:
+        k, _, v = p.partition("=")
+        k = {"reflex_max": "reflex_max_trade_usd", "max": "reflex_max_trade_usd"}.get(k.strip(), k.strip())
+        if k != "reflex_max_trade_usd":
+            raise SystemExit(f"ERROR unknown account setting {k!r} (use reflex_max=<$>)")
+        v = v.strip().lstrip("$").replace(",", "")
+        if v.lower() == "null":
+            vals[k] = "null"
+            continue
+        try:
+            num = float(v)
+        except ValueError:
+            raise SystemExit(f"ERROR reflex_max needs a dollar amount or null, got {v!r}")
+        if not (_CAP_RANGE[0] <= num <= _CAP_RANGE[1]):
+            raise SystemExit(f"ERROR reflex_max={num:g} is outside {_CAP_RANGE[0]}..{_CAP_RANGE[1]}")
+        vals[k] = repr(num)
+    sql = (f"insert into public.torque_account_settings (account_key, reflex_max_trade_usd, updated_by, updated_at) "
+           f"values ({_q(acct)}, {vals['reflex_max_trade_usd']}, 'make torque-account', now()) "
+           f"on conflict (account_key) do update set reflex_max_trade_usd = excluded.reflex_max_trade_usd, "
+           f"updated_by = excluded.updated_by, updated_at = now() returning *;")
+    print(f"SQL> {sql}")
+    if a.dry_run:
+        print("[dry-run] nothing executed")
+        return 0
+    if not a.yes:
+        if not sys.stdin.isatty():
+            raise SystemExit("ERROR refusing to write without confirmation; pass --yes (ARGS=-y)")
+        if input(f"apply to {acct}? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("aborted")
+            return 1
+    print(sa.render(sa.run_sql(*ctx, sql)))
+    print("✓ applies to the next Reflex signal (no restart)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -319,6 +386,12 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("--dry-run", "-n", action="store_true")
     u.add_argument("--yes", "-y", action="store_true")
     u.set_defaults(fn=cmd_set)
+    ac = sub.add_parser("account", help="per-account settings: list, or set the Reflex max $ per trade")
+    ac.add_argument("account", nargs="?")
+    ac.add_argument("pairs", nargs="*", help="reflex_max=<$>|null")
+    ac.add_argument("--dry-run", "-n", action="store_true")
+    ac.add_argument("--yes", "-y", action="store_true")
+    ac.set_defaults(fn=cmd_account)
     return p
 
 

@@ -591,6 +591,19 @@ log instead (`GET /torque/signals`, `news_reactor_signals`), so refusals —
 which never create an order — sound too: rising for placed, falling for
 refused, buzzing for cancel (`TORQUE_REFLEX_ALERT`, `_VOLUME`).
 
+### Max $ per Reflex trade (migration 0037)
+
+`place()` refuses a Reflex entry (`tag_prefix` `torqueNews…`, confirmed, not a
+dry run) whose cost `limit × 100 × quantity` is over `_reflex_trade_cap(account_key)`:
+`torque_account_settings.reflex_max_trade_usd` for that broker account, else
+`app_config.torque_reflex_max_trade_usd` (`TORQUE_REFLEX_MAX_TRADE_USD=500`, pushed by
+`make db-push`; 60 s cache), else 500. Checked on every entry step-up re-place, so a
+chase can't cross it. **Fails closed:** a failed account read uses that account's
+last value read OK, a failed global read the last good global — never a looser
+default; with nothing known the entry is refused (503). A Reflex entry without a limit
+price (or a market order) is refused. Page orders are unaffected. Manage with
+`make torque-account [ACCOUNT=live:XXXX] [SET="reflex_max=400|null"]`.
+
 ### Per-ticker Reflex on/off (`reflex_enabled`, migration 0034)
 
 **Need.** Today Reflex can be stopped only globally

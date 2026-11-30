@@ -354,6 +354,10 @@ class Settings(BaseModel):
     # signal, a different tone for accepted / refused / cancel. Style: fanfare
     # (rising four-note), siren (two-tone sweep), chime (bright bell triad),
     # klaxon (square-wave horn), arcade (fast 8-bit arpeggio), off. Volume 0-1.
+    # Max cost of ONE Reflex entry (limit × 100 × quantity), in $. Global default;
+    # a broker account can override it (torque_account_settings). Pushed to
+    # app_config by make db-push and read from there first.
+    torque_reflex_max_trade_usd: float = Field(default=500.0)
     torque_reflex_alert: str = Field(default="fanfare")
     torque_reflex_alert_volume: float = Field(default=0.8)
     torque_trading_hours: str = Field(default="07:30-16:15")
@@ -633,6 +637,8 @@ def _coerce(raw: dict[str, str]) -> dict[str, Any]:
         out["news_signal_entry_step_sec"] = float(raw["NEWS_SIGNAL_ENTRY_STEP_SEC"])
     if "TORQUE_TICKERS_REFRESH_SEC" in raw:
         out["torque_tickers_refresh_sec"] = int(raw["TORQUE_TICKERS_REFRESH_SEC"])
+    if raw.get("TORQUE_REFLEX_MAX_TRADE_USD", "").strip():
+        out["torque_reflex_max_trade_usd"] = float(raw["TORQUE_REFLEX_MAX_TRADE_USD"])
     if raw.get("TORQUE_REFLEX_ALERT", "").strip():
         out["torque_reflex_alert"] = raw["TORQUE_REFLEX_ALERT"].strip().lower()
     if raw.get("TORQUE_REFLEX_ALERT_VOLUME", "").strip():

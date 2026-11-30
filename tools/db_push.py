@@ -53,6 +53,7 @@ APP_CONFIG_SYNC = {
                                       r"^[A-Z][A-Z0-9.]{0,9}(,[A-Z][A-Z0-9.]{0,9})*$"),
     "TORQUE_EXT_STOP_LOSS_PCT": ("torque_ext_stop_loss_pct", r"^\d{1,2}(\.\d{1,2})?$"),
     "TORQUE_EXT_CLOSE_TARGET_PCT": ("torque_ext_close_target_pct", r"^\d{1,3}(\.\d{1,2})?$"),
+    "TORQUE_REFLEX_MAX_TRADE_USD": ("torque_reflex_max_trade_usd", r"^\d{1,7}(\.\d{1,2})?$"),
 }
 MIGRATIONS_DIR = ROOT / "supabase" / "migrations"
 # A browser-ish UA — the default urllib UA gets Cloudflare-1010 blocked.

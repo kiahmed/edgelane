@@ -248,6 +248,10 @@ TORQUE_EXT_CLOSE_TARGET_PCT=15
 #   fanfare  rising four-note (default)      siren   two-tone sweep
 #   chime    bright bell triad               klaxon  square-wave horn
 #   arcade   fast 8-bit arpeggio             off     no sound
+# Max cost of ONE Reflex entry in $ (limit × 100 × quantity) — over it, the
+# signal is refused. Per-account override: make torque-account ACCOUNT=… SET="reflex_max=400".
+# Pushed to app_config by make db-push.
+TORQUE_REFLEX_MAX_TRADE_USD=500
 TORQUE_REFLEX_ALERT=fanfare
 TORQUE_REFLEX_ALERT_VOLUME=0.8
 # Stop guardian: enforces stop-loss on EVERY open position in Torque tickers,

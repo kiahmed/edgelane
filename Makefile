@@ -37,7 +37,7 @@ DATA_VOLUME  = edgelane_edgelane-data
 DATA_DUMP    = deploy/edgelane-data.tar.gz
 
 .PHONY: help \
-        setup db-setup torque-ticker invite reset-password grant-product run run-dev run-prod run-bg stop logs clean \
+        setup db-setup torque-ticker torque-account invite reset-password grant-product run run-dev run-prod run-bg stop logs clean \
         diag status snapshot accuracy \
         test test-e2e test-all \
         webhook-debug webhook-post ext-version ext-policy \
@@ -261,6 +261,13 @@ grant-product: ## Grant an existing user a product's tool: EMAIL=… PRODUCT=mat
 #   make torque-ticker T=XLE SET="reflex=off"           (refuse Reflex entries on XLE)
 #   make torque-ticker T=NVDA CREATE=1 SET="tick=0.05 yahoo_symbol=NVDA sort_order=110"
 #   ARGS=-n previews the SQL, ARGS=-y skips the confirmation. JSON: no spaces.
+# Per-account Torque settings (torque_account_settings) — today the Reflex max $
+# per trade. make torque-account (all accounts + effective cap) |
+# make torque-account ACCOUNT=live:XXXX SET="reflex_max=400"  (or =null → global)
+torque-account: export TORQUE_SET := $(SET)
+torque-account: ## Per-account settings: [ACCOUNT=live:…] [SET="reflex_max=400|null"] [ARGS=-y|-n]
+	@$(PY) tools/torque_ticker.py account $(ACCOUNT) $(ARGS)
+
 torque-ticker: export TORQUE_SET := $(SET)
 torque-ticker: ## Show/edit a torque_tickers_setup row: [T=QQQ] [SET="col=val …"] [CREATE=1] [ARGS=-y|-n]
 	@if [ -z "$(SET)" ]; then $(PY) tools/torque_ticker.py show $(T); \

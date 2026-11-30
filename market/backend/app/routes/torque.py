@@ -606,6 +606,55 @@ def strike_too_far(spot: float, contracts: list[dict], side: str, strike: float)
     return abs(grid.index(strike) - near) > 1
 
 
+# ── max $ per Reflex trade ──────────────────────────────────────────────────
+# Fails CLOSED: a failed read never loosens the cap. An account whose override
+# can't be read uses its last value read OK, else the entry is refused; a failed
+# global read keeps the last good value, else the entry is refused.
+_CAP_CACHE: dict = {"t": 0.0, "global": None}
+_ACCOUNT_CAP_LKG: dict[str, float | None] = {}   # last-known-good override (None = no override)
+_CAP_BOUNDS = (0.01, 10_000_000)
+
+
+async def _global_reflex_cap() -> float | None:
+    now = time.time()
+    if _CAP_CACHE["global"] is not None and now - _CAP_CACHE["t"] <= _HOURS_TTL:
+        return float(_CAP_CACHE["global"])
+    try:
+        rows = await supabase_admin.select_many("app_config", select="value",
+                                                filters={"key": "eq.torque_reflex_max_trade_usd"})
+    except Exception as e:
+        log.warning("reflex cap: app_config read failed: %s", e)
+        rows = None
+    if rows is None:                                   # read failed: last good, never a default
+        return float(_CAP_CACHE["global"]) if _CAP_CACHE["global"] is not None else None
+    val = _pct_or_none(rows[0].get("value"), *_CAP_BOUNDS) if rows else None
+    g = val or float(get_settings().torque_reflex_max_trade_usd)
+    _CAP_CACHE.update(t=now, **{"global": g})
+    return g
+
+
+async def _reflex_trade_cap(account_key: str) -> float | None:
+    """Max cost of one Reflex entry for this broker account: its
+    torque_account_settings value, else app_config torque_reflex_max_trade_usd,
+    else the TORQUE_REFLEX_MAX_TRADE_USD setting (500). None = can't be
+    determined safely → the caller refuses the entry."""
+    try:
+        row = await supabase_admin.get_account_settings(account_key)
+    except Exception as e:
+        log.warning("reflex cap: account read failed for %s: %s", account_key, e)
+        row = None
+    if row is None:                                    # read failed
+        if account_key not in _ACCOUNT_CAP_LKG:
+            return None
+        acct = _ACCOUNT_CAP_LKG[account_key]
+    else:
+        acct = _pct_or_none(row.get("reflex_max_trade_usd"), *_CAP_BOUNDS)
+        _ACCOUNT_CAP_LKG[account_key] = acct
+    if acct:
+        return float(acct)
+    return await _global_reflex_cap()
+
+
 async def _independent_price(client, sym: str) -> tuple[float | None, str]:
     """A fresh price fetched NOW, independent of the build's cached spot: the
     fresh bid/ask mid, else the newest time & sales bar. Never Yahoo, last or
@@ -1254,6 +1303,19 @@ async def torque_place(req: PlaceRequest, request: Request,
             block = await _same_direction_block(client, account_id, req.symbol, req.strategy)
             if block:
                 raise HTTPException(409, block)
+        if req.confirm and not req.dry_run and str(req.tag_prefix or "").startswith("torqueNews"):
+            # Reflex only: refuse an entry that would cost more than the cap
+            # (checked on every step-up re-place too, so a chase can't cross it).
+            # Fails closed: no limit price / a market order, or an unreadable
+            # cap, is refused rather than uncapped.
+            if otype != "limit" or req.limit_price is None:
+                raise HTTPException(400, "Reflex entries must be limit orders (the trade cap needs a price)")
+            cap = await _reflex_trade_cap(guardian.account_key(client, account_id))
+            if cap is None:
+                raise HTTPException(503, "couldn't read the Reflex trade cap — not placed")
+            cost = abs(float(req.limit_price)) * 100.0 * int(req.quantity)
+            if cost > cap:
+                raise HTTPException(400, f"over the ${cap:,.0f} max per Reflex trade (this one ${cost:,.0f})")
         if ext_exits:
             txn("extended-hours exits armed", symbol=req.symbol, strategy=req.strategy,
                 stop_pct=ext_exits[0], target_pct=ext_exits[1])

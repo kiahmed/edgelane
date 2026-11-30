@@ -311,3 +311,13 @@ def _regular_session_by_default(monkeypatch):
     async def _yes(client):
         return True
     monkeypatch.setattr(_troute, "_regular_session_now", _yes)
+
+
+@pytest.fixture(autouse=True)
+def _no_reflex_trade_cap_by_default(monkeypatch):
+    """The synthetic NDX chain prices contracts in the thousands; the Reflex
+    $ cap is exercised by its own tests (they restore the real function)."""
+    from app.routes import torque as _troute
+    async def _huge(account_key):
+        return 1e12
+    monkeypatch.setattr(_troute, "_reflex_trade_cap", _huge)
