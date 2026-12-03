@@ -121,3 +121,57 @@ def test_tool_refuses_legacy_all_without_flag():
     with pytest.raises(SystemExit) as e:
         db_prune.main(["--engine", "legacy"])
     assert "ALL=1" in str(e.value)
+
+
+def test_prune_rebuilds_with_index_and_sequence_intact(db):
+    """No bulk DELETE (it can corrupt a DuckDB index and kill the DB): the table
+    is rebuilt; its index exists again and new inserts still get ids."""
+    db.prune("legacy", datetime.now(timezone.utc) - timedelta(days=5), dry=False)
+    con = db.connect()
+    idx = {r[0] for r in con.execute("SELECT index_name FROM duckdb_indexes()").fetchall()}
+    assert "idx_bias_lookup" in idx
+    con.execute("INSERT INTO bias_decisions (ts, symbol, expiration, spot_at_decision) "
+                "VALUES (now(), 'SPX', DATE '2026-12-03', 7000)")
+    ids = [r[0] for r in con.execute("SELECT id FROM bias_decisions ORDER BY id").fetchall()]
+    assert len(ids) == 2 and len(set(ids)) == 2
+    assert _count(db, "outcomes") == 0
+
+
+def test_prune_large_indexed_table(tmp_path):
+    """The 2026-12-03 failure shape: thousands of indexed rows, wiped at once."""
+    d = Database(tmp_path / "big.duckdb")
+    con = d.connect()
+    con.execute("INSERT INTO bias_decisions (ts, symbol, expiration, spot_at_decision) "
+                "SELECT TIMESTAMP '2026-11-01' + INTERVAL (i) SECOND, 'SPX', DATE '2026-11-01', 7000 "
+                "FROM range(20000) t(i)")
+    out = d.prune("legacy", None, dry=False)
+    assert out["tables"]["bias_decisions"] == 20000 and _count(d, "bias_decisions") == 0
+    assert _count(d, "strike_profiles") >= 1            # other tables untouched
+
+
+def test_prune_marks_for_compaction_and_next_start_shrinks(tmp_path):
+    p = tmp_path / "c.duckdb"
+    d = Database(p)
+    con = d.connect()
+    con.execute("INSERT INTO bias_decisions (ts, symbol, expiration, spot_at_decision) "
+                "SELECT TIMESTAMP '2026-11-01' + INTERVAL (i) SECOND, 'SPX', DATE '2026-11-01', 7000 "
+                "FROM range(200000) t(i)")
+    con.execute("INSERT INTO strike_profiles (symbol) VALUES ('ZZZ') ON CONFLICT DO NOTHING")
+    con.execute("CHECKPOINT")
+    out = d.prune("legacy", None, dry=False)
+    assert out.get("compact_on_restart") and d.compact_marker.exists()
+    big = p.stat().st_size
+    d.close()
+    d2 = Database(p)
+    con2 = d2.connect()                                    # compacts, then opens
+    assert not d2.compact_marker.exists()
+    assert p.stat().st_size < big
+    assert con2.execute("SELECT count(*) FROM bias_decisions").fetchone()[0] == 0
+    assert con2.execute("SELECT count(*) FROM strike_profiles WHERE symbol='ZZZ'").fetchone()[0] == 1
+    con2.execute("INSERT INTO bias_decisions (ts, symbol, expiration, spot_at_decision) "
+                 "VALUES (now(), 'SPX', DATE '2026-12-03', 7000)")     # sequence still works
+
+
+def test_dry_run_never_marks(db):
+    db.prune("legacy", None, dry=True)
+    assert not db.compact_marker.exists()

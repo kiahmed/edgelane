@@ -12,7 +12,11 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
+import logging
+
 import duckdb
+
+_log = logging.getLogger("edgelane.market.db")
 
 
 def _utc_iso(v):
@@ -449,8 +453,53 @@ class Database:
         self._lock = Lock()
         self._conn: duckdb.DuckDBPyConnection | None = None
 
+    # ---- compaction (db-prune → shrink the file on the next start) ----
+    @property
+    def compact_marker(self) -> Path:
+        return self.path.with_name(self.path.name + ".compact")
+
+    def _compact_if_requested(self) -> None:
+        """DuckDB reuses freed blocks but rarely shrinks the file. After a real
+        prune the route drops a marker; on the next start, BEFORE the database
+        is opened for use, copy it into a fresh file (COPY FROM DATABASE — same
+        tables, indexes, sequences) and swap it in. Any doubt → keep the
+        original untouched and log."""
+        marker = self.compact_marker
+        if not marker.exists() or not self.path.exists():
+            return
+        tmp = self.path.with_name(self.path.name + ".compacting")
+        wal = self.path.with_name(self.path.name + ".wal")
+        before = self.path.stat().st_size
+        try:
+            if tmp.exists():
+                tmp.unlink()
+            con = duckdb.connect(str(self.path))
+            try:
+                con.execute("CHECKPOINT")
+                name = con.execute("SELECT current_database()").fetchone()[0]
+                lit = str(tmp).replace("'", "''")          # ATTACH takes no bound params
+                con.execute(f"ATTACH '{lit}' AS _compact")
+                con.execute(f'COPY FROM DATABASE "{name}" TO _compact')
+                con.execute("DETACH _compact")
+            finally:
+                con.close()
+            if wal.exists() and wal.stat().st_size > 0:
+                raise RuntimeError("write-ahead log not empty after checkpoint")
+            os.replace(tmp, self.path)
+            if wal.exists():
+                wal.unlink()
+            _log.info("duckdb compacted %s: %.1f MB → %.1f MB", self.path.name,
+                      before / 1e6, self.path.stat().st_size / 1e6)
+        except Exception:
+            _log.exception("duckdb compaction failed — keeping the original file")
+            if tmp.exists():
+                tmp.unlink()
+        finally:
+            marker.unlink(missing_ok=True)
+
     def connect(self) -> duckdb.DuckDBPyConnection:
         if self._conn is None:
+            self._compact_if_requested()
             self._conn = duckdb.connect(str(self.path))
             self.migrate()
         return self._conn
@@ -560,11 +609,46 @@ class Database:
                 n = con.execute(f"SELECT count(*) FROM {t}{where}", args).fetchone()[0]
                 out["tables"][t] = int(n)
                 if n and not dry:
-                    con.execute(f"DELETE FROM {t}{where}", args)
+                    self._rebuild_without(con, t, col, cutoff)
             if not dry:
                 con.execute("CHECKPOINT")
+                if any(out["tables"].values()):
+                    self.compact_marker.touch()      # shrink the file on the next start
+                    out["compact_on_restart"] = True
         out["file_mb_after"] = size()
         return out
+
+    def _rebuild_without(self, con, table: str, col: str, cutoff) -> None:
+        """Remove `table`'s rows older than `cutoff` (None = all) by REBUILDING
+        it, never a bulk DELETE: a large DELETE on an indexed DuckDB table can
+        fail inside the index ("Failed to delete all rows from index") as a
+        FATAL error that invalidates the whole database for the process (seen
+        2026-12-03 on bias_decisions). Keep the survivors in a temp table, drop
+        the table (and its indexes), recreate it from _SCHEMA + the additive
+        columns, put the survivors back — one transaction. Caller holds _lock."""
+        con.execute("BEGIN TRANSACTION")
+        try:
+            cols = None
+            if cutoff is not None:
+                con.execute(f"CREATE TEMP TABLE _prune_keep AS SELECT * FROM {table} "
+                            f"WHERE {col} >= ?", [cutoff])
+                cols = [r[0] for r in con.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = '_prune_keep' ORDER BY ordinal_position").fetchall()]
+            con.execute(f"DROP TABLE {table}")
+            con.execute(_SCHEMA)                      # CREATE … IF NOT EXISTS: only `table` is new
+            for t, c, typ in self._ADDITIVE_COLUMNS:
+                if t == table:
+                    con.execute(f"ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {c} {typ}")
+            if cols:
+                cl = ", ".join(cols)
+                con.execute(f"INSERT INTO {table} ({cl}) SELECT {cl} FROM _prune_keep")
+            if cutoff is not None:
+                con.execute("DROP TABLE _prune_keep")
+            con.execute("COMMIT")
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
 
     def insert_bias_decision(self, row: dict) -> int:
         with self._lock:

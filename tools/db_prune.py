@@ -151,6 +151,9 @@ def _print(engine: str, res: dict, dry: bool) -> None:
     if "file_mb_before" in res:
         print(f"  DuckDB file: {res['file_mb_before']} MB → {res['file_mb_after']} MB"
               + ("" if dry else "  (freed space is reused by DuckDB even if the file doesn't shrink)"))
+    if res.get("compact_on_restart"):
+        print("  → restart the backend (make deploy-be-restart) to shrink the file; "
+              "it compacts once on start (~1 s)")
     if "keep_tick_days" in res:
         print(f"  lvl_ticks kept for the last {res['keep_tick_days']} trading days (REPLAY_KEEP_DAYS)")
 
