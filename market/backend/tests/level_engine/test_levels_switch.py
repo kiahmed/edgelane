@@ -19,7 +19,8 @@ from ._brain_sim import Sim, drift, reclaim_upper
 
 DEFAULT = LevelConfig()
 # Exact-spot tests below are written for HIT_TOL_PTS=2.0 (the pre-2026-11-24 default).
-CFG = LevelConfig(hit_tol_pts=2.0)
+CFG = LevelConfig(hit_tol_pts=2.0, invalidation_pts=2.5, min_target_pts=0.0, last_entry="16:00",
+                  tight_box_pts=0.0)
 TD = date(2026, 11, 20)
 T0 = datetime(2026, 11, 20, 15, 0, tzinfo=timezone.utc)
 

@@ -23,7 +23,11 @@ from level_engine.scenario import map_scenario
 # THESIS_LOCK / OPEN_WAIT off: these paths test the probability / dwell / flip
 # mechanics underneath (still the THESIS_LOCK=false path). The lock and the
 # open wait have their own tests (test_brain_thesis.py) with them on.
-CFG = LevelConfig(hit_tol_pts=2.0, thesis_lock=False, open_wait=False)
+# Also the pre-2026-12-03 break / entry geometry (invalidation 2.5 = BUFFER_PTS,
+# no min target, entries until the close); the new defaults have their own tests.
+CFG = LevelConfig(hit_tol_pts=2.0, thesis_lock=False, open_wait=False,
+                  invalidation_pts=2.5, min_target_pts=0.0, last_entry="16:00",
+                  tight_box_pts=0.0)
 TD = date(2026, 11, 20)
 T0 = datetime(2026, 11, 20, 14, 40, tzinfo=timezone.utc)
 LEVELS = ((6980.0, "W"), (7000.0, "L"), (7020.0, "U"), (7040.0, "Y"))

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, fields, replace
-from datetime import time
+from datetime import date, time
 from pathlib import Path
 
 DEFAULT_PATH = Path(__file__).resolve().parent / "facades_levels_engine.config"
@@ -62,6 +62,17 @@ class LevelConfig:
     replay_keep_days: int = 10
     bias_hysteresis: float = 5.0      # combined bias (brain/bias.py): score pts past a band edge
                                       # before the chip's label changes
+    # graded-leg stats (read_api /levels/stats → Matrix win rate, regime, posts, email)
+    # count only legs from this ET trade date on (YYYY-MM-DD; blank = all). Lets a
+    # rules change start a clean record without deleting the history.
+    stats_since: str = ""
+    # 2026-12-03 loss audit: stops on noise, tiny targets, last-minute entries
+    invalidation_pts: float = 5.0     # a directional thesis / leg breaks this far past its
+                                      # invalidation level (was BUFFER_PTS = 2.5: noise stops)
+    min_target_pts: float = 10.0      # no graded leg when the target is closer than this
+    last_entry: str = "15:45"         # no new graded leg after this ET time (HH:MM)
+    tight_box_pts: float = 20.0       # target-to-invalidation narrower than this = chop:
+                                      # range (or wait), never a direction; 0 = off
     # manager (brain/manager.py)
     thesis_lock: bool = True          # a directional / range call changes only when its
                                       # (ratcheting) invalidation breaks by BUFFER_PTS
@@ -84,6 +95,10 @@ class LevelConfig:
         return _hhmm(self.session.split("-")[1])
 
     @property
+    def last_entry_time(self) -> time:
+        return _hhmm(self.last_entry)
+
+    @property
     def ratio_lock(self) -> time:
         return _hhmm(self.ratio_lock_time)
 
@@ -102,6 +117,16 @@ class LevelConfig:
                                                       self.premium_excess_scale,
                                                       self.premium_skew_scale_pts) <= 0:
             raise ConfigError("PREMIUM_PULL_MIN must be in (0, 1) and the PREMIUM_*_SCALE* > 0")
+        if self.tight_box_pts < 0:
+            raise ConfigError("TIGHT_BOX_PTS must be >= 0")
+        if self.invalidation_pts < self.buffer_pts or self.min_target_pts < 0:
+            raise ConfigError("INVALIDATION_PTS must be >= BUFFER_PTS and MIN_TARGET_PTS >= 0")
+        _hhmm(self.last_entry)
+        if self.stats_since:
+            try:
+                date.fromisoformat(self.stats_since)
+            except ValueError:
+                raise ConfigError("STATS_SINCE must be YYYY-MM-DD (or blank)")
         if self.replay_keep_days < 1:
             raise ConfigError("REPLAY_KEEP_DAYS must be >= 1")
         if self.health_hysteresis < 0:

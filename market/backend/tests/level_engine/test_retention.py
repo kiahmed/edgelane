@@ -87,3 +87,17 @@ def test_boolean_config_words_parse():
     assert from_mapping({"THESIS_LOCK": "true"}).thesis_lock is True
     with pytest.raises(ConfigError):
         from_mapping({"THESIS_LOCK": "maybe"})
+
+
+def test_stats_since_cuts_the_graded_record():
+    import pytest
+    from level_engine.config import ConfigError, from_mapping
+    s = MemoryStore()
+    for d in (D1, D2, D3):
+        s.insert("legs", {"id": f"{d}:1", "trade_date": d, "result": "loss",
+                          "opened_at": datetime(d.year, d.month, d.day, 15, tzinfo=timezone.utc)})
+    assert [r["trade_date"] for r in s.list_recent_legs(10, since=D2)] == [D3, D2]
+    assert len(s.list_recent_legs(10)) == 3
+    assert from_mapping({"STATS_SINCE": "2026-12-04"}).stats_since == "2026-12-04"
+    with pytest.raises(ConfigError):
+        from_mapping({"STATS_SINCE": "Dec 4"})

@@ -175,6 +175,8 @@ role (§5.1), never the service_role key.
 | `HEALTH_HYSTERESIS` | `0.05` | strategy (§8.4): a candidate keeps its R/R health band until R/R clears the band edge by this much (an R/R on 0.30 flipped thin ↔ capital trap every tick, a ±25 composite swing) |
 | `PREMIUM_PULL_MIN` / `PREMIUM_IV_SCALE_PTS` / `PREMIUM_EXCESS_SCALE` / `PREMIUM_SKEW_SCALE_PTS` | `0.25` / `2.0` / `0.5` / `2.0` | premium tracker (§8.2b): pull / fade cut, and the tanh scales of IV drift, excess premium and skew drift |
 | `THESIS_LOCK` / `OPEN_WAIT` | `true` / `true` | manager (§8.5): commit-and-hold to the invalidation level; no first call until a level settles |
+| `INVALIDATION_PTS` / `MIN_TARGET_PTS` / `LAST_ENTRY` | `5.0` / `10.0` / `15:45` | thesis + grading (2026-12-03 loss audit): break distance past the invalidation level; no graded leg with a closer target or after this ET time |
+| `STATS_SINCE` | blank | graded-leg stats (win rate / regime / posts / email) count only legs from this trade date on — a clean record after a rules change |
 | `BIAS_HYSTERESIS` | `5.0` | combined bias (§8.5): score points past a band edge before the chip label changes |
 | `REPLAY_KEEP_DAYS` | `10` | retention (§13): trading days of `lvl_ticks` kept for replay / the scorecard |
 | `PICK_SWITCH_MARGIN` | `5.0` | strategy (§8.4): composite points a challenger must beat the current pick by to replace it (stops near-tied picks swapping every tick) |

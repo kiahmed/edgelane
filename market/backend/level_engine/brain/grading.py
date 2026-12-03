@@ -56,6 +56,9 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime
+from zoneinfo import ZoneInfo
+
+_ET = ZoneInfo("America/New_York")
 
 DIRECTIONAL = ("up", "down")
 CALLS = ("up", "down", "range")
@@ -152,6 +155,9 @@ class Grader:
         self.n = 0
         self.episode_call: str | None = None
         self.episode_legs = 0
+        # why the standing call has no graded leg (the tile labels it): None when
+        # a leg is open; else late | too_close | after_loss | no_levels | no_call
+        self.skip_reason: str | None = None
 
     @property
     def current(self) -> Leg | None:
@@ -207,7 +213,7 @@ class Grader:
             leg.mae_pts = round(max(leg.mae_pts, s * (leg.entry_spot - spot)), 4)
             if s * (spot - leg.target_price) >= -float(ctx.cfg.hit_tol_pts):
                 self._close(leg, ctx, "win", "target")
-            elif s * (spot - leg.inv_price) < -buf:
+            elif s * (spot - leg.inv_price) < -float(getattr(ctx.cfg, "invalidation_pts", buf)):
                 self._close(leg, ctx, "loss", "invalidation")
         else:
             lo, hi = leg.inv_price, leg.target_price
@@ -232,18 +238,32 @@ class Grader:
                     self._close(leg, ctx, "loss", "flipped")
                 updates.append(self._update_row(leg, force=True))
             self.episode_call, self.episode_legs = call, 0
-        if not allow_open or call not in CALLS or self.current is not None:
+        if self.current is not None:
+            self.skip_reason = None
+            return None, updates
+        if not allow_open or call not in CALLS:
+            self.skip_reason = "no_call"
             return None, updates
         if target is None or invalidation is None:
+            self.skip_reason = "no_levels"
             return None, updates
         if call in DIRECTIONAL:
             sg = 1 if call == "up" else -1
-            if sg * (target.price - float(ctx.spot)) <= max(ctx.cfg.buffer_pts, ctx.cfg.hit_tol_pts):
-                return None, updates        # already at / past the target: nothing to grade
+            need = max(ctx.cfg.buffer_pts, ctx.cfg.hit_tol_pts,
+                       float(getattr(ctx.cfg, "min_target_pts", 0.0)))
+            if sg * (target.price - float(ctx.spot)) <= need:
+                self.skip_reason = "too_close"
+                return None, updates        # at / near the target: nothing worth grading
+        le = getattr(ctx.cfg, "last_entry_time", None)
+        if le is not None and ctx.ts.astimezone(_ET).time() >= le:
+            self.skip_reason = "late"
+            return None, updates            # too late in the session to open a leg
         if self.episode_legs > 0:
             last = self.legs[-1]
             if not (last.result == "win" and last.target_id != target.id):
+                self.skip_reason = "after_loss" if last.result != "win" else "too_close"
                 return None, updates
+        self.skip_reason = None
         self.n += 1
         leg = Leg(id=f"{ctx.trade_date.isoformat()}:{self.n}", call=call, opened_at=ctx.ts,
                   entry_spot=float(ctx.spot), target_id=target.id, target_price=target.price,
@@ -258,6 +278,20 @@ class Grader:
         row = leg.row(ctx.trade_date)
         leg._emitted = (leg.result, leg.progress_pct, round(leg.mae_pts, 2), leg.strategy_pnl)
         return row, updates
+
+    def ratchet(self, inv) -> dict | None:
+        """The manager's thesis raised its floor (up) / lowered its ceiling (down):
+        the open leg is graded against the same level from here on, so a broken
+        raised floor is an invalidation loss, not a 'flipped' one. Only tightens."""
+        leg = self.current
+        if leg is None or inv is None or leg.call not in DIRECTIONAL or leg.inv_price is None:
+            return None
+        s = 1 if leg.call == "up" else -1
+        if s * (float(inv.price) - leg.inv_price) <= 0 or inv.id == leg.inv_id:
+            return None
+        leg.inv_id, leg.inv_price, leg.inv_name = inv.id, float(inv.price), inv.name
+        return {"id": leg.id, "invalidation_level_id": inv.id,
+                "invalidation_level": _lv(leg.inv_price, leg.inv_name)}
 
     def close_session(self, ctx) -> list[dict]:
         leg = self.current

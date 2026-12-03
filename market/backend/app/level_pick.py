@@ -185,4 +185,7 @@ def compact_decision(decision: dict | None) -> dict:
         "ts": decision.get("ts"),
         "feed": es.get("feed") if isinstance(es, dict) else None,
         "pick_id": pick.get("pick_id") if pick else None,
+        # a call that will never be graded (late, target too close, …): the tile says so
+        "graded": decision.get("graded"),
+        "ungraded_reason": decision.get("ungraded_reason"),
     }

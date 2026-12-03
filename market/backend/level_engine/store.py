@@ -105,7 +105,7 @@ class Store(Protocol):
     def insert_many(self, table: str, rows: Iterable[dict]) -> None: ...
     def list_rows(self, table: str, trade_date: date) -> list[dict]: ...
     def update_leg(self, leg_id: str, fields: dict) -> None: ...
-    def list_recent_legs(self, limit: int) -> list[dict]: ...
+    def list_recent_legs(self, limit: int, since: date | None = None) -> list[dict]: ...
     def get_open_leg(self, trade_date: date | None = None) -> dict | None: ...
     def upsert_day_summary(self, row: dict) -> None: ...
     def get_day_summary(self, trade_date: date) -> dict | None: ...
@@ -259,8 +259,9 @@ class MemoryStore:
                 return
         raise KeyError(leg_id)
 
-    def list_recent_legs(self, limit):
-        closed = [r for r in self.rows["legs"] if r.get("result") is not None]
+    def list_recent_legs(self, limit, since=None):
+        closed = [r for r in self.rows["legs"] if r.get("result") is not None
+                  and (since is None or r.get("trade_date") >= since)]
         closed.sort(key=_recent_key, reverse=True)
         return [copy.deepcopy(r) for r in closed[:max(int(limit), 0)]]
 
@@ -508,13 +509,14 @@ class PgStore:
     # leg ids are f"{trade_date}:{n}": the numeric suffix breaks closed_at ties
     _LEG_N = "(case when id ~ ':[0-9]+$' then substring(id from ':([0-9]+)$')::int else -1 end)"
 
-    def list_recent_legs(self, limit):
+    def list_recent_legs(self, limit, since=None):
         t = self._out_table("legs")
         run = " and run_id = %(run_id)s" if self.run_id else ""
-        return self._q(f"select * from {t} where result is not null{run} "
+        cut = " and trade_date >= %(since)s" if since is not None else ""
+        return self._q(f"select * from {t} where result is not null{run}{cut} "
                        f"order by closed_at desc nulls last, opened_at desc nulls last, "
                        f"trade_date desc, {self._LEG_N} desc limit %(limit)s",
-                       {"run_id": self.run_id, "limit": max(int(limit), 0)})
+                       {"run_id": self.run_id, "limit": max(int(limit), 0), "since": since})
 
     def get_open_leg(self, trade_date=None):
         t = self._out_table("legs")

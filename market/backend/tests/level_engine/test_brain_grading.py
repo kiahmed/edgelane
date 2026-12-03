@@ -150,3 +150,24 @@ def test_day_summary_only_once():
     assert s.tick(7010, session_close=True).day_summary is not None
     assert s.tick(7010, session_close=True).day_summary is None
 
+
+
+# ---- 2026-12-03 loss-audit defaults ----
+def test_default_invalidation_needs_a_5pt_break_and_late_or_tiny_legs_dont_open():
+    from dataclasses import replace
+    from datetime import datetime, timezone
+    from level_engine.config import LevelConfig
+    d = LevelConfig()
+    assert (d.invalidation_pts, d.min_target_pts, d.last_entry) == (5.0, 10.0, "15:45")
+    cfg = replace(CFG, invalidation_pts=5.0)
+    s = Sim(cfg=cfg)
+    reclaim_upper(s, hold_sec=120)
+    leg_id = _leg(s, "up")["id"]
+    s.run([7019, 7017])                       # U − 3: a 2.5 break, not 5
+    assert s.leg(leg_id)["result"] is None
+    s.tick(7014.5)                            # U − 5.5
+    assert s.leg(leg_id)["result"] == "loss"
+    late = Sim(cfg=replace(CFG, last_entry="09:40"), start=datetime(2026, 11, 20, 14, 40,
+                                                                    tzinfo=timezone.utc))
+    reclaim_upper(late, hold_sec=120)         # 09:40 ET + → past LAST_ENTRY
+    assert late.legs_opened() == []

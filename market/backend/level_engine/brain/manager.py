@@ -314,6 +314,8 @@ class LevelBrain:
             # the structure broke: the decisive new call, else wait (no dwell)
             if top != cur and lead >= cfg.decide_margin and has_levels and not thin \
                     and (top == "range" or sc.lean == top):
+                if top in ("up", "down") and self._tight(tgt, inv, cfg):
+                    return self._tight_call(sc, ctx, cur)
                 return top, "ok"
             return "wait", "invalidated"
         if thin:
@@ -326,6 +328,9 @@ class LevelBrain:
                 # level map's lean on its side (a reclaim / loss), so a broken
                 # thesis isn't re-entered on leftover probability
                 return "wait", "no_structure"
+            if top in ("up", "down") and lead >= cfg.decide_margin and has_levels \
+                    and self._tight(tgt, inv, cfg):
+                return self._tight_call(sc, ctx, "wait")
             return (top if lead >= cfg.decide_margin and has_levels else "wait"), "ok"
         if top != cur and has_levels and lead >= cfg.decide_margin \
                 and p[top] - p[cur] >= cfg.flip_margin:
@@ -334,6 +339,23 @@ class LevelBrain:
                 return top, "ok"
             return cur, "dwell"
         return cur, "ok"
+
+    @staticmethod
+    def _tight(target, inv, cfg) -> bool:
+        """A directional call inside a box narrower than TIGHT_BOX_PTS (target to
+        invalidation) is chop, not a trend (2026-12-02: pdc–yHOD 12 pts apart drew
+        6 directional calls and most of the losses)."""
+        tb = float(getattr(cfg, "tight_box_pts", 0.0) or 0.0)
+        return tb > 0 and target is not None and inv is not None \
+            and abs(float(target.price) - float(inv.price)) < tb
+
+    def _tight_call(self, sc, ctx, cur: str) -> tuple[str, str]:
+        """Inside a tight box: range between the zone's bounds when they exist,
+        else stay as we are (wait)."""
+        up, dn = range_bounds(sc, ctx.level_map)
+        if up is not None and dn is not None and cur != "range":
+            return "range", "tight_box"
+        return ("wait" if cur not in CALLS else cur), "tight_box"
 
     def _coverage(self) -> dict:
         """How well the day was watched, from the spot tape (one point per tick):
@@ -346,7 +368,8 @@ class LevelBrain:
                 "max_gap_min": round(gap, 1)}
 
     def _thesis_broken(self, ctx) -> bool:
-        th, spot, buf = self.thesis, float(ctx.spot), float(ctx.cfg.buffer_pts)
+        th, spot = self.thesis, float(ctx.spot)
+        buf = float(getattr(ctx.cfg, "invalidation_pts", ctx.cfg.buffer_pts))
         if th is None:
             return True
         if th["call"] == "up":
@@ -408,6 +431,8 @@ class LevelBrain:
             tail.append("waiting for the first level to settle")
         elif status == "no_structure":
             tail.append("no level reclaimed / lost on that side yet")
+        elif status == "tight_box":
+            tail.append("levels too close for a direction — range")
         text = head + ". Drivers: " + ("; ".join(lines) if lines else "none")
         if tail:
             text += ". " + "; ".join(tail)
@@ -494,6 +519,10 @@ class LevelBrain:
         leg_open, upd = self.grader.on_call(ctx, call, target, inv, pick,
                                             allow_open=not ctx.session_close)
         updates += upd
+        if cfg.thesis_lock and call in ("up", "down"):
+            r = self.grader.ratchet(inv)            # grade against the raised floor too
+            if r:
+                updates.append(r)
         day_summary = None
         if ctx.session_close:
             updates += self.grader.close_session(ctx)
@@ -526,12 +555,14 @@ class LevelBrain:
                               "window_min": window, "thin": thin, "sigma": round(sigma, 6),
                               "call_since": b.call_since.isoformat() if b.call_since else None}}
         leg = self.grader.current
+        ungraded = None if (leg is not None or call not in CALLS) else (self.grader.skip_reason or "no_leg")
         decision = {"ts": ctx.ts.isoformat(), "symbol": cfg.symbol, "spot": float(ctx.spot),
                     "call": call, "confidence": round(conf, 6), "target_level": _lvl(target),
                     "invalidation_level": _lvl(inv), "zone": sc.zone.to_dict(), "lean": sc.lean,
                     "reason": reason, "pick": pick, "strategies": grid, "p": pr, "status": status, "trace": trace,
                     "premium": self.premium.view, "bias": combined,
-                    "leg": leg.summary() if leg else None}
+                    "leg": leg.summary() if leg else None,
+                    "graded": leg is not None, "ungraded_reason": ungraded}
         out = BrainOutput(evidence=[e.to_row() for e in board.posts], belief=belief, pick=pick,
                           leg_open=leg_open, leg_updates=list(merged.values()),
                           day_summary=day_summary, decision=decision)

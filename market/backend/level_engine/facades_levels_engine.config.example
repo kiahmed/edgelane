@@ -36,6 +36,12 @@ PREMIUM_PULL_MIN=0.25
 PREMIUM_IV_SCALE_PTS=2.0
 PREMIUM_EXCESS_SCALE=0.5
 PREMIUM_SKEW_SCALE_PTS=2.0
+# 2026-12-03 loss audit: a thesis / leg breaks this far past its invalidation level (was
+# BUFFER_PTS = 2.5 — stopped out on noise); no graded leg with a target closer than
+# MIN_TARGET_PTS or opened after LAST_ENTRY (ET)
+INVALIDATION_PTS=5.0
+MIN_TARGET_PTS=10.0
+LAST_ENTRY=15:45
 # §8.5 commit-and-hold: a call changes only when its (ratcheting) invalidation breaks;
 # no first call until a level settles
 THESIS_LOCK=true
@@ -44,6 +50,9 @@ OPEN_WAIT=true
 BIAS_HYSTERESIS=5.0
 # §13 retention: trading days of lvl_ticks kept for replay / make levels-scorecard
 REPLAY_KEEP_DAYS=10
+# graded-leg stats (Matrix win rate / regime / posts / email) count only legs from this
+# ET trade date on (YYYY-MM-DD; blank = all) — a clean record after a rules change
+STATS_SINCE=
 # least-privilege Postgres roles (docs §5.1) — never the service_role key
 LVL_DB_URL=
 LVL_REPLAY_DB_URL=

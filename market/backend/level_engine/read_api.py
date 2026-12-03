@@ -161,12 +161,13 @@ def create_read_app(runner, store: Store | None = None) -> FastAPI:
     def stats(symbol: str, limit: int = STATS_LIMIT_DEFAULT):
         if not _sym_ok(symbol) or not 1 <= limit <= STATS_LIMIT_MAX:
             return _nf()
-        legs = [leg_view(r) for r in st.list_recent_legs(limit)]
+        since = date.fromisoformat(cfg.stats_since) if cfg.stats_since else None
+        legs = [leg_view(r) for r in st.list_recent_legs(limit, since=since)]
         td = runner.trade_date
         open_row = st.get_open_leg(td) if td is not None else None
         return _j({"symbol": cfg.symbol, "as_of": datetime.now(timezone.utc).isoformat(),
                    "legs": legs, "open_leg": leg_view(open_row) if open_row else None,
-                   "counts": stats_counts(legs)})
+                   "counts": stats_counts(legs), "since": cfg.stats_since or None})
 
     @app.get("/levels/day/{day}")
     def day(day: str):
