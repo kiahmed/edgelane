@@ -2,46 +2,39 @@
 
 One list of what's left undone, by product. Collected 2026-11-24 from every EdgeLane
 session since 2026-11-16 (plus the Reflex and portal sessions where they touch this repo).
-**Rule:** any future work left undone goes here, under its product. Delete a line when it ships.
+**Rule:** any future work left undone goes here, under its product. Strike a line through when it ships (reviewed); delete it later.
 
 ## Matrix
 - **Fly breakeven + profit-taking:** show breakevens in bright white on the engine-pick targets line, and add fly exit rules. Spec: [be_and_tp_butteryflys.md](be_and_tp_butteryflys.md).
 - **OTM strike fix, live check:** strikes stay out of the money is unit-tested only (range day at deploy); confirm on the next up/down call.
 - **Lookup grid IV ~100× too small:** projections come out near intrinsic; found during the level build, not fixed.
-- **Bias chip is wall-only on 0DTE:** score = side of spot vs the put wall × strength × reach, so it's ±45 and flips on every cross. It read "mild bullish" about 20 times in the Nov 25 AM sell-off. Replace with the combined bias (Levels Engine).
-- **Net GEX / DEX ignored on 0DTE:** they only feed the bias when DTE ≥ 1.5 (`intraday = dte < 1.5`, ported from the JSX engine). All trading is 0DTE, so add them to the 0DTE score.
-- **Provider extension retired:** it no longer sends anything (zero webhook posts, no stored profile rows), so the bias falls back to Tradier volume walls. Remove its webhook and `edgelane_provider` path; premium flow comes from the server-side Torque flow below.
+- ~~**Bias chip is wall-only on 0DTE:** score = side of spot vs the put wall × strength × reach, so it's ±45 and flips on every cross. It read "mild bullish" about 20 times in the Nov 25 AM sell-off. Replace with the combined bias (Levels Engine).~~ ✅ done 2026-12-03 (reviewed)
+- ~~**Net GEX / DEX ignored on 0DTE:** they only feed the bias when DTE ≥ 1.5 (`intraday = dte < 1.5`, ported from the JSX engine). All trading is 0DTE, so add them to the 0DTE score.~~ ✅ done 2026-12-03 (reviewed)
+- ~~**Provider extension retired:** it no longer sends anything (zero webhook posts, no stored profile rows), so the bias falls back to Tradier volume walls. Remove its webhook and `edgelane_provider` path; premium flow comes from the per-strike tracker (Levels Engine).~~ ✅ done 2026-12-03 (reviewed)
 - **Pick-post gating (your call):** should pick posts depend only on the engine record? Low bias confidence still blocks them.
-- **Open endpoints:** `/accuracy` is public and returns outcomes; `/diag/*` and `/webhook/*` have no login. Gate them or accept.
+- **Open endpoints:** `/accuracy` is public and returns outcomes; `/diag/*` has no login. Gate them or accept. (`/webhook/*` removed 2026-12-03 with the provider extension.)
 - **Signup E2E:** one real signup from a fresh inbox to confirm the link lands on Matrix.
 - **Daily summary email:** built, 0 users opted in; verify the first real 4:15 PM send.
 - **Logs:** a Torque logging change hid Matrix INFO logs in the container; restore the logger level if they're needed.
 - **Flaky test:** one test fails intermittently in the full backend suite; never identified.
 
 ## Levels Engine
-- **Combined bias re-architecture (build week of 2026-11-30):** a new module that leaves the parity-locked `bias_engine` functions untouched. It outputs one score, a confidence and a reason, and Matrix's chip points at it after replay tuning. Votes:
-  - the level engine's call and evidence: hold/fail, knife-through, premium building toward the next level;
-  - **premium flow (session-cumulative)** and **premium skew**, from Torque's data, see below;
-  - price structure: lower highs, failed pops, trend vs VWAP;
-  - net GEX regime (+ pins / − amplifies) and net DEX sign, now on 0DTE too;
-  - the wall magnet as one damped vote, with a dead band and hysteresis so it can't flip on a wall cross.
-- **Torque flow, what exists today:**
-  - **Backend, stateless:** `torque_engine.analyze(spot, contracts, band_pct=3)`, served by `GET /torque/analyze/{sym}` and polled about every 5 s by the page. Over the ±3% band:
-    - `lean = 100·(0.4·vol_sig + 0.3·skew_sig + 0.3·magnet_sig)`;
-    - `components.volume`: call/put contracts and `call_dollar` / `put_dollar` (mid × vol × 100);
-    - `premium_skew`: call vs put mid × OI;
-    - `oi`, and `magnet` (the max-OI strike × its concentration).
-  - **Browser only, lost when the tab closes:** the trailing-60-minute cumulative flow (CVD) lives in `ui/torque.html`:
-    - `trackFlow`: per poll, the change in volume × the current $/contract;
-    - `sessionFlow`: net, `dir`, a `consistency` over 3-minute buckets, and how long it has held since the last flip;
-    - a 3-minute fast window, `SESS_WINDOW_MS` = 60 minutes (evicted), and `tensionRead`.
-- **Torque flow, plan:**
-  - **Server-side accumulator:** run `analyze()` on the poller's SPX chain each poll. That adds no Tradier calls.
-  - **Store per-poll increments** (call $, put $, contracts, `skew_sig`, `vol_sig`, spot) in a table **cumulative from the open, with no 60-minute eviction**.
-  - **Expose:** the session net, rolling 3 / 15 / 60-minute windows, the consistency, and flip timestamps.
-  - **Feeds:** the bias and the level engine's evidence board, and replay can re-run it.
-  - The Torque page can keep its own window, or read the same series.
-- **Tune thresholds in replay:** buffer, hold, contested, flip margin, `PICK_SWITCH_MARGIN`, `HEALTH_HYSTERESIS`, all still at spec defaults.
+- ~~**Combined bias re-architecture:** a new module that leaves the parity-locked `bias_engine` functions untouched. It outputs one score, a confidence and a reason, and Matrix's chip points at it after replay tuning. Votes:~~ ✅ done 2026-12-03 (reviewed)
+  - ~~the level engine's call and evidence: hold/fail, knife-through, premium building toward the next level;~~
+  - ~~**per-strike premium pull/fade and skew drift**, from the tracker below;~~
+  - ~~price structure: lower highs, failed pops, trend vs VWAP;~~
+  - ~~net GEX regime (+ pins / − amplifies) and net DEX sign, now on 0DTE too;~~
+  - ~~the wall magnet as one damped vote, with a dead band and hysteresis so it can't flip on a wall cross.~~
+- ~~**Per-strike premium tracker (level-engine agent; no Torque changes):** tells whether a strike is *pulling* or *fading*. Today the level engine's `premium_build` watches one strike's raw mid (±8% dead band), which moves with price and time, not demand.~~ ✅ done 2026-12-03 (reviewed)
+  - ~~**Each tick:** from the feed's chain, for strikes near spot plus every level strike, derive excess premium (ΔP − Δ·ΔS − θ·Δt), IV drift, aggressor-signed volume (last ≥ ask = buy, ≤ bid = sell) and the put/call IV skew.~~
+  - ~~**One blended pull/fade score per level:** session-cumulative plus a recency-weighted part (the evidence half-life). No 5/15/30 windows, no UI timeframe picker.~~
+  - ~~**Memory:** fixed-size running totals per strike only. Every tick's per-strike rows go to Postgres (`lvl_strike_ticks`, today only); on restart the totals are rebuilt from today's rows.~~
+- ~~**Single writer:** the level engine holds a Postgres advisory lock, so a second replica can't write. Backend replicas and the UI only read, through the API. No DuckDB anywhere in the level engine.~~ ✅ done 2026-12-03 (reviewed)
+- ~~**Self-cleaning, no cron:** at the close the engine writes the day summary (per ticker: close, nearest level, final per-level pull/fade, skew, ATM IV, net premium, levels held or broken), then deletes that day's raw strike ticks, ticks and evidence. On boot it does the same for any day it missed.~~ ✅ done 2026-12-03 (reviewed)
+- ~~**Thesis lock:** once a level is reclaimed or lost and held, commit to "heading to X". Change only when the invalidation level breaks, not on an evidence wobble. Sit in wait/range at the open until the first level resolves.~~ ✅ done 2026-12-03 (reviewed)
+- ~~**Level-to-level continuation:** after a target is hit, roll on to the next level in the same direction while the structure holds.~~ ✅ done 2026-12-03 (reviewed)
+- ~~**Replay scorecard:** `make levels-scorecard DAYS=N` replays recorded days and grades alignment: did each call's target get reached before its invalidation, did the engine commit to the side and levels that played out, how early, and how often it flipped. Offline only; never used in same-day decisions.~~ ✅ done 2026-12-03 (reviewed)
+- **Tune thresholds in replay (`make levels-scorecard`):** buffer, hold, contested, flip margin, `PICK_SWITCH_MARGIN`, `HEALTH_HYSTERESIS`, the `PREMIUM_*` scales, combined-bias weights — all at defaults. Baseline 2026-11-27…12-03: legs 4–7, on side 41%, first call 90–169 min in.
 - **Phase 4, Torque level exits** (TP at next level, SL at invalidation): paused. The patch sits in a job temp dir (`~/.claude/jobs/37780452/tmp/phase4_torque_backup/`); move it somewhere durable.
 - **Phase 5:** Simmer and Reflex read the levels, later.
 - **Per-level-name rules:** names (Golden Gate, triggers, PM high, EMAs) and `condition_text` are placeholders in v1; per-name logic comes later.
@@ -49,6 +42,12 @@ session since 2026-11-16 (plus the Reflex and portal sessions where they touch t
 - **Admin page exposure:** reachable from other containers on the Docker network; giving it its own network is optional.
 - **Re-strike churn:** watch `plan.itm_restrikes` on trend days.
 - **Optional LLM narration** of the manager's reasoning (e.g. LangGraph over the same tables), later.
+
+## Data / housekeeping
+- ~~**`make db-prune`:** a bare run is a dry run listing what would go plus Supabase usage against the free tier. Options: `ENGINE=legacy|levels|simmer`, `SKIP=table,…`, `DAYS=N`. The first real run (`ENGINE=legacy`) frees the ~168 MB of legacy Matrix tables.~~ ✅ done 2026-12-03 (reviewed)
+- ~~**Stop dead writes:** `gex_snapshots` is written every poll and never read; drop it. Drop the empty `gex_profile_snapshots`, `edgelane_provider_display` and `news_signal_seen`. In levels mode, stop writing `bias_decisions` and `outcomes`.~~ ✅ done 2026-12-03 (reviewed)
+- ~~**`matrix_daily_email_log` → Postgres:** a per-container dedupe log would send the 4:15 PM email once per replica.~~ ✅ done 2026-12-03 (reviewed)
+- **DuckDB elimination (separate):** Simmer still uses ~10 DuckDB tables, so that migration is Simmer's own work. Matrix and the level engine leave DuckDB with this build.
 
 ## Simmer
 - **Retire DuckDB `simmer_published_events`:** still in `db.py`; drop it once the ledger is verified ([simmer_events_update.md](simmer_events_update.md) §8).

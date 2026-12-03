@@ -109,6 +109,9 @@ class Store(Protocol):
     def get_open_leg(self, trade_date: date | None = None) -> dict | None: ...
     def upsert_day_summary(self, row: dict) -> None: ...
     def get_day_summary(self, trade_date: date) -> dict | None: ...
+    # ---- single writer + retention (retention.py) ----
+    def writer_lock(self) -> bool: ...
+    def apply_retention(self, today: date, keep_tick_days: int) -> dict: ...
 
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -276,13 +279,35 @@ class MemoryStore:
         r = self.day_summary.get(trade_date)
         return copy.deepcopy(r) if r else None
 
+    def writer_lock(self) -> bool:
+        return True                     # one process, one store
+
+    def apply_retention(self, today, keep_tick_days):
+        """Same policy as retention.statements (no history trim)."""
+        out = {}
+        for name, key in (("lvl_evidence", "evidence"), ("lvl_beliefs", "beliefs"),
+                          ("lvl_level_state", "level_state")):
+            before = len(self.rows[key])
+            self.rows[key] = [r for r in self.rows[key] if r.get("trade_date") >= today]
+            out[name] = before - len(self.rows[key])
+        days = sorted({t["trade_date"] for t in self.ticks}, reverse=True)
+        keep = set(days[:max(int(keep_tick_days), 1)])
+        before = len(self.ticks)
+        self.ticks = [t for t in self.ticks if t["trade_date"] in keep]
+        out["lvl_ticks"] = before - len(self.ticks)
+        return out
+
 
 # ============================================================================
 # PgStore (psycopg 3)
 # ============================================================================
 _JSON_COLS = {"condition_rule", "before", "after", "zone", "chain", "bias", "detail",
               "pick", "final_zone", "levels_outcome", "legs", "logodds",
-              "target_level", "invalidation_level"}
+              "target_level", "invalidation_level", "coverage", "premium"}
+# Single writer (docs/open_items.md › Levels Engine): the tick loop holds this
+# session-level advisory lock; a second replica stays standby. Needs a
+# session-mode connection (the Supabase pooler on 5432, not 6543).
+WRITER_LOCK_KEY = 0x6C766C5F77727472        # "lvl_wrtr"
 
 
 def _adapt(row: dict) -> dict:
@@ -314,6 +339,29 @@ class PgStore:
 
     def close(self) -> None:
         self._conn.close()
+
+    def writer_lock(self) -> bool:
+        """True while this connection holds the writer lock (acquired on the
+        first success; it lives as long as the connection — a reconnect builds
+        a new PgStore, which re-tries). A replay store never writes live data."""
+        if self.run_id:
+            return True
+        if not getattr(self, "_writer", False):
+            r = self._q("select pg_try_advisory_lock(%s) as ok", (WRITER_LOCK_KEY,))
+            self._writer = bool(r and r[0].get("ok"))
+        return self._writer
+
+    def apply_retention(self, today, keep_tick_days):
+        """Delete per retention.statements (live tables, rw role). {table: rows}."""
+        if self.run_id:
+            return {}
+        from .retention import statements
+        out = {}
+        for table, _count, delete_sql in statements(today, keep_tick_days):
+            with self._conn.cursor() as cur:
+                cur.execute(delete_sql)
+                out[table] = cur.rowcount
+        return out
 
     def register_run(self, run_id: str, trade_date: date, label: str, config: dict) -> None:
         """Insert the lvl_replay.runs row for a replay run (§14). Config must be DSN/token-free."""

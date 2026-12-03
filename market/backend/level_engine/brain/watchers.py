@@ -33,12 +33,9 @@ Decisions (spec ambiguities, resolved conservatively)
   (within 2 ticks).
 * hold f: crossed_* toward T → hold_sec / (HOLD_MIN·60); held_* / broken_* → 1;
   the opposite failed_* on the origin (support / resistance held) → ½.
-* premium_build: baseline = mid at T's listed strike (calls up, puts down),
-  frozen on a tick with a side-cross transition (cross / knife / fail /
-  contested) when there is no baseline for the current T; cleared when T
-  changes without a cross. No baseline before the first cross (an OTM 0DTE mid
-  only decays on a flat tape, which would bias every side to "fading"). Trend
-  via simmer_premium_tracker.classify_premium (±8 % dead band); holding → no post.
+* premium: moved to the per-strike premium tracker ([2b] brain/premium.py) —
+  the old premium_build compared one strike's raw mid to a frozen baseline,
+  which moves with price and time, not demand.
 * retouch: spot back inside the origin level's band while the scenario's
   reference event on that origin points this side's way → −retouch.
 * derivatives_agreement (only when the net derivatives weight D for this side
@@ -53,7 +50,6 @@ from __future__ import annotations
 import math
 
 from app.bias_engine import _reach
-from app.simmer_premium_tracker import classify_premium, premium_map, strike_key
 
 from ..state_machine import (BROKEN_DOWN, BROKEN_UP, CROSSED_DOWN, CROSSED_UP, FAILED_DOWN,
                              FAILED_UP, HELD_DOWN, HELD_UP)
@@ -98,7 +94,6 @@ class Watcher:
         self.sign = _SIDE[side]["sign"]
         self.opt = _SIDE[side]["opt"]
         self.anchor: dict | None = None      # {key, spot, ts}
-        self.baseline: dict | None = None    # {target_id, strike, opt, key, mid, ts}
 
     # ---- scenario accessors ----
     def target(self, sc):
@@ -114,24 +109,10 @@ class Watcher:
         key = (T.id if T else None, O.id if O else None)
         if self.anchor is None or self.anchor["key"] != key:
             self.anchor = {"key": key, "spot": spot, "ts": ctx.ts}
-        crossed = any(((tr.get("detail") or {}).get("event") in CROSS_EVENTS)
-                      for tr in (ctx.transitions or []))
-        if T is None:
-            self.baseline = None
-            return
-        if self.baseline is not None and self.baseline["target_id"] != T.id:
-            self.baseline = None
-        if crossed and self.baseline is None:
-            k = strike_key(T.strike)
-            mid = premium_map((ctx.feed or {}).get("contracts") or [], [T.strike], self.opt).get(k)
-            if mid:
-                self.baseline = {"target_id": T.id, "strike": T.strike, "opt": self.opt,
-                                 "key": k, "mid": mid, "ts": ctx.ts.isoformat()}
 
     def state(self) -> dict:
         a = self.anchor
-        return {"anchor": None if a is None else {"spot": a["spot"], "ts": a["ts"].isoformat()},
-                "baseline": self.baseline}
+        return {"anchor": None if a is None else {"spot": a["spot"], "ts": a["ts"].isoformat()}}
 
     # ---- the pass ----
     def _pace(self, ctx, board: Board, T, window_min: float) -> dict:
@@ -208,21 +189,6 @@ class Watcher:
                 me, side, WEIGHTS["hold_max"] * f, "hold",
                 {"origin": _lvl(O), "state": ostate, "hold_sec": hold_sec, "f": round(f, 6)},
                 f"{O.name} {ostate} (hold {f * 100:.0f}%)", pass_no))
-
-        # premium_build
-        bl = self.baseline
-        if bl is not None and bl["target_id"] == T.id:
-            live = premium_map((ctx.feed or {}).get("contracts") or [], [bl["strike"]], bl["opt"])
-            trend, ratio = classify_premium({bl["key"]: bl["mid"]}, live)
-            if trend in ("building", "fading") and ratio is not None:
-                pw = WEIGHTS["premium_max"] * clip((ratio - 1.0) / WEIGHTS["premium_full"])
-                posts.append(Evidence(
-                    me, side, pw, "premium_build",
-                    {"strike": bl["strike"], "opt": bl["opt"], "baseline_mid": bl["mid"],
-                     "live_mid": live.get(bl["key"]), "ratio": round(ratio, 6), "trend": trend,
-                     "baseline_ts": bl["ts"]},
-                    f"{bl['opt']} {bl['strike']:g} mid {trend} {(ratio - 1) * 100:+.0f}% vs baseline",
-                    pass_no))
 
         # retouch
         if (O is not None and sc.reference_level is not None and sc.reference_level.id == O.id

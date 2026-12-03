@@ -268,6 +268,7 @@ class TickRunner:
         self.feed_status: dict = {"state": "down"}
         self.latest_decision: dict | None = None
         self.trace_tail: tuple = ()
+        self.writer = True                    # main.py: False while another replica writes
         self._reset_day(None)
 
     # ---- day lifecycle ----
@@ -328,6 +329,7 @@ class TickRunner:
             "session": "closed" if self.closed else self._session,
             "ticks": self.ticks_today,
             "brain": self.brain is not None,
+            "writer": self.writer,
         }
 
     # ---- the tick ----
@@ -570,6 +572,10 @@ class TickRunner:
         if out.day_summary:
             safe("day_summary", lambda: s.upsert_day_summary({**out.day_summary,
                                                               "trade_date": td}))
+            # Self-cleaning (retention.py): the day's one-row summary is written,
+            # so drop earlier days' raw rows now — no cron job.
+            safe("retention", lambda: log.info(
+                "retention after close: %s", s.apply_retention(td, self.cfg.replay_keep_days)))
 
     # ---- restart safety ----
     def warm_start(self, trade_date: date, with_brain: bool = True) -> int:

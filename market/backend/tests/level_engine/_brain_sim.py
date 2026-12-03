@@ -20,7 +20,10 @@ from level_engine.scenario import map_scenario
 
 # Pinned to the pre-2026-11-24 HIT_TOL_PTS (2.0): the scripted price paths are
 # built around that tolerance. The 5.0 default is tested in test_levels_switch.
-CFG = LevelConfig(hit_tol_pts=2.0)
+# THESIS_LOCK / OPEN_WAIT off: these paths test the probability / dwell / flip
+# mechanics underneath (still the THESIS_LOCK=false path). The lock and the
+# open wait have their own tests (test_brain_thesis.py) with them on.
+CFG = LevelConfig(hit_tol_pts=2.0, thesis_lock=False, open_wait=False)
 TD = date(2026, 11, 20)
 T0 = datetime(2026, 11, 20, 14, 40, tzinfo=timezone.utc)
 LEVELS = ((6980.0, "W"), (7000.0, "L"), (7020.0, "U"), (7040.0, "Y"))
@@ -31,18 +34,25 @@ def cl(price, name):
                    names=(name,), strike=price, low=price, high=price)
 
 
-def chain(spot, lo=6900, hi=7120, step=5):
-    """Smooth synthetic 0DTE chain: intrinsic + 8·exp(−|spot−K|/15)."""
+def chain(spot, lo=6900, hi=7120, step=5, flow_state=None):
+    """Smooth synthetic 0DTE chain: intrinsic + 8·exp(−|spot−K|/15). Flat IV and
+    volume, so the premium tracker sees nothing — unless `flow_state`
+    {(strike, side): {"iv": add, "vol": add, "at": "ask"|"bid"}} says a strike
+    is being bought (IV and volume rising, prints at the ask) or sold."""
     out = []
     for k in range(lo, hi + 1, step):
         tv = 8.0 * math.exp(-abs(spot - k) / 15.0)
         for side in ("call", "put"):
             intr = max(spot - k, 0.0) if side == "call" else max(k - spot, 0.0)
             mid = round(intr + tv, 2)
+            bid, ask = max(round(mid - 0.05, 2), 0.05), round(mid + 0.05, 2)
+            fs = (flow_state or {}).get((float(k), side)) or {}
             out.append({"symbol": f"SPXW{side[0].upper()}{k}", "strike": float(k), "side": side,
-                        "bid": max(round(mid - 0.05, 2), 0.05), "ask": round(mid + 0.05, 2),
-                        "delta": 0.5, "gamma": 0.01, "theta": -1.0, "vega": 0.1, "iv": 0.15,
-                        "open_interest": 100, "volume": 10})
+                        "bid": bid, "ask": ask, "mid": mid,
+                        "last": ask if fs.get("at") == "ask" else bid if fs.get("at") == "bid" else mid,
+                        "delta": 0.5, "gamma": 0.01, "theta": -1.0, "vega": 0.1,
+                        "iv": round(0.15 + fs.get("iv", 0.0), 6),
+                        "open_interest": 100, "volume": 10 + int(fs.get("vol", 0))})
     return out
 
 
@@ -96,13 +106,22 @@ class Sim:
         self.ts, self.prev = start, None
         self.bias = bias_dict if bias_dict is not None else bias()
         self.mem = Memory()
+        # premium flow: {(strike, side): (iv_step, vol_step, "ask"|"bid")} applied every tick
+        self.flow: dict = {}
+        self._flow_state: dict = {}
         self.outs = []
         self.ctxs = []
 
     def tick(self, spot, session_close=False, bias_dict=None):
         tr = self.m.step(self.ts, spot, self.prev)
         sc = map_scenario(self.m, spot)
-        feed = {"ts": self.ts.isoformat(), "spot": spot, "contracts": chain(spot),
+        for key, (iv_step, vol_step, at) in self.flow.items():
+            fs = self._flow_state.setdefault(key, {"iv": 0.0, "vol": 0, "at": at})
+            fs["iv"] += iv_step
+            fs["vol"] += vol_step
+            fs["at"] = at
+        feed = {"ts": self.ts.isoformat(), "spot": spot,
+                "contracts": chain(spot, flow_state=self._flow_state),
                 "bias": bias_dict if bias_dict is not None else self.bias,
                 "expiration": "2026-11-20", "dte": 0, "expected_move": 30.0}
         ctx = TickContext(cfg=self.cfg, trade_date=TD, ts=self.ts, spot=spot,

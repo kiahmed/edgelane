@@ -386,18 +386,11 @@ class Settings(BaseModel):
     relativeqs_overnight_enabled: bool = Field(default=True)
     relativeqs_api_base: str = Field(default="")
 
-    # External GEX override (private GEX provider extension webhook)
-    use_external_gex: bool = Field(default=True)         # prefer extension data over Tradier-OI walls when fresh
-    external_gex_timeout_sec: int = Field(default=30)    # how stale before falling back
     # GEX weighting for the Tradier fallback walls (no external feed):
     #   "oi"     -> gamma × open_interest  (resting positioning; default)
     #   "volume" -> gamma × volume         (today's traded gamma; closer to the
     #               flow-based provider levels for 0DTE)
     gex_source: str = Field(default="oi")
-    extension_policy_version: int = Field(default=1)     # bump to force extension hot-reload
-    # The provider page the extension attaches to. Real value set in the local
-    # config file; left blank in the public default.
-    provider_target_url: str = Field(default="")
 
     # --- Derived helpers ---
     @property
@@ -660,12 +653,6 @@ def _coerce(raw: dict[str, str]) -> dict[str, Any]:
     if "RELATIVEQS_API_BASE" in raw:
         out["relativeqs_api_base"] = raw["RELATIVEQS_API_BASE"].strip()
 
-    if "USE_EXTERNAL_GEX" in raw:
-        out["use_external_gex"] = raw["USE_EXTERNAL_GEX"].strip().lower() in ("true", "1", "yes", "on")
-    if "EXTERNAL_GEX_TIMEOUT_SEC" in raw:
-        out["external_gex_timeout_sec"] = int(raw["EXTERNAL_GEX_TIMEOUT_SEC"])
-    if "EXTENSION_POLICY_VERSION" in raw:
-        out["extension_policy_version"] = int(raw["EXTENSION_POLICY_VERSION"])
     if "GEX_SOURCE" in raw:
         v = raw["GEX_SOURCE"].strip().lower()
         out["gex_source"] = "volume" if v == "volume" else "oi"

@@ -1,7 +1,6 @@
 """DuckDB schema + connection management for EdgeLane MARKET.
 
 Tables:
-    gex_snapshots      one row per (symbol, expiration, strike, ts)
     bias_decisions     one row per derived bias (poller-submitted)
     outcomes           evaluator-populated win/loss per decision
     outcome_daily_summary  one row per (session_date, symbol): end-of-day rollup
@@ -31,30 +30,18 @@ def _utc_iso(v):
 
 
 _SCHEMA = """
-CREATE SEQUENCE IF NOT EXISTS seq_gex_snapshots;
-CREATE TABLE IF NOT EXISTS gex_snapshots (
-    id            BIGINT       PRIMARY KEY DEFAULT nextval('seq_gex_snapshots'),
-    ts            TIMESTAMP    NOT NULL,
-    symbol        VARCHAR      NOT NULL,
-    expiration    DATE         NOT NULL,
-    spot          DOUBLE       NOT NULL,
-    strike        DOUBLE       NOT NULL,
-    call_gex      DOUBLE,
-    put_gex       DOUBLE,
-    net_gex       DOUBLE,
-    call_oi       INTEGER,
-    put_oi        INTEGER
-);
-
-CREATE INDEX IF NOT EXISTS idx_gex_lookup
-    ON gex_snapshots (symbol, expiration, ts);
-
--- Volume alongside OI. The poller already normalizes contract volume; it was
--- simply never persisted. Vol/OI (is today's volume NEW positioning?) and the
--- day-over-day OI delta (how much of it STUCK?) are the two order-flow signals
--- with peer-reviewed support at a 1-5 day horizon, and both need this column.
-ALTER TABLE gex_snapshots ADD COLUMN IF NOT EXISTS call_volume INTEGER;
-ALTER TABLE gex_snapshots ADD COLUMN IF NOT EXISTS put_volume  INTEGER;
+-- Retired 2026-12 (docs/open_items.md › Data / housekeeping): gex_snapshots was
+-- written every poll and never read; the provider-extension tables and
+-- news_signal_seen were empty with no live writer. Idempotent drops on boot.
+DROP TABLE IF EXISTS gex_snapshots;
+DROP SEQUENCE IF EXISTS seq_gex_snapshots;
+DROP TABLE IF EXISTS gex_profile_snapshots;
+DROP SEQUENCE IF EXISTS seq_gex_profile_snapshots;
+DROP TABLE IF EXISTS edgelane_provider_display;
+DROP SEQUENCE IF EXISTS seq_edgelane_provider_display;
+DROP TABLE IF EXISTS news_signal_seen;
+-- moved to Postgres (supabase migration 0038): one send per session across replicas
+DROP TABLE IF EXISTS matrix_daily_email_log;
 
 CREATE SEQUENCE IF NOT EXISTS seq_bias_decisions;
 CREATE TABLE IF NOT EXISTS bias_decisions (
@@ -105,16 +92,6 @@ CREATE TABLE IF NOT EXISTS outcomes (
 -- Raw bias_decisions/outcomes are kept forever; this is the modeling-friendly,
 -- deduped daily record. `complete` = session was fully/mostly covered with no big
 -- polling gaps (partial days are kept but flagged so modeling can filter them out).
--- One row per ET session the Matrix daily summary email was handled for —
--- sent, or skipped (no graded picks that day). Persisted so a restart after
--- 4:15 PM can't send it twice. (app/matrix_daily_summary.py)
-CREATE TABLE IF NOT EXISTS matrix_daily_email_log (
-    session_date  DATE       PRIMARY KEY,
-    status        VARCHAR    NOT NULL,     -- sent | skipped
-    recipients    INTEGER    NOT NULL,
-    detail        VARCHAR,
-    handled_at    TIMESTAMP  NOT NULL
-);
 
 CREATE TABLE IF NOT EXISTS outcome_daily_summary (
     session_date  DATE       NOT NULL,
@@ -145,34 +122,7 @@ ALTER TABLE outcomes ADD COLUMN IF NOT EXISTS favorable_delta DOUBLE;
 ALTER TABLE outcomes ADD COLUMN IF NOT EXISTS friction_band DOUBLE;
 ALTER TABLE outcomes ADD COLUMN IF NOT EXISTS spread_type VARCHAR;
 
-CREATE SEQUENCE IF NOT EXISTS seq_gex_profile_snapshots;
-CREATE TABLE IF NOT EXISTS gex_profile_snapshots (
-    id          BIGINT    PRIMARY KEY DEFAULT nextval('seq_gex_profile_snapshots'),
-    ts          TIMESTAMP NOT NULL,
-    symbol      VARCHAR   NOT NULL,
-    expiration  DATE      NOT NULL,
-    spot        DOUBLE    NOT NULL,
-    strike      DOUBLE    NOT NULL,
-    net_gex     DOUBLE
-);
-CREATE INDEX IF NOT EXISTS idx_gex_profile_lookup
-    ON gex_profile_snapshots (symbol, expiration, ts);
 
-CREATE SEQUENCE IF NOT EXISTS seq_edgelane_provider_display;
-CREATE TABLE IF NOT EXISTS edgelane_provider_display (
-    id                  BIGINT    PRIMARY KEY DEFAULT nextval('seq_edgelane_provider_display'),
-    ts                  TIMESTAMP NOT NULL,
-    symbol              VARCHAR   NOT NULL,
-    spot                DOUBLE,
-    magnet_strike       DOUBLE,
-    magnet_score        DOUBLE,
-    displayed_target    DOUBLE,
-    displayed_sentiment VARCHAR,
-    vol_swing           DOUBLE,
-    vol_longterm        VARCHAR
-);
-CREATE INDEX IF NOT EXISTS idx_edgelane_provider_display_lookup
-    ON edgelane_provider_display (symbol, ts);
 
 -- Per-ticker debit-spread strike-selection config (see strike_profiles.py).
 -- NULL width bounds / offset mean "derive from the expected move".
@@ -573,38 +523,48 @@ class Database:
                 self._conn.close()
                 self._conn = None
 
-    def insert_gex_snapshot(self, row: dict) -> None:
-        with self._lock:
-            self.connect().execute(
-                """
-                INSERT INTO gex_snapshots
-                  (ts, symbol, expiration, spot, strike, call_gex, put_gex, net_gex,
-                   call_oi, put_oi, call_volume, put_volume)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    row["ts"], row["symbol"], row["expiration"], row["spot"], row["strike"],
-                    row.get("call_gex"), row.get("put_gex"), row.get("net_gex"),
-                    row.get("call_oi"), row.get("put_oi"),
-                    row.get("call_volume"), row.get("put_volume"),
-                ],
-            )
+    # ---- retention (make db-prune → POST /internal/prune) ----
+    PRUNE_TABLES = {
+        # legacy Matrix engine: unused in levels mode (docs/open_items.md)
+        "legacy": {"bias_decisions": "ts", "outcomes": "evaluated_at",
+                   "outcome_daily_summary": "session_date"},
+        # Simmer time series only (state tables are never pruned here); Simmer's
+        # own DuckDB migration is separate work
+        "simmer": {"simmer_readiness": "ts", "simmer_iv_intraday": "ts",
+                   "simmer_news": "published_at", "simmer_catalysts": "created_at",
+                   "simmer_outcomes": "evaluated_at", "simmer_iv_history": "session_date"},
+    }
 
-    def insert_gex_profile_snapshot(self, row: dict) -> None:
+    def prune(self, engine: str, before: datetime | None, *, skip: tuple = (),
+              dry: bool = True) -> dict:
+        """Delete `engine`'s rows older than `before` (None = every row) from
+        its PRUNE_TABLES, minus `skip`. `dry` only counts. Returns
+        {"tables": {name: rows}, "file_mb_before", "file_mb_after"}."""
+        tables = self.PRUNE_TABLES.get(engine)
+        if tables is None:
+            raise ValueError(f"unknown engine {engine!r}")
+        cutoff = None
+        if before is not None:
+            cutoff = before.astimezone(timezone.utc).replace(tzinfo=None) \
+                if before.tzinfo else before
+        size = lambda: round(self.path.stat().st_size / 1e6, 1) if self.path.exists() else 0.0
+        out: dict = {"tables": {}, "file_mb_before": size()}
         with self._lock:
-            self.connect().execute(
-                "INSERT INTO gex_profile_snapshots (ts,symbol,expiration,spot,strike,net_gex) VALUES (?,?,?,?,?,?)",
-                [row["ts"], row["symbol"], row["expiration"], row["spot"], row["strike"], row.get("net_gex")],
-            )
-
-    def insert_edgelane_provider_display(self, row: dict) -> None:
-        with self._lock:
-            self.connect().execute(
-                "INSERT INTO edgelane_provider_display (ts,symbol,spot,magnet_strike,magnet_score,"
-                "displayed_target,displayed_sentiment,vol_swing,vol_longterm) VALUES (?,?,?,?,?,?,?,?,?)",
-                [row["ts"], row["symbol"], row.get("spot"), row.get("magnet_strike"), row.get("magnet_score"),
-                 row.get("displayed_target"), row.get("displayed_sentiment"), row.get("vol_swing"), row.get("vol_longterm")],
-            )
+            con = self.connect()
+            have = {r[0] for r in con.execute(
+                "SELECT table_name FROM information_schema.tables").fetchall()}
+            for t, col in tables.items():
+                if t in skip or t not in have:
+                    continue
+                where, args = (f" WHERE {col} < ?", [cutoff]) if cutoff is not None else ("", [])
+                n = con.execute(f"SELECT count(*) FROM {t}{where}", args).fetchone()[0]
+                out["tables"][t] = int(n)
+                if n and not dry:
+                    con.execute(f"DELETE FROM {t}{where}", args)
+            if not dry:
+                con.execute("CHECKPOINT")
+        out["file_mb_after"] = size()
+        return out
 
     def insert_bias_decision(self, row: dict) -> int:
         with self._lock:
@@ -889,21 +849,6 @@ class Database:
             return {"polls": 0, "first_ts": None, "last_ts": None, "max_gap_min": None}
         gap = max(((b - a).total_seconds() / 60.0 for a, b in zip(ts, ts[1:])), default=0.0)
         return {"polls": len(ts), "first_ts": ts[0], "last_ts": ts[-1], "max_gap_min": round(gap, 1)}
-
-    def matrix_daily_email_handled(self, session_date) -> bool:
-        with self._lock:
-            return self.connect().execute(
-                "SELECT 1 FROM matrix_daily_email_log WHERE session_date = ? LIMIT 1",
-                [session_date]).fetchone() is not None
-
-    def log_matrix_daily_email(self, session_date, status: str, recipients: int,
-                               detail: str = "") -> None:
-        with self._lock:
-            self.connect().execute(
-                "INSERT OR REPLACE INTO matrix_daily_email_log "
-                "(session_date, status, recipients, detail, handled_at) VALUES (?, ?, ?, ?, ?)",
-                [session_date, status, int(recipients), detail[:500],
-                 datetime.now(timezone.utc).replace(tzinfo=None)])
 
     def fetch_graded_for_archive(self, before) -> list[tuple]:
         """(symbol, ts, result) for every graded outcome with bd.ts < `before`

@@ -13,6 +13,26 @@ from app.routes import matrix as mroute
 
 from .conftest import PICK_ID, decision_with_pick, level_pick_dict, results_stats
 
+
+@pytest.fixture(autouse=True)
+def pglog(monkeypatch):
+    """Postgres matrix_daily_email_log (migration 0038), in memory."""
+    rows: dict[str, dict] = {}
+
+    async def _claim(table, row, on_conflict):
+        if row["session_date"] in rows:
+            return False
+        rows[row["session_date"]] = dict(row)
+        return True
+
+    async def _update(table, filters, values):
+        rows[filters["session_date"].removeprefix("eq.")].update(values)
+        return True
+    monkeypatch.setattr(mds.supabase_admin, "insert_row_report_created", _claim)
+    monkeypatch.setattr(mds.supabase_admin, "update_rows", _update)
+    mds._state.update(inflight=False, handled=None, task=None)
+    return rows
+
 DAY = date(2026, 11, 20)
 
 
@@ -144,15 +164,15 @@ def test_level_email_is_win_loss_not_right_wrong_flat(levels, db):
     assert "Closed 7,266.50" in html and "not advice" in html
 
 
-async def test_send_for_retries_when_the_level_engine_is_down(levels, db, upstream, monkeypatch):
+async def test_send_for_retries_when_the_level_engine_is_down(levels, db, upstream, monkeypatch, pglog):
     async def _rcpts():
         raise AssertionError("no report → no recipients lookup")
     monkeypatch.setattr(mds, "recipients", _rcpts)
     assert await mds.send_for(db, levels, DAY) == "retry"
-    assert not db.matrix_daily_email_handled(DAY)
+    assert not pglog
 
 
-async def test_send_for_levels_sends_the_level_report(levels, db, upstream, monkeypatch):
+async def test_send_for_levels_sends_the_level_report(levels, db, upstream, monkeypatch, pglog):
     upstream.day("2026-11-20", _day())
     sent = []
 
@@ -166,7 +186,7 @@ async def test_send_for_levels_sends_the_level_report(levels, db, upstream, monk
     monkeypatch.setattr(mds.emailer, "send_email", _send)
     assert await mds.send_for(db, levels, DAY) == "sent 1/1"
     assert sent == ["Matrix daily · Nov 20: SPX 2–3 (win–loss)"]
-    assert db.matrix_daily_email_handled(DAY)
+    assert pglog[DAY.isoformat()]["status"] == "sent"
 
 
 async def test_send_for_levels_no_legs_is_skipped(levels, db, upstream, monkeypatch):

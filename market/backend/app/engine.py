@@ -22,7 +22,6 @@ from .dealer_exposures import compute_dealer_exposures
 from .bias_engine import compute_bias_signals
 from .strategy_engine import generate_candidates
 from .lookup_tables import STRATEGIES, WIDTH_PREFS
-from .external_gex import state as ext_state
 from .config import get_settings
 
 
@@ -115,69 +114,15 @@ def compute_engine_output(
         else:
             exposures_for_chosen = {"by_strike": [], "totals": {}}
 
-    # --- External GEX overlay (EdgelaneProvider browser-extension webhook) -------
-    # When fresh external data exists for this symbol, prefer it. If the payload
-    # carries the full signed net-GEX-by-strike book, we replace the per-strike
-    # rows the wall/bias layer reads (below). The explicit put_wall/call_wall
-    # points are surfaced on the returned bias dict by the post-compute overlay
-    # (find_gex_wall / find_gex_walls_bilateral scan per-strike rows only, not
-    # key_levels). We DO NOT touch the math layer.
-    external = None
-    if settings.use_external_gex:
-        external = ext_state.get_if_fresh(symbol, settings.external_gex_timeout_sec)
-
-    # When the EdgelaneProvider payload carries the full signed net-GEX-by-strike book,
-    # replace the per-strike rows the bias/wall layer reads (which otherwise come
-    # from the Tradier OI chain) with the EdgelaneProvider profile. This makes the WHOLE
-    # structure — every support floor and resistance ceiling, above and below
-    # spot — drive the bias, not just two overlaid wall points. Strategy
-    # generation still uses the Tradier contracts (it needs real option pricing).
-    ext_profile = False
-    if external:
-        _p = external["payload"]
-        _s = _p.get("strikes")
-        _g = _p.get("net_gex_by_strike")
-        if _s and _g and len(_s) == len(_g) and len(_s) >= 5:
-            exposures_for_chosen = {
-                "by_strike": [
-                    {"strike": float(s), "net_gex": float(g)}
-                    for s, g in zip(_s, _g)
-                ],
-                "totals": {},
-            }
-            ext_profile = True
-
-    base_key_levels = de.get("key_levels", {}) or {}
-    if external:
-        ext_payload = external["payload"]
-        ext_put_strike  = ext_payload.get("put_wall_strike")
-        ext_call_strike = ext_payload.get("call_wall_strike")
-        ext_put_gex     = ext_payload.get("put_wall_net_gex") or 0
-        ext_call_gex    = ext_payload.get("call_wall_net_gex") or 0
-        overlay_kl: dict = dict(base_key_levels)
-        if ext_put_strike is not None:
-            overlay_kl["put_wall"] = {"strike": ext_put_strike, "value": ext_put_gex}
-        if ext_call_strike is not None:
-            overlay_kl["call_wall"] = {"strike": ext_call_strike, "value": ext_call_gex}
-        greeks_raw = {
-            "key_levels": overlay_kl,
-            "portfolio_totals": de.get("portfolio_totals", {}),
-            "exposures_by_date": de.get("exposures_by_date", {}),
-            "_external_source": "edgelane_provider_extension",
-            "_external_received_at": external["received_at_iso"],
-        }
-    else:
-        greeks_raw = {
-            "key_levels": base_key_levels,
-            "portfolio_totals": de.get("portfolio_totals", {}),
-        }
+    # The provider browser-extension overlay (webhook-fed walls / profile /
+    # flow premiums) was retired 2026-12 — no extension sends anything any more.
+    # Walls come from the Tradier chain only (GEX_SOURCE weights).
+    greeks_raw = {
+        "key_levels": de.get("key_levels", {}) or {},
+        "portfolio_totals": de.get("portfolio_totals", {}),
+    }
 
     # 2. Bias signals (intraday provider profile for dte < 1.5; barrier scorer otherwise)
-    # Flow-dollars direction inputs (private GEX provider profile path):
-    # buy/sell-signed cumulative call$ vs put$, supplied by the extension.
-    _flow_cp = external["payload"].get("call_premium") if external else None
-    _flow_pp = external["payload"].get("put_premium") if external else None
-
     bias = compute_bias_signals(
         symbol=symbol,
         expiration=chosen_expiration,
@@ -186,82 +131,10 @@ def compute_engine_output(
         exposures_for_chosen=exposures_for_chosen,
         regime_override=None,
         chosen_dte=chosen_dte,
-        external_profile=ext_profile,
-        flow_call_premium=_flow_cp,
-        flow_put_premium=_flow_pp,
     )
 
-    # --- Post-compute overlay: surface external walls in the bias output --
-    # find_gex_walls_bilateral() in walls.py only scans per-strike rows, so
-    # to honor "prefer external when fresh" we transparently overlay the
-    # bilateral walls + gex_wall_strike on the returned bias dict. This is
-    # output-layer overlay only — the bias engine's math is untouched.
-    if external:
-        ext_payload = external["payload"]
-        if ext_payload.get("put_wall_strike") is not None:
-            bias["put_wall_strike"]   = ext_payload.get("put_wall_strike")
-            bias["put_wall_strength"] = ext_payload.get("put_wall_strength") or bias.get("put_wall_strength")
-            if ext_payload.get("put_wall_net_gex") is not None:
-                bias["put_wall_net_gex"] = ext_payload.get("put_wall_net_gex")
-        if ext_payload.get("call_wall_strike") is not None:
-            bias["call_wall_strike"]   = ext_payload.get("call_wall_strike")
-            bias["call_wall_strength"] = ext_payload.get("call_wall_strength") or bias.get("call_wall_strength")
-            if ext_payload.get("call_wall_net_gex") is not None:
-                bias["call_wall_net_gex"] = ext_payload.get("call_wall_net_gex")
-        # gex_wall (magnet ticker): when we have the full per-strike book
-        # (ext_profile), compute_balanced_magnet already set gex_wall_* with the
-        # proximity-weighted tug-of-war (balanced-aware) — do NOT clobber it with
-        # raw argmax here. Only fall back to the explicit-field/argmax overlay
-        # when there's no full profile (walls-only payload).
-        if not ext_profile:
-            ext_gex_wall = ext_payload.get("gex_wall_strike")
-            pw_strike = ext_payload.get("put_wall_strike")
-            cw_strike = ext_payload.get("call_wall_strike")
-            pw_g = abs(float(ext_payload.get("put_wall_net_gex") or 0))
-            cw_g = abs(float(ext_payload.get("call_wall_net_gex") or 0))
-            if ext_gex_wall is None:
-                if pw_strike is not None and cw_strike is not None:
-                    ext_gex_wall = pw_strike if pw_g >= cw_g else cw_strike
-                else:
-                    ext_gex_wall = pw_strike if pw_strike is not None else cw_strike
-            if ext_gex_wall is not None:
-                bias["gex_wall_strike"] = ext_gex_wall
-                if pw_g >= cw_g and pw_strike is not None:
-                    bias["gex_wall_type"]     = "put"
-                    bias["gex_wall_strength"] = ext_payload.get("put_wall_strength") or bias.get("gex_wall_strength")
-                elif cw_strike is not None:
-                    bias["gex_wall_type"]     = "call"
-                    bias["gex_wall_strength"] = ext_payload.get("call_wall_strength") or bias.get("gex_wall_strength")
-        bias["_data_source"] = "edgelane_provider"
-        # Direction came from the flow-dollars rule iff the extension
-        # supplied premiums; else it's the magnet-vs-spot fallback.
-        _flow_dir_used = ext_profile and _flow_cp is not None and _flow_pp is not None
-        bias["_score_method"] = ("edgelane_provider_flow_dir" if _flow_dir_used else
-                                 "edgelane_provider_magnet" if ext_profile else "single_wall_magnet")
-        if _flow_cp is not None and _flow_pp is not None:
-            bias["_flow_call_premium_m"] = round(float(_flow_cp) / 1e6, 2)
-            bias["_flow_put_premium_m"]  = round(float(_flow_pp) / 1e6, 2)
-        bias["_profile_strikes"] = len(exposures_for_chosen.get("by_strike") or []) if ext_profile else 0
-        bias["_external_received_at"] = external["received_at_iso"]
-        # vol_expectation: SEPARATE direction signal (NOT the GEX magnet bias).
-        ep = external["payload"]
-        sw = ep.get("swing_sentiment")
-        bias["_vol_expectation"] = {
-            "swing": sw,
-            "longterm": ep.get("longterm_sentiment"),
-            # SEPARATE tag -- sign of swing_sentiment, NOT sign(magnet - spot):
-            "tag": ("bullish" if (sw is not None and sw > 0)
-                    else "bearish" if (sw is not None and sw < 0)
-                    else "neutral"),
-            "is_primary": False,
-        }
-        bias["_displayed_target"]    = ep.get("displayed_target")
-        bias["_displayed_sentiment"] = ep.get("displayed_sentiment")
-        if ext_profile:
-            bias["_profile_by_strike"] = exposures_for_chosen.get("by_strike")
-    else:
-        bias["_data_source"] = "tradier_volume" if settings.gex_source == "volume" else "tradier_oi"
-        bias["_score_method"] = "single_wall_magnet"
+    bias["_data_source"] = "tradier_volume" if settings.gex_source == "volume" else "tradier_oi"
+    bias["_score_method"] = "single_wall_magnet"
 
     # 3. Expected move (ATM straddle, or fallback 0.5% of spot)
     em = expected_move if expected_move is not None else _estimate_expected_move(chain_contracts, spot)

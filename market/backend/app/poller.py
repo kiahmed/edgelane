@@ -322,19 +322,16 @@ async def poll_symbol(symbol: str, tradier_client, db, settings, persist: bool =
     output["market_open"] = state.market_open
     output["evaluation_active"] = persist
     # MATRIX_DECISION_SOURCE=levels (docs/level_engine.md §3.4): the legacy
-    # engine is a data service only — its bias / walls rows are still written,
-    # but no gradable legacy pick is captured (the legacy evaluator then has
-    # nothing to grade) and the cached output is left exactly as computed.
+    # engine is a data service only. Nothing reads its bias_decisions rows in
+    # levels mode (grading, outcomes, coverage and the email all come from the
+    # level engine), so none are written — no DuckDB growth in levels mode.
     levels = level_view.levels_mode(settings)
     if persist:
-        try:
-            if levels:
-                await asyncio.to_thread(_persist_snapshot, db, symbol, chosen_exp, spot,
-                                        output, gradable=False)
-            else:
+        if not levels:
+            try:
                 await asyncio.to_thread(_persist_snapshot, db, symbol, chosen_exp, spot, output)
-        except Exception as e:
-            log.warning("persist failed for %s: %s", symbol, e)
+            except Exception as e:
+                log.warning("persist failed for %s: %s", symbol, e)
 
         # Matrix -> postiz chips for the signals the POLL owns: the pick
         # changing, the day's first walls, the periodic grid digest. Gated on
@@ -363,45 +360,14 @@ async def poll_symbol(symbol: str, tradier_client, db, settings, persist: bool =
 
 def _persist_snapshot(db, symbol: str, expiration: str, spot: float, output: dict,
                       gradable: bool = True) -> None:
-    """Write per-strike gex_snapshots rows + a bias_decisions row. Best-effort.
+    """Write a bias_decisions row (engine mode only). Best-effort.
 
-    `gradable=False` (MATRIX_DECISION_SOURCE=levels): the bias_decisions row is
-    still written (bias / walls — the data service) but with pick_legs /
-    pick_entry_mid / pick_spread_type / pick_strategy NULL, so the legacy
-    evaluator has nothing to grade, and no decision_id is written back into the
-    output's engine_pick (the poller cache stays exactly as computed)."""
+    `gradable=False` writes the bias / walls with no pick (pick_legs /
+    pick_entry_mid / pick_spread_type / pick_strategy NULL), so the legacy
+    evaluator has nothing to grade. The per-strike gex_snapshots rows and the
+    provider-extension writes were retired 2026-12 (never read / no feed)."""
     bias = output.get("bias") or {}
     now = datetime.now(timezone.utc)
-
-    # Per-strike GEX rows — pull from dealer_exposures via re-compute is wasteful;
-    # we stored exposures inside the engine output's bias indirectly. Easiest:
-    # snapshot just the wall strikes (one row per wall) so /accuracy can trend.
-    rows: list[dict] = []
-    for label, strike_key, gex_key in (
-        ("put_wall", "put_wall_strike", "put_wall_net_gex"),
-        ("call_wall", "call_wall_strike", "call_wall_net_gex"),
-        ("gex_wall", "gex_wall_strike", None),
-    ):
-        strike = bias.get(strike_key)
-        if strike is None:
-            continue
-        rows.append({
-            "ts": now,
-            "symbol": symbol,
-            "expiration": expiration,
-            "spot": spot,
-            "strike": float(strike),
-            "call_gex": None,
-            "put_gex": None,
-            "net_gex": (bias.get(gex_key) if gex_key else bias.get("net_gex")),
-            "call_oi": None,
-            "put_oi": None,
-        })
-    for r in rows:
-        try:
-            db.insert_gex_snapshot(r)
-        except Exception as e:
-            log.warning("gex_snapshot insert failed: %s", e)
 
     # Engine-pick capture (spread-outcome eval). Null when no pick → not graded.
     pick = (output.get("engine_pick") or {}) if gradable else {}
@@ -435,39 +401,6 @@ def _persist_snapshot(db, symbol: str, expiration: str, spot: float, output: dic
             output["engine_pick"]["decision_id"] = decision_id
     except Exception as e:
         log.warning("bias_decision insert failed: %s", e)
-
-    # full +/-5% EdgelaneProvider book (external profile only) — additive, own table
-    profile = bias.get("_profile_by_strike")
-    if profile:
-        for r in profile:
-            try:
-                strike = r.get("strike")
-                if strike is None:
-                    continue
-                db.insert_gex_profile_snapshot({
-                    "ts": now, "symbol": symbol, "expiration": expiration,
-                    "spot": spot, "strike": float(strike),
-                    "net_gex": r.get("net_gex"),
-                })
-            except Exception as e:
-                log.warning("gex_profile insert failed: %s", e)
-
-    # displayed target / sentiment + vol_expectation tag, if present
-    ve = bias.get("_vol_expectation") or {}
-    if bias.get("_displayed_target") is not None or bias.get("_displayed_sentiment") \
-       or ve.get("swing") is not None:
-        try:
-            db.insert_edgelane_provider_display({
-                "ts": now, "symbol": symbol, "spot": spot,
-                "magnet_strike": bias.get("gex_wall_strike"),
-                "magnet_score": bias.get("directional_score"),
-                "displayed_target": bias.get("_displayed_target"),
-                "displayed_sentiment": bias.get("_displayed_sentiment"),
-                "vol_swing": ve.get("swing"),
-                "vol_longterm": ve.get("longterm"),
-            })
-        except Exception as e:
-            log.warning("edgelane_provider_display insert failed: %s", e)
 
 
 _MODE_DESCRIPTIONS = {

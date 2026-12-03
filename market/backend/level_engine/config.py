@@ -53,6 +53,20 @@ class LevelConfig:
     hit_tol_pts: float = 5.0          # §12: directional win = spot within this of the target
     pick_switch_margin: float = 5.0   # §8.4: composite pts a challenger needs to replace the pick
     health_hysteresis: float = 0.05   # §8.4: R/R must clear a health band edge by this to change band
+    # per-strike premium tracker (brain/premium.py)
+    premium_pull_min: float = 0.25    # |score| at/above this = pull / fade (else neutral)
+    premium_iv_scale_pts: float = 2.0  # IV drift (vol pts) that ≈ full IV signal (tanh scale)
+    premium_excess_scale: float = 0.5  # excess $ as a multiple of mid ≈ full signal
+    premium_skew_scale_pts: float = 2.0  # put-skew drift (vol pts) ≈ full skew signal
+    # retention (retention.py): lvl_ticks kept this many trading days (replay / scorecard)
+    replay_keep_days: int = 10
+    bias_hysteresis: float = 5.0      # combined bias (brain/bias.py): score pts past a band edge
+                                      # before the chip's label changes
+    # manager (brain/manager.py)
+    thesis_lock: bool = True          # a directional / range call changes only when its
+                                      # (ratcheting) invalidation breaks by BUFFER_PTS
+    open_wait: bool = True            # no first call until a level settles (held / failed /
+                                      # broken / contested)
     lvl_db_url: str = ""
     lvl_replay_db_url: str = ""
     read_port: int = 8791
@@ -84,6 +98,12 @@ class LevelConfig:
             raise ConfigError("REACH must be both|near|extreme")
         if self.hit_tol_pts < 0:
             raise ConfigError("HIT_TOL_PTS must be >= 0")
+        if not (0 < self.premium_pull_min < 1) or min(self.premium_iv_scale_pts,
+                                                      self.premium_excess_scale,
+                                                      self.premium_skew_scale_pts) <= 0:
+            raise ConfigError("PREMIUM_PULL_MIN must be in (0, 1) and the PREMIUM_*_SCALE* > 0")
+        if self.replay_keep_days < 1:
+            raise ConfigError("REPLAY_KEEP_DAYS must be >= 1")
         if self.health_hysteresis < 0:
             raise ConfigError("HEALTH_HYSTERESIS must be >= 0")
         if self.pick_switch_margin < 0:
@@ -120,6 +140,12 @@ def from_mapping(raw: dict[str, str], base: LevelConfig | None = None) -> LevelC
         v = raw[key]
         typ = type(getattr(base, f.name))
         try:
+            if typ is bool:             # bool("false") is True — parse the word
+                lv = v.strip().lower()
+                if lv not in ("true", "false", "1", "0", "yes", "no", "on", "off"):
+                    raise ValueError(f"not a boolean: {v!r}")
+                kw[f.name] = lv in ("true", "1", "yes", "on")
+                continue
             kw[f.name] = typ(v) if typ is not str else v
         except ValueError as e:
             raise ConfigError(f"{key}: {e}") from e

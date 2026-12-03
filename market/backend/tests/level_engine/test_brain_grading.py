@@ -43,7 +43,9 @@ def test_flipped_leg_without_a_hit_is_a_loss():
     reclaim_upper(s, hold_sec=600)
     up_id = _leg(s, "up")["id"]
     s.ramp(7028, 7021, 120)
-    s.run([7020, 7019, 7020, 7021, 7019, 7018.5] * 30)
+    for k in (7020.0, 7015.0, 7010.0, 7005.0):          # puts below bought: U pulls,
+        s.flow[(k, "put")] = (0.002, 60, "ask")          # and the put skew rises
+    s.run([7020, 7019, 7020, 7021, 7019, 7018.5] * 60)
     r = s.leg(up_id)
     assert r["result"] == "loss" and r["close_reason"] == "flipped"
     assert r["progress_pct"] is not None and r["exit_spot"] is not None

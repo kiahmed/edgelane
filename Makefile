@@ -50,7 +50,7 @@ DATA_DUMP    = deploy/edgelane-data.tar.gz
         simmer-ui-install simmer-ui-dev simmer-ui-build simmer-ui-check \
         simmer-ui-test deploy-simmer simmer-postiz-integrate simmer-fire-event gcloud-setup \
         bump-version \
-        levels-show levels-import levels-replay \
+        levels-show levels-import levels-replay levels-scorecard \
         deploy-levels levels-restart levels-down levels-logs levels-status levels-run-local
 
 help: ## Show this help
@@ -236,6 +236,12 @@ db-push: ## Apply Supabase migrations (idempotent)
 db-push-dry: ## List the migrations that would be applied
 	@$(PY) tools/db_push.py --dry-run
 
+# Bare run = dry run (never deletes). ENGINE=legacy|levels|simmer deletes;
+# DAYS=N keeps the last N days, SKIP=t1,t2 leaves tables alone, DRY=1 previews.
+# ENGINE=legacy with no DAYS needs ALL=1 (it deletes the whole legacy history).
+db-prune: ## Prune DuckDB / Supabase per engine + Supabase usage (bare = dry run; ENGINE= DAYS= SKIP= DRY=1 ALL=1)
+	@$(PY) tools/db_prune.py $(if $(ENGINE),--engine $(ENGINE)) $(if $(DAYS),--days $(DAYS)) $(if $(SKIP),--skip "$(SKIP)") $(if $(DRY),--dry) $(if $(ALL),--all)
+
 # Auth emails sent by hand (Matrix / Simmer / Reflex share one Supabase project).
 # Always with the product's redirect — without one the email lands on the portal
 # (facades.trade), which throws the link away. Invite also grants the product's
@@ -351,6 +357,9 @@ levels-show: ## Show a day's levels via the admin API: [DATE=YYYY-MM-DD]
 levels-import: ## Import levels from a CSV / bulk-text file: FILE=levels.csv [DATE=YYYY-MM-DD] [DRY=1] [FORCE=1]
 	@test -n "$(FILE)" || { echo "usage: make levels-import FILE=levels.csv [DATE=YYYY-MM-DD] [DRY=1] [FORCE=1]"; exit 2; }
 	@cd $(BACKEND) && $(LVL_PY) -m level_engine.levels_cli import "$(abspath $(FILE))" $(if $(DATE),--date $(DATE)) $(if $(DRY),--dry-run) $(if $(FORCE),--force)
+
+levels-scorecard: ## Grade the last N recorded days on today's code (offline; writes nothing): [DAYS=10] [CONFIG=…]
+	@cd $(BACKEND) && $(LVL_PY) -m level_engine.scorecard --days $(or $(DAYS),10) $(if $(CONFIG),--config "$(abspath $(CONFIG))")
 
 levels-replay: ## Replay a recorded day through the level engine: DATE=YYYY-MM-DD [CONFIG=…] [CONFIG_B=…]
 	@test -n "$(DATE)" || { echo "usage: make levels-replay DATE=YYYY-MM-DD [CONFIG=path] [CONFIG_B=path]"; exit 2; }

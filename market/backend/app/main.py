@@ -29,7 +29,6 @@ from .evaluator import evaluator_loop, rehydrate_regime as evaluator_rehydrate_r
 from .simmer_watcher import simmer_loop
 from .tradier_client import TradierClient
 from .mock_tradier import MockTradierClient
-from .external_gex import state as _external_gex_state
 from . import torque_config as tcfg
 from . import simmer_config as scfg
 from . import supabase_admin
@@ -271,7 +270,7 @@ app.add_middleware(
 
 
 from .routes import (  # noqa: E402
-    status, symbols, snapshot, accuracy, diag, orders, webhook, torque, session, broker, contact,
+    status, symbols, snapshot, accuracy, diag, orders, torque, session, broker, contact,
     strike_profiles, simmer, auth_proxy, matrix, internal_feed, levels_proxy,
 )
 
@@ -281,7 +280,6 @@ app.include_router(snapshot.router)
 app.include_router(accuracy.router)
 app.include_router(diag.router)
 app.include_router(orders.router)
-app.include_router(webhook.router)
 app.include_router(torque.router)
 app.include_router(simmer.router)
 app.include_router(matrix.router)

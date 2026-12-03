@@ -173,6 +173,10 @@ role (§5.1), never the service_role key.
 | `REACH` | `both` | risk/reward computes `near` and `extreme` |
 | `HIT_TOL_PTS` | `5.0` | grading (§12): a directional leg wins when spot comes within this many SPX points of its target at any point before the leg ends (≈ $0.50 on SPY — SPY levels are graded in SPX space) |
 | `HEALTH_HYSTERESIS` | `0.05` | strategy (§8.4): a candidate keeps its R/R health band until R/R clears the band edge by this much (an R/R on 0.30 flipped thin ↔ capital trap every tick, a ±25 composite swing) |
+| `PREMIUM_PULL_MIN` / `PREMIUM_IV_SCALE_PTS` / `PREMIUM_EXCESS_SCALE` / `PREMIUM_SKEW_SCALE_PTS` | `0.25` / `2.0` / `0.5` / `2.0` | premium tracker (§8.2b): pull / fade cut, and the tanh scales of IV drift, excess premium and skew drift |
+| `THESIS_LOCK` / `OPEN_WAIT` | `true` / `true` | manager (§8.5): commit-and-hold to the invalidation level; no first call until a level settles |
+| `BIAS_HYSTERESIS` | `5.0` | combined bias (§8.5): score points past a band edge before the chip label changes |
+| `REPLAY_KEEP_DAYS` | `10` | retention (§13): trading days of `lvl_ticks` kept for replay / the scorecard |
 | `PICK_SWITCH_MARGIN` | `5.0` | strategy (§8.4): composite points a challenger must beat the current pick by to replace it (stops near-tied picks swapping every tick) |
 | `LVL_DB_URL` | — | Postgres DSN of the `facades_levels_engine_rw` role (§5.1) — **not** the service_role key |
 | `LVL_REPLAY_DB_URL` | — | DSN of the `facades_levels_engine_replay` role (§14) |
@@ -331,13 +335,35 @@ For their side's target level `T` (from §7.2):
 - `progress`: distance covered toward `T` since the zone was entered, and pace
   (points per minute over `DETAIL_WINDOW_MIN`, `_reach`-style scaling).
 - `hold`: the hold timer of the level just crossed toward `T`.
-- `premium_build`: when a level is crossed, **freeze a baseline** of the mid at
-  `T`'s strike (calls for up, puts for down); each tick compare live vs baseline
-  (the `simmer_premium_tracker` pattern) → building / fading.
+- (premium: moved to the per-strike premium tracker, §8.2b — the old
+  `premium_build` compared one strike's raw mid to a frozen baseline, which
+  moves with price and time, not demand.)
 - `retouch`: price returned to the level it came from → negative for its side.
 - `derivatives_agreement`: does the derivatives agent's evidence point the same
   way while price confirms? Agreement amplifies; disagreement without price
   confirmation is discounted.
+
+### 8.2b Per-strike premium tracker (revised 2026-12, `brain/premium.py`)
+
+Is a level's strike **pulling** (being bought) or **fading** (being sold)? Per
+tick, from the tick's own `lvl_ticks.chain` (no new table, no extra Tradier
+call), for every contract in the level window:
+- **IV drift:** IV now − its first IV of the session (rising = bid / pull).
+- **Excess premium:** Σ vega · ΔIV · 100 — the part of the move that isn't price
+  (delta) or time (theta).
+- **Signed volume:** new volume since the last tick, split buy / sell by where
+  the last print sits in the bid–ask.
+
+One blended score per strike in [−1, 1] (half session-cumulative, half
+recency-weighted with `EVIDENCE_HALF_LIFE_MIN`; no 5/15/30 windows):
+`0.35·tanh(ΔIV/PREMIUM_IV_SCALE_PTS) + 0.35·flow + 0.30·tanh(excess/(PREMIUM_EXCESS_SCALE·mid))`.
+Per level: calls for a level above spot, puts below; `≥ PREMIUM_PULL_MIN` pull,
+`≤ −` fade. **Skew:** put IV − call IV at ± half the expected move, and its
+drift since the open (rising put skew = bearish).
+Evidence (every pass): `strike_pull` (up / down: `premium_max · score` of the
+target's strike; a fade is negative) and `skew_drift`. Memory is fixed-size per
+contract; a restart rebuilds it by replaying today's ticks (warm start), so does
+replay. The decision carries `premium` (per-level pull / fade + skew).
 
 ### 8.3 Risk / Reward agent
 
@@ -408,6 +434,31 @@ Output per tick: call (up / down / range / wait / done), target and invalidation
 levels (from §7.2), confidence (`p_top`), the pick, and a plain-English **trace**
 listing the evidence that moved `ℓ` most, in order.
 
+**Commit, don't flip (revised 2026-12, `THESIS_LOCK` / `OPEN_WAIT`).** The goal
+is to pick up where the day is heading and hold it:
+- **Open wait:** no first call until a level settles (held / failed / broken)
+  or turns contested.
+- **Structure:** from `wait`, a directional call also needs the scenario's lean
+  on its side (a reclaim / loss), so a broken thesis isn't re-entered on
+  leftover probability.
+- **Thesis lock:** a directional call freezes its invalidation level; while it
+  stands, that level only ratchets in the call's direction (a reclaimed level
+  becomes the new floor), so a target hit rolls the call to the **next level**
+  with a tighter invalidation. The call changes only when spot breaks the
+  frozen invalidation by `BUFFER_PTS` — to a decisive new call, else `wait`. A
+  range call is locked between its bounds until spot leaves them.
+- The probability / dwell rules above still run underneath (and alone with
+  `THESIS_LOCK=false`).
+
+**Combined bias (`brain/bias.py`)** — what Matrix's bias chip shows in levels
+mode, replacing the walls-only 0DTE score (±45, flipped on every wall cross).
+Weighted votes in [−1, 1]: levels call × confidence 0.35, premium pull of the
+targets 0.25, put-skew drift 0.10, price vs its session TWAP + 30-min drift
+0.15, net DEX 0.05, put-wall magnet 0.10 (zero inside a `BUFFER_PTS` dead band,
+so a wall cross can't flip it). Net GEX scales conviction (negative ×1.15,
+positive ×0.85). Legacy bands with `BIAS_HYSTERESIS`; confidence high when
+|score| ≥ 50 and the levels call agrees. The decision carries `bias`.
+
 ## 9. Situations the spec must handle (acceptance cases)
 
 | Case | Expected |
@@ -472,8 +523,21 @@ The tile shows one compact line for `rr`:
 ## 13. End of day
 
 At session close: `lvl_day_summary` — close, final zone, each level's outcome
-(held as support / resistance, failed, broken, contested, untested), leg counts.
-Read-only afterwards. (Using it to seed the next day is a later feature.)
+(held as support / resistance, failed, broken, contested, untested), leg counts,
+`coverage` (ticks, first / last, longest gap — the 4:15 email reads it) and
+`premium` (final per-level pull / fade, put skew + drift, ATM IV, net signed
+call / put volume; migration 0039). Read-only afterwards. (Using it to seed the
+next day is a later feature.)
+
+**Self-cleaning (`retention.py`, no cron):** right after the summary is
+written, and once on boot for any missed day, the engine deletes earlier days'
+`lvl_evidence` / `lvl_beliefs` / `lvl_level_state` (today is kept for restarts)
+and `lvl_ticks` older than the newest `REPLAY_KEEP_DAYS` trading days (the
+replay / scorecard source). Picks, legs and summaries are kept (small).
+`make db-prune ENGINE=levels` applies the same policy on demand.
+
+**Single writer:** the tick loop holds a Postgres advisory lock (session-mode
+pooler); a second replica stays standby and takes over if the writer goes away.
 
 ## 14. Replay harness
 
@@ -484,6 +548,13 @@ levels with a given config. It connects as `facades_levels_engine_replay`, which
 can't touch live data by construction, not just by a parameter. It prints the
 legs and results and can diff two configs. Because ticks carry the chain, the
 strategy and R/R agents replay exactly. Built in phase 1, before any decision logic.
+
+**Scorecard:** `make levels-scorecard [DAYS=10]` replays the last N recorded days
+through the current code into memory (writes nothing) and grades alignment:
+per call, target before invalidation; per day, the realized direction and its
+destination level, how long until the first directional call, the share of
+time on the right side, flips, and whether a leg aimed at the destination.
+Offline only — never an input to a live decision.
 
 ## 15. Torque (later phase)
 

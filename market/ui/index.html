@@ -854,7 +854,8 @@
 
   // ── Feature 2: tooltip text dictionaries ────────────────────────────────
   // Ported from legacy JSX (search HEALTH_BADGES + tooltipBody in JSX).
-  const TT_BIAS = "Asymmetric EdgelaneProvider scorer: put wall = magnet, call wall = resistance. Score on -100/+100 scale; >=60 = directional conviction.";
+  const TT_BIAS = "Walls scorer (engine mode): put wall = magnet, call wall = resistance. Score on -100/+100 scale; >=60 = directional conviction.";
+  const TT_BIAS_LEVELS = "Combined bias (level engine): the level call, per-strike premium pull / fade, put-skew drift, price vs its session average, net DEX and a damped put-wall magnet, blended to -100/+100. Net GEX scales conviction. >=60 = directional conviction.";
   const TT_CONF = "Combines wall strength x dex alignment x intraday reachability. Demoted automatically when the wall is >1.5% away with <1.5 DTE remaining.";
   const TT_WALL_STR = "Tiered by |net_gex| magnitude relative to chain-wide max. high = dominant, medium = significant, low = present but weak.";
   const TT_LIQ = "Composite of bid-ask spread + per-leg open interest. high = tight spread + deep OI on every leg; low = wide spread or thin OI somewhere.";
@@ -1072,15 +1073,16 @@
     const pill = $('biasPill');
     pill.textContent = lbl.replace('_',' ').toUpperCase();
     pill.className = `mt-2 inline-flex items-center gap-2 px-3 py-1 rounded-full font-bold text-lg ${col.bg} ${col.text}`;
-    pill.title = TT_BIAS;
+    const lvlBias = bias._bias_source === 'levels';
+    pill.title = lvlBias ? TT_BIAS_LEVELS : TT_BIAS;
     $('biasScore').textContent = bias.directional_score !== undefined ? Number(bias.directional_score).toFixed(1) : '—';
-    $('biasScore').title = TT_BIAS;
+    $('biasScore').title = lvlBias ? TT_BIAS_LEVELS : TT_BIAS;
     $('biasConf').textContent = (bias.confidence || '—').toUpperCase();
     $('biasConf').title = TT_CONF;
     const facts = bias._facts || {};
     // Plain-English read: connect walls → bias direction so the user sees
     // the causal chain ("magnet at X below spot → bearish drift; ceiling at Y above").
-    // Mirrors the EdgelaneProvider asymmetric model running in the backend bias engine.
+    // Levels mode: the combined bias explains itself (its top votes) instead.
     const spot = Number(snap.spot || 0);
     const pw = bias.put_wall_strike, cw = bias.call_wall_strike;
     const fmtK = (v) => v == null ? null : Number(v).toLocaleString(undefined,{maximumFractionDigits:0});
@@ -1095,7 +1097,9 @@
       const role = cw > spot ? 'ceiling' : 'broken — rallies are unconstrained above';
       parts.push(`Resistance ${fmtK(cw)} (${side}) ${role}`);
     }
-    if (parts.length) {
+    if (lvlBias) {
+      $('biasFacts').textContent = bias._bias_reason || '';
+    } else if (parts.length) {
       const arrow = (lbl.includes('bull')) ? '→ upward drift' :
                     (lbl.includes('bear')) ? '→ downward drift' :
                     '→ range-bound';
@@ -1105,26 +1109,15 @@
     }
     $('biasCard').className = `card p-4 ${col.stripe}`;
 
-    // Data source line — EdgelaneProvider extension overlay vs Tradier OI fallback
+    // Data source line (the provider-extension overlay was retired 2026-12)
     const dataSource = bias._data_source;
     const sourceEl = $('biasSource');
     if (sourceEl) {
-      if (dataSource === 'edgelane_provider') {
-        const isoTs = bias._external_received_at;
-        let ageStr = '';
-        if (isoTs) {
-          const t = Date.parse(isoTs);
-          if (!isNaN(t)) {
-            const ageSec = Math.max(0, Math.round((Date.now() - t) / 1000));
-            ageStr = ageSec < 60 ? `${ageSec}s ago`
-                   : ageSec < 3600 ? `${Math.floor(ageSec/60)}m ago`
-                   : `${Math.floor(ageSec/3600)}h ago`;
-          }
-        }
-        sourceEl.textContent = `[Source: EdgelaneProvider ext${ageStr ? ' · ' + ageStr : ''}]`;
-        sourceEl.className = 'mt-1 text-xs text-emerald-400';
-      } else if (dataSource === 'tradier_oi') {
-        sourceEl.textContent = '[Source: Tradier OI computed]';
+      if (lvlBias) {
+        sourceEl.textContent = '[Source: level engine · combined]';
+        sourceEl.className = 'mt-1 text-xs text-sky-400';
+      } else if (dataSource === 'tradier_oi' || dataSource === 'tradier_volume') {
+        sourceEl.textContent = `[Source: Tradier ${dataSource === 'tradier_oi' ? 'OI' : 'volume'} computed]`;
         sourceEl.className = 'mt-1 text-xs text-slate-500';
       } else {
         sourceEl.textContent = '';

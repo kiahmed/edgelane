@@ -5,6 +5,7 @@ Pipeline per tick (all plain code, fixed order, deterministic):
   grade open leg on this tick's spot (§12)
   [1] state-machine agent          → contested / lean posts
   [2] derivatives agent            → wall_pull / dex_skew / flow / pin
+  [2b] premium tracker            → strike_pull / skew_drift (brain/premium.py)
   [3] up watcher, [4] down watcher → read [2]'s posts (derivatives_agreement) and
                                      each other's progress (stall)
       thin evidence (Σ|w| < THIN_FLOOR) → re-run [2]–[4] over a wider window,
@@ -39,6 +40,24 @@ Decisions (spec ambiguities, resolved conservatively)
   call never decays back to 'wait' on its own (over-trading guard): it changes
   by flip, or to 'done'. A new call also needs its levels (up: up_target, down:
   down_target, range: both); otherwise the call is kept.
+* THESIS LOCK (THESIS_LOCK, revised 2026-12): the goal is to commit to where
+  the day is heading, not flip on every evidence wobble. A directional call
+  freezes its invalidation level when it is made; while the call stands, that
+  level only RATCHETS in the call's direction (up: the scenario's
+  invalidation_up when it is higher — a reclaimed level becomes the new floor;
+  down: mirror), so hitting a target rolls the call on to the next level with
+  a tighter invalidation. The call can change only once spot breaks the frozen
+  invalidation by BUFFER_PTS (up: spot < inv − buffer; down: spot > inv +
+  buffer); then it goes to the decisive new call (lead ≥ DECIDE_MARGIN, its
+  levels known — no dwell, the structure itself broke), else to 'wait'. A range
+  call is locked between its bounds (frozen at the call) until spot leaves them
+  by BUFFER_PTS. THESIS_LOCK=false restores the probability flip rules below.
+* OPEN WAIT (OPEN_WAIT): no first call of the day until some level has
+  settled (held / failed / broken) or turned contested — the open's first
+  minutes lean on thin evidence.
+* STRUCTURE (with THESIS_LOCK): from wait, a directional call also needs the
+  scenario's lean on its side (status 'no_structure' otherwise), so a thesis
+  the market just broke isn't re-entered on leftover probability.
 * DONE: zone above_all / below_all → call 'done' (no new call, no leg). Back
   inside the map the call restarts from 'wait' (no dwell — done is not a call).
   No clusters at all → 'wait', status 'no_levels'.
@@ -78,8 +97,10 @@ import math
 from datetime import datetime
 
 from ..context import BrainOutput
-from ..state_machine import CONTESTED
+from ..state_machine import CONTESTED, SETTLE_STATES
 from . import derivatives, statemachine_agent
+from .bias import CombinedBias
+from .premium import PremiumTracker
 from .board import SCENARIOS, Board, Evidence
 from .day_summary import build_day_summary, merge_transitions
 from .grading import Grader
@@ -205,7 +226,11 @@ class LevelBrain:
         self.board = Board()
         self.beliefs = Beliefs(self.cfg)
         self.up, self.down = Watcher("up"), Watcher("down")
+        self.premium = PremiumTracker(self.cfg)
+        self.bias = CombinedBias(self.cfg)
         self.grader = Grader(self.cfg, self._reprice_fn)
+        self.thesis: dict | None = None          # {"call", "inv"| "upper"/"lower": Cluster}
+        self.resolved = False                    # a level settled today (OPEN_WAIT)
         self.transitions: list[dict] = []
         self.summary_done = False
         self._needs_restore = True
@@ -244,6 +269,18 @@ class LevelBrain:
                 self.beliefs.call = last["call"]
             self.beliefs.call_since = _ts(lo.get("call_since"))
             self.beliefs.last_ts = _ts(last.get("ts"))
+        by_id = {c.id: c for c in ctx.clusters or []}
+        if beliefs:
+            last = beliefs[-1]
+            call = last.get("call")
+            t, i = by_id.get(last.get("target_level_id")), by_id.get(last.get("invalidation_level_id"))
+            if call in ("up", "down") and i is not None:
+                self.thesis = {"call": call, "inv": i}
+            elif call == "range" and t is not None and i is not None:
+                self.thesis = {"call": call, "upper": t, "lower": i}
+        if any(r.get("state") in SETTLE_STATES + (CONTESTED,)
+               for r in self._memory(ctx, "level_state", inclusive=True)):
+            self.resolved = True
         legs = self._memory(ctx, "legs")
         if legs:
             self.grader.restore(legs, ctx.clusters, self.beliefs.call)
@@ -265,14 +302,30 @@ class LevelBrain:
         if sc.lean == "done":
             return "done", "done"
         cur = "wait" if b.call == "done" else b.call
-        if thin:
-            return cur, "thin"
         ranked = sorted(SCENARIOS, key=lambda s: (-p[s], SCENARIOS.index(s)))
         top, second = ranked[0], ranked[1]
         lead = p[top] - p[second]
         tgt, inv = _targets(sc, top, ctx.level_map)
         has_levels = tgt is not None and inv is not None
+        if cfg.thesis_lock and cur in CALLS and self.thesis is not None \
+                and self.thesis.get("call") == cur:
+            if not self._thesis_broken(ctx):
+                return cur, "locked"
+            # the structure broke: the decisive new call, else wait (no dwell)
+            if top != cur and lead >= cfg.decide_margin and has_levels and not thin \
+                    and (top == "range" or sc.lean == top):
+                return top, "ok"
+            return "wait", "invalidated"
+        if thin:
+            return cur, "thin"
         if cur == "wait":
+            if cfg.open_wait and not self.resolved:
+                return "wait", "open_wait"
+            if cfg.thesis_lock and top in ("up", "down") and sc.lean != top:
+                # commit only with the structure: a directional call needs the
+                # level map's lean on its side (a reclaim / loss), so a broken
+                # thesis isn't re-entered on leftover probability
+                return "wait", "no_structure"
             return (top if lead >= cfg.decide_margin and has_levels else "wait"), "ok"
         if top != cur and has_levels and lead >= cfg.decide_margin \
                 and p[top] - p[cur] >= cfg.flip_margin:
@@ -281,6 +334,54 @@ class LevelBrain:
                 return top, "ok"
             return cur, "dwell"
         return cur, "ok"
+
+    def _coverage(self) -> dict:
+        """How well the day was watched, from the spot tape (one point per tick):
+        polls, first / last tick and the longest gap (the 4:15 email reads it)."""
+        ts = [t for t, _ in self.board.tape]
+        if not ts:
+            return {"polls": 0, "first_ts": None, "last_ts": None, "max_gap_min": None}
+        gap = max(((b - a).total_seconds() / 60.0 for a, b in zip(ts, ts[1:])), default=0.0)
+        return {"polls": len(ts), "first_ts": ts[0].isoformat(), "last_ts": ts[-1].isoformat(),
+                "max_gap_min": round(gap, 1)}
+
+    def _thesis_broken(self, ctx) -> bool:
+        th, spot, buf = self.thesis, float(ctx.spot), float(ctx.cfg.buffer_pts)
+        if th is None:
+            return True
+        if th["call"] == "up":
+            return spot < th["inv"].price - buf
+        if th["call"] == "down":
+            return spot > th["inv"].price + buf
+        return spot > th["upper"].price + buf or spot < th["lower"].price - buf
+
+    def _set_thesis(self, ctx, call: str, target, inv) -> None:
+        """Freeze a new call's invalidation (range: its bounds), or ratchet the
+        standing call's in its own direction (never loosens)."""
+        th = self.thesis
+        if call in ("up", "down"):
+            if inv is None:
+                return
+            if th is None or th.get("call") != call:
+                self.thesis = {"call": call, "inv": inv}
+            elif (call == "up" and inv.price > th["inv"].price) or \
+                    (call == "down" and inv.price < th["inv"].price):
+                th["inv"] = inv
+        elif call == "range":
+            if (th is None or th.get("call") != "range") and target is not None and inv is not None:
+                self.thesis = {"call": "range", "upper": target, "lower": inv}
+        else:
+            self.thesis = None
+
+    def _thesis_levels(self, call, target, inv):
+        """The levels a locked call is graded and shown against: the frozen /
+        ratcheted invalidation (range: the frozen bounds)."""
+        th = self.thesis
+        if th is None or th.get("call") != call:
+            return target, inv
+        if call in ("up", "down"):
+            return target, th["inv"]
+        return th["upper"], th["lower"]
 
     def _trace(self, call, p, target, inv, status, applied_pass, window) -> tuple[str, str]:
         head = (f"call {call} · p up {p['up']:.2f} / down {p['down']:.2f} / range "
@@ -299,6 +400,14 @@ class LevelBrain:
             tail.append("evidence thin — call kept")
         elif status == "dwell":
             tail.append("flip held back by MIN_DWELL")
+        elif status == "locked":
+            tail.append("thesis held — invalidation not broken")
+        elif status == "invalidated":
+            tail.append("thesis invalidated — back to wait")
+        elif status == "open_wait":
+            tail.append("waiting for the first level to settle")
+        elif status == "no_structure":
+            tail.append("no level reclaimed / lost on that side yet")
         text = head + ". Drivers: " + ("; ".join(lines) if lines else "none")
         if tail:
             text += ". " + "; ".join(tail)
@@ -320,8 +429,11 @@ class LevelBrain:
         updates: list[dict] = list(self.grader.mark(ctx))
 
         # [1] state machine → [2] derivatives → [3] up, [4] down (+ re-passes)
+        if any((tr.get("state") in SETTLE_STATES + (CONTESTED,)) for tr in (ctx.transitions or [])):
+            self.resolved = True
         sm_posts = board.post_all(statemachine_agent.run(ctx))
         derivatives.observe(ctx, board)
+        self.premium.observe(ctx)
         self.up.update(ctx, board)
         self.down.update(ctx, board)
         sm_sum = sum(abs(e.weight) for e in sm_posts)
@@ -330,6 +442,7 @@ class LevelBrain:
         for k in range(cfg.max_repass + 1):
             window = cfg.detail_window_min * (2 ** k)
             posts = board.post_all(derivatives.run(ctx, board, window, k))
+            posts += board.post_all(self.premium.run(ctx, board, window, k))
             posts += board.post_all(self.up.run(ctx, board, window, k))
             posts += board.post_all(self.down.run(ctx, board, window, k))
             applied, applied_pass = posts, k
@@ -352,6 +465,11 @@ class LevelBrain:
         if call != b.call:
             b.call, b.call_since = call, ctx.ts
         target, inv = _targets(sc, call, ctx.level_map)
+        if cfg.thesis_lock:
+            if call not in CALLS or self.thesis is None or self.thesis.get("call") != call \
+                    or (call in ("up", "down") and sc.lean == call):
+                self._set_thesis(ctx, call, target, inv)
+            target, inv = self._thesis_levels(call, target, inv)
         conf = p[call] if call in SCENARIOS else max(p.values())
         trace, reason = self._trace(call, p, target, inv, status, applied_pass, window)
 
@@ -383,6 +501,8 @@ class LevelBrain:
                 trs = merge_transitions(self._memory(ctx, "level_state", inclusive=True),
                                         self.transitions)
                 day_summary = build_day_summary(ctx, self.grader.legs, trs)
+                day_summary["coverage"] = self._coverage()
+                day_summary["premium"] = self.premium.close_summary(ctx)
                 self.summary_done = True
             status = "session_close"
 
@@ -391,6 +511,11 @@ class LevelBrain:
             if u:
                 merged.setdefault(u["id"], {}).update(u)
 
+        try:
+            combined = self.bias.compute(ctx, board, self.premium, call, conf)
+        except Exception:
+            log.exception("combined bias failed at %s", ctx.ts.isoformat())
+            combined = None
         pr = {s: round(p[s], 6) for s in SCENARIOS}
         belief = {"p_up": pr["up"], "p_down": pr["down"], "p_range": pr["range"],
                   "call": call, "target_level_id": target.id if target else None,
@@ -405,6 +530,7 @@ class LevelBrain:
                     "call": call, "confidence": round(conf, 6), "target_level": _lvl(target),
                     "invalidation_level": _lvl(inv), "zone": sc.zone.to_dict(), "lean": sc.lean,
                     "reason": reason, "pick": pick, "strategies": grid, "p": pr, "status": status, "trace": trace,
+                    "premium": self.premium.view, "bias": combined,
                     "leg": leg.summary() if leg else None}
         out = BrainOutput(evidence=[e.to_row() for e in board.posts], belief=belief, pick=pick,
                           leg_open=leg_open, leg_updates=list(merged.values()),

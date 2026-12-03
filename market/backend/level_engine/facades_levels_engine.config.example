@@ -30,6 +30,20 @@ HIT_TOL_PTS=5.0
 PICK_SWITCH_MARGIN=5.0
 # §8.4: R/R must clear a health band edge (0.30 / 0.60) by this much to change band
 HEALTH_HYSTERESIS=0.05
+# §8.2b per-strike premium tracker: |score| >= PREMIUM_PULL_MIN is pull / fade;
+# the tanh scales of IV drift (vol pts), excess premium (× mid) and put-skew drift (vol pts)
+PREMIUM_PULL_MIN=0.25
+PREMIUM_IV_SCALE_PTS=2.0
+PREMIUM_EXCESS_SCALE=0.5
+PREMIUM_SKEW_SCALE_PTS=2.0
+# §8.5 commit-and-hold: a call changes only when its (ratcheting) invalidation breaks;
+# no first call until a level settles
+THESIS_LOCK=true
+OPEN_WAIT=true
+# §8.5 combined bias (Matrix chip): score pts past a band edge before the label changes
+BIAS_HYSTERESIS=5.0
+# §13 retention: trading days of lvl_ticks kept for replay / make levels-scorecard
+REPLAY_KEEP_DAYS=10
 # least-privilege Postgres roles (docs §5.1) — never the service_role key
 LVL_DB_URL=
 LVL_REPLAY_DB_URL=

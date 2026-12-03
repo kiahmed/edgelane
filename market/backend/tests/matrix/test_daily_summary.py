@@ -21,6 +21,27 @@ def _reset():
     yield
 
 
+@pytest.fixture(autouse=True)
+def pglog(monkeypatch):
+    """The Postgres matrix_daily_email_log (migration 0038), in memory: the
+    claim is insert-if-absent on session_date, shared by every replica."""
+    rows: dict[str, dict] = {}
+
+    async def _claim(table, row, on_conflict):
+        assert table == "matrix_daily_email_log" and on_conflict == "session_date"
+        if row["session_date"] in rows:
+            return False
+        rows[row["session_date"]] = dict(row)
+        return True
+
+    async def _update(table, filters, values):
+        rows[filters["session_date"].removeprefix("eq.")].update(values)
+        return True
+    monkeypatch.setattr(mds.supabase_admin, "insert_row_report_created", _claim)
+    monkeypatch.setattr(mds.supabase_admin, "update_rows", _update)
+    return rows
+
+
 @pytest.fixture
 def db(tmp_path):
     d = Database(tmp_path / "daily.duckdb")
@@ -181,33 +202,33 @@ async def test_sends_once_and_records_it(db, monkeypatch):
     assert sent[0][2] == "Facades Matrix <noreply@facades.trade>"
 
     sent.clear()
-    mds._state["handled"] = None                     # simulate a restart
+    mds._state["handled"] = None                     # simulate a restart / another replica
     assert await mds.send_for(db, _settings(), DAY) == "already handled"
-    assert sent == [], "a restart after 4:15 must not send it twice"
+    assert sent == [], "a restart or a second replica after 4:15 must not send it twice"
 
 
-async def test_a_day_with_no_picks_sends_nothing(db, monkeypatch):
+async def test_a_day_with_no_picks_sends_nothing(db, monkeypatch, pglog):
     async def _rcpts():
         raise AssertionError("no picks → no recipient lookup, no email")
     monkeypatch.setattr(mds, "recipients", _rcpts)
     assert await mds.send_for(db, _settings(), DAY) == "skipped"
-    assert db.matrix_daily_email_handled(DAY)
+    assert pglog[DAY.isoformat()]["status"] == "skipped"
 
 
-async def test_unknown_recipients_retry_later(db, monkeypatch):
+async def test_unknown_recipients_retry_later(db, monkeypatch, pglog):
     _seed_day(db)
 
     async def _unknown():
         return None
     monkeypatch.setattr(mds, "recipients", _unknown)
     assert await mds.send_for(db, _settings(), DAY) == "retry"
-    assert not db.matrix_daily_email_handled(DAY), "not recorded → the next sweep retries"
+    assert DAY.isoformat() not in pglog, "not claimed → the next sweep retries"
 
 
 # ── pre-commit review fixes ─────────────────────────────────────────────────
 
 async def test_a_failed_record_write_never_loops_the_send(db, monkeypatch):
-    """Emails went out, then the DuckDB record failed. tick() must NOT send
+    """Emails went out, then the record update failed. tick() must NOT send
     again on the next sweep — that would spam every recipient every ~30s."""
     _seed_day(db)
     sent = []
@@ -219,11 +240,11 @@ async def test_a_failed_record_write_never_loops_the_send(db, monkeypatch):
         sent.append(to)
         return True
 
-    def _boom(*a, **k):
-        raise RuntimeError("duckdb write failed")
+    async def _fail(*a, **k):
+        return False
     monkeypatch.setattr(mds, "recipients", _rcpts)
     monkeypatch.setattr(mds.emailer, "send_email", _send)
-    monkeypatch.setattr(db, "log_matrix_daily_email", _boom)
+    monkeypatch.setattr(mds.supabase_admin, "update_rows", _fail)
 
     await mds.send_for(db, _settings(), DAY)
     assert sent == ["a@example.com"]
@@ -256,3 +277,40 @@ def test_a_dev_instance_never_sends():
     now = datetime(2026, 9, 30, 16, 30, tzinfo=ET)
     assert mds.due(_settings(devmode=True), now) is None
     assert mds.due(_settings(devmode=False), now) == DAY
+
+
+async def test_two_replicas_send_once(db, monkeypatch):
+    """Two backend replicas both reach 4:15: the Postgres claim lets one send."""
+    _seed_day(db)
+    sent = []
+
+    async def _rcpts():
+        return ["a@example.com"]
+
+    async def _send(to, subject, html, **k):
+        sent.append(to)
+        return True
+    monkeypatch.setattr(mds, "recipients", _rcpts)
+    monkeypatch.setattr(mds.emailer, "send_email", _send)
+    first = await mds.send_for(db, _settings(), DAY)
+    mds._state["handled"] = None                      # the other replica's memory
+    second = await mds.send_for(db, _settings(), DAY)
+    assert (first, second) == ("sent 1/1", "already handled") and sent == ["a@example.com"]
+
+
+async def test_supabase_down_at_claim_retries_without_sending(db, monkeypatch):
+    _seed_day(db)
+
+    async def _rcpts():
+        return ["a@example.com"]
+
+    async def _down(*a, **k):
+        return None
+
+    async def _send(*a, **k):
+        raise AssertionError("must not send without a claim")
+    monkeypatch.setattr(mds, "recipients", _rcpts)
+    monkeypatch.setattr(mds.supabase_admin, "insert_row_report_created", _down)
+    monkeypatch.setattr(mds.emailer, "send_email", _send)
+    assert await mds.send_for(db, _settings(), DAY) == "retry"
+    assert mds._state["handled"] is None

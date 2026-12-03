@@ -25,13 +25,13 @@ derivatives   wall_pull            up/dn  ±wall_pull_max · strength_mult · _r
 watchers      progress             side   progress_max · clip(½·progress_frac + ½·pace_ratio·reach)
               hold                 side   hold_max · f  (f = timer/HOLD_MIN while crossed,
                                           1 held/broken, ½ for the opposite failed_*)
-              premium_build        side   premium_max · clip((ratio−1)/premium_full), only
-                                          outside the ±8 % dead band (simmer tracker)
               retouch              side   −retouch
               derivatives_agreement side  D · (confirm·(1+agree_amp) − 1)  — D = net
                                           derivatives weight for the side this pass,
                                           confirm ∈ [0,1] from price (pace, hold)
               stall                range  +stall (both paces < stall_ratio over a full window)
+premium       strike_pull          up/dn  premium_max · score of the target's strike (fade < 0)
+  (2b)        skew_drift           dn/up  skew_max · |tanh(put-skew drift / scale)|
 """
 from __future__ import annotations
 
@@ -56,8 +56,8 @@ WEIGHTS: dict = {
     "min_pace_min": 2.0,         # need ≥ this many minutes of tape to measure pace
     "hold_max": 0.4,
     "hold_failed_opposite": 0.5,
-    "premium_max": 0.4,
-    "premium_full": 0.25,        # +25 % vs baseline = full weight
+    "premium_max": 0.4,          # [2b] premium tracker: strike_pull = premium_max · score
+    "skew_max": 0.3,             # [2b] premium tracker: skew_drift
     "retouch": 0.4,
     "agree_amp": 0.5,
     "stall": 0.3,

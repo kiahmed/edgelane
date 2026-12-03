@@ -60,7 +60,10 @@ async def level_snapshot(settings, snap: dict, *, max_age: float | None = None) 
       strategies          decision["strategies"] — the level grid ({} on wait /
                           done / no pick)
       strategies_legacy   the legacy grid   (audit only)
-      level_decision      level_pick.compact_decision(...)
+      level_decision      level_pick.compact_decision(...) (+ `premium`: the per-level
+                          pull / fade and the put skew)
+      bias                the COMBINED bias (label / score / confidence / reason /
+                          votes) over the legacy walls, GEX, DEX; legacy in bias_legacy
 
     Level engine unreachable → engine_pick None, strategies {},
     level_decision {"status": "unavailable"}: nothing legacy is ever shown in
@@ -77,6 +80,23 @@ async def level_snapshot(settings, snap: dict, *, max_age: float | None = None) 
     out["engine_pick_legacy"] = copy.deepcopy(snap.get("engine_pick"))
     out["strategies_legacy"] = copy.deepcopy(snap.get("strategies"))
     out["level_decision"] = level_pick.compact_decision(decision)
+    # Combined bias (level_engine/brain/bias.py) replaces the legacy walls-only
+    # label / score / confidence on the chip; walls, GEX, DEX stay as the data
+    # service computed them. Legacy kept under bias_legacy for audit.
+    combined = decision.get("bias") if isinstance(decision, dict) else None
+    if isinstance(combined, dict) and combined.get("bias_label"):
+        legacy = snap.get("bias") or {}
+        out["bias_legacy"] = copy.deepcopy(legacy)
+        out["bias"] = {**legacy,
+                       "bias_label": combined["bias_label"],
+                       "directional_score": combined.get("directional_score"),
+                       "confidence": combined.get("confidence"),
+                       "_bias_source": "levels",
+                       "_bias_reason": combined.get("reason"),
+                       "_bias_votes": copy.deepcopy(combined.get("votes"))}
+    prem = decision.get("premium") if isinstance(decision, dict) else None
+    if isinstance(prem, dict):
+        out["level_decision"]["premium"] = copy.deepcopy(prem)
     pick = decision.get("pick") if isinstance(decision, dict) else None
     if isinstance(pick, dict) and pick.get("pick_id"):
         out["engine_pick"] = copy.deepcopy(pick)

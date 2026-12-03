@@ -122,7 +122,7 @@ FastAPI + DuckDB service that continuously polls Tradier, runs the math (origina
 | `walls.py` | Bilateral wall finder + strength + penalty |
 | `tradier_client.py` | Async httpx Tradier client (structured errors, rate-limit capture) |
 | `mock_tradier.py` | Synthetic SPX chain for dev/demo (no credentials needed) |
-| `routes/` | HTTP endpoints: /status, /snapshot/{symbol}, /accuracy/{symbol}, /orders, /diag/tradier, /webhook/edgelane_provider_gex, /strike-profiles, /torque/* |
+| `routes/` | HTTP endpoints: /status, /snapshot/{symbol}, /accuracy/{symbol}, /orders, /diag/tradier, /strike-profiles, /torque/* |
 | `torque_engine.py` / `torque_config.py` | Torque order-builder: pure strike auto-fill + pricing + lean math; per-ticker offset config |
 | `ui/torque.html` | Torque standalone page (served at `GET /torque`) |
 

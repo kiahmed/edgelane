@@ -144,6 +144,18 @@ async def amain() -> int:
             log.info("warm start: replayed %d recorded ticks for %s", n, runner.trade_date)
     except Exception:
         log.exception("warm start failed — starting the day cold")
+    # Single writer: only the replica holding the advisory lock ticks and writes;
+    # it also cleans up any day it missed (no cron job).
+    try:
+        runner.writer = await asyncio.to_thread(tick_store.writer_lock)
+        if runner.writer:
+            done = await asyncio.to_thread(tick_store.apply_retention, today_et(),
+                                           cfg.replay_keep_days)
+            log.info("retention on boot: %s", done)
+        else:
+            log.warning("another level-engine replica holds the writer lock — standby")
+    except Exception:
+        log.exception("writer lock / boot retention failed")
 
     read_app = create_read_app(runner, store=read_store)
     admin_app = create_admin_app(admin_store, cfg, prior_close=feed.prior_close)
@@ -170,6 +182,21 @@ async def amain() -> int:
     fetch_sec = max(1.0, cfg.tick_sec / FETCH_DIVISOR)
 
     def _step() -> dict | None:
+        # Checked every step (free once held: the flag is per connection). A
+        # reconnect builds a new connection that must re-acquire the lock, and a
+        # standby takes over when the writer goes away.
+        was = runner.writer
+        try:
+            runner.writer = tick_store.writer_lock()
+        except Exception:
+            runner.writer = False
+        if not runner.writer:
+            if was:
+                log.warning("writer lock lost — standby")
+            return None
+        if not was:
+            log.info("writer lock acquired — this replica now ticks")
+            runner.warm_start(today_et())
         doc = feed.fetch()
         runner.set_feed_status(feed.status)
         if doc is not None and feed.is_new(doc):

@@ -19,23 +19,13 @@ from .conftest import LEVEL_PICK_ID, decision_with_grid, fake_decision, level_gr
 class FakeDB:
     def __init__(self):
         self.bias_rows: list[dict] = []
-        self.gex_rows: list[dict] = []
 
     def get_strike_profile(self, symbol):
         return None
 
-    def insert_gex_snapshot(self, row):
-        self.gex_rows.append(row)
-
     def insert_bias_decision(self, row):
         self.bias_rows.append(row)
         return 4242
-
-    def insert_gex_profile_snapshot(self, row):
-        pass
-
-    def insert_edgelane_provider_display(self, row):
-        pass
 
 
 def _settings(mode: str | None, **kw):
@@ -57,7 +47,6 @@ def signals(monkeypatch):
     return got
 
 
-_PICK_COLS = ("pick_legs", "pick_entry_mid", "pick_spread_type", "pick_strategy")
 
 
 async def test_engine_mode_captures_the_legacy_pick_and_signals_get_the_output(
@@ -74,16 +63,14 @@ async def test_engine_mode_captures_the_legacy_pick_and_signals_get_the_output(
     assert calls == []                                           # level engine never asked
 
 
-async def test_levels_mode_writes_bias_but_no_gradable_pick(monkeypatch, signals):
+async def test_levels_mode_writes_no_legacy_rows(monkeypatch, signals):
+    """Levels mode: nothing reads bias_decisions (2026-12 housekeeping), so the
+    poller writes none — the DuckDB stops growing."""
     fake_decision(monkeypatch, decision_with_grid())
     db = FakeDB()
     out = await poller.poll_symbol("SPX", MockTradierClient(), db, _settings("levels"))
     assert out["engine_pick"]                                    # legacy computed (data service)
-    row = db.bias_rows[-1]
-    for k in _PICK_COLS:
-        assert row[k] is None, k
-    assert row["label"] == (out["bias"] or {}).get("bias_label")  # bias still written
-    assert row["put_wall_strike"] == out["bias"].get("put_wall_strike")
+    assert db.bias_rows == []
     assert "decision_id" not in out["engine_pick"]               # nothing written back
 
 

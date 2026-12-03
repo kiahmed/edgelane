@@ -39,13 +39,19 @@ def test_long_drift_becomes_a_range_lean_only_after_a_full_window():
 # ---- reclaim upper, hold 10 min, premium at next-up building → up ----
 def test_reclaim_hold_premium_building_calls_up_to_next():
     s = Sim()
-    reclaim_upper(s, hold_sec=600)
+    s.run(drift(7010.0, 30))                            # reclaim_upper, with Y's calls
+    s.run([7012, 7014, 7016, 7018, 7019])               # bought (IV bid) from the cross on
+    s.tick(7023)
+    s.flow[(7040.0, "call")] = (0.0005, 40, "ask")
+    s.ramp(7023, 7028, 600)
     assert s.state("U") == sm.HELD_UP
     assert _names(s.last.decision) == ("up", "Y", "U")
     assert s.last.decision["lean"] == "up" and s.last.decision["confidence"] > 0.9
-    pb = [e for e in s.last.evidence if e["kind"] == "premium_build" and e["scenario"] == "up"]
-    assert pb and pb[0]["weight"] > 0 and pb[0]["detail"]["opt"] == "call" \
-        and pb[0]["detail"]["strike"] == 7040.0 and pb[0]["detail"]["trend"] == "building"
+    pb = [e for e in s.last.evidence if e["kind"] == "strike_pull" and e["scenario"] == "up"]
+    assert pb and pb[0]["weight"] > 0 and pb[0]["detail"]["side"] == "call" \
+        and pb[0]["detail"]["strike"] == 7040.0 and pb[0]["detail"]["label"] == "pull"
+    lv = {l["name"]: l for l in s.last.decision["premium"]["levels"]}
+    assert lv["Y"]["label"] == "pull" and lv["Y"]["side"] == "call"
     leg = s.legs_opened()[-1]
     assert (leg["call"], leg["target_level_id"], leg["invalidation_level_id"]) == ("up", "c:Y", "c:U")
     assert "lean up: U held_up" in s.last.belief["trace"]
@@ -137,11 +143,13 @@ def test_up_call_retouch_and_put_premium_accumulate_down_then_flip():
     s = Sim()
     reclaim_upper(s, hold_sec=600)
     s.ramp(7028, 7021, 120)
+    for k in (7020.0, 7015.0, 7010.0, 7005.0):          # puts below bought: U pulls,
+        s.flow[(k, "put")] = (0.002, 60, "ask")          # and the put skew rises
     i0 = len(s.outs)
-    s.run([7020, 7019, 7020, 7021, 7019, 7018.5] * 30)
+    s.run([7020, 7019, 7020, 7021, 7019, 7018.5] * 60)
     outs = s.outs[i0:]
     assert any(e["kind"] == "retouch" and e["weight"] < 0 for e in outs[0].evidence)
-    assert any(e["kind"] == "premium_build" and e["scenario"] == "down" and e["weight"] > 0
+    assert any(e["kind"] == "strike_pull" and e["scenario"] == "down" and e["weight"] > 0
                for e in outs[10].evidence)
     gaps = [o.belief["logodds"]["up"] - o.belief["logodds"]["down"] for o in outs]
     assert gaps[30] < gaps[0]                          # down evidence accumulates

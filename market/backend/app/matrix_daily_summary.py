@@ -149,12 +149,10 @@ def _build_level_report(db: Any, settings: Any, session_date: date,
         by_level.setdefault(lname, {"win": 0, "loss": 0})[l["result"]] += 1
     w = sum(1 for l in legs if l["result"] == "win")
     lo = len(legs) - w
-    try:
-        coverage = db.fetch_session_coverage(sym, start, end)
-    except Exception:
-        log.exception("[matrix-daily] coverage read failed")
-        coverage = {}
     ds = level_day.get("day_summary") if isinstance(level_day.get("day_summary"), dict) else {}
+    # Levels mode writes no bias_decisions rows (poller.py), so how well the
+    # session was watched comes from the level engine's own day summary.
+    coverage = ds.get("coverage") if isinstance(ds.get("coverage"), dict) else {}
     srt = lambda t: dict(sorted(t.items(), key=lambda kv: -sum(kv[1].values())))
     block = {
         "symbol": sym,
@@ -191,7 +189,11 @@ def _health(s: dict) -> str:
     # DuckDB hands back NAIVE LOCAL time (it stores an aware datetime converted
     # to the process's zone), so a naive value is read as local — not stamped
     # as UTC. In the container (TZ=UTC) the two coincide.
-    first, last = c["first_ts"].astimezone(_ET), c["last_ts"].astimezone(_ET)
+    # Engine mode: datetimes from DuckDB. Levels mode: ISO strings from the
+    # level engine's day summary (lvl_day_summary.coverage).
+    def _t(v):
+        return datetime.fromisoformat(v) if isinstance(v, str) else v
+    first, last = _t(c["first_ts"]).astimezone(_ET), _t(c["last_ts"]).astimezone(_ET)
     gap = c.get("max_gap_min") or 0
     flag = f" ⚠ a {gap:.0f}-min gap in coverage" if gap >= 10 else f", longest gap {gap:.0f} min"
     return f"Watched {first:%-I:%M}–{last:%-I:%M %p} ET{flag}."
@@ -341,10 +343,9 @@ def _send_time(settings: Any) -> time:
 def due(settings: Any, now: datetime | None = None) -> date | None:
     """The ET session date to report on, if it's time and not done; else None."""
     # A dev instance (DEVMODE — sandbox Tradier, sandbox DB) never sends: the
-    # recipient list is the REAL Supabase user base (not DEVMODE-split) and the
-    # once-per-day record lives in the per-instance DuckDB, so a `make run-dev`
-    # left running past 4:15 would email real users a second summary built from
-    # sandbox data.
+    # recipient list is the REAL Supabase user base (not DEVMODE-split), so a
+    # `make run-dev` left running past 4:15 would email real users a summary
+    # built from sandbox data.
     if getattr(settings, "devmode", False):
         return None
     now = (now or datetime.now(timezone.utc)).astimezone(_ET)
@@ -355,17 +356,26 @@ def due(settings: Any, now: datetime | None = None) -> date | None:
     return now.date()
 
 
+_LOG_TABLE = "matrix_daily_email_log"      # Postgres (migration 0038), shared by replicas
+
+
+async def _claim(session_date: date, status: str, detail: str) -> bool | None:
+    """Claim the day: insert-if-absent on session_date. True → this replica
+    owns the send; False → someone already did (another replica, an earlier
+    run); None → Supabase unreachable (retry on a later sweep)."""
+    return await supabase_admin.insert_row_report_created(
+        _LOG_TABLE, {"session_date": session_date.isoformat(), "status": status,
+                     "recipients": 0, "detail": detail[:500]}, on_conflict="session_date")
+
+
 async def send_for(db: Any, settings: Any, session_date: date) -> str:
     """Build, send, and record the summary for one session. Returns a short
     status for logs/tests. Never raises."""
     try:
-        if await asyncio.to_thread(db.matrix_daily_email_handled, session_date):
-            _state["handled"] = session_date
-            return "already handled"
         from . import level_accuracy
         if level_accuracy.levels_mode(settings):
             # Levels mode: the day's level legs. Unreachable → try again on a
-            # later sweep (nothing is marked handled, nothing legacy is sent).
+            # later sweep (nothing is claimed, nothing legacy is sent).
             level_day = await level_accuracy.level_day(settings, session_date)
             if level_day is None:
                 log.warning("[matrix-daily] %s level engine unavailable — will retry", session_date)
@@ -376,21 +386,29 @@ async def send_for(db: Any, settings: Any, session_date: date) -> str:
             report = await asyncio.to_thread(build_report, db, settings, session_date)
         if not report["any_picks"]:
             # A holiday or an outage: nothing graded, nothing to say.
-            await asyncio.to_thread(db.log_matrix_daily_email, session_date, "skipped", 0,
-                                    "no graded picks")
+            claimed = await _claim(session_date, "skipped", "no graded picks")
+            if claimed is None:
+                return "retry"
             _state["handled"] = session_date
             log.info("[matrix-daily] %s skipped — no graded picks", session_date)
-            return "skipped"
+            return "skipped" if claimed else "already handled"
         rcpts = await recipients()
         if rcpts is None:
             log.warning("[matrix-daily] %s recipients unknown (Supabase) — will retry", session_date)
             return "retry"
         subject, html = render_email(report)
-        # Mark it handled BEFORE the first email goes out. From here on, nothing
-        # — a send raising halfway, the record write failing — may make tick()
-        # try again: that would re-send to everyone every ~30s for the rest of
-        # the day. A partial or unrecorded send is logged, never retried.
+        # Claim the day BEFORE the first email goes out, in Postgres, so one
+        # replica sends and the rest stand down. From here on nothing — a send
+        # raising halfway, the record update failing — may make tick() try
+        # again: that would re-send to everyone. A partial or unrecorded send
+        # is logged, never retried.
+        claimed = await _claim(session_date, "claimed", f"sending to {len(rcpts)}")
+        if claimed is None:
+            log.warning("[matrix-daily] %s claim failed (Supabase) — will retry", session_date)
+            return "retry"
         _state["handled"] = session_date
+        if not claimed:
+            return "already handled"
         sent = 0
         for addr in rcpts:
             try:
@@ -399,13 +417,12 @@ async def send_for(db: Any, settings: Any, session_date: date) -> str:
                     sent += 1
             except Exception:
                 log.exception("[matrix-daily] send to one recipient failed")
-        try:
-            await asyncio.to_thread(db.log_matrix_daily_email, session_date, "sent", sent,
-                                    f"{sent}/{len(rcpts)} delivered")
-        except Exception:
-            # Still handled in memory for this process. Only a restart before
-            # midnight could send again — once, not in a loop.
-            log.exception("[matrix-daily] %s sent but NOT recorded", session_date)
+        ok = await supabase_admin.update_rows(
+            _LOG_TABLE, {"session_date": f"eq.{session_date.isoformat()}"},
+            {"status": "sent", "recipients": sent, "detail": f"{sent}/{len(rcpts)} delivered"})
+        if not ok:
+            # The claim row stays 'claimed' — still never re-sent.
+            log.error("[matrix-daily] %s sent but the record was NOT updated", session_date)
         log.info("[matrix-daily] %s sent to %d/%d", session_date, sent, len(rcpts))
         return f"sent {sent}/{len(rcpts)}"
     except Exception:
