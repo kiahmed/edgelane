@@ -105,6 +105,9 @@ async def test_ext_exit_pcts_row_then_global_then_regular(monkeypatch):
 
 async def test_ext_globals_db_then_config(monkeypatch):
     troute._EXT_CACHE.update(t=0.0, vals=None)
+    st = troute.get_settings().model_copy(update={"torque_ext_stop_loss_pct": "10",
+                                                   "torque_ext_close_target_pct": "15"})
+    monkeypatch.setattr(troute, "get_settings", lambda: st)
     async def _cfg(key):
         return {"torque_ext_stop_loss_pct": "12", "torque_ext_close_target_pct": "bad"}[key]
     monkeypatch.setattr(troute.supabase_admin, "get_app_config", _cfg)

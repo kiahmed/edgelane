@@ -15,6 +15,7 @@ Rules under test (as specified):
 """
 from __future__ import annotations
 
+from app import torque_engine as teng
 import asyncio
 import time
 
@@ -572,7 +573,7 @@ async def test_guardian_no_quote_exit_never_goes_to_market_where_market_orders_a
     u = g.build_units(book._positions, [])[0][0]
     await g._exit_unit(AKEY, book, "ACC", u, [], 30.0, False)
     assert book.placed == [] and db.rows[SPY_C]["state"] == "needs_attention"
-    assert "market orders are off" in db.rows[SPY_C]["note"]
+    assert "no usable exit price" in db.rows[SPY_C]["note"]
 
 
 # ── extended session (Torque window outside 09:30-16:00) ─────────────────────
@@ -787,3 +788,55 @@ async def test_extended_tp_after_cancel_sizes_to_what_is_still_held(db, cfg, ext
     closes = [p for p in book.placed if str(p.get("tag") or "").startswith("torqueCloseGuard")]
     assert len(closes) == 1 and str(closes[0].get("quantity")) == "1"
     g._TP_FAIL.clear()
+
+
+# ── 2026-12-04: guardian stripped a bracket on a zero quote at 09:25 ────────
+def test_one_sided_quote_is_not_a_breach():
+    u = g.build_units([pos(SPY_C, 1, 242.0)], [])[0][0]
+    px = {"complete": True, "abs_mid": 0.05, "abs_bid": 0.0, "abs_ask": 0.10, "net_bid": 0.0, "net_ask": 0.10}
+    act, note, _p = g.decide(u, row={"state": "watching"}, source="reflex", settings={}, watcher_syms=set(),
+                             px=px, has_stop=True, now=0.0, akey="A", takeover_sec=10.0)
+    assert act == "no_quote" and "one-sided" in note
+
+
+def test_zero_exit_price_is_no_price():
+    assert teng.stop_exit_price({"complete": True, "net_bid": 0.0, "net_ask": 0.2}, "debit", 0.01) is None
+
+
+async def test_no_usable_exit_price_cancels_nothing_for_a_no_market_ticker(db, cfg, monkeypatch):
+    monkeypatch.setattr(g.tcfg, "market_orders_allowed", lambda t: False)
+    db.rows[SPY_C] = {"unit_key": SPY_C, "state": "watching", "source": "torque"}
+    tp = {"id": 77, "class": "option", "status": "open", "option_symbol": SPY_C,
+          "side": "sell_to_close", "type": "limit", "tag": "torqueClose"}
+    book = Book([pos(SPY_C, 1, 300.0)], {SPY_C: (1.98, 2.02)}, orders=[tp])
+    async def _no_px(client, symbol, legs):
+        return None
+    monkeypatch.setattr(troute, "_package_price", _no_px)
+    await _pass(book, cfg)
+    assert book.cancels == [] and db.ladders == [] and db.rows[SPY_C]["state"] == "needs_attention"
+
+
+def test_options_pause_window():
+    from datetime import datetime
+    ny = troute._NY_TZ
+    assert troute.in_options_pause(datetime(2026, 12, 4, 9, 25, tzinfo=ny))
+    assert troute.in_options_pause(datetime(2026, 12, 4, 9, 29, tzinfo=ny))
+    assert not troute.in_options_pause(datetime(2026, 12, 4, 9, 30, tzinfo=ny))
+    assert not troute.in_options_pause(datetime(2026, 12, 4, 9, 24, tzinfo=ny))
+
+
+async def test_run_once_skips_during_the_options_pause(monkeypatch):
+    s = troute.get_settings().model_copy(update={"devmode": False, "tradier_env": "production"})
+    monkeypatch.setattr("app.config.get_settings", lambda: s)
+    async def _ext(client):
+        return "PRE", False, "extended"
+    monkeypatch.setattr(troute, "_torque_session", _ext)
+    monkeypatch.setattr(troute, "in_options_pause", lambda now_ny=None: True)
+    called = []
+    async def _accts(app, **kw):
+        called.append(1)
+        return []
+    monkeypatch.setattr(g, "_accounts", _accts)
+    app = type("A", (), {"state": type("S", (), {"tradier": FakeTradier()})()})()
+    await g.run_once(app)
+    assert called == [] and g.STATUS["skipped_closed"] is True

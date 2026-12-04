@@ -34,6 +34,9 @@ def caps(monkeypatch):
     monkeypatch.setattr(troute.supabase_admin, "select_many", _sel)
     troute._ACCOUNT_CAP_LKG.clear()
     monkeypatch.setattr(troute, "_reflex_trade_cap", _REAL_CAP)
+    # hermetic: the code default, not whatever the local config file says
+    st = troute.get_settings().model_copy(update={"torque_reflex_max_trade_usd": 500.0})
+    monkeypatch.setattr(troute, "get_settings", lambda: st)
     troute._CAP_CACHE.update(t=0.0, **{"global": None})
     async def _clear(*a, **k):
         return None

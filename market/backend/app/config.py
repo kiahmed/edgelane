@@ -361,6 +361,8 @@ class Settings(BaseModel):
     torque_reflex_alert: str = Field(default="fanfare")
     torque_reflex_alert_volume: float = Field(default=0.8)
     torque_trading_hours: str = Field(default="07:30-16:15")
+    # Daily broker options pause (ET); the stop guardian doesn't act inside it.
+    torque_options_pause: str = Field(default="09:25-09:30")
     torque_extended_hours_tickers: str = Field(default=(
         "AAPL,AMD,AMZN,AVGO,BABA,BAC,F,GOOG,GOOGL,HOOD,INTC,META,MRVL,MSFT,MU,NFLX,"
         "NOK,NVDA,ORCL,PFE,PLTR,SNDK,TSLA,TSM,GLD,IWM,QQQ,SPY"))
@@ -636,7 +638,7 @@ def _coerce(raw: dict[str, str]) -> dict[str, Any]:
         out["torque_reflex_alert"] = raw["TORQUE_REFLEX_ALERT"].strip().lower()
     if raw.get("TORQUE_REFLEX_ALERT_VOLUME", "").strip():
         out["torque_reflex_alert_volume"] = max(0.0, min(1.0, float(raw["TORQUE_REFLEX_ALERT_VOLUME"])))
-    for _k in ("TORQUE_TRADING_HOURS", "TORQUE_EXTENDED_HOURS_TICKERS",
+    for _k in ("TORQUE_TRADING_HOURS", "TORQUE_EXTENDED_HOURS_TICKERS", "TORQUE_OPTIONS_PAUSE",
                "TORQUE_EXT_STOP_LOSS_PCT", "TORQUE_EXT_CLOSE_TARGET_PCT"):
         if raw.get(_k, "").strip():
             out[_k.lower()] = raw[_k].strip()

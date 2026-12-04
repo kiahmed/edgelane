@@ -434,7 +434,10 @@ def stop_exit_price(px: dict, order_type: str, tick: float) -> float | None:
     raw = px.get("net_ask") if order_type == "credit" else px.get("net_bid")
     if raw is None:
         return None
-    return round_to_tick(abs(float(raw)), tick)
+    price = round_to_tick(abs(float(raw)), tick)
+    # A zero bid/ask (one-sided book, the 09:25-09:30 options pause) is not a
+    # price anyone can exit at — the broker rejects it.
+    return price if price > 0 else None
 
 
 def stop_loss_price(entry_price: float, order_type: str, stop_pct: float, tick: float) -> float:

@@ -453,6 +453,17 @@ async def _same_direction_block(client, account_id: str, symbol: str, strategy: 
     return None
 
 
+def in_options_pause(now_ny: datetime | None = None) -> bool:
+    """Inside the broker's daily options pause (TORQUE_OPTIONS_PAUSE, ET,
+    default 09:25-09:30) — no option trades or reliable quotes then."""
+    w = _parse_hours(get_settings().torque_options_pause)
+    if not w:
+        return False
+    now_ny = now_ny or datetime.now(_NY_TZ)
+    m = now_ny.hour * 60 + now_ny.minute
+    return _minutes(w[0]) <= m < _minutes(w[1])
+
+
 async def _in_extended_session(client) -> bool:
     """True only when Torque's session is confirmed `extended` — the broker
     refuses market orders then, and only the extended-hours tickers trade.

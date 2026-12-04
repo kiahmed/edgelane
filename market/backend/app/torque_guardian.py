@@ -710,6 +710,11 @@ def decide(unit: dict, *, row: dict | None, source: str, settings: dict | None,
         return "sl_off", f"stop-loss turned off for {t}", None
     if not px or not px.get("complete"):
         return "no_quote", "no live quote", pct
+    _b, _a = teng._f(px.get("abs_bid")), teng._f(px.get("abs_ask"))
+    if (_b is not None and _b <= 0) or (_a is not None and _a <= 0):
+        # One-sided book (zero bid or ask — e.g. the 09:25-09:30 options pause):
+        # its mid is not a real mark, so it can never count as a stop breach.
+        return "no_quote", "one-sided quote (zero bid or ask) — not a real mark", pct
     breached = teng.stop_breached(px.get("abs_mid"), unit["entry"], unit["entry_type"], pct)
     prior = (row or {}).get("state")
     if row is None and breached:
@@ -747,16 +752,17 @@ async def _exit_unit(akey: str, client, account_id: str, unit: dict, orders: lis
     syms = set(unit["symbols"])
     state, note = "exiting", None
     try:
-        if extended:
-            # Extended session: the only exit the broker accepts is a limit, so
-            # without a live quote there is nothing to send — check BEFORE
-            # cancelling anything, so the position never loses its exits.
+        if extended or not tcfg.market_orders_allowed(unit["ticker"]):
+            # When the only exit possible is a limit (extended session, or a
+            # ticker with market orders off), check there IS a usable exit
+            # price BEFORE cancelling anything — the position must never lose
+            # its exits to a replacement that can't be sent.
             pre = await troute._package_price(client, unit["ticker"], unit["legs"])
             tick0 = tcfg.structure_tick(unit["ticker"], single=unit["single"])
             if not pre or teng.stop_exit_price(pre, unit["entry_type"], tick0) is None:
                 state = "needs_attention"
-                note = ("stop breached in the extended session with no live quote — market orders "
-                        "aren't accepted until 09:30; existing exits left in place")
+                note = ("stop breached but there's no usable exit price (no live quote) — "
+                        "existing exits left in place")
                 return
         for o in closing_orders(orders, syms)[0]:
             try:
@@ -966,6 +972,11 @@ async def run_once(app) -> None:
         except Exception:
             session = None
         if session not in ("regular", "extended"):
+            STATUS.update(skipped_closed=True, last_run=time.time())
+            return
+        if troute.in_options_pause():
+            # Tradier halts options 09:25-09:30: quotes then are stale or
+            # one-sided, so the guardian waits instead of acting on them.
             STATUS.update(skipped_closed=True, last_run=time.time())
             return
     ext_tickers = (await troute.torque_hours())[1]
