@@ -4,6 +4,7 @@
 	// pass (stubs exist); nothing here pretends readiness it can't defend.
 	import WatchlistManager from '$lib/components/WatchlistManager.svelte';
 	import ReadinessCard from '$lib/components/ReadinessCard.svelte';
+	import OvernightMoverCard from '$lib/components/OvernightMoverCard.svelte';
 	import AlertFeed from '$lib/components/AlertFeed.svelte';
 	import { watchlist } from '$lib/stores/watchlist.svelte';
 	import { settingsStore } from '$lib/stores/settings.svelte';
@@ -214,7 +215,12 @@
 					activeOverrides={settingsStore.activeGateOverrides}
 					pinnedExpiration={row.expiration}
 					startExpanded={row.symbol === deepSymbol || row.symbol === selected}
+					isRQ={!!row.overrides?.overnight}
 				/>
+			{:else if row.overrides?.overnight}
+				<!-- RQ overnight mover with no readiness envelope (sweep paused / fresh RQ-only
+				     name): show its overnight read + news link instead of the "first sweep" note. -->
+				<OvernightMoverCard symbol={row.symbol} expiration={row.expiration} />
 			{:else}
 				<div class="card p-4 text-sm text-slate-500">
 					{row.symbol}: <span class="text-amber-300/90">no analysis yet</span> — first sweep is

@@ -17,6 +17,7 @@
 		DECISION_LABEL,
 		etDateTime,
 		etTime,
+		isPreMarketET,
 		humanizeReason,
 		money,
 		prob,
@@ -39,7 +40,8 @@
 		watchBand = 50,
 		activeOverrides = [],
 		pinnedExpiration = null,
-		startExpanded = false
+		startExpanded = false,
+		isRQ = false
 	}: {
 		env: ReadinessEnvelope;
 		readyBand?: number;
@@ -50,7 +52,13 @@
 		pinnedExpiration?: string | null;
 		/** Open on first render (e.g. a ?symbol= deep link lands on this card). */
 		startExpanded?: boolean;
+		/** This name is on today's RelativeQs board (has the overnight overlay) — known
+		 *  from the row before the overnight read lazy-loads, so the pre-market badge
+		 *  shows on a collapsed card too. */
+		isRQ?: boolean;
 	} = $props();
+
+	const preMarket = $derived(isPreMarketET());
 
 	// Cards start collapsed — the watchlist can grow long, and the header's
 	// summary chip already carries the one thing that matters at a glance (the
@@ -125,8 +133,11 @@
 	<!-- Header (always visible; carries the summary chip + collapse toggle) -->
 	<div class="flex flex-wrap items-center gap-x-3 gap-y-1" class:mb-3={expanded}>
 		<span class="text-lg font-black tracking-tight">{env.symbol}</span>
-		{#if overnight?.active}
+		{#if isRQ || overnight?.active}
 			<span class="rq-badge" title="From RelativeQs overnight mover scans (Nasdaq-100 pre-market movers)">RQ</span>
+		{/if}
+		{#if (isRQ || overnight?.active) && preMarket}
+			<span class="premarket-badge" title="US pre-market — updates at the open">pre-market</span>
 		{/if}
 		{#if env.computed_at}
 			<span class="text-[0.65rem] text-slate-500" title="when the engine last evaluated this">{etTime(env.computed_at)}</span>
@@ -404,6 +415,18 @@
 		font-size: 0.6rem;
 		font-weight: 700;
 		letter-spacing: 0.03em;
+		vertical-align: middle;
+	}
+	.premarket-badge {
+		display: inline-block;
+		border-radius: 0.25rem;
+		background: rgba(245, 158, 11, 0.15);
+		color: #fbbf24;
+		padding: 0 0.3rem;
+		font-size: 0.6rem;
+		font-weight: 700;
+		letter-spacing: 0.03em;
+		text-transform: uppercase;
 		vertical-align: middle;
 	}
 	.ovn-tabs {

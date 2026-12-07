@@ -263,7 +263,10 @@ async def run_import(provider, *, summarize=None) -> dict:
             continue
         rows += 1
         if not created:
-            continue                 # already captured on an earlier retry → never re-import
+            # Already captured. Pre-open the RQ gap/dir/crowd can still move, so REFRESH
+            # them on today's row; never re-import the name into a watchlist.
+            await _refresh_overnight_mover(provider, m, exp, session, summarize=summarize)
+            continue
         for uid in import_users:                       # toggle 1 — import the name
             await _upsert_watchlist_rq(uid, m, exp)
             imported += 1
@@ -277,6 +280,54 @@ async def run_import(provider, *, summarize=None) -> dict:
              len(movers), rows, imported, analyzed)
     return {"movers": len(movers), "rows": rows, "imported": imported, "analyzed": analyzed,
             "import_users": len(import_users), "analyze_users": len(analyze_users)}
+
+
+async def _refresh_overnight_mover(provider, mover: dict, expiration: str, session: str,
+                                   *, summarize=None) -> None:
+    """Pre-open re-fetch: refresh today's overnight row from the latest RQ board (gap/
+    dir/crowd move until the open). Best-effort.
+
+    SIDE SAFETY: the baseline strikes/premiums were captured on the toward-move side for
+    the ORIGINAL direction. If RQ flips the direction (up→down) pre-open, a bare gap
+    update would leave the row saying "down" while its strikes sit on the "up" side — the
+    verdict would then read the wrong side. So:
+      * dir unchanged → partial upsert of gap + crowd only (baseline stays valid);
+      * dir FLIPPED → RE-CAPTURE the baseline + opposite side for the new direction
+        (pre-market quotes are still the prior close, so this is valid), and recompute
+        the baseline-only verdict. On a capture failure, leave the consistent old row."""
+    sym = mover["symbol"]
+    try:
+        existing = await supabase_admin.get_simmer_overnight(sym, expiration, session)
+        if not existing:
+            return
+        if str(existing.get("dir") or "").lower() == str(mover["dir"]).lower():
+            await supabase_admin.upsert_simmer_overnight({
+                "symbol": sym, "expiration": expiration, "session_date": session,
+                "dir": mover["dir"], "gap": float(mover["gap"]), "crowd": mover.get("crowd"),
+            })
+            return
+        # direction flipped pre-open → re-capture the baseline for the NEW side
+        snap = await capture_baseline(provider, sym, expiration, mover["dir"])
+        if not snap:
+            log.warning("[overnight] %s flipped dir pre-open but re-capture failed — "
+                        "keeping the original side", sym)
+            return
+        verdict = pt.analyze(direction=mover["dir"], crowd=mover.get("crowd"),
+                             gap=float(mover["gap"]), baseline=snap["baseline"], latest=None,
+                             spot_baseline=snap["spot_baseline"])
+        await supabase_admin.upsert_simmer_overnight({
+            "symbol": sym, "expiration": expiration, "session_date": session,
+            "dir": mover["dir"], "gap": float(mover["gap"]), "crowd": mover.get("crowd"),
+            "strikes": snap["strikes"], "side": snap["side"],
+            "baseline": snap["baseline"], "spot_baseline": snap["spot_baseline"],
+            "opp": {"side": snap.get("opp_side"), "strikes": snap.get("opp_strikes") or [],
+                    "baseline": snap.get("opp_baseline") or {}, "latest": {}},
+            "latest": {}, "verdict": verdict,
+        })
+        log.info("[overnight] %s flipped to %s pre-open — re-captured baseline for the new side",
+                 sym, mover["dir"])
+    except Exception:                          # noqa: BLE001 — best-effort
+        log.warning("[overnight] pre-open refresh failed for %s", sym)
 
 
 async def reset_rq_end_of_day() -> dict:

@@ -438,6 +438,41 @@ async def test_reset_rq_end_of_day_deletes_rq_strips_overlay(monkeypatch):
     assert "overnight" not in stripped[0]["overrides"] and stripped[0]["overrides"]["note"] == "keep"
 
 
+async def test_refresh_mover_recaptures_baseline_on_dir_flip(mock_supabase):
+    """Pre-open, if RQ flips a name's direction, the frozen baseline (captured on the
+    old side) would read the wrong side — so the row RE-CAPTURES for the new side."""
+    session = ov.session_date()
+    exp = _PIN
+    mock_supabase["overnight"][("TSLA", exp, session)] = {
+        "symbol": "TSLA", "expiration": exp, "session_date": session,
+        "dir": "up", "side": "call", "strikes": [102.0, 104.0, 106.0],
+        "baseline": {"102": 1.0}, "spot_baseline": 100.0, "gap": 0.05,
+        "verdict": {"call": "wait"}}
+    await ov._refresh_overnight_mover(_FakeProvider(100.0),
+                                      {"symbol": "TSLA", "gap": -0.05, "dir": "down", "crowd": "lone"},
+                                      exp, session)
+    row = mock_supabase["overnight"][("TSLA", exp, session)]
+    assert row["dir"] == "down" and row["side"] == "put"          # re-captured for the NEW side
+    assert row["strikes"] == [98.0, 96.0, 94.0]                   # OTM puts, not the stale calls
+    assert float(row["gap"]) == -0.05
+
+
+async def test_refresh_mover_same_dir_updates_gap_only(mock_supabase):
+    """Same direction → just refresh gap/crowd; the frozen baseline/strikes/side stay."""
+    session = ov.session_date()
+    exp = _PIN
+    mock_supabase["overnight"][("MU", exp, session)] = {
+        "symbol": "MU", "expiration": exp, "session_date": session,
+        "dir": "down", "side": "put", "strikes": [98.0, 96.0, 94.0],
+        "baseline": {"98": 1.1}, "spot_baseline": 100.0, "gap": -0.05, "crowd": "lone"}
+    await ov._refresh_overnight_mover(_FakeProvider(100.0),
+                                      {"symbol": "MU", "gap": -0.08, "dir": "down", "crowd": "sector_wide"},
+                                      exp, session)
+    row = mock_supabase["overnight"][("MU", exp, session)]
+    assert float(row["gap"]) == -0.08 and row["crowd"] == "sector_wide"     # refreshed
+    assert row["side"] == "put" and row["strikes"] == [98.0, 96.0, 94.0]    # baseline untouched
+
+
 # ── overnight alert lifecycle (place / refresh / delete stale / don't re-pop) ──
 _UNACK = {"id": "a1", "score": 80, "structure": "sell_bear_call", "acknowledged": False}
 _ACK = {"id": "a1", "score": 80, "structure": "sell_bear_call", "acknowledged": True}

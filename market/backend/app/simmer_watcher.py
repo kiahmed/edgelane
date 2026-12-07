@@ -2303,8 +2303,9 @@ def _should_catalyst(now, rows_captured: bool, catalyst_done: bool) -> bool:
     overnight row has been captured. NOT capped at 10:30: a late start (backend up
     after 09:25, even mid-session) must still analyze directly rather than skip the
     day. run_catalyst is idempotent (skips analyzed names) and attempt-capped, and
-    the loop stops calling it once run_catalyst reports the board complete."""
-    return (rows_captured and not catalyst_done
+    the loop stops calling it once run_catalyst reports the board complete. Weekdays
+    only (defence-in-depth: it already depends on the weekday-gated import)."""
+    return (now.weekday() < 5 and rows_captured and not catalyst_done
             and (now.hour, now.minute) >= (9, 25) and now.hour < 16)
 
 
@@ -2377,6 +2378,8 @@ def _overnight_sleep(now, open_: bool, import_pending: bool = False) -> float:
         return 60.0 if (0 <= mins_since_open < 30 or near_close) else 180.0
     if hm < (7, 0):
         return min(_seconds_until(now, 7, 0), 600.0)
+    if now.weekday() < 5 and (7, 0) <= hm < (9, 30):
+        return 300.0                     # pre-market: re-fetch the RQ board every ~5 min
     if (16, 0) <= hm <= (16, 30):
         return 120.0
     return 600.0
@@ -2394,9 +2397,9 @@ async def overnight_loop(provider, tz_name: str) -> None:
     tz = ZoneInfo(tz_name) if tz_name else ZoneInfo("America/New_York")
     imported_date: str | None = None     # full board captured for this session
     captured_date: str | None = None     # ≥1 overnight row landed for this session
-    reopen_date: str | None = None       # near-open re-import pass done for this session
     catalyst_date: str | None = None     # catalyst pass done for this session
     reset_date: str | None = None        # new-day RQ reset done for this session
+    premarket_refresh_at: float = 0.0    # monotonic deadline for the next pre-open RQ re-fetch
     readings_done: set[str] = set()      # reading labels captured today (reset per day)
     readings_day: str | None = None
     while True:
@@ -2451,22 +2454,25 @@ async def overnight_loop(provider, tz_name: str) -> None:
                     # Done when the FULL board's baselines have landed.
                     if movers > 0 and res.get("rows", 0) >= movers:
                         imported_date = today
+                        premarket_refresh_at = time.monotonic() + 300.0   # first refresh in 5 min
                 except Exception:
                     log.exception("overnight import failed")
-            # Catch names RelativeQs ADDS between the 07:00 import and the open: one
-            # idempotent re-import pass near 09:20 (run_import skips already-captured
-            # names; a new name just gets captured + picked up by refresh/catalyst).
-            # The 07:00 "complete" flag otherwise stops imports and would miss them.
-            if (reopen_date != today and now.weekday() < 5
-                    and (9, 20) <= (now.hour, now.minute) < (9, 30)):
+            # Pre-open the RQ board keeps moving — gaps change, names drop on/off — so
+            # re-fetch every ~5 min from 07:00 until the open, keeping the list + gaps
+            # current (run_import adds new movers and refreshes gap/dir/crowd on captured
+            # ones; the frozen baseline is untouched). After the open the overnight refresh
+            # reads the live market directly, so this stops. Supersedes the old 09:20 pass.
+            if (imported_date == today and now.weekday() < 5
+                    and (7, 0) <= (now.hour, now.minute) < (9, 30)
+                    and time.monotonic() >= premarket_refresh_at):
                 try:
                     res = await overnight.run_import(provider)
-                    log.info("overnight near-open re-import: %s", res)
+                    log.info("overnight pre-market refresh: %s", res)
                     if res.get("rows", 0) > 0:
                         captured_date = today
-                    reopen_date = today
                 except Exception:
-                    log.exception("overnight near-open re-import failed")
+                    log.exception("overnight pre-market refresh failed")
+                premarket_refresh_at = time.monotonic() + 300.0   # next refresh in ~5 min
             # Restart-safe: run_import's later passes return rows=0 (nothing new to
             # import), so after a mid-morning restart the in-memory capture flag would
             # stay unset and strand the catalyst. While still in the catalyst window

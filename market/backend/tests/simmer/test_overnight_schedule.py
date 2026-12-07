@@ -39,6 +39,7 @@ def test_should_catalyst():
     assert not _should_catalyst(dt(16, 0), True, False)    # not after the close
     assert not _should_catalyst(dt(9, 25), False, False)   # nothing captured yet
     assert not _should_catalyst(dt(9, 25), True, True)     # already complete (done)
+    assert not _should_catalyst(dt(9, 30, SAT), True, False)  # weekend → never (explicit gate)
 
 
 def test_import_window_closed_caps_retries():
@@ -85,8 +86,9 @@ def test_overnight_sleep_buckets():
     assert _overnight_sleep(dt(15, 50), True) == 60.0       # tighten into the close
     assert _overnight_sleep(dt(16, 10), False) == 120.0     # catch the close reading
     assert _overnight_sleep(dt(20, 0), False) == 600.0      # overnight idle
-    pre = _overnight_sleep(dt(9, 20), False)                # wake near 09:25
-    assert 0 < pre <= 600.0
+    assert _overnight_sleep(dt(8, 0), False) == 300.0       # pre-market → ~5 min RQ re-fetch
+    assert _overnight_sleep(dt(9, 20), False) == 300.0      # still pre-open
+    assert _overnight_sleep(dt(8, 0, SAT), False) == 600.0  # weekend pre-market → idle, not 300
     assert _overnight_sleep(dt(6, 0), False) == 600.0       # far pre-open → capped
     # full board not yet captured in-window → brisk 60s retry for the stragglers
     assert _overnight_sleep(dt(9, 40), True, import_pending=True) == 60.0

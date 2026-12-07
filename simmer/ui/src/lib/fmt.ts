@@ -51,6 +51,25 @@ export const etDateTime = (iso: string | null | undefined): string => {
 	}
 };
 
+/** True during US pre-market: a weekday before 9:30 AM ET. Used to badge RQ overnight
+ *  rows "pre-market"; the badge clears itself at the open (re-evaluated on each refresh). */
+export const isPreMarketET = (now: Date = new Date()): boolean => {
+	try {
+		const parts = new Intl.DateTimeFormat('en-US', {
+			timeZone: ET_TZ,
+			weekday: 'short',
+			hour: '2-digit',
+			minute: '2-digit',
+			hourCycle: 'h23' // 00–23, so midnight is "00" not "24"
+		}).formatToParts(now);
+		const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
+		if (get('weekday') === 'Sat' || get('weekday') === 'Sun') return false;
+		return parseInt(get('hour'), 10) * 60 + parseInt(get('minute'), 10) < 9 * 60 + 30; // before 9:30 ET
+	} catch {
+		return false;
+	}
+};
+
 export const etTime = (iso: string | null | undefined): string => {
 	if (!iso) return '—';
 	try {
