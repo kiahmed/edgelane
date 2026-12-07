@@ -32,6 +32,19 @@ watchers      progress             side   progress_max · clip(½·progress_frac
               stall                range  +stall (both paces < stall_ratio over a full window)
 premium       strike_pull          up/dn  premium_max · score of the target's strike (fade < 0)
   (2b)        skew_drift           dn/up  skew_max · |tanh(put-skew drift / scale)|
+
+Count once (§8.5 de-dup, EvidenceLedger)
+----------------------------------------
+Agents re-post a standing fact every tick (net DEX positive, a stall, a wall in
+the path). Summing every re-post into ℓ made a weak signal saturate at
+w/(1−λ) ≈ 65·w (p ≈ 1.0 on a 0.15 weight). The ledger counts an evidence's
+IDENTITY — (agent, kind, scenario, detail key from IDENTITY_DETAIL) — once:
+new → its weight; same sign and |Δw| ≤ EVIDENCE_DEDUP_EPS → nothing (the
+earlier contribution decays with λ); larger change or a sign flip → only
+Δw (so what the identity has added stays its current weight, before decay). An identity not posted this tick (in any pass)
+is forgotten, so a fact that comes back counts again. Re-passes (wider window)
+only add identities the ledger has not seen — a wider view of a known fact is
+the same fact.
 """
 from __future__ import annotations
 
@@ -105,6 +118,60 @@ class Evidence:
                        pass_no=int(row.get("pass") or 0))
         except (TypeError, ValueError):
             return None
+
+
+# detail fields that tell two posts of one (agent, kind, scenario) apart: a
+# different wall / strike / level is a different fact, not a re-post
+IDENTITY_DETAIL: dict[str, tuple[str, ...]] = {
+    "wall_pull": ("wall", "strike"),
+    "pin": ("strike",),
+    "strike_pull": ("side", "strike"),
+    "contested": ("level",),
+    "progress": ("target",),
+    "hold": ("origin", "state"),
+    "retouch": ("origin",),
+}
+
+
+def _ident_val(v):
+    if isinstance(v, dict):
+        return v.get("id", v.get("price"))
+    return v
+
+
+def identity(ev: Evidence) -> tuple:
+    """(agent, kind, scenario, *detail key) — what makes a re-post the same fact."""
+    d = ev.detail or {}
+    return (ev.agent, ev.kind, ev.scenario) + tuple(
+        _ident_val(d.get(k)) for k in IDENTITY_DETAIL.get(ev.kind, ()))
+
+
+class EvidenceLedger:
+    """Count-once bookkeeping (§8.5 de-dup): identity → the weight last counted."""
+
+    def __init__(self, eps: float) -> None:
+        self.eps = float(eps)
+        self.refs: dict[tuple, float] = {}
+
+    def contribution(self, ev: Evidence, repass: bool = False) -> float:
+        """The part of `ev.weight` that is NEW relative to what ℓ already holds."""
+        w, ref = ev.weight, self.refs.get(identity(ev))
+        if ref is None:
+            return w
+        if repass:                       # a wider view of a fact already counted
+            return 0.0
+        d = w - ref                      # only the change: the identity's total stays w
+        return d if (abs(d) > self.eps or ref * w < 0) else 0.0
+
+    def commit(self, applied: list[tuple[Evidence, float]], seen: set) -> None:
+        """After step 3: counted posts set their reference weight; uncounted ones
+        keep the old one; identities posted in no pass this tick are forgotten."""
+        refs = {k: v for k, v in self.refs.items() if k in seen}
+        for ev, c in applied:
+            k = identity(ev)
+            if k not in refs or c != 0:
+                refs[k] = ev.weight
+        self.refs = refs
 
 
 class Board:

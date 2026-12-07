@@ -43,9 +43,12 @@ def test_manager_update_matches_spec_formula_each_tick():
             assert lo["lambda"] == pytest.approx(lam, abs=1e-9)
             k = lo["applied_pass"]
             for sc in ("up", "down", "range"):
-                ev = sum(e["weight"] for e in o.evidence if e["scenario"] == sc
-                         and e["kind"] != "lean"
-                         and (e["agent"] == "statemachine" or e["pass"] == k))
+                # step 3 adds each post's NEW part (count once, §8.5 de-dup) —
+                # detail.weight_applied, only on the applied pass
+                ev = sum(e["detail"]["weight_applied"] for e in o.evidence
+                         if e["scenario"] == sc and e["kind"] != "lean")
+                assert all(e["detail"]["weight_applied"] == 0 for e in o.evidence
+                           if e["agent"] != "statemachine" and e["pass"] != k)
                 lean = CFG.lean_logodds if o.decision["lean"] == sc else 0.0
                 exp = lam * prev[sc] + lean + CFG.evidence_scale * ev
                 assert lo[sc] == pytest.approx(exp, abs=1e-5)

@@ -8,6 +8,8 @@ from __future__ import annotations
 from level_engine import state_machine as sm
 from level_engine.config import LevelConfig
 
+from level_engine.brain import WEIGHTS
+
 from ._brain_sim import CFG, Sim, bias, drift, reclaim_upper
 
 
@@ -26,14 +28,21 @@ def test_opens_inside_zone_drifts_waits_without_leg():
     assert s.last.decision["lean"] == "none"
 
 
-def test_long_drift_becomes_a_range_lean_only_after_a_full_window():
+def test_long_drift_stall_counts_once_and_stays_wait():
+    # A stall re-posted every tick used to saturate range (+5 log-odds) and call
+    # range off a coin flip. Counted once (§8.5 de-dup) it nudges, never decides.
     s = Sim()
-    s.run(drift(7010.0, 150))                           # 50 min
-    first_range = s.calls().index("range")
-    assert first_range * CFG.tick_sec >= CFG.detail_window_min * 60 - 2 * CFG.tick_sec
+    s.run(drift(7010.0, 150))                           # 50 min, no level event
     stalls = s.evidence(kind="stall")
     assert stalls and all(e["scenario"] == "range" and e["agent"] == "down_watcher" for e in stalls)
-    assert _names(s.last.decision) == ("range", "U", "L")
+    first = next(i for i, o in enumerate(s.outs) if any(e["kind"] == "stall" for e in o.evidence))
+    assert first * CFG.tick_sec >= CFG.detail_window_min * 60 - 2 * CFG.tick_sec
+    counted = [e for e in stalls if e["detail"]["counted"]]
+    assert len(counted) == 1 and counted[0]["detail"]["weight_applied"] == WEIGHTS["stall"]
+    assert set(s.calls()) == {"wait"}
+    assert max(o.decision["p"]["range"] for o in s.outs) < 0.5
+    assert s.last.decision["confidence"] is None
+    assert s.last.decision["reason"] == "between L 7,000 and U 7,020 — no level tested yet"
 
 
 # ---- reclaim upper, hold 10 min, premium at next-up building → up ----
@@ -138,8 +147,12 @@ def test_derivatives_wall_pull_and_pin_posts():
     assert any(e["kind"] == "pin" and e["scenario"] == "range" for e in s2.last.evidence)
 
 
-# ---- up call open, put premium builds + retouch origin → flip only past margin + dwell ----
-def test_up_call_retouch_and_put_premium_accumulate_down_then_flip():
+# ---- up call open, put premium builds + retouch origin → counted once, no flip ----
+def test_up_call_retouch_and_put_premium_count_once_and_do_not_flip():
+    # Re-posted put buying + a standing retouch used to pile up every tick until
+    # they out-voted U's held lean (THESIS_LOCK off). Counted once (§8.5 de-dup)
+    # they move ℓ_down by their weight, not by w/(1−λ); the flip needs structure
+    # (U failing → lean down, test_cross_then_fall_back_… above).
     s = Sim()
     reclaim_upper(s, hold_sec=600)
     s.ramp(7028, 7021, 120)
@@ -151,19 +164,15 @@ def test_up_call_retouch_and_put_premium_accumulate_down_then_flip():
     assert any(e["kind"] == "retouch" and e["weight"] < 0 for e in outs[0].evidence)
     assert any(e["kind"] == "strike_pull" and e["scenario"] == "down" and e["weight"] > 0
                for e in outs[10].evidence)
-    gaps = [o.belief["logodds"]["up"] - o.belief["logodds"]["down"] for o in outs]
-    assert gaps[30] < gaps[0]                          # down evidence accumulates
-    flips = [k for k in range(1, len(outs))
-             if outs[k - 1].decision["call"] == "up" and outs[k].decision["call"] == "down"]
-    assert len(flips) == 1
-    f = outs[flips[0]]
-    assert f.decision["p"]["down"] - f.decision["p"]["up"] >= CFG.flip_margin
-    for o in outs[:flips[0]]:                          # before: margin not met (or dwell)
-        assert o.decision["p"]["down"] - o.decision["p"]["up"] < CFG.flip_margin \
-            or o.decision["status"] == "dwell"
-    flipped = [u for u in f.leg_updates
-               if u.get("result") == "loss" and u.get("close_reason") == "flipped"]
-    assert flipped                                      # the up leg closes: loss / flipped
+    retouch = [e for o in outs for e in o.evidence if e["kind"] == "retouch"]
+    assert len(retouch) > 100 and sum(e["detail"]["counted"] for e in retouch) <= 3
+    pulls = [e for o in outs for e in o.evidence
+             if e["kind"] == "strike_pull" and e["scenario"] == "down"]
+    applied = sum(e["detail"]["weight_applied"] for e in pulls)
+    assert 0 < applied <= WEIGHTS["premium_max"] + 1e-6      # ≤ its weight, not per tick
+    assert max(o.belief["logodds"]["down"] for o in outs) < 1.5
+    assert {o.decision["call"] for o in outs} == {"up"}
+    assert s.state("U") == sm.HELD_UP
 
 
 # ---- passes the highest level → done, no new call ----

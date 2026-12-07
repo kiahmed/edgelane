@@ -484,6 +484,9 @@ async def test_devmode_guards_sandbox_accounts_only(monkeypatch):
     got = await g._accounts(app, sandbox_only=True)
     assert [a["key"] for a in got] == ["sandbox:S1"] and live.closed
     assert {a["key"] for a in await g._accounts(app)} == {"sandbox:S1", "live:L1"}
+    # production mirror rule: live accounts only, a sandbox connection is skipped
+    got = await g._accounts(app, live_only=True)
+    assert [a["key"] for a in got] == ["live:L1"]
 
 
 # ── saved stop-loss setting (the page's toggle) ──────────────────────────────

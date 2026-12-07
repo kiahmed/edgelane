@@ -17,7 +17,8 @@ Pipeline per tick (all plain code, fixed order, deterministic):
 Belief update (§8.5, exactly), per scenario s ∈ {up, down, range}:
   1. ℓ_s ← λ·ℓ_s,  λ = 0.5 ^ (dt / (EVIDENCE_HALF_LIFE_MIN·60))
   2. lean: ℓ_lean += LEAN_LOGODDS
-  3. ℓ_s += EVIDENCE_SCALE · Σ w over the tick's applied evidence for s
+  3. ℓ_s += EVIDENCE_SCALE · Σ c over the tick's applied evidence for s, where
+     c = the post's NEW part (count once, below)
   4. p = softmax(ℓ)
 
 Decisions (spec ambiguities, resolved conservatively)
@@ -32,7 +33,15 @@ Decisions (spec ambiguities, resolved conservatively)
   a re-pass is a wider view of the same agents, so adding every pass would count
   the same signal several times. All passes' rows are output (column `pass`);
   belief.logodds.applied_pass says which counted. Still thin after MAX_REPASS →
-  status 'thin' and the call is kept (also no wait → call).
+  status 'thin' and the call is kept (also no wait → call) — unless the scenario
+  has a lean (step 2 re-applies it every tick, so structure is never "thin").
+* COUNT ONCE (§8.5 de-dup, board.EvidenceLedger): step 3 and the thin sum use
+  each post's NEW part — an evidence identity (agent, kind, scenario, detail
+  key) adds its weight once while it persists, then only weight changes above
+  EVIDENCE_DEDUP_EPS; re-passes add only identities not yet counted. A weak
+  standing signal (dex_skew 0.15) re-posted every tick used to saturate ℓ at
+  w/(1−λ) ≈ 10 (p ≈ 1.0). Every post is still output; detail.counted /
+  weight_applied say what moved ℓ, ledger_ref lets a restart rebuild the ledger.
 * The lean row (weight 0) is not counted in step 3 or in Σ|w|; step 2 adds it.
 * CALLING: wait → X when p_top − p_second ≥ DECIDE_MARGIN. Changing X → Y
   (Y ≠ X) needs p_Y − p_X ≥ FLIP_MARGIN, MIN_DWELL_MIN since the last change,
@@ -70,7 +79,12 @@ Decisions (spec ambiguities, resolved conservatively)
   bounds go to the strategy as (up_target, down_target) on range calls, so the
   condor's shorts and the graded zone agree. wait / done → none.
 * confidence = p of the active call (= p_top except while a flip is pending);
-  wait / done → p_top.
+  wait / done → None (no call, no confidence; `p` still carries the
+  probabilities). The combined bias still gets p_top (its levels vote is 0 then).
+* REASON: on a call, the top driver's reason; on wait / done, `wait_reason` —
+  why there is no call, from the zone and scenario ("between pml 7,231 and
+  yLOD 7,267 — no level tested yet", "testing …", "crossed above … — waiting
+  for a hold", "above all levels … — done for the day", "no levels entered").
 * TRACE: per (scenario, agent, kind) the brain keeps the decayed cumulative
   contribution to ℓ (the same linear decay as ℓ, so Σ per scenario = ℓ_s). The
   trace lists the top contributors by |contribution|, largest first, each with
@@ -97,11 +111,11 @@ import math
 from datetime import datetime
 
 from ..context import BrainOutput
-from ..state_machine import CONTESTED, SETTLE_STATES
+from ..state_machine import CONTESTED, SETTLE_STATES, TESTING
 from . import derivatives, statemachine_agent
 from .bias import CombinedBias
 from .premium import PremiumTracker
-from .board import SCENARIOS, Board, Evidence
+from .board import SCENARIOS, Board, Evidence, EvidenceLedger, identity
 from .day_summary import build_day_summary, merge_transitions
 from .grading import Grader
 from .watchers import Watcher
@@ -183,6 +197,81 @@ class Beliefs:
         return [(k, v, self.reasons.get(k, "")) for k, v in ranked]
 
 
+def px(v) -> str:
+    """A level price for people: thousands separators, 0 decimals when whole, else 2."""
+    x = float(v)
+    return f"{x:,.0f}" if abs(x - round(x)) < 0.005 else f"{x:,.2f}"
+
+
+def _nm(c) -> str:
+    return f"{c.name} {px(c.price)}"
+
+
+_EVENT_TXT = {
+    "held_up": "{l} reclaimed and held", "held_down": "{l} lost and held below",
+    "broken_up": "{l} broken upward", "broken_down": "{l} broken downward",
+    "failed_down": "support {l} held", "failed_up": "resistance {l} held",
+}
+
+
+def wait_reason(ctx, call: str, status: str, p: dict) -> str:
+    """Why there is no call (wait / done), from the zone and scenario — plain words,
+    level names + prices: "between pml 7,231 and yLOD 7,267 — no level tested yet"."""
+    sc, cfg = ctx.scenario, ctx.cfg
+    z = sc.zone
+    if z.kind == "none":
+        return "no levels entered for today"
+    if z.kind in ("above_all", "below_all"):
+        edge = z.lower if z.kind == "above_all" else z.upper
+        side = "above" if z.kind == "above_all" else "below"
+        return f"{side} all levels ({_nm(edge)}) — done for the day" if edge is not None \
+            else f"{side} all levels — done for the day"
+    lm, ref = ctx.level_map, sc.reference_level
+
+    def tracker(c):
+        return lm.tracker(c.id) if (lm is not None and c is not None) else None
+
+    # where price is relative to the levels
+    if sc.lean in ("up", "down") and ref is not None:
+        if sc.pending:
+            tr = tracker(ref)
+            held = (tr.hold_sec / 60.0) if tr is not None else 0.0
+            side = "above" if sc.lean == "up" else "below"
+            where = (f"crossed {side} {_nm(ref)} — waiting for a hold "
+                     f"({held:.0f} of {cfg.hold_min:g} min)")
+        else:
+            where = _EVENT_TXT.get(sc.reference_event, "{l} " + str(sc.reference_event)) \
+                .format(l=_nm(ref))
+    elif sc.lean == "range" and ref is not None:
+        where = f"{_nm(ref)} contested — chop around it"
+    elif z.kind == "in_band":
+        where = f"inside {z.lower.name} {px(z.lower.price)} band — waiting for a break or hold"
+    else:
+        testing = [c for c in (z.lower, z.upper)
+                   if c is not None and getattr(tracker(c), "state", None) == TESTING]
+        if testing:
+            c = min(testing, key=lambda c: (abs(float(ctx.spot) - c.price), c.price))
+            where = f"testing {_nm(c)} — waiting for a cross and hold"
+        else:
+            where = f"between {_nm(z.lower)} and {_nm(z.upper)} — no level tested yet"
+    if sc.lean not in ("up", "down", "range"):
+        return where                     # no lean: the zone says it all
+    if sc.pending:
+        return where                     # the hold timer is what we are waiting for
+    why = {
+        "session_close": "session closed",
+        "open_wait": "waiting for the first level to settle",
+        "invalidated": "the last call's invalidation broke — waiting for a fresh setup",
+        "no_structure": "evidence leans the other way — waiting",
+        "tight_box": "levels too close together for a direction",
+        "thin": "no fresh evidence to act on",
+    }.get(status)
+    if why is None:
+        top = max(SCENARIOS, key=lambda s: (p[s], -SCENARIOS.index(s)))
+        why = f"evidence not decisive yet (p {top} {p[top]:.2f})"
+    return f"{where}; {why}" if why else where
+
+
 def range_bounds(sc, level_map):
     """(upper, lower) of a range call. Contested level E → E's neighbours (the
     chop is AROUND E, §9 "range between neighbours"); otherwise the zone's
@@ -225,6 +314,7 @@ class LevelBrain:
         self.day = trade_date
         self.board = Board()
         self.beliefs = Beliefs(self.cfg)
+        self.ledger = EvidenceLedger(getattr(self.cfg, "evidence_dedup_eps", 0.05))
         self.up, self.down = Watcher("up"), Watcher("down")
         self.premium = PremiumTracker(self.cfg)
         self.bias = CombinedBias(self.cfg)
@@ -284,10 +374,16 @@ class LevelBrain:
         legs = self._memory(ctx, "legs")
         if legs:
             self.grader.restore(legs, ctx.clusters, self.beliefs.call)
-        for r in self._memory(ctx, "evidence"):
+        ev_rows = self._memory(ctx, "evidence")
+        last_ev_ts = max((t for t in (_ts(r.get("ts")) for r in ev_rows) if t is not None),
+                         default=None)
+        for r in ev_rows:
             t, ev = _ts(r.get("ts")), Evidence.from_row(r)
             if ev is None:
                 continue
+            ref = (ev.detail or {}).get("ledger_ref")
+            if t == last_ev_ts and ref is not None:
+                self.ledger.refs[identity(ev)] = float(ref)
             self.board.history.append((t, ev))
             sp = (ev.detail or {}).get("spot")
             if ev.kind == "progress" and sp is not None and (not self.board.tape
@@ -318,11 +414,11 @@ class LevelBrain:
                     return self._tight_call(sc, ctx, cur)
                 return top, "ok"
             return "wait", "invalidated"
+        if cur == "wait" and cfg.open_wait and not self.resolved:
+            return "wait", "open_wait"
         if thin:
             return cur, "thin"
         if cur == "wait":
-            if cfg.open_wait and not self.resolved:
-                return "wait", "open_wait"
             if cfg.thesis_lock and top in ("up", "down") and sc.lean != top:
                 # commit only with the structure: a directional call needs the
                 # level map's lean on its side (a reclaim / loss), so a broken
@@ -439,6 +535,28 @@ class LevelBrain:
         reason = drv[0][2] if drv else "no evidence yet"
         return text + ".", reason
 
+    def _evidence_rows(self, applied: list[tuple[Evidence, float]]) -> list[dict]:
+        """Every post of the tick (all passes, for replay / debug), each marked with
+        what it moved ℓ by: detail.counted / weight_applied (the de-dup'd part, in
+        weight units before EVIDENCE_SCALE) and ledger_ref (the weight the ledger
+        holds for its identity after this tick — restart rebuilds the ledger from
+        it). The lean row is counted via step 2 (detail.logodds), not step 3."""
+        got = {id(e): c for e, c in applied}
+        refs = self.ledger.refs
+        rows = []
+        for e in self.board.posts:
+            r = e.to_row()
+            if e.kind == "lean":
+                r["detail"].update(counted=True, weight_applied=0.0)
+            else:
+                c = got.get(id(e), 0.0)
+                r["detail"].update(counted=c != 0, weight_applied=round(c, 6))
+                ref = refs.get(identity(e))
+                if ref is not None:
+                    r["detail"]["ledger_ref"] = ref
+            rows.append(r)
+        return rows
+
     # ---- the tick ----
     def __call__(self, ctx) -> BrainOutput | None:
         if self.day != ctx.trade_date:
@@ -461,8 +579,12 @@ class LevelBrain:
         self.premium.observe(ctx)
         self.up.update(ctx, board)
         self.down.update(ctx, board)
-        sm_sum = sum(abs(e.weight) for e in sm_posts)
-        applied: list[Evidence] = []
+        # count once (§8.5 de-dup): each post's NEW part vs the ledger; thin and
+        # step 3 use the new parts only, so a standing fact can't saturate ℓ
+        led = self.ledger
+        sm_new = [(e, led.contribution(e)) for e in sm_posts if e.kind != "lean"]
+        sm_sum = sum(abs(c) for _, c in sm_new)
+        applied: list[tuple[Evidence, float]] = []
         applied_pass, window, sigma = 0, cfg.detail_window_min, sm_sum
         for k in range(cfg.max_repass + 1):
             window = cfg.detail_window_min * (2 ** k)
@@ -470,11 +592,14 @@ class LevelBrain:
             posts += board.post_all(self.premium.run(ctx, board, window, k))
             posts += board.post_all(self.up.run(ctx, board, window, k))
             posts += board.post_all(self.down.run(ctx, board, window, k))
-            applied, applied_pass = posts, k
-            sigma = sm_sum + sum(abs(e.weight) for e in posts)
+            applied = [(e, led.contribution(e, repass=k > 0)) for e in posts]
+            applied_pass = k
+            sigma = sm_sum + sum(abs(c) for _, c in applied)
             if sigma >= cfg.thin_floor:
                 break
         thin = sigma < cfg.thin_floor
+        applied = sm_new + applied
+        led.commit(applied, {identity(e) for e in board.posts if e.kind != "lean"})
 
         # [7] manager — §8.5 steps 1–4
         lam, dt = b.decay(ctx.ts)
@@ -482,11 +607,13 @@ class LevelBrain:
             lean_post = next((e for e in sm_posts if e.kind == "lean"), None)
             b.add(sc.lean, cfg.lean_logodds, statemachine_agent.AGENT, "lean",
                   lean_post.reason if lean_post else f"lean {sc.lean}")
-        for e in sm_posts + applied:
-            if e.kind != "lean":
-                b.add(e.scenario, cfg.evidence_scale * e.weight, e.agent, e.kind, e.reason)
+        for e, c in applied:
+            b.add(e.scenario, cfg.evidence_scale * c, e.agent, e.kind, e.reason)
         p = b.probs()
-        call, status = self._decide(ctx, thin, p)
+        # thin keeps the call only when the board has no lean either: the lean is
+        # re-applied every tick (step 2), so a quiet tick with structure is not
+        # "nothing to go on" — and a wait must still be able to act on it
+        call, status = self._decide(ctx, thin and sc.lean not in SCENARIOS, p)
         if call != b.call:
             b.call, b.call_since = call, ctx.ts
         target, inv = _targets(sc, call, ctx.level_map)
@@ -497,6 +624,8 @@ class LevelBrain:
             target, inv = self._thesis_levels(call, target, inv)
         conf = p[call] if call in SCENARIOS else max(p.values())
         trace, reason = self._trace(call, p, target, inv, status, applied_pass, window)
+        if call not in CALLS:                    # wait / done: say why, in plain words
+            reason = wait_reason(ctx, call, status, p)
 
         # [5]/[6] strategy (pass-through)
         pick, grid = None, {}
@@ -546,10 +675,11 @@ class LevelBrain:
             log.exception("combined bias failed at %s", ctx.ts.isoformat())
             combined = None
         pr = {s: round(p[s], 6) for s in SCENARIOS}
+        call_conf = round(conf, 6) if call in CALLS else None   # no call → no confidence
         belief = {"p_up": pr["up"], "p_down": pr["down"], "p_range": pr["range"],
                   "call": call, "target_level_id": target.id if target else None,
                   "invalidation_level_id": inv.id if inv else None,
-                  "confidence": round(conf, 6), "trace": trace,
+                  "confidence": call_conf, "trace": trace,
                   "logodds": {**{s: round(b.l[s], 6) for s in SCENARIOS},
                               "lambda": round(lam, 9), "dt_sec": dt, "applied_pass": applied_pass,
                               "window_min": window, "thin": thin, "sigma": round(sigma, 6),
@@ -557,13 +687,13 @@ class LevelBrain:
         leg = self.grader.current
         ungraded = None if (leg is not None or call not in CALLS) else (self.grader.skip_reason or "no_leg")
         decision = {"ts": ctx.ts.isoformat(), "symbol": cfg.symbol, "spot": float(ctx.spot),
-                    "call": call, "confidence": round(conf, 6), "target_level": _lvl(target),
+                    "call": call, "confidence": call_conf, "target_level": _lvl(target),
                     "invalidation_level": _lvl(inv), "zone": sc.zone.to_dict(), "lean": sc.lean,
                     "reason": reason, "pick": pick, "strategies": grid, "p": pr, "status": status, "trace": trace,
                     "premium": self.premium.view, "bias": combined,
                     "leg": leg.summary() if leg else None,
                     "graded": leg is not None, "ungraded_reason": ungraded}
-        out = BrainOutput(evidence=[e.to_row() for e in board.posts], belief=belief, pick=pick,
+        out = BrainOutput(evidence=self._evidence_rows(applied), belief=belief, pick=pick,
                           leg_open=leg_open, leg_updates=list(merged.values()),
                           day_summary=day_summary, decision=decision)
         board.end_tick()

@@ -18,6 +18,9 @@ EVIDENCE_HALF_LIFE_MIN=15
 EVIDENCE_SCALE=1.0
 LEAN_LOGODDS=0.5
 THIN_FLOOR=0.15
+# §8.5 de-dup: a piece of evidence that keeps being re-posted counts once; a re-post adds
+# only a weight change larger than this (else nothing — the earlier contribution decays)
+EVIDENCE_DEDUP_EPS=0.05
 DECIDE_MARGIN=0.20
 FLIP_MARGIN=0.30
 MIN_DWELL_MIN=5

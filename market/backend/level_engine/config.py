@@ -45,6 +45,9 @@ class LevelConfig:
     evidence_scale: float = 1.0
     lean_logodds: float = 0.5
     thin_floor: float = 0.15
+    evidence_dedup_eps: float = 0.05  # §8.5 de-dup: a persistent evidence (same agent / kind /
+                                      # scenario / detail key) adds to ℓ once; re-posts add
+                                      # only a weight change larger than this
     decide_margin: float = 0.20
     flip_margin: float = 0.30
     min_dwell_min: float = 5.0
@@ -117,6 +120,8 @@ class LevelConfig:
                                                       self.premium_excess_scale,
                                                       self.premium_skew_scale_pts) <= 0:
             raise ConfigError("PREMIUM_PULL_MIN must be in (0, 1) and the PREMIUM_*_SCALE* > 0")
+        if self.evidence_dedup_eps < 0:
+            raise ConfigError("EVIDENCE_DEDUP_EPS must be >= 0")
         if self.tight_box_pts < 0:
             raise ConfigError("TIGHT_BOX_PTS must be >= 0")
         if self.invalidation_pts < self.buffer_pts or self.min_target_pts < 0:

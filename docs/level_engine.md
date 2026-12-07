@@ -423,6 +423,19 @@ Belief update, per tick, per scenario `s ∈ {up, down, range}` in log-odds `ℓ
    (each `w ∈ [−1, 1]`).
 4. **Probabilities:** `p = softmax(ℓ)`.
 
+- **Count once (de-dup, revised 2026-12-07):** step 3 adds each post's *new* part.
+  An evidence identity — (agent, kind, scenario) plus its detail key (wall
+  strike, level, strike, hold state) — adds its weight once while it persists;
+  a re-post with the same sign and |Δw| ≤ `EVIDENCE_DEDUP_EPS` (0.05) adds
+  nothing (the earlier contribution decays via λ), a larger change or a sign
+  flip adds only Δw, and an identity no longer posted is forgotten (it counts
+  again if it returns). Re-passes add only identities not yet counted, and
+  "thin" is judged on the new parts (a scenario with a lean is never thin for the
+  decision — step 2 re-applies the lean every tick). Re-posting every tick made a
+  static 0.15 signal saturate at w/(1−λ) ≈ 10 log-odds (p ≈ 1.0 on a wait).
+  Every post is still stored; `detail.counted` / `weight_applied` show what moved
+  ℓ and the trace's drivers are the applied contributions.
+
 Decision (margins are on **probabilities**):
 - Call the top scenario when `p_top − p_second ≥ DECIDE_MARGIN`; else `wait`.
 - To **change** an existing call: `p_new − p_current ≥ FLIP_MARGIN` **and**
@@ -433,7 +446,9 @@ Decision (margins are on **probabilities**):
 - `done` when the zone is `above_all` / `below_all` (§7.2).
 
 Output per tick: call (up / down / range / wait / done), target and invalidation
-levels (from §7.2), confidence (`p_top`), the pick, and a plain-English **trace**
+levels (from §7.2), confidence (`p` of the call; null on wait / done, with `reason`
+saying why there is no call — "between pml 7,231 and yLOD 7,267 — no level tested
+yet"), the pick, and a plain-English **trace**
 listing the evidence that moved `ℓ` most, in order.
 
 **Commit, don't flip (revised 2026-12, `THESIS_LOCK` / `OPEN_WAIT`).** The goal

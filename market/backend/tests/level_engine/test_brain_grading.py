@@ -1,6 +1,8 @@
 """Brain — §12 event-based grading and §13 day summary."""
 from __future__ import annotations
 
+from dataclasses import replace
+
 from level_engine import state_machine as sm
 
 from ._brain_sim import CFG, TD, Sim, drift, reclaim_upper
@@ -39,13 +41,16 @@ def test_up_leg_loses_at_invalidation_with_mae():
 
 
 def test_flipped_leg_without_a_hit_is_a_loss():
-    s = Sim()
-    reclaim_upper(s, hold_sec=600)
+    # U fails (lean down) while the up leg's invalidation (U − 5) still stands,
+    # so the call flips before the leg is stopped. (Re-posted put buying alone no
+    # longer flips a lean-backed call: evidence counts once, §8.5 de-dup.)
+    s = Sim(cfg=replace(CFG, invalidation_pts=5.0))
+    reclaim_upper(s, hold_sec=120)
     up_id = _leg(s, "up")["id"]
-    s.ramp(7028, 7021, 120)
-    for k in (7020.0, 7015.0, 7010.0, 7005.0):          # puts below bought: U pulls,
-        s.flow[(k, "put")] = (0.002, 60, "ask")          # and the put skew rises
-    s.run([7020, 7019, 7020, 7021, 7019, 7018.5] * 60)
+    s.run([7021, 7019, 7016])
+    assert s.state("U") == sm.FAILED_UP
+    s.stay(7016, 600)
+    assert s.calls()[-1] == "down"
     r = s.leg(up_id)
     assert r["result"] == "loss" and r["close_reason"] == "flipped"
     assert r["progress_pct"] is not None and r["exit_spot"] is not None

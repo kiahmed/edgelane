@@ -27,6 +27,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .brain.day_summary import binary_result
+from .clock import ET
 from .levels import build_clusters, convert_levels
 from .store import Store
 
@@ -111,6 +112,22 @@ def stats_counts(legs: list[dict]) -> dict:
             "by_level": {k: _rate(v) for k, v in sorted(by_level.items())}}
 
 
+def stale_reason(decision: dict | None, status: dict) -> dict | None:
+    """A wait / done decision's reason when the feed has stopped mid-session: the
+    brain only runs on new ticks, so its last reason ("between … — no level tested
+    yet") would otherwise read as current. Calls keep their reason."""
+    if not isinstance(decision, dict) or decision.get("call") not in (None, "wait", "done"):
+        return decision
+    feed = (status or {}).get("feed")
+    if feed not in ("stale", "down") or (status or {}).get("session") != "open":
+        return decision
+    last = (status or {}).get("last_tick_at")
+    since = ""
+    if isinstance(last, datetime):
+        since = " since " + last.astimezone(ET).strftime("%H:%M ET")
+    return {**decision, "reason": f"feed {feed} — no new tick{since}"}
+
+
 def create_read_app(runner, store: Store | None = None) -> FastAPI:
     """`runner` = a TickRunner (latest_decision, trace_tail, status, clusters,
     trade_date, cfg). `store` defaults to runner.store (main passes its own
@@ -145,8 +162,9 @@ def create_read_app(runner, store: Store | None = None) -> FastAPI:
     def decision(symbol: str):
         if not _sym_ok(symbol):
             return _nf()
-        return _j({"symbol": cfg.symbol, "decision": runner.latest_decision,
-                   "status": runner.status})
+        status = runner.status
+        return _j({"symbol": cfg.symbol, "decision": stale_reason(runner.latest_decision, status),
+                   "status": status})
 
     @app.get("/levels/trace/{symbol}")
     def trace(symbol: str, limit: int | None = None):

@@ -170,6 +170,7 @@ STATUS: dict[str, Any] = {"last_run": None, "accounts": 0, "units": 0, "skipped_
 # This process's identity for the single-runner lease (migration 0025).
 LEASE_HOLDER = re.sub(r"[^A-Za-z0-9_-]", "-", f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}")
 _REFUSED_LIVE: set[str] = set()      # live accounts already logged as refused in DEVMODE
+_REFUSED_SANDBOX: set[str] = set()   # sandbox accounts already logged as skipped in production
 
 
 # ── order / position helpers ────────────────────────────────────────────────
@@ -365,7 +366,7 @@ def _quote_map(quotes: list[dict]) -> dict[str, dict]:
 
 
 # ── accounts ────────────────────────────────────────────────────────────────
-async def _accounts(app, *, sandbox_only: bool = False) -> list[dict]:
+async def _accounts(app, *, sandbox_only: bool = False, live_only: bool = False) -> list[dict]:
     """Every broker account Torque trades on: the house account (admin
     page) plus each user entitled to Torque with an active Tradier
     connection. De-duplicated by account key; `owned` = we must close it."""
@@ -405,6 +406,18 @@ async def _accounts(app, *, sandbox_only: bool = False) -> list[dict]:
             if k not in _REFUSED_LIVE:
                 _REFUSED_LIVE.add(k)
                 txn("stop guardian refused live account", account=k, reason="DEVMODE guards sandbox accounts only")
+            if out[k]["owned"]:
+                await _close(out[k]["client"])
+            del out[k]
+    if live_only:
+        # The mirror rule: a production backend never calls the Tradier
+        # sandbox. A user whose saved Tradier connection is a sandbox one is
+        # skipped here (logged once per account), not polled every pass.
+        for k in [k for k in out if k.startswith("sandbox:")]:
+            if k not in _REFUSED_SANDBOX:
+                _REFUSED_SANDBOX.add(k)
+                txn("stop guardian skipped sandbox account", account=k,
+                    reason="production guards live accounts only")
             if out[k]["owned"]:
                 await _close(out[k]["client"])
             del out[k]
@@ -994,7 +1007,7 @@ async def run_once(app) -> None:
     if STATUS.get("lease") != "held":
         txn("stop guardian lease taken", lease=lease, holder=LEASE_HOLDER)
     STATUS["lease"] = "held"
-    accounts = await _accounts(app, sandbox_only=sandbox_only)
+    accounts = await _accounts(app, sandbox_only=sandbox_only, live_only=not sandbox_only)
     watcher_syms = await _watcher_symbols()
     total = 0
     now = time.time()
