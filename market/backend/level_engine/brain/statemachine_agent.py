@@ -6,9 +6,11 @@ ctx.scenario already mapped). This agent only reports it:
 * `contested` — a bracketing level is contested (scenario lean 'range') →
   range +WEIGHTS['contested'] (0.6, §8.5), every tick while it lasts.
 * `lean` — the §7.2 lean (up / down / range), posted with weight 0 and
-  detail.logodds = LEAN_LOGODDS. The manager adds the lean in step 2 (§8.5);
-  the row exists so the trace and the stored board show where it came from
-  without counting it twice in step 3 or in the thin-evidence sum.
+  detail.logodds = LEAN_LOGODDS. The manager adds the lean in step 2 (§8.5),
+  ONCE per (lean, reference level, reference event) identity — the ledger
+  (board.EvidenceLedger) keeps it from re-adding every tick; the row exists so
+  the trace and the stored board show where it came from without counting it
+  in step 3 or in the thin-evidence sum.
 
 Decisions: lean 'none' / 'done' posts nothing ('done' is handled by the manager).
 """

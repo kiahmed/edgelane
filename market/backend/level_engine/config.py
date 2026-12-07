@@ -43,7 +43,7 @@ class LevelConfig:
     detail_window_min: float = 30.0
     evidence_half_life_min: float = 15.0
     evidence_scale: float = 1.0
-    lean_logodds: float = 0.5
+    lean_logodds: float = 1.25        # §8.5: added ONCE per (lean, level, event), then decays
     thin_floor: float = 0.15
     evidence_dedup_eps: float = 0.05  # §8.5 de-dup: a persistent evidence (same agent / kind /
                                       # scenario / detail key) adds to ℓ once; re-posts add

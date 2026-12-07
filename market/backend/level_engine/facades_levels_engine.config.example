@@ -16,7 +16,9 @@ CONTEST_WINDOW_MIN=30
 DETAIL_WINDOW_MIN=30
 EVIDENCE_HALF_LIFE_MIN=15
 EVIDENCE_SCALE=1.0
-LEAN_LOGODDS=0.5
+# §8.5: the §7.2 lean adds this ONCE per (lean, level, event) and then decays (was 0.5
+# re-added every tick → saturated at ~33, confidence ~1.00). Tuned by replay 2026-12-07.
+LEAN_LOGODDS=1.25
 THIN_FLOOR=0.15
 # §8.5 de-dup: a piece of evidence that keeps being re-posted counts once; a re-post adds
 # only a weight change larger than this (else nothing — the earlier contribution decays)

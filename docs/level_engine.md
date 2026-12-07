@@ -164,7 +164,7 @@ role (§5.1), never the service_role key.
 | `DETAIL_WINDOW_MIN` | `30` | agents' zoom window (memory is the whole day) |
 | `EVIDENCE_HALF_LIFE_MIN` | `15` | decay of evidence weight |
 | `EVIDENCE_SCALE` | `1.0` | log-odds added per unit of evidence weight |
-| `LEAN_LOGODDS` | `0.5` | prior log-odds the §7.2 lean adds to its scenario |
+| `LEAN_LOGODDS` | `1.25` | log-odds the §7.2 lean adds to its scenario, **once** per (lean, level, event) (§8.5; was 0.5 re-added every tick — replay-tuned 2026-12-07) |
 | `THIN_FLOOR` | `0.15` | Σ|weight| below this in a tick = thin evidence (re-pass) |
 | `DECIDE_MARGIN` | `0.20` | probability lead needed to call a scenario |
 | `FLIP_MARGIN` | `0.30` | probability lead needed to *change* the call |
@@ -418,7 +418,9 @@ zone (`pin` → +0.3).
 Belief update, per tick, per scenario `s ∈ {up, down, range}` in log-odds `ℓ_s`:
 
 1. **Decay:** `ℓ_s ← λ · ℓ_s`, with `λ = 0.5 ^ (TICK_SEC / (EVIDENCE_HALF_LIFE_MIN·60))`.
-2. **Lean:** the §7.2 lean adds `LEAN_LOGODDS` to its scenario (none → no add).
+2. **Lean:** the §7.2 lean adds `LEAN_LOGODDS` to its scenario (none → no add) —
+   **once** per lean identity (lean scenario, reference level, reference event),
+   see "Lean counted once" below.
 3. **Evidence:** `ℓ_s += EVIDENCE_SCALE · Σ w` over this tick's evidence for `s`
    (each `w ∈ [−1, 1]`).
 4. **Probabilities:** `p = softmax(ℓ)`.
@@ -431,10 +433,30 @@ Belief update, per tick, per scenario `s ∈ {up, down, range}` in log-odds `ℓ
   flip adds only Δw, and an identity no longer posted is forgotten (it counts
   again if it returns). Re-passes add only identities not yet counted, and
   "thin" is judged on the new parts (a scenario with a lean is never thin for the
-  decision — step 2 re-applies the lean every tick). Re-posting every tick made a
+  decision — the lean is standing structure, still in ℓ). Re-posting every tick made a
   static 0.15 signal saturate at w/(1−λ) ≈ 10 log-odds (p ≈ 1.0 on a wait).
   Every post is still stored; `detail.counted` / `weight_applied` show what moved
   ℓ and the trace's drivers are the applied contributions.
+- **Lean counted once (revised 2026-12-07):** the lean goes through the same
+  ledger, keyed (lean scenario, reference level, reference event) with value
+  `LEAN_LOGODDS`: a new lean adds it once, an unchanged lean adds nothing (it
+  decays with λ like any evidence), a lean on a different scenario / level /
+  event (`crossed_up` → `held_up` included) adds once more. Re-added every tick
+  it saturated ℓ at `LEAN/(1−λ)` ≈ 33 log-odds: every call read confidence
+  ≈ 1.00 (the bias chip's levels vote always at full weight), and after a thesis
+  broke the new direction needed ~15–20 min to out-wait the piled-up old lean.
+  The lean row carries `detail.counted` / `logodds_applied` / `ledger_ref`.
+- **Lean superseded / falsified (2026-12-07):** the lean is one standing read of
+  the level map, not an independent fact. A lean on a *different scenario*
+  withdraws what earlier leans left in ℓ (their decayed contribution), and when
+  a thesis's frozen invalidation breaks (`THESIS_LOCK`) the broken call's lean
+  is withdrawn — price contradicted it. A lean going to none / done just decays
+  and stays the standing read, so a lean flickering off and back (range → done
+  → range at the map's edge) is not re-added.
+  Other evidence is untouched. Without this a new lean, added once, sat under
+  the residue of the old crossed + held leans for about a half-life.
+  `belief.logodds` carries `lean_retracted`, `lean_contrib` and `lean_ref`
+  (restart rebuilds the lean's share and the standing lean from them).
 
 Decision (margins are on **probabilities**):
 - Call the top scenario when `p_top − p_second ≥ DECIDE_MARGIN`; else `wait`.

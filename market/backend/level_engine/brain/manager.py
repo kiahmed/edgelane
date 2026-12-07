@@ -16,7 +16,7 @@ Pipeline per tick (all plain code, fixed order, deterministic):
 
 Belief update (§8.5, exactly), per scenario s ∈ {up, down, range}:
   1. ℓ_s ← λ·ℓ_s,  λ = 0.5 ^ (dt / (EVIDENCE_HALF_LIFE_MIN·60))
-  2. lean: ℓ_lean += LEAN_LOGODDS
+  2. lean: ℓ_lean += LEAN_LOGODDS — ONCE per lean identity (count once, below)
   3. ℓ_s += EVIDENCE_SCALE · Σ c over the tick's applied evidence for s, where
      c = the post's NEW part (count once, below)
   4. p = softmax(ℓ)
@@ -34,7 +34,8 @@ Decisions (spec ambiguities, resolved conservatively)
   the same signal several times. All passes' rows are output (column `pass`);
   belief.logodds.applied_pass says which counted. Still thin after MAX_REPASS →
   status 'thin' and the call is kept (also no wait → call) — unless the scenario
-  has a lean (step 2 re-applies it every tick, so structure is never "thin").
+  has a lean (the level map's structure is standing evidence, so a quiet tick
+  with a lean is not "nothing to go on").
 * COUNT ONCE (§8.5 de-dup, board.EvidenceLedger): step 3 and the thin sum use
   each post's NEW part — an evidence identity (agent, kind, scenario, detail
   key) adds its weight once while it persists, then only weight changes above
@@ -42,7 +43,26 @@ Decisions (spec ambiguities, resolved conservatively)
   standing signal (dex_skew 0.15) re-posted every tick used to saturate ℓ at
   w/(1−λ) ≈ 10 (p ≈ 1.0). Every post is still output; detail.counted /
   weight_applied say what moved ℓ, ledger_ref lets a restart rebuild the ledger.
-* The lean row (weight 0) is not counted in step 3 or in Σ|w|; step 2 adds it.
+* LEAN COUNTED ONCE (revised 2026-12-07): the lean row (weight 0) is not
+  counted in step 3 or in Σ|w|; step 2 adds LEAN_LOGODDS through the same
+  ledger, keyed (lean scenario, reference level, reference event): a new lean
+  adds it once, an unchanged one adds nothing (it decays with λ), a different
+  scenario / level / event adds once more. Re-added every tick, the lean
+  saturated ℓ at LEAN/(1−λ) ≈ 33 — every call read confidence ~1.00 and, once
+  the thesis broke, the new direction needed ~15–20 min to out-wait the old
+  pile-up. The lean row carries detail.counted / logodds_applied / ledger_ref.
+* LEAN SUPERSEDED / FALSIFIED: the lean is ONE standing read of the level map,
+  not an independent fact. A lean on another scenario withdraws what earlier
+  leans left in ℓ (their decayed contribution, tracked per scenario), and a
+  broken thesis invalidation (THESIS_LOCK) withdraws the broken call's lean —
+  price contradicted it. Lean none / done leaves it to decay and keeps it as
+  the standing read in the ledger, so a lean that flickers off and back (e.g.
+  range → done → range at the map's edge) is not re-added. Without this a
+  new lean (added once) sat under the residue of the old crossed + held leans
+  for ~a half-life (replay: 25–100 ticks of 'no_structure' after a turn).
+  Other evidence is untouched. belief.logodds carries lean_retracted and
+  lean_contrib / lean_ref (restart rebuilds the lean's share and the standing
+  lean from them).
 * CALLING: wait → X when p_top − p_second ≥ DECIDE_MARGIN. Changing X → Y
   (Y ≠ X) needs p_Y − p_X ≥ FLIP_MARGIN, MIN_DWELL_MIN since the last change,
   AND p_Y − p_second ≥ DECIDE_MARGIN (a new call must itself be decisive). A
@@ -185,6 +205,13 @@ class Beliefs:
         k = (scenario, agent, kind)
         self.contrib[k] = self.contrib.get(k, 0.0) + amount
         self.reasons[k] = reason
+
+    def retract(self, scenario: str, agent: str, kind: str) -> float:
+        """Take a (scenario, agent, kind)'s decayed contribution back out of ℓ."""
+        v = self.contrib.pop((scenario, agent, kind), 0.0)
+        self.reasons.pop((scenario, agent, kind), None)
+        self.l[scenario] -= v
+        return v
 
     def probs(self) -> dict[str, float]:
         m = max(self.l.values())
@@ -349,11 +376,19 @@ class LevelBrain:
                     lo = json.loads(lo)
                 except ValueError:
                     lo = {}
+            lean_c = lo.get("lean_contrib") or {}
+            lr = lo.get("lean_ref")
+            if lr:                               # the standing lean, even on a lean-none tick
+                self.ledger.refs[(statemachine_agent.AGENT, "lean", *lr[0])] = float(lr[1])
             for s in SCENARIOS:
                 v = float(lo.get(s) or 0.0)
                 self.beliefs.l[s] = v
-                if v:
-                    self.beliefs.contrib[(s, "restored", "prior")] = v
+                lc = float(lean_c.get(s) or 0.0)
+                if lc:                           # the lean's share, so a break can withdraw it
+                    self.beliefs.contrib[(s, statemachine_agent.AGENT, "lean")] = lc
+                    self.beliefs.reasons[(s, statemachine_agent.AGENT, "lean")] = "lean (restored)"
+                if v - lc:
+                    self.beliefs.contrib[(s, "restored", "prior")] = v - lc
                     self.beliefs.reasons[(s, "restored", "prior")] = "belief restored after restart"
             if last.get("call") in CALLS + ("wait", "done"):
                 self.beliefs.call = last["call"]
@@ -547,7 +582,12 @@ class LevelBrain:
         for e in self.board.posts:
             r = e.to_row()
             if e.kind == "lean":
-                r["detail"].update(counted=True, weight_applied=0.0)
+                lc = got.get(id(e), 0.0)
+                r["detail"].update(counted=lc != 0, weight_applied=0.0,
+                                   logodds_applied=round(lc, 6))
+                ref = refs.get(identity(e))
+                if ref is not None:
+                    r["detail"]["ledger_ref"] = ref
             else:
                 c = got.get(id(e), 0.0)
                 r["detail"].update(counted=c != 0, weight_applied=round(c, 6))
@@ -599,20 +639,38 @@ class LevelBrain:
                 break
         thin = sigma < cfg.thin_floor
         applied = sm_new + applied
-        led.commit(applied, {identity(e) for e in board.posts if e.kind != "lean"})
+        # the §7.2 lean: LEAN_LOGODDS once per (lean, level, event) identity
+        lean_post = next((e for e in sm_posts if e.kind == "lean"), None) \
+            if sc.lean in SCENARIOS else None
+        lean_c = led.contribution(lean_post, weight=cfg.lean_logodds) if lean_post else 0.0
+        seen = {identity(e) for e in board.posts}
+        if lean_post is None:                    # lean none / done: the last lean stays the
+            seen |= {k for k in led.refs if k[1] == "lean"}   # standing read (no re-add on return)
+        led.commit(applied + ([(lean_post, lean_c, cfg.lean_logodds)] if lean_post else []), seen)
 
         # [7] manager — §8.5 steps 1–4
         lam, dt = b.decay(ctx.ts)
+        # the lean is ONE standing read of the level map: a lean on another
+        # scenario supersedes it (contradicted, not merely unposted), so what an
+        # earlier lean left in ℓ is withdrawn; lean none / done leaves it to decay
+        retracted = 0.0
         if sc.lean in SCENARIOS:
-            lean_post = next((e for e in sm_posts if e.kind == "lean"), None)
-            b.add(sc.lean, cfg.lean_logodds, statemachine_agent.AGENT, "lean",
-                  lean_post.reason if lean_post else f"lean {sc.lean}")
+            for s_ in SCENARIOS:
+                if s_ != sc.lean:
+                    retracted += b.retract(s_, statemachine_agent.AGENT, "lean")
+        if lean_c:
+            b.add(sc.lean, lean_c, statemachine_agent.AGENT, "lean", lean_post.reason)
         for e, c in applied:
             b.add(e.scenario, cfg.evidence_scale * c, e.agent, e.kind, e.reason)
+        # the frozen invalidation broke: price falsified the thesis's structure,
+        # so the lean that backed it is withdrawn (its other evidence stays)
+        if cfg.thesis_lock and b.call in CALLS and self.thesis is not None \
+                and self.thesis.get("call") == b.call and self._thesis_broken(ctx):
+            retracted += b.retract(b.call, statemachine_agent.AGENT, "lean")
         p = b.probs()
-        # thin keeps the call only when the board has no lean either: the lean is
-        # re-applied every tick (step 2), so a quiet tick with structure is not
-        # "nothing to go on" — and a wait must still be able to act on it
+        # thin keeps the call only when the board has no lean either: the lean
+        # is standing structure (counted once, still in ℓ), so a quiet tick with
+        # structure is not "nothing to go on" — and a wait must still act on it
         call, status = self._decide(ctx, thin and sc.lean not in SCENARIOS, p)
         if call != b.call:
             b.call, b.call_since = call, ctx.ts
@@ -683,6 +741,12 @@ class LevelBrain:
                   "logodds": {**{s: round(b.l[s], 6) for s in SCENARIOS},
                               "lambda": round(lam, 9), "dt_sec": dt, "applied_pass": applied_pass,
                               "window_min": window, "thin": thin, "sigma": round(sigma, 6),
+                              "lean_retracted": round(retracted, 6),
+                              "lean_ref": next(([list(k[2:]), v] for k, v in led.refs.items()
+                                                if k[1] == "lean"), None),
+                              "lean_contrib": {s: round(b.contrib[(s, statemachine_agent.AGENT, "lean")], 6)
+                                               for s in SCENARIOS
+                                               if (s, statemachine_agent.AGENT, "lean") in b.contrib},
                               "call_since": b.call_since.isoformat() if b.call_since else None}}
         leg = self.grader.current
         ungraded = None if (leg is not None or call not in CALLS) else (self.grader.skip_reason or "no_leg")
@@ -693,7 +757,8 @@ class LevelBrain:
                     "premium": self.premium.view, "bias": combined,
                     "leg": leg.summary() if leg else None,
                     "graded": leg is not None, "ungraded_reason": ungraded}
-        out = BrainOutput(evidence=self._evidence_rows(applied), belief=belief, pick=pick,
+        lean_row = [(lean_post, lean_c)] if lean_post else []
+        out = BrainOutput(evidence=self._evidence_rows(applied + lean_row), belief=belief, pick=pick,
                           leg_open=leg_open, leg_updates=list(merged.values()),
                           day_summary=day_summary, decision=decision)
         board.end_tick()

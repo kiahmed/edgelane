@@ -79,7 +79,9 @@ def test_cross_then_fall_back_leans_down_and_flips_after_dwell():
     s.stay(7011, 600)
     calls = s.calls()
     assert calls[-1] == "down" and _names(s.last.decision) == ("down", "L", "U")
-    assert s.last.decision["p"]["down"] > p_down_before
+    # the failed_up lean counts once (§8.5) and decays; down stays on top
+    p = s.last.decision["p"]
+    assert p["down"] > max(p["up"], p["range"]) and p_down_before > p["up"]
 
 
 # ---- knife through lower → broken_down → down to next below ----

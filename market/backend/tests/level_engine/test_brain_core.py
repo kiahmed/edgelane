@@ -49,8 +49,15 @@ def test_manager_update_matches_spec_formula_each_tick():
                          if e["scenario"] == sc and e["kind"] != "lean")
                 assert all(e["detail"]["weight_applied"] == 0 for e in o.evidence
                            if e["agent"] != "statemachine" and e["pass"] != k)
-                lean = CFG.lean_logodds if o.decision["lean"] == sc else 0.0
-                exp = lam * prev[sc] + lean + CFG.evidence_scale * ev
+                # step 2: the lean once per identity (its row's logodds_applied);
+                # a lean on another scenario withdraws this one's decayed share
+                lean = sum(e["detail"]["logodds_applied"] for e in o.evidence
+                           if e["kind"] == "lean" and e["scenario"] == sc)
+                assert lean in (0.0, CFG.lean_logodds)
+                cur = o.decision["lean"]
+                retr = lam * (prev.get("lean_contrib") or {}).get(sc, 0.0) \
+                    if cur in ("up", "down", "range") and cur != sc else 0.0
+                exp = lam * prev[sc] - retr + lean + CFG.evidence_scale * ev
                 assert lo[sc] == pytest.approx(exp, abs=1e-5)
             z = sum(math.exp(lo[x]) for x in ("up", "down", "range"))
             assert o.decision["p"]["up"] == pytest.approx(math.exp(lo["up"]) / z, abs=1e-5)

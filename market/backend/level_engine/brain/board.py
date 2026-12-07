@@ -15,8 +15,9 @@ Weight formulas (per tick, per post)
 ------------------------------------
 statemachine  contested            range  +contested (0.6)                         §8.5
               lean                 lean   weight 0 — the §7.2 lean enters ℓ as
-                                          LEAN_LOGODDS in manager step 2, the row
-                                          is only there so the trace can cite it
+                                          LEAN_LOGODDS in manager step 2, counted
+                                          ONCE per (lean, level, event) identity
+                                          through the ledger (log-odds, not weight)
 derivatives   wall_pull            up/dn  ±wall_pull_max · strength_mult · _reach(|K−spot|/spot)
                                           (+ magnet: net GEX > 0, − barrier: net GEX < 0)
               dex_skew             up/dn  +dex_skew toward −sign(net DEX)
@@ -45,6 +46,14 @@ earlier contribution decays with λ); larger change or a sign flip → only
 is forgotten, so a fact that comes back counts again. Re-passes (wider window)
 only add identities the ledger has not seen — a wider view of a known fact is
 the same fact.
+
+The §7.2 lean goes through the same ledger (revised 2026-12-07): its identity
+is (statemachine, lean, scenario, reference level, reference event) and its
+value is LEAN_LOGODDS (log-odds, passed as `weight=`). Added every tick it
+saturated ℓ at LEAN/(1−λ) ≈ 33 (confidence ~1.00 on every call, and a flip
+after the thesis broke had to out-wait a ~15-min pile-up). Now a new lean adds
+LEAN_LOGODDS once and then decays; a different lean / level / event (crossed_up
+→ held_up included) adds once more.
 """
 from __future__ import annotations
 
@@ -130,6 +139,7 @@ IDENTITY_DETAIL: dict[str, tuple[str, ...]] = {
     "progress": ("target",),
     "hold": ("origin", "state"),
     "retouch": ("origin",),
+    "lean": ("level", "event"),
 }
 
 
@@ -153,9 +163,12 @@ class EvidenceLedger:
         self.eps = float(eps)
         self.refs: dict[tuple, float] = {}
 
-    def contribution(self, ev: Evidence, repass: bool = False) -> float:
-        """The part of `ev.weight` that is NEW relative to what ℓ already holds."""
-        w, ref = ev.weight, self.refs.get(identity(ev))
+    def contribution(self, ev: Evidence, repass: bool = False,
+                     weight: float | None = None) -> float:
+        """The part of `ev.weight` (or of `weight`, e.g. the lean's LEAN_LOGODDS)
+        that is NEW relative to what ℓ already holds."""
+        w = ev.weight if weight is None else float(weight)
+        ref = self.refs.get(identity(ev))
         if ref is None:
             return w
         if repass:                       # a wider view of a fact already counted
@@ -163,14 +176,17 @@ class EvidenceLedger:
         d = w - ref                      # only the change: the identity's total stays w
         return d if (abs(d) > self.eps or ref * w < 0) else 0.0
 
-    def commit(self, applied: list[tuple[Evidence, float]], seen: set) -> None:
+    def commit(self, applied: list[tuple], seen: set) -> None:
         """After step 3: counted posts set their reference weight; uncounted ones
-        keep the old one; identities posted in no pass this tick are forgotten."""
+        keep the old one; identities posted in no pass this tick are forgotten.
+        `applied` items are (ev, c) or (ev, c, value) — value overrides ev.weight
+        (the lean's log-odds)."""
         refs = {k: v for k, v in self.refs.items() if k in seen}
-        for ev, c in applied:
+        for item in applied:
+            ev, c = item[0], item[1]
             k = identity(ev)
             if k not in refs or c != 0:
-                refs[k] = ev.weight
+                refs[k] = ev.weight if len(item) < 3 else float(item[2])
         self.refs = refs
 
 

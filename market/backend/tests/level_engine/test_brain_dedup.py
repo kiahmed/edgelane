@@ -160,7 +160,8 @@ def test_reason_crossed_pending_hold():
 
 
 def test_reason_contested_wait():
-    s = Sim(cfg=ON)
+    # an undecisive margin keeps it on wait (a contested lean now calls range at once)
+    s = Sim(cfg=replace(ON, decide_margin=0.95))
     s.run(drift(7010.0, 10))
     s.run([7014, 7017, 7019, 7023, 7024, 7020, 7016, 7015, 7019, 7023, 7024])
     waits = [o.decision for o in s.outs
