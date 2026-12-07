@@ -28,9 +28,15 @@ FLIP_MARGIN=0.30
 MIN_DWELL_MIN=5
 MAX_REPASS=2
 REACH=both
-# §12 binary grading: a directional leg wins when spot comes within this many SPX pts of the
-# target at any point before the leg ends (≈ $0.50 on SPY — SPY levels are graded in SPX space)
+# §12 grading — every pick shown is one entry, held to the close: a directional pick wins
+# when spot comes within HIT_TOL_PTS of its target (else loss at the close); a range pick
+# loses when spot gets HIT_TOL_PTS outside its bounds (else win at the close). SPX pts
+# (≈ $0.50 on SPY — SPY levels are graded in SPX space)
 HIT_TOL_PTS=5.0
+# §12: a pick's win / loss counts only if it was the shown pick this many minutes in all
+# (until decided / the close), or its outcome was decided while still shown (directional
+# target hit, range zone exit); else "shown < 15 min", not counted
+MIN_PICK_SHOWN_MIN=15
 # §8.4: composite points a challenger must beat the current pick by to replace it
 PICK_SWITCH_MARGIN=5.0
 # §8.4: R/R must clear a health band edge (0.30 / 0.60) by this much to change band
@@ -41,12 +47,9 @@ PREMIUM_PULL_MIN=0.25
 PREMIUM_IV_SCALE_PTS=2.0
 PREMIUM_EXCESS_SCALE=0.5
 PREMIUM_SKEW_SCALE_PTS=2.0
-# 2026-12-03 loss audit: a thesis / leg breaks this far past its invalidation level (was
-# BUFFER_PTS = 2.5 — stopped out on noise); no graded leg with a target closer than
-# MIN_TARGET_PTS or opened after LAST_ENTRY (ET)
+# §8.5 call logic (not grading): a thesis breaks this far past its invalidation level (was
+# BUFFER_PTS = 2.5 — broke on noise)
 INVALIDATION_PTS=5.0
-MIN_TARGET_PTS=10.0
-LAST_ENTRY=15:45
 # §8.5 commit-and-hold: a call changes only when its (ratcheting) invalidation breaks;
 # no first call until a level settles
 THESIS_LOCK=true
@@ -55,7 +58,7 @@ OPEN_WAIT=true
 BIAS_HYSTERESIS=5.0
 # §13 retention: trading days of lvl_ticks kept for replay / make levels-scorecard
 REPLAY_KEEP_DAYS=10
-# graded-leg stats (Matrix win rate / regime / posts / email) count only legs from this
+# graded-pick stats (Matrix win rate / regime / posts / email) count only picks from this
 # ET trade date on (YYYY-MM-DD; blank = all) — a clean record after a rules change
 STATS_SINCE=
 # least-privilege Postgres roles (docs §5.1) — never the service_role key

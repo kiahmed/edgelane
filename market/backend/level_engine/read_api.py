@@ -6,9 +6,11 @@ proxy forwards exactly these four GETs:
   GET /levels/day/{date}          levels, clusters, level states, beliefs,
                                   picks, legs, day summary for that ET date
   GET /levels/trace/{symbol}      recent belief traces (?limit=, default all kept)
-  GET /levels/stats/{symbol}      graded legs across days, newest closed first,
-                                  + the open leg + binary counts (§12, contract
-                                  C3; ?limit= int 1..200, default 50, else 404)
+  GET /levels/stats/{symbol}      graded pick entries (lvl_legs) across days,
+                                  newest closed first ('void' = not graded, left
+                                  out), + the newest open entry + binary counts
+                                  (§12, contract C3; ?limit= int 1..200, default
+                                  50, else 404)
 
 plus `GET /healthz` for the compose healthcheck (not under /levels/, so the
 proxy never forwards it). Every other path AND every non-GET/HEAD method is a
@@ -63,7 +65,8 @@ def _pn(v) -> dict | None:
 def leg_view(row: dict) -> dict:
     """One lvl_legs row in the C3 stats shape. Level names come from the leg's
     own target_level / invalidation_level (else the pick's); pick fields from
-    the pick jsonb (None for a shadow leg). Pre-binary results map to loss."""
+    the pick jsonb (None for an old pick-less shadow leg). Pre-binary results
+    map to loss."""
     pick = _obj(row.get("pick")) or {}
     result, why = binary_result(row.get("result"), row.get("close_reason"))
     return {

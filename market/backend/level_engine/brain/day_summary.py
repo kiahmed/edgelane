@@ -15,12 +15,14 @@ order. The LAST significant event sets the outcome:
                                 was on at its last test (approached and turned back)
   nothing but away_* / init   → untested
 
-legs: binary counts (§12: win / loss) and hit rate per call type and per
-TARGET level name (which level names work as targets); hit_rate = wins /
-(wins + losses), None when 0 closed. Old rows with a pre-binary result
-('flipped' / 'unresolved') are counted as losses (they never hit the target);
-`by_reason` counts close_reason (legacy results map to flipped /
-session_close).
+legs: one entry per pick shown (§12). Binary counts (win / loss) and hit rate
+per call type and per TARGET level name (which level names work as targets);
+hit_rate = wins / (wins + losses), None when 0 decided. `void` entries (not
+graded: shown < MIN_PICK_SHOWN_MIN, at target / outside the zone when first
+shown) are left out of every bucket and counted in `not_counted` by
+ungraded_reason. Old rows with a pre-binary result ('flipped' / 'unresolved')
+are counted as losses (they never hit the target); `by_reason` counts
+close_reason (legacy results map to flipped / session_close).
 
 Decisions: a cluster seen only in transitions (removed by a mid-day edit) is
 still reported, named from the transition detail. `notes` is a one-line plain
@@ -117,9 +119,13 @@ def _finish(b: dict) -> dict:
 
 
 def leg_stats(legs) -> dict:
-    total, by_call, by_level, by_reason = _bucket(), {}, {}, {}
+    total, by_call, by_level, by_reason, void = _bucket(), {}, {}, {}, {}
     for leg in legs:
         res, why = binary_result(leg.result, getattr(leg, "close_reason", None))
+        if res == "void":
+            k = getattr(leg, "ungraded_reason", None) or "?"
+            void[k] = void.get(k, 0) + 1
+            continue
         res = res if res in RESULTS else "open"
         for b in (total, by_call.setdefault(leg.call, _bucket()),
                   by_level.setdefault(leg.target_name or "?", _bucket())):
@@ -131,6 +137,7 @@ def leg_stats(legs) -> dict:
             "by_call": {k: _finish(v) for k, v in sorted(by_call.items())},
             "by_level": {k: _finish(v) for k, v in sorted(by_level.items())},
             "by_reason": dict(sorted(by_reason.items())),
+            "not_counted": dict(sorted(void.items())),
             "legs": [leg.summary() for leg in legs]}
 
 
@@ -141,8 +148,10 @@ def build_day_summary(ctx, legs, transitions: list[dict]) -> dict:
     counts: dict[str, int] = {}
     for e in lo.values():
         counts[e["outcome"]] = counts.get(e["outcome"], 0) + 1
-    notes = (f"{t['n']} legs: {t['win']} win, {t['loss']} loss"
+    nc = sum(stats["not_counted"].values())
+    notes = (f"{t['n']} picks graded: {t['win']} win, {t['loss']} loss"
              + (f", {t['open']} open" if t["open"] else "")
+             + (f", {nc} not counted" if nc else "")
              + (f" (hit rate {t['hit_rate'] * 100:.0f}%)" if t["hit_rate"] is not None else "")
              + "; levels: " + ", ".join(f"{v} {k}" for k, v in sorted(counts.items())))
     return {"trade_date": ctx.trade_date, "close": float(ctx.spot),

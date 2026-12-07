@@ -1,11 +1,10 @@
-"""Tight levels = range; grading follows the ratcheted invalidation; the tile
-knows when a call is not graded (2026-12-03 loss audit)."""
+"""Tight levels = range (2026-12-03 loss audit); the thesis ratchet moves the
+call only, never the graded entry; the tile knows when a call is not graded."""
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime, timezone
 
-from ._brain_sim import CFG, Sim, cl, drift
+from ._brain_sim import CFG, Sim, drift
 
 ON = replace(CFG, thesis_lock=True, open_wait=True)
 
@@ -28,28 +27,27 @@ def test_a_tight_box_is_range_not_a_direction():
     assert wide.last.decision["call"] == "up"
 
 
-def test_grader_ratchets_the_open_leg_only_tighter():
+def test_the_thesis_ratchet_moves_the_call_not_the_graded_entry():
+    # grading is decoupled from the call (§12, 2026-12-07): the thesis may raise
+    # its floor, but the pick's entry keeps the levels it opened with and is
+    # never stopped out on the invalidation
     s = Sim(cfg=ON)
     _reclaim(s)
     g = s.brain.grader
     leg = g.current
-    assert leg is not None and leg.inv_name == "U"
-    upd = g.ratchet(cl(7026.0, "M"))
-    assert upd == {"id": leg.id, "invalidation_level_id": "c:M",
-                   "invalidation_level": {"price": 7026.0, "name": "M"}}
-    assert g.current.inv_price == 7026.0
-    assert g.ratchet(cl(7022.0, "N")) is None             # never loosens
-    s.tick(7020.5)                                        # 7026 − 5.5: the raised floor broke
-    assert s.leg(leg.id)["result"] == "loss"
-    assert s.leg(leg.id)["close_reason"] == "invalidation"
+    assert leg is not None and leg.inv_name == "U" and not hasattr(g, "ratchet")
+    s.ramp(7028, 7016, 120)                               # through U − 5: the thesis broke
+    assert s.last.decision["call"] != "up"
+    assert s.leg(leg.id)["result"] is None                # the entry runs to the close
+    s.tick(7016.0, session_close=True)
+    assert s.leg(leg.id)["result"] == "loss" and s.leg(leg.id)["close_reason"] == "session_close"
 
 
-def test_late_call_is_shown_as_not_graded():
-    s = Sim(cfg=replace(ON, last_entry="09:40"),
-            start=datetime(2026, 11, 20, 14, 40, tzinfo=timezone.utc))
+def test_a_call_without_a_pick_is_shown_as_not_graded():
+    s = Sim(cfg=ON, strategy=None)
     _reclaim(s)
     d = s.last.decision
-    assert d["call"] == "up" and d["graded"] is False and d["ungraded_reason"] == "late"
+    assert d["call"] == "up" and d["graded"] is False and d["ungraded_reason"] == "no_pick"
     ok = Sim(cfg=ON)
     _reclaim(ok)
     assert ok.last.decision["graded"] is True and ok.last.decision["ungraded_reason"] is None

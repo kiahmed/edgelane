@@ -2,7 +2,7 @@
 
 Pipeline per tick (all plain code, fixed order, deterministic):
 
-  grade open leg on this tick's spot (§12)
+  grade every open pick entry on this tick's spot (§12)
   [1] state-machine agent          → contested / lean posts
   [2] derivatives agent            → wall_pull / dex_skew / flow / pin
   [2b] premium tracker            → strike_pull / skew_drift (brain/premium.py)
@@ -12,7 +12,8 @@ Pipeline per tick (all plain code, fixed order, deterministic):
       at most MAX_REPASS times
   [7] manager: decay → lean → evidence → softmax → decide
   [5]/[6] strategy.build_level_picks for the decided call (R/R lives in strategy.py)
-  grading: close / open legs for the call; session close → loss / zone_held + §13 summary
+  grading: the shown pick's entry (opened the first time a pick_id is shown, then
+           tracked on its own to the close); session close → decide + §13 summary
 
 Belief update (§8.5, exactly), per scenario s ∈ {up, down, range}:
   1. ℓ_s ← λ·ℓ_s,  λ = 0.5 ^ (dt / (EVIDENCE_HALF_LIFE_MIN·60))
@@ -87,17 +88,22 @@ Decisions (spec ambiguities, resolved conservatively)
 * STRUCTURE (with THESIS_LOCK): from wait, a directional call also needs the
   scenario's lean on its side (status 'no_structure' otherwise), so a thesis
   the market just broke isn't re-entered on leftover probability.
-* DONE: zone above_all / below_all → call 'done' (no new call, no leg). Back
+* DONE: zone above_all / below_all → call 'done' (no new call, no pick). Back
   inside the map the call restarts from 'wait' (no dwell — done is not a call).
   No clusters at all → 'wait', status 'no_levels'.
 * Targets: up → (up_target, invalidation_up), down → (down_target,
   invalidation_down), range → target = upper bound, invalidation = lower bound.
+  A pick's graded entry takes them as they are when the pick is first shown.
   Range bounds: when the range comes from a CONTESTED level E, E's neighbours
   (next below E, next above E) — scenario.py gives the zone's levels, and with
   spot just off E's band that zone has E itself as a bound, so ordinary chop
   around E would "leave" it. Otherwise the scenario's zone targets. The same
   bounds go to the strategy as (up_target, down_target) on range calls, so the
   condor's shorts and the graded zone agree. wait / done → none.
+* GRADING (§12) is decoupled from the call: the thesis lock / ratchet / flips
+  move the CALL only. Each pick_id shown is one entry graded on price alone
+  (brain/grading.py); decision.leg / graded / ungraded_reason describe the
+  shown pick's entry.
 * confidence = p of the active call (= p_top except while a flip is pending);
   wait / done → None (no call, no confidence; `p` still carries the
   probabilities). The combined bias still gets p_top (its levels vote is 0 then).
@@ -114,11 +120,11 @@ Decisions (spec ambiguities, resolved conservatively)
   the persisted pick (lvl_picks / lvl_legs stay compact).
 * STRATEGY: [6] runs after the decision (the pick depends on the call). It is
   a lazy import of level_engine.strategy (a StrategyAgent owned by this brain
-  when available); ImportError → no pick, legs still open (shadow grading).
+  when available); ImportError → no pick, so nothing is graded.
   Any exception inside it → pick None for that tick (logged), never a crash.
 * RESTART: on the first tick of a day the brain rebuilds from ctx.day_memory,
   rows strictly before ctx.ts only: ℓ / call / call_since from the last
-  lvl_beliefs row, legs from lvl_legs, board history + spot tape from
+  lvl_beliefs row, pick entries from lvl_legs, board history + spot tape from
   lvl_evidence (progress rows carry `spot`). Watcher anchors / premium
   baselines and the derivatives' raw readings re-form from the next ticks.
   Replaying the same contexts into a fresh brain reproduces the day exactly.
@@ -408,7 +414,7 @@ class LevelBrain:
             self.resolved = True
         legs = self._memory(ctx, "legs")
         if legs:
-            self.grader.restore(legs, ctx.clusters, self.beliefs.call)
+            self.grader.restore(legs, ctx.clusters, self.beliefs.last_ts)
         ev_rows = self._memory(ctx, "evidence")
         last_ev_ts = max((t for t in (_ts(r.get("ts")) for r in ev_rows) if t is not None),
                          default=None)
@@ -702,14 +708,10 @@ class LevelBrain:
             else:
                 pick = None
 
-        # grading (§12)
+        # grading (§12): the shown pick's entry (opened on its first show)
         leg_open, upd = self.grader.on_call(ctx, call, target, inv, pick,
                                             allow_open=not ctx.session_close)
         updates += upd
-        if cfg.thesis_lock and call in ("up", "down"):
-            r = self.grader.ratchet(inv)            # grade against the raised floor too
-            if r:
-                updates.append(r)
         day_summary = None
         if ctx.session_close:
             updates += self.grader.close_session(ctx)
@@ -748,15 +750,17 @@ class LevelBrain:
                                                for s in SCENARIOS
                                                if (s, statemachine_agent.AGENT, "lean") in b.contrib},
                               "call_since": b.call_since.isoformat() if b.call_since else None}}
-        leg = self.grader.current
-        ungraded = None if (leg is not None or call not in CALLS) else (self.grader.skip_reason or "no_leg")
+        leg = self.grader.current if call in CALLS else None
+        graded = leg is not None and leg.result != "void"
+        ungraded = None if (graded or call not in CALLS) else \
+            (leg.ungraded_reason if leg is not None else (self.grader.skip_reason or "no_pick"))
         decision = {"ts": ctx.ts.isoformat(), "symbol": cfg.symbol, "spot": float(ctx.spot),
                     "call": call, "confidence": call_conf, "target_level": _lvl(target),
                     "invalidation_level": _lvl(inv), "zone": sc.zone.to_dict(), "lean": sc.lean,
                     "reason": reason, "pick": pick, "strategies": grid, "p": pr, "status": status, "trace": trace,
                     "premium": self.premium.view, "bias": combined,
                     "leg": leg.summary() if leg else None,
-                    "graded": leg is not None, "ungraded_reason": ungraded}
+                    "graded": graded, "ungraded_reason": ungraded}
         lean_row = [(lean_post, lean_c)] if lean_post else []
         out = BrainOutput(evidence=self._evidence_rows(applied + lean_row), belief=belief, pick=pick,
                           leg_open=leg_open, leg_updates=list(merged.values()),

@@ -118,7 +118,8 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 def _leg_n(leg_id) -> tuple:
-    """Leg ids are f"{trade_date}:{n}" — order by (date, n) numerically."""
+    """Old leg ids were f"{trade_date}:{n}" — order by (date, n) numerically;
+    pick entries (f"{trade_date}:p{pick_id}") rank -1 and tie-break on time."""
     d, _, n = str(leg_id or "").rpartition(":")
     return (d, int(n) if n.isdigit() else -1)
 
@@ -260,7 +261,7 @@ class MemoryStore:
         raise KeyError(leg_id)
 
     def list_recent_legs(self, limit, since=None):
-        closed = [r for r in self.rows["legs"] if r.get("result") is not None
+        closed = [r for r in self.rows["legs"] if r.get("result") not in (None, "void")
                   and (since is None or r.get("trade_date") >= since)]
         closed.sort(key=_recent_key, reverse=True)
         return [copy.deepcopy(r) for r in closed[:max(int(limit), 0)]]
@@ -506,14 +507,15 @@ class PgStore:
         self._q(f"update {self._out_table('legs')} set {sets} where id = %(id)s{extra}",
                 {**f, "id": leg_id, "run_id": self.run_id})
 
-    # leg ids are f"{trade_date}:{n}": the numeric suffix breaks closed_at ties
+    # old leg ids are f"{trade_date}:{n}": the numeric suffix breaks closed_at ties
+    # (pick entries, f"{trade_date}:p{pick_id}", never match → -1)
     _LEG_N = "(case when id ~ ':[0-9]+$' then substring(id from ':([0-9]+)$')::int else -1 end)"
 
     def list_recent_legs(self, limit, since=None):
         t = self._out_table("legs")
         run = " and run_id = %(run_id)s" if self.run_id else ""
         cut = " and trade_date >= %(since)s" if since is not None else ""
-        return self._q(f"select * from {t} where result is not null{run}{cut} "
+        return self._q(f"select * from {t} where result is not null and result <> 'void'{run}{cut} "
                        f"order by closed_at desc nulls last, opened_at desc nulls last, "
                        f"trade_date desc, {self._LEG_N} desc limit %(limit)s",
                        {"run_id": self.run_id, "limit": max(int(limit), 0), "since": since})

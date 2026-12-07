@@ -20,7 +20,7 @@ from .manager import LevelBrain
 
 def create_brain(cfg, strategy="auto") -> LevelBrain:
     """A fresh brain. `strategy`: "auto" (lazy import of level_engine.strategy,
-    none if absent), None (no picks — shadow grading only), or a
+    none if absent), None (no picks — nothing graded), or a
     (pick_fn, reprice_fn) pair (tests / replay)."""
     return LevelBrain(cfg, strategy=strategy)
 

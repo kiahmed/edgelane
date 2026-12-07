@@ -60,7 +60,7 @@ def test_breaking_the_invalidation_ends_the_thesis():
     s.run([7017.0, 7016.0])                          # below U − 2.5
     d = s.last.decision
     assert d["call"] in ("wait", "down") and d["call"] != "up"
-    assert s.leg(leg_id)["result"] == "loss"
+    assert s.leg(leg_id)["result"] is None           # the call ended, the entry runs on (§12)
 
 
 def test_target_hit_rolls_on_to_the_next_level_with_a_ratcheted_invalidation():

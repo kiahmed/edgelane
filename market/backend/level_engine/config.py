@@ -53,7 +53,11 @@ class LevelConfig:
     min_dwell_min: float = 5.0
     max_repass: int = 2
     reach: str = "both"
-    hit_tol_pts: float = 5.0          # §12: directional win = spot within this of the target
+    hit_tol_pts: float = 5.0          # §12: directional win = spot within this of the target;
+                                      # range loss = spot this far outside its bounds
+    min_pick_shown_min: float = 15.0  # §12: a pick's win / loss counts only if it was the shown
+                                      # pick this long (cumulative, until decided / the close)
+                                      # — or was decided (target hit / zone exit) while shown
     pick_switch_margin: float = 5.0   # §8.4: composite pts a challenger needs to replace the pick
     health_hysteresis: float = 0.05   # §8.4: R/R must clear a health band edge by this to change band
     # per-strike premium tracker (brain/premium.py)
@@ -65,15 +69,13 @@ class LevelConfig:
     replay_keep_days: int = 10
     bias_hysteresis: float = 5.0      # combined bias (brain/bias.py): score pts past a band edge
                                       # before the chip's label changes
-    # graded-leg stats (read_api /levels/stats → Matrix win rate, regime, posts, email)
-    # count only legs from this ET trade date on (YYYY-MM-DD; blank = all). Lets a
+    # graded-pick stats (read_api /levels/stats → Matrix win rate, regime, posts, email)
+    # count only entries from this ET trade date on (YYYY-MM-DD; blank = all). Lets a
     # rules change start a clean record without deleting the history.
     stats_since: str = ""
-    # 2026-12-03 loss audit: stops on noise, tiny targets, last-minute entries
-    invalidation_pts: float = 5.0     # a directional thesis / leg breaks this far past its
-                                      # invalidation level (was BUFFER_PTS = 2.5: noise stops)
-    min_target_pts: float = 10.0      # no graded leg when the target is closer than this
-    last_entry: str = "15:45"         # no new graded leg after this ET time (HH:MM)
+    # manager call logic (not grading): a thesis breaks this far past its invalidation
+    # level (2026-12-03 loss audit; was BUFFER_PTS = 2.5 — noise)
+    invalidation_pts: float = 5.0
     tight_box_pts: float = 20.0       # target-to-invalidation narrower than this = chop:
                                       # range (or wait), never a direction; 0 = off
     # manager (brain/manager.py)
@@ -98,10 +100,6 @@ class LevelConfig:
         return _hhmm(self.session.split("-")[1])
 
     @property
-    def last_entry_time(self) -> time:
-        return _hhmm(self.last_entry)
-
-    @property
     def ratio_lock(self) -> time:
         return _hhmm(self.ratio_lock_time)
 
@@ -124,9 +122,10 @@ class LevelConfig:
             raise ConfigError("EVIDENCE_DEDUP_EPS must be >= 0")
         if self.tight_box_pts < 0:
             raise ConfigError("TIGHT_BOX_PTS must be >= 0")
-        if self.invalidation_pts < self.buffer_pts or self.min_target_pts < 0:
-            raise ConfigError("INVALIDATION_PTS must be >= BUFFER_PTS and MIN_TARGET_PTS >= 0")
-        _hhmm(self.last_entry)
+        if self.invalidation_pts < self.buffer_pts:
+            raise ConfigError("INVALIDATION_PTS must be >= BUFFER_PTS")
+        if self.min_pick_shown_min < 0:
+            raise ConfigError("MIN_PICK_SHOWN_MIN must be >= 0")
         if self.stats_since:
             try:
                 date.fromisoformat(self.stats_since)

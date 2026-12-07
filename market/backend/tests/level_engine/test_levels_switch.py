@@ -19,7 +19,7 @@ from ._brain_sim import Sim, drift, reclaim_upper
 
 DEFAULT = LevelConfig()
 # Exact-spot tests below are written for HIT_TOL_PTS=2.0 (the pre-2026-11-24 default).
-CFG = LevelConfig(hit_tol_pts=2.0, invalidation_pts=2.5, min_target_pts=0.0, last_entry="16:00",
+CFG = LevelConfig(hit_tol_pts=2.0, invalidation_pts=2.5, min_pick_shown_min=0.0,
                   tight_box_pts=0.0)
 TD = date(2026, 11, 20)
 T0 = datetime(2026, 11, 20, 15, 0, tzinfo=timezone.utc)
@@ -36,7 +36,7 @@ def test_hit_tol_config_default_and_override():
 
 
 # ============================================================================
-# binary grading — Grader driven directly (exact spots)
+# binary grading (§12 — full rule in test_brain_grading.py)
 # ============================================================================
 @dataclass(frozen=True)
 class Lvl:
@@ -55,132 +55,53 @@ class Ctx:
     session_close: bool = False
 
 
-U, Y, L = Lvl("c:U", 7020.0, "U"), Lvl("c:Y", 7040.0, "Y"), Lvl("c:L", 7000.0, "L")
+U, Y = Lvl("c:U", 7020.0, "U"), Lvl("c:Y", 7040.0, "Y")
 
 
-class G:
-    def __init__(self, call="up", target=Y, inv=U, spot=7025.0, cfg=CFG):
-        self.g, self.cfg, self.ts = Grader(cfg), cfg, T0
-        row, _ = self.g.on_call(self.ctx(spot), call, target, inv, None)
-        assert row is not None
-        self.id = row["id"]
-        self.row = row
-
-    def ctx(self, spot, **kw):
-        self.ts += timedelta(seconds=20)
-        return Ctx(spot=spot, ts=self.ts, cfg=self.cfg, **kw)
-
-    def mark(self, spot):
-        return self.g.mark(self.ctx(spot))
-
-    @property
-    def leg(self):
-        return self.g.legs[0]                 # the leg opened in __init__
+def _open(cfg=CFG, spot=7025.0):
+    g = Grader(cfg)
+    row, _ = g.on_call(Ctx(spot=spot, ts=T0, cfg=cfg), "up", Y, U, {"pick_id": "p1"})
+    return g, row
 
 
-def test_leg_row_carries_levels_and_binary_fields():
-    g = G()
-    assert g.row["target_level"] == {"price": 7040.0, "name": "Y"}
-    assert g.row["invalidation_level"] == {"price": 7020.0, "name": "U"}
-    assert g.row["close_reason"] is None and g.row["exit_spot"] is None
-
-
-def test_hit_within_tolerance_is_a_win():
-    g = G()
-    assert g.mark(7037.9) == [] or g.leg.open                        # 2.1 short: open
-    assert g.leg.open
-    upd = g.mark(7038.0)                                             # exactly HIT_TOL_PTS
-    assert g.leg.result == "win" and g.leg.close_reason == "target"
-    assert g.leg.exit_spot == 7038.0 and g.leg.time_to_target_min is not None
+def test_leg_row_carries_levels_pick_and_binary_fields():
+    g, row = _open()
+    assert row["id"] == f"{TD.isoformat()}:pp1" and row["pick"] == {"pick_id": "p1"}
+    assert row["target_level"] == {"price": 7040.0, "name": "Y"}
+    assert row["invalidation_level"] == {"price": 7020.0, "name": "U"}
+    assert row["close_reason"] is None and row["exit_spot"] is None and row["result"] is None
+    upd = g.mark(Ctx(spot=7038.0, ts=T0 + timedelta(seconds=20)))   # within HIT_TOL 2.0
     assert upd[0]["result"] == "win" and upd[0]["close_reason"] == "target"
     assert upd[0]["exit_spot"] == 7038.0
 
 
-def test_down_hit_within_tolerance_mirrors():
-    g = G(call="down", target=L, inv=U, spot=7015.0)
-    g.mark(7002.5)
-    assert g.leg.open
-    g.mark(7001.9)
-    assert g.leg.result == "win" and g.leg.close_reason == "target"
-
-
-def test_near_miss_then_flip_is_a_loss():
-    g = G()
-    g.mark(7037.5)                                                   # 2.5 short of Y: no hit
-    assert g.leg.open
-    _, upd = g.g.on_call(g.ctx(7030.0), "down", L, Y, None)
-    assert g.leg.result == "loss" and g.leg.close_reason == "flipped"
-    assert g.leg.exit_spot == 7030.0 and g.leg.time_to_target_min is None
-    assert upd[0]["close_reason"] == "flipped"
-
-
-def test_near_miss_then_session_close_is_a_loss():
-    g = G()
-    g.mark(7037.99)
-    upd = g.g.close_session(g.ctx(7036.0, session_close=True))
-    assert g.leg.result == "loss" and g.leg.close_reason == "session_close"
-    assert upd[0]["exit_spot"] == 7036.0
-
-
-def test_invalidation_is_a_loss_with_reason():
-    g = G()
-    g.mark(7017.4)                                                   # U − 2.6 < −BUFFER
-    assert g.leg.result == "loss" and g.leg.close_reason == "invalidation"
-
-
 def test_default_tolerance_is_five_points_of_the_target():
-    g = G(cfg=DEFAULT)                                               # target Y 7040
-    g.mark(7034.9)
-    assert g.leg.open                                                # 5.1 short: open
-    g.mark(7035.0)
-    assert g.leg.result == "win" and g.leg.close_reason == "target"
-
-
-def test_tolerance_is_configurable():
-    cfg = CFG.with_overrides(hit_tol_pts=0.0)
-    g = G(cfg=cfg)
-    g.mark(7039.9)
-    assert g.leg.open
-    g.mark(7040.0)
-    assert g.leg.result == "win"
-
-
-def test_range_held_and_exit():
-    g = G(call="range", target=U, inv=L, spot=7010.0)
-    g.mark(7019.0)
-    _, upd = g.g.on_call(g.ctx(7012.0), "up", Y, U, None)
-    assert g.leg.result == "win" and g.leg.close_reason == "zone_held"
-    assert g.leg.exit_spot == 7012.0
-
-    g2 = G(call="range", target=U, inv=L, spot=7010.0)
-    g2.mark(7023.0)                                                   # U + 3 > band
-    assert g2.leg.result == "loss" and g2.leg.close_reason == "zone_exit"
-
-    g3 = G(call="range", target=U, inv=L, spot=7010.0)
-    g3.g.close_session(g3.ctx(7011.0, session_close=True))
-    assert g3.leg.result == "win" and g3.leg.close_reason == "zone_held"
+    g, _ = _open(cfg=DEFAULT)
+    g.mark(Ctx(spot=7034.9, ts=T0 + timedelta(seconds=20), cfg=DEFAULT))
+    assert g.legs[0].open                                            # 5.1 short: open
+    g.mark(Ctx(spot=7035.0, ts=T0 + timedelta(seconds=40), cfg=DEFAULT))
+    assert g.legs[0].result == "win"                                 # hit while shown
 
 
 def test_restore_reads_close_reason_exit_spot_and_level_columns():
-    g = G()
-    g.mark(7038.0)
-    row = {**g.row, **g.leg.fields()}
+    g, row = _open()
+    g.mark(Ctx(spot=7038.0, ts=T0 + timedelta(seconds=20)))
     h = Grader(CFG)
-    h.restore([row], clusters=[], current_call="up")                # levels not in clusters
+    h.restore([{**row, **g.legs[0].fields()}], clusters=[])         # levels from the row
     leg = h.legs[0]
     assert leg.close_reason == "target" and leg.exit_spot == 7038.0
     assert leg.target_price == 7040.0 and leg.inv_name == "U"
 
 
 def test_day_summary_is_binary_and_tolerates_old_rows():
-    g = G()
-    g.mark(7038.0)
+    g, _ = _open()
+    g.mark(Ctx(spot=7038.0, ts=T0 + timedelta(seconds=20)))
     old = Grader(CFG)
     old.restore([{"id": f"{TD}:7", "call": "down", "opened_at": T0, "entry_spot": 7010.0,
                   "result": "flipped"},
                  {"id": f"{TD}:8", "call": "up", "opened_at": T0, "entry_spot": 7010.0,
-                  "result": "unresolved"}], [], None)
-    stats = leg_stats(g.g.legs + old.legs)
+                  "result": "unresolved"}], [])
+    stats = leg_stats(g.legs + old.legs)
     t = stats["total"]
     assert set(t) == {"n", "win", "loss", "open", "hit_rate"}           # no flipped / unresolved
     assert (t["n"], t["win"], t["loss"], t["hit_rate"]) == (3, 1, 2, round(1 / 3, 4))
@@ -198,8 +119,7 @@ def test_real_brain_legs_are_binary():
     assert s.mem.rows["legs"]
     for r in s.mem.rows["legs"]:
         assert r["result"] in ("win", "loss")
-        assert r["close_reason"] in ("target", "invalidation", "flipped", "session_close",
-                                     "zone_held", "zone_exit")
+        assert r["close_reason"] in ("target", "session_close", "zone_held", "zone_exit")
         assert r["exit_spot"] is not None
 
 
@@ -339,6 +259,7 @@ def test_memory_store_recent_and_open_legs():
     m.insert("legs", _leg(d1, 1, t(d1, 15), t(d1, 18), "loss"))
     m.insert("legs", _leg(d1, 2, t(d1, 16), t(d1, 17), "win"))
     m.insert("legs", _leg(d1, 10, t(d1, 19), None, None))
+    m.insert("legs", _leg(d1, 11, t(d1, 19), t(d1, 20), "void"))          # not graded
     assert [r["id"] for r in m.list_recent_legs(50)] == [f"{d1}:1", f"{d1}:2", f"{d0}:1"]
     assert [r["id"] for r in m.list_recent_legs(1)] == [f"{d1}:1"]
     assert m.list_recent_legs(0) == []

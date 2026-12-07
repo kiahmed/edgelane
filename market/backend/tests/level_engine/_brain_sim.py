@@ -23,11 +23,11 @@ from level_engine.scenario import map_scenario
 # THESIS_LOCK / OPEN_WAIT off: these paths test the probability / dwell / flip
 # mechanics underneath (still the THESIS_LOCK=false path). The lock and the
 # open wait have their own tests (test_brain_thesis.py) with them on.
-# Also the pre-2026-12-03 break / entry geometry (invalidation 2.5 = BUFFER_PTS,
-# no min target, entries until the close); the new defaults have their own tests.
+# Also the pre-2026-12-03 break geometry (invalidation 2.5 = BUFFER_PTS) and no
+# minimum shown time (MIN_PICK_SHOWN_MIN=0: every pick shown counts); the new
+# defaults have their own tests.
 CFG = LevelConfig(hit_tol_pts=2.0, thesis_lock=False, open_wait=False,
-                  invalidation_pts=2.5, min_target_pts=0.0, last_entry="16:00",
-                  tight_box_pts=0.0)
+                  invalidation_pts=2.5, min_pick_shown_min=0.0, tight_box_pts=0.0)
 TD = date(2026, 11, 20)
 T0 = datetime(2026, 11, 20, 14, 40, tzinfo=timezone.utc)
 LEVELS = ((6980.0, "W"), (7000.0, "L"), (7020.0, "U"), (7040.0, "Y"))
@@ -73,6 +73,33 @@ def bias(flow_call_m=None, flow_put_m=None, net_dex=None, put_wall=None, call_wa
     return b
 
 
+class LevelPicks:
+    """Stand-in strategy: one pick per (call, levels) — pick_id changes when the
+    call's target (range: bounds) changes, like a re-struck real pick. No marks."""
+
+    def pick(self, ctx, call, up_t, dn_t, inv):
+        if call == "range":
+            if up_t is None or dn_t is None:
+                return None
+            key = f"{up_t.name}-{dn_t.name}"
+        else:
+            t = up_t if call == "up" else dn_t
+            if t is None:
+                return None
+            key = t.name
+        return {"pick_id": f"{call}-{key}", "strategy": "test", "spread_type": "debit",
+                "legs": []}
+
+    @staticmethod
+    def reprice(pick, contracts):
+        return None
+
+
+def level_picks():
+    lp = LevelPicks()
+    return (lp.pick, lp.reprice)
+
+
 class Memory:
     """The runtime's persistence, reduced to what day_memory returns."""
 
@@ -102,10 +129,12 @@ class Memory:
 
 
 class Sim:
-    def __init__(self, levels=LEVELS, cfg=CFG, strategy=None, bias_dict=None, start=T0):
+    def __init__(self, levels=LEVELS, cfg=CFG, strategy="picks", bias_dict=None, start=T0):
         self.cfg = cfg
         self.clusters = [cl(p, n) for p, n in levels]
         self.m = sm.LevelMap(self.clusters, cfg)
+        if strategy == "picks":                  # default: a pick on every call (graded)
+            strategy = level_picks()
         self.brain = create_brain(cfg, strategy=strategy)
         self.ts, self.prev = start, None
         self.bias = bias_dict if bias_dict is not None else bias()

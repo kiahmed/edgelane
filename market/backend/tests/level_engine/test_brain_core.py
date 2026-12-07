@@ -10,7 +10,7 @@ import pytest
 from level_engine.brain import WEIGHTS, Evidence, create_brain
 from level_engine.brain.manager import Beliefs
 
-from ._brain_sim import CFG, Sim, drift, reclaim_upper
+from ._brain_sim import CFG, Sim, drift, level_picks, reclaim_upper
 
 
 # ---- board ----
@@ -146,15 +146,14 @@ def test_restart_restores_call_beliefs_and_open_leg():
     reclaim_upper(s, hold_sec=600)
     last = s.last
     leg_id = s.mem.rows["legs"][-1]["id"]
-    s.brain = create_brain(CFG, strategy=None)          # process restart, same store
+    s.brain = create_brain(CFG, strategy=level_picks())  # process restart, same store
     o = s.tick(7028.2)
     assert o.decision["call"] == "up"
     assert o.belief["logodds"]["up"] > 0.9 * last.belief["logodds"]["up"]
-    assert s.brain.grader.current.id == leg_id
+    assert s.brain.grader.current.id == leg_id           # same pick → same entry
     s.ramp(7028.2, 7041, 120)
     assert s.leg(leg_id)["result"] == "win"
-    n = int(leg_id.rsplit(":", 1)[1])
-    assert all(int(r["id"].rsplit(":", 1)[1]) <= n + 1 for r in s.mem.rows["legs"])
+    assert len({r["id"] for r in s.mem.rows["legs"]}) == len(s.mem.rows["legs"])
 
 
 # ---- strategy seam ----
@@ -198,7 +197,7 @@ def test_strategy_exception_means_no_pick_not_a_crash():
     s = Sim(strategy=(fs.pick, fs.reprice))
     reclaim_upper(s, hold_sec=120)
     assert fs.calls and s.last.pick is None and s.last.decision["call"] == "up"
-    assert s.legs_opened()                              # shadow leg still opens
+    assert s.legs_opened() == []                        # no pick → nothing graded
 
 
 def test_no_pick_on_done():

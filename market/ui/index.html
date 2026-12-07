@@ -1260,11 +1260,11 @@
       if (t) parts.push(`target ${t}`);
       if (inv) parts.push(`invalidation ${inv}`);
       if (callSrc.confidence != null) parts.push(`conf ${Number(callSrc.confidence).toFixed(2)}`);
-      // A call the self-evaluation will never score (late in the session, target
-      // too close, re-entry after a loss): say so, so it isn't read as a graded call.
+      // A call the self-evaluation will not score (no pick, the pick already at its
+      // target when shown, shown < 15 min): say so, so it isn't read as a graded call.
       if (ld && ld.graded === false && ['up', 'down', 'range'].includes(String(callSrc.call))) {
-        const why = { late: 'after 3:45 PM', too_close: 'target too close', after_loss: 'after a loss on this call',
-                      no_levels: 'no levels' }[ld.ungraded_reason] || 'not scored';
+        const why = { no_pick: 'no pick', at_target: 'already at target', outside_zone: 'already outside the range',
+                      short: 'shown < 15 min', no_levels: 'no levels' }[ld.ungraded_reason] || 'not scored';
         parts.push(`not graded — ${why}`);
       }
       callTxt = parts.join(' · ');

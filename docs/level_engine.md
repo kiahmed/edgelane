@@ -171,12 +171,13 @@ role (§5.1), never the service_role key.
 | `MIN_DWELL_MIN` | `5` | minimum time between flips |
 | `MAX_REPASS` | `2` | manager follow-up passes per tick |
 | `REACH` | `both` | risk/reward computes `near` and `extreme` |
-| `HIT_TOL_PTS` | `5.0` | grading (§12): a directional leg wins when spot comes within this many SPX points of its target at any point before the leg ends (≈ $0.50 on SPY — SPY levels are graded in SPX space) |
+| `HIT_TOL_PTS` | `5.0` | grading (§12): a directional pick wins when spot comes within this many SPX points of its target; a range pick loses when spot gets this far outside its bounds (≈ $0.50 on SPY — SPY levels are graded in SPX space) |
+| `MIN_PICK_SHOWN_MIN` | `15` | grading (§12): a pick's win / loss counts only if it was the shown pick this many minutes in all (until decided / the close), or its outcome was decided while still shown (target hit / zone exit); else not counted ("shown < 15 min") |
 | `HEALTH_HYSTERESIS` | `0.05` | strategy (§8.4): a candidate keeps its R/R health band until R/R clears the band edge by this much (an R/R on 0.30 flipped thin ↔ capital trap every tick, a ±25 composite swing) |
 | `PREMIUM_PULL_MIN` / `PREMIUM_IV_SCALE_PTS` / `PREMIUM_EXCESS_SCALE` / `PREMIUM_SKEW_SCALE_PTS` | `0.25` / `2.0` / `0.5` / `2.0` | premium tracker (§8.2b): pull / fade cut, and the tanh scales of IV drift, excess premium and skew drift |
 | `THESIS_LOCK` / `OPEN_WAIT` | `true` / `true` | manager (§8.5): commit-and-hold to the invalidation level; no first call until a level settles |
-| `INVALIDATION_PTS` / `MIN_TARGET_PTS` / `LAST_ENTRY` | `5.0` / `10.0` / `15:45` | thesis + grading (2026-12-03 loss audit): break distance past the invalidation level; no graded leg with a closer target or after this ET time |
-| `STATS_SINCE` | blank | graded-leg stats (win rate / regime / posts / email) count only legs from this trade date on — a clean record after a rules change |
+| `INVALIDATION_PTS` | `5.0` | manager call logic only (§8.5, 2026-12-03 loss audit): a thesis breaks this far past its invalidation level — not a grading stop |
+| `STATS_SINCE` | blank | graded-pick stats (win rate / regime / posts / email) count only picks from this trade date on — a clean record after a rules change |
 | `BIAS_HYSTERESIS` | `5.0` | combined bias (§8.5): score points past a band edge before the chip label changes |
 | `REPLAY_KEEP_DAYS` | `10` | retention (§13): trading days of `lvl_ticks` kept for replay / the scorecard |
 | `PICK_SWITCH_MARGIN` | `5.0` | strategy (§8.4): composite points a challenger must beat the current pick by to replace it (stops near-tied picks swapping every tick) |
@@ -195,7 +196,7 @@ role (§5.1), never the service_role key.
 | `lvl_evidence` | `trade_date`, `ts`, `agent`, `scenario` (up\|down\|range), `weight` (−1…+1), `kind`, `detail` (jsonb), `reason` (text) | the shared board |
 | `lvl_beliefs` | `trade_date`, `ts`, `p_up`, `p_down`, `p_range`, `call`, `target_level_id`, `invalidation_level_id`, `confidence`, `trace` (text) | one row per tick |
 | `lvl_picks` | `trade_date`, `ts`, `pick` (jsonb, `engine_pick` shape + level fields) | on change only |
-| `lvl_legs` | `id`, `trade_date`, `opened_at`, `call`, `target_level_id`, `invalidation_level_id`, `entry_spot`, `exit_spot`, `target_level` / `invalidation_level` (jsonb {price,name}), `pick` (jsonb), `closed_at`, `result` (win\|loss — binary, §12; old flipped\|unresolved rows tolerated), `close_reason` (target\|invalidation\|flipped\|session_close\|zone_held\|zone_exit), `progress_pct`, `mae_pts`, `time_to_target_min`, `strategy_pnl` | grading (§12) |
+| `lvl_legs` | `id` (`{trade_date}:p{pick_id}`), `trade_date`, `opened_at`, `call`, `target_level_id`, `invalidation_level_id`, `entry_spot`, `exit_spot`, `target_level` / `invalidation_level` (jsonb {price,name}, fixed at open), `pick` (jsonb), `closed_at`, `result` (win\|loss\|void — §12; old flipped\|unresolved rows tolerated), `close_reason` (target\|session_close\|zone_exit\|zone_held; old invalidation\|flipped rows tolerated), `ungraded_reason` (void: short\|at_target\|outside_zone\|no_levels), `shown_min`, `last_shown_at`, `progress_pct`, `mae_pts`, `time_to_target_min`, `strategy_pnl` | grading (§12) — one row per pick shown |
 | `lvl_day_summary` | `trade_date`, `close`, `final_zone`, `levels_outcome` (jsonb: per level held/failed/broken/contested/untested), `legs` (counts), `notes` | end of day (§13), read-only after close |
 
 ### 5.1 Database roles (least privilege)
@@ -538,31 +539,38 @@ Same keys as `engine_pick` (§2), plus:
 The tile shows one compact line for `rr`:
 `Near: risk $310 → +$900 at 7,280 · Extreme: risk $85 → +$1,400 at 7,320`.
 
-## 12. Grading (event-based, by level — binary, revised 2026-11-23)
+## 12. Grading (the true outcome of every pick — revised 2026-12-07)
 
-- A **leg** opens when the manager makes a call (up/down/range) with a pick.
-- **Directional legs are binary:** `win` if spot comes within `HIT_TOL_PTS`
-  (default 5.0 SPX pts, revised 2026-11-24 from 2.0 — "within the 5-point
-  vicinity of the target"; SPY levels are graded in SPX space, so ≈ $0.50 on
-  SPY) of the target level at any point before the leg ends; otherwise `loss`.
-  The leg ends on the first of: target hit (`win`), invalidation broken
-  (`loss`), call flips (`loss` unless hit), session close (`loss` unless hit).
-  `close_reason` records which (`target | invalidation | flipped |
-  session_close`). A short-lived "progressed" win (15 min / 5 pts toward the
-  target) was tried and removed the same day: it closed a leg as a win on its
-  first excursion even if the leg later broke invalidation.
-- **Range legs:** `win` if price holds the zone until the call changes or the
-  close; `loss` if it leaves (`close_reason` `zone_held | zone_exit`).
-- Recorded: time to target, max adverse excursion, progress %, strategy P&L at
-  close (legs repriced from the feed's contracts).
-- Win rate = wins / (wins + losses). Stats: hit rate per call type and **per level
-  name**. Served by `GET /levels/stats/{symbol}` for Matrix's outcomes tile.
+- **One entry per pick:** every distinct `pick_id` the manager shows on a call
+  (up / down / range) is one graded entry, opened the first time it is shown
+  (levels fixed then); shown again later = the same entry. No pick → nothing graded.
+- **Held to the close, on its own:** later picks, call changes, flips and the
+  thesis lock / ratchet never close it (they move the *call*, not the grade).
+  - Directional: `win` (`target`) as soon as spot comes within `HIT_TOL_PTS`
+    of its target; else `loss` (`session_close`) at the close.
+  - Range: `loss` (`zone_exit`) as soon as spot leaves
+    `[lower − HIT_TOL_PTS, upper + HIT_TOL_PTS]`; else `win` (`zone_held`) at the close.
+- **Only picks that lasted count (symmetric):** the win / loss counts if the
+  pick was the shown pick for ≥ `MIN_PICK_SHOWN_MIN` in total (shown time up to
+  when its outcome is decided, or the close), or its outcome was decided while
+  it was still shown — a directional target hit (win) or a range zone exit
+  (loss). Otherwise the entry is `void`, `ungraded_reason` `short` ("shown <
+  15 min"): kept, out of every stat.
+- **No free wins:** a directional pick whose target is already within
+  `HIT_TOL_PTS` of spot when first shown (`at_target`), or a range pick with
+  spot already outside its widened bounds (`outside_zone`), is `void` at once.
+- Recorded (informational): exit spot, time to target, max adverse excursion,
+  progress %, strategy P&L (repriced from the feed's contracts).
+- Win rate = wins / (wins + losses), per call type and **per target level
+  name**; `STATS_SINCE` cuts the history. Served by `GET /levels/stats/{symbol}`
+  (contract C3, `void` rows excluded) for Matrix's outcomes tile.
 - With `MATRIX_DECISION_SOURCE=levels` the legacy evaluator does not grade (§3.4).
 
 ## 13. End of day
 
 At session close: `lvl_day_summary` — close, final zone, each level's outcome
-(held as support / resistance, failed, broken, contested, untested), leg counts,
+(held as support / resistance, failed, broken, contested, untested), pick-entry
+counts (win / loss, plus `not_counted` by reason),
 `coverage` (ticks, first / last, longest gap — the 4:15 email reads it) and
 `premium` (final per-level pull / fade, put skew + drift, ATM IV, net signed
 call / put volume; migration 0039). Read-only afterwards. (Using it to seed the
