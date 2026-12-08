@@ -67,6 +67,8 @@ REPLAY_KEEP_DAYS=10
 # graded-pick stats (Matrix win rate / regime / posts / email) count only picks from this
 # ET trade date on (YYYY-MM-DD; blank = all) — a clean record after a rules change
 STATS_SINCE=
+# the graded record (win rate / regime / posts) restarts every trading day; past days stay for replay
+STATS_DAILY=true
 # least-privilege Postgres roles (docs §5.1) — never the service_role key
 LVL_DB_URL=
 LVL_REPLAY_DB_URL=

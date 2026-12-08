@@ -177,6 +177,7 @@ role (§5.1), never the service_role key.
 | `PREMIUM_PULL_MIN` / `PREMIUM_IV_SCALE_PTS` / `PREMIUM_EXCESS_SCALE` / `PREMIUM_SKEW_SCALE_PTS` | `0.25` / `2.0` / `0.5` / `2.0` | premium tracker (§8.2b): pull / fade cut, and the tanh scales of IV drift, excess premium and skew drift |
 | `THESIS_LOCK` / `OPEN_WAIT` | `true` / `false` | manager (§8.5): commit-and-hold to the invalidation level; OPEN_WAIT (removed 2026-12-08, off) would block the first call until a level settles |
 | `INVALIDATION_PTS` | `5.0` | manager call logic only (§8.5, 2026-12-03 loss audit): a thesis breaks this far past its invalidation level — not a grading stop |
+| `STATS_DAILY` | `true` | graded-leg stats restart every ET trading day (new levels, new numbers); past days stay in the DB for replay / the scorecard |
 | `STATS_SINCE` | blank | graded-pick stats (win rate / regime / posts / email) count only picks from this trade date on — a clean record after a rules change |
 | `BIAS_HYSTERESIS` | `5.0` | combined bias (§8.5): score points past a band edge before the chip label changes |
 | `REPLAY_KEEP_DAYS` | `10` | retention (§13): trading days of `lvl_ticks` kept for replay / the scorecard |

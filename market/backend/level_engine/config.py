@@ -73,6 +73,7 @@ class LevelConfig:
     # count only entries from this ET trade date on (YYYY-MM-DD; blank = all). Lets a
     # rules change start a clean record without deleting the history.
     stats_since: str = ""
+    stats_daily: bool = True          # the graded record restarts every trading day (ET)
     # manager call logic (not grading): a thesis breaks this far past its invalidation
     # level (2026-12-03 loss audit; was BUFFER_PTS = 2.5 — noise)
     invalidation_pts: float = 5.0

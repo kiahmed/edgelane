@@ -13,7 +13,7 @@ from level_engine.store import MemoryStore
 from level_engine.tick import TickRunner
 
 TD = date(2026, 11, 20)              # a Friday
-CFG = LevelConfig()
+CFG = LevelConfig(stats_daily=False)   # fixtures are dated 2026-11-20; daily stats tested on their own
 
 
 def et(h: int, m: int, s: int = 0, d: date = TD) -> datetime:

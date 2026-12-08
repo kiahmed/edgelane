@@ -184,3 +184,25 @@ def test_stats_helpers_tolerate_json_strings_and_shadow_legs():
     assert g["target_level"] == {"price": 7040, "name": "Y"} and g["pick_id"] is None
     assert stats_counts([g])["by_level"] == {"Y": {"n": 1, "wins": 0, "losses": 1,
                                                     "win_rate": 0.0}}
+
+
+def test_stats_restart_every_trading_day(monkeypatch):
+    """STATS_DAILY (default): yesterday's graded legs never count today; they
+    stay in the store for replay."""
+    from datetime import date as _d
+    import level_engine.read_api as ra
+    monkeypatch.setattr(ra, "today_et", lambda: _d(2026, 12, 8))
+    from level_engine.config import LevelConfig
+    from level_engine.store import MemoryStore
+    store = MemoryStore()
+    for d, res in ((_d(2026, 12, 7), "win"), (_d(2026, 12, 8), "loss")):
+        store.insert("legs", {"id": f"{d}:1", "trade_date": d, "result": res, "call": "up"})
+
+    class R:
+        cfg, trade_date = LevelConfig(), _d(2026, 12, 8)
+        store = None
+    from fastapi.testclient import TestClient
+    app = ra.create_read_app(R(), store=store)
+    body = TestClient(app).get("/levels/stats/SPX").json()
+    assert [l["trade_date"] for l in body["legs"]] == ["2026-12-08"] and body["since"] == "2026-12-08"
+    assert len(store.rows["legs"]) == 2

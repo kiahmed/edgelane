@@ -29,7 +29,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .brain.day_summary import binary_result
-from .clock import ET
+from .clock import ET, today_et
 from .levels import build_clusters, convert_levels
 from .store import Store
 
@@ -183,12 +183,18 @@ def create_read_app(runner, store: Store | None = None) -> FastAPI:
         if not _sym_ok(symbol) or not 1 <= limit <= STATS_LIMIT_MAX:
             return _nf()
         since = date.fromisoformat(cfg.stats_since) if cfg.stats_since else None
+        if cfg.stats_daily:
+            # every session starts fresh (owner 2026-12-08: new levels, new
+            # numbers) — past days stay in the DB for replay / the scorecard
+            today = today_et()
+            since = today if since is None or since < today else since
         legs = [leg_view(r) for r in st.list_recent_legs(limit, since=since)]
         td = runner.trade_date
         open_row = st.get_open_leg(td) if td is not None else None
         return _j({"symbol": cfg.symbol, "as_of": datetime.now(timezone.utc).isoformat(),
                    "legs": legs, "open_leg": leg_view(open_row) if open_row else None,
-                   "counts": stats_counts(legs), "since": cfg.stats_since or None})
+                   "counts": stats_counts(legs),
+                   "since": since.isoformat() if since is not None else None})
 
     @app.get("/levels/day/{day}")
     def day(day: str):
