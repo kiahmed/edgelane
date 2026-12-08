@@ -50,10 +50,12 @@ PREMIUM_SKEW_SCALE_PTS=2.0
 # §8.5 call logic (not grading): a thesis breaks this far past its invalidation level (was
 # BUFFER_PTS = 2.5 — broke on noise)
 INVALIDATION_PTS=5.0
-# §8.5 commit-and-hold: a call changes only when its (ratcheting) invalidation breaks;
-# no first call until a level settles
+# §7.2 outside the map: target the way back to the last level (true) or stop for the day (false)
+OUTSIDE_MAP_BACK=true
+# §8.5 commit-and-hold: a call changes only when its (ratcheting) invalidation breaks
 THESIS_LOCK=true
-OPEN_WAIT=true
+# OPEN_WAIT blocked the first call until a level settled — off since 2026-12-08
+OPEN_WAIT=false
 # §8.5 combined bias (Matrix chip): score pts past a band edge before the label changes
 BIAS_HYSTERESIS=5.0
 # §13 retention: trading days of lvl_ticks kept for replay / make levels-scorecard

@@ -88,7 +88,15 @@ Decisions (spec ambiguities, resolved conservatively)
 * STRUCTURE (with THESIS_LOCK): from wait, a directional call also needs the
   scenario's lean on its side (status 'no_structure' otherwise), so a thesis
   the market just broke isn't re-entered on leftover probability.
-* DONE: zone above_all / below_all → call 'done' (no new call, no pick). Back
+* OUTSIDE THE MAP (OUTSIDE_MAP_BACK, revised 2026-12-07): above / below every
+  level the call is not 'done' — the target is the way BACK to the last level
+  (scenario.py) and the invalidation is the day's extreme beyond the map (a
+  synthetic level the manager tracks; a new extreme by INVALIDATION_PTS past it
+  ends the thesis). The back direction is exempt from the structure gate (there
+  is no level event out there) and from TIGHT_BOX_PTS (the box is level ↔
+  extreme, not two levels); every other rule — evidence margins, the premium
+  tracker on that level's strikes, the thesis lock, grading — is unchanged.
+* DONE (OUTSIDE_MAP_BACK=false, v1): zone above_all / below_all → call 'done' (no new call, no pick). Back
   inside the map the call restarts from 'wait' (no dwell — done is not a call).
   No clusters at all → 'wait', status 'no_levels'.
 * Targets: up → (up_target, invalidation_up), down → (down_target,
@@ -134,9 +142,11 @@ from __future__ import annotations
 import json
 import logging
 import math
+from dataclasses import replace as dc_replace
 from datetime import datetime
 
 from ..context import BrainOutput
+from ..levels import Cluster
 from ..state_machine import CONTESTED, SETTLE_STATES, TESTING
 from . import derivatives, statemachine_agent
 from .bias import CombinedBias
@@ -257,8 +267,12 @@ def wait_reason(ctx, call: str, status: str, p: dict) -> str:
     if z.kind in ("above_all", "below_all"):
         edge = z.lower if z.kind == "above_all" else z.upper
         side = "above" if z.kind == "above_all" else "below"
-        return f"{side} all levels ({_nm(edge)}) — done for the day" if edge is not None \
-            else f"{side} all levels — done for the day"
+        if not getattr(cfg, "outside_map_back", True):
+            return f"{side} all levels ({_nm(edge)}) — done for the day" if edge is not None \
+                else f"{side} all levels — done for the day"
+        way = "back up" if z.kind == "below_all" else "back down"
+        return (f"{side} all levels — watching for a move {way} to {_nm(edge)}"
+                if edge is not None else f"{side} all levels")
     lm, ref = ctx.level_map, sc.reference_level
 
     def tracker(c):
@@ -353,6 +367,7 @@ class LevelBrain:
         self.bias = CombinedBias(self.cfg)
         self.grader = Grader(self.cfg, self._reprice_fn)
         self.thesis: dict | None = None          # {"call", "inv"| "upper"/"lower": Cluster}
+        self.out_extreme: float | None = None    # day's extreme since price left the map
         self.resolved = False                    # a level settled today (OPEN_WAIT)
         self.transitions: list[dict] = []
         self.summary_done = False
@@ -442,16 +457,17 @@ class LevelBrain:
         ranked = sorted(SCENARIOS, key=lambda s: (-p[s], SCENARIOS.index(s)))
         top, second = ranked[0], ranked[1]
         lead = p[top] - p[second]
-        tgt, inv = _targets(sc, top, ctx.level_map)
+        tgt, inv = self._targets_for(ctx, top)
         has_levels = tgt is not None and inv is not None
+        back = self._back_dir(ctx) == top
         if cfg.thesis_lock and cur in CALLS and self.thesis is not None \
                 and self.thesis.get("call") == cur:
             if not self._thesis_broken(ctx):
                 return cur, "locked"
             # the structure broke: the decisive new call, else wait (no dwell)
             if top != cur and lead >= cfg.decide_margin and has_levels and not thin \
-                    and (top == "range" or sc.lean == top):
-                if top in ("up", "down") and self._tight(tgt, inv, cfg):
+                    and (top == "range" or sc.lean == top or back):
+                if top in ("up", "down") and not back and self._tight(tgt, inv, cfg):
                     return self._tight_call(sc, ctx, cur)
                 return top, "ok"
             return "wait", "invalidated"
@@ -460,13 +476,13 @@ class LevelBrain:
         if thin:
             return cur, "thin"
         if cur == "wait":
-            if cfg.thesis_lock and top in ("up", "down") and sc.lean != top:
+            if cfg.thesis_lock and top in ("up", "down") and sc.lean != top and not back:
                 # commit only with the structure: a directional call needs the
                 # level map's lean on its side (a reclaim / loss), so a broken
                 # thesis isn't re-entered on leftover probability
                 return "wait", "no_structure"
             if top in ("up", "down") and lead >= cfg.decide_margin and has_levels \
-                    and self._tight(tgt, inv, cfg):
+                    and not back and self._tight(tgt, inv, cfg):
                 return self._tight_call(sc, ctx, "wait")
             return (top if lead >= cfg.decide_margin and has_levels else "wait"), "ok"
         if top != cur and has_levels and lead >= cfg.decide_margin \
@@ -476,6 +492,54 @@ class LevelBrain:
                 return top, "ok"
             return cur, "dwell"
         return cur, "ok"
+
+    def _back_dir(self, ctx) -> str | None:
+        """Outside the map, the direction back to it (below_all → up), else None."""
+        if not getattr(ctx.cfg, "outside_map_back", True):
+            return None
+        k = ctx.scenario.zone.kind
+        return "up" if k == "below_all" else "down" if k == "above_all" else None
+
+    def _outside_lean(self, ctx):
+        """Outside the map, once price has turned back by INVALIDATION_PTS off
+        the day's extreme beyond it, the way back IS the standing structure:
+        the scenario leans that way (counted once, like a level lean), so the
+        back call can be made on evidence. Before the turn: no lean."""
+        back = self._back_dir(ctx)
+        self._track_outside(ctx)
+        if back is None or self.out_extreme is None or ctx.scenario.lean != "none":
+            return ctx
+        s = 1 if back == "up" else -1
+        if s * (float(ctx.spot) - self.out_extreme) < float(ctx.cfg.invalidation_pts):
+            return ctx
+        return dc_replace(ctx, scenario=dc_replace(ctx.scenario, lean=back))
+
+    def _track_outside(self, ctx) -> None:
+        k = ctx.scenario.zone.kind
+        spot = float(ctx.spot)
+        if k == "below_all":
+            self.out_extreme = spot if self.out_extreme is None else min(self.out_extreme, spot)
+        elif k == "above_all":
+            self.out_extreme = spot if self.out_extreme is None else max(self.out_extreme, spot)
+        else:
+            self.out_extreme = None
+
+    def _targets_for(self, ctx, call: str):
+        """(target, invalidation) for `call`. Inside the map: the scenario's
+        (_targets). Outside it: only the way back has a target — the last level,
+        invalidated by the day's extreme beyond the map (a synthetic level)."""
+        back = self._back_dir(ctx)
+        if back is None:
+            return _targets(ctx.scenario, call, ctx.level_map)
+        if call != back or self.out_extreme is None:
+            return None, None
+        sc = ctx.scenario
+        tgt = sc.up_target if back == "up" else sc.down_target
+        x = float(self.out_extreme)
+        name = "day low beyond the levels" if back == "up" else "day high beyond the levels"
+        inv = Cluster(id=f"x:{'low' if back == 'up' else 'high'}", price=x, name=name, kind=None,
+                      level_ids=(), names=(), strike=x, low=x, high=x)
+        return tgt, inv
 
     @staticmethod
     def _tight(target, inv, cfg) -> bool:
@@ -612,6 +676,7 @@ class LevelBrain:
             self._restore(ctx)
         if self.beliefs.last_ts is not None and ctx.ts <= self.beliefs.last_ts:
             return None
+        ctx = self._outside_lean(ctx)
         cfg, sc, board, b = ctx.cfg, ctx.scenario, self.board, self.beliefs
         board.begin_tick(ctx.ts, ctx.spot)
         self.transitions.extend(ctx.transitions or [])
@@ -677,10 +742,12 @@ class LevelBrain:
         # thin keeps the call only when the board has no lean either: the lean
         # is standing structure (counted once, still in ℓ), so a quiet tick with
         # structure is not "nothing to go on" — and a wait must still act on it
-        call, status = self._decide(ctx, thin and sc.lean not in SCENARIOS, p)
+        # (outside the map the way back is standing structure too: OUTSIDE_MAP_BACK)
+        call, status = self._decide(
+            ctx, thin and sc.lean not in SCENARIOS and self._back_dir(ctx) is None, p)
         if call != b.call:
             b.call, b.call_since = call, ctx.ts
-        target, inv = _targets(sc, call, ctx.level_map)
+        target, inv = self._targets_for(ctx, call)
         if cfg.thesis_lock:
             if call not in CALLS or self.thesis is None or self.thesis.get("call") != call \
                     or (call in ("up", "down") and sc.lean == call):

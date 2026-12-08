@@ -98,3 +98,10 @@ def test_range_is_locked_between_its_bounds():
     assert s.last.decision["call"] == "range"
     s.run([7030, 7035, 7038] * 10)                   # inside the range bounds (L … Y)
     assert {o.decision["call"] for o in s.outs[-30:]} == {"range"}
+
+
+def test_open_wait_is_off_by_default():
+    """2026-12-08 owner: decide from the levels available at any moment — no
+    open wait (it sat out a 35-pt trend waiting for a 10-min hold)."""
+    from level_engine.config import LevelConfig
+    assert LevelConfig().open_wait is False

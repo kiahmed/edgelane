@@ -27,7 +27,8 @@ from level_engine.scenario import map_scenario
 # minimum shown time (MIN_PICK_SHOWN_MIN=0: every pick shown counts); the new
 # defaults have their own tests.
 CFG = LevelConfig(hit_tol_pts=2.0, thesis_lock=False, open_wait=False,
-                  invalidation_pts=2.5, min_pick_shown_min=0.0, tight_box_pts=0.0)
+                  invalidation_pts=2.5, min_pick_shown_min=0.0, tight_box_pts=0.0,
+                  outside_map_back=False)   # v1 'done' outside the map (way back: test_brain_outside)
 TD = date(2026, 11, 20)
 T0 = datetime(2026, 11, 20, 14, 40, tzinfo=timezone.utc)
 LEVELS = ((6980.0, "W"), (7000.0, "L"), (7020.0, "U"), (7040.0, "Y"))

@@ -109,6 +109,12 @@ class Watcher:
         key = (T.id if T else None, O.id if O else None)
         if self.anchor is None or self.anchor["key"] != key:
             self.anchor = {"key": key, "spot": spot, "ts": ctx.ts}
+        elif T is not None and O is None and sc.zone.kind in ("above_all", "below_all") \
+                and self.sign * (spot - self.anchor["spot"]) < 0:
+            # outside the map the way back has no origin level: progress is
+            # measured from the day's extreme beyond the map, so the anchor
+            # follows price away from the target (2026-12-07, OUTSIDE_MAP_BACK)
+            self.anchor = {"key": key, "spot": spot, "ts": ctx.ts}
 
     def state(self) -> dict:
         a = self.anchor

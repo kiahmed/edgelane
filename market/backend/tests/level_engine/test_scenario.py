@@ -11,7 +11,7 @@ from level_engine.config import LevelConfig
 from level_engine.levels import Cluster
 from level_engine.scenario import map_scenario
 
-CFG = LevelConfig()
+CFG = LevelConfig(outside_map_back=False)   # v1 rows; the way back: test_brain_outside
 T0 = datetime(2026, 11, 20, 14, 40, tzinfo=timezone.utc)
 
 

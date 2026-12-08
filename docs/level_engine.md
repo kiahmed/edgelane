@@ -175,7 +175,7 @@ role (§5.1), never the service_role key.
 | `MIN_PICK_SHOWN_MIN` | `15` | grading (§12): a pick's win / loss counts only if it was the shown pick this many minutes in all (until decided / the close), or its outcome was decided while still shown (target hit / zone exit); else not counted ("shown < 15 min") |
 | `HEALTH_HYSTERESIS` | `0.05` | strategy (§8.4): a candidate keeps its R/R health band until R/R clears the band edge by this much (an R/R on 0.30 flipped thin ↔ capital trap every tick, a ±25 composite swing) |
 | `PREMIUM_PULL_MIN` / `PREMIUM_IV_SCALE_PTS` / `PREMIUM_EXCESS_SCALE` / `PREMIUM_SKEW_SCALE_PTS` | `0.25` / `2.0` / `0.5` / `2.0` | premium tracker (§8.2b): pull / fade cut, and the tanh scales of IV drift, excess premium and skew drift |
-| `THESIS_LOCK` / `OPEN_WAIT` | `true` / `true` | manager (§8.5): commit-and-hold to the invalidation level; no first call until a level settles |
+| `THESIS_LOCK` / `OPEN_WAIT` | `true` / `false` | manager (§8.5): commit-and-hold to the invalidation level; OPEN_WAIT (removed 2026-12-08, off) would block the first call until a level settles |
 | `INVALIDATION_PTS` | `5.0` | manager call logic only (§8.5, 2026-12-03 loss audit): a thesis breaks this far past its invalidation level — not a grading stop |
 | `STATS_SINCE` | blank | graded-pick stats (win rate / regime / posts / email) count only picks from this trade date on — a clean record after a rules change |
 | `BIAS_HYSTERESIS` | `5.0` | combined bias (§8.5): score points past a band edge before the chip label changes |
@@ -302,7 +302,21 @@ Up-side events are mirrored exactly for down-side events.
 | `lower` → `failed_down` | `upper` | `lower` | **up** |
 | `lower` → `broken_down` (knife or lost support) | `lower` | next below `lower` | **down** |
 | any bracketing level `contested` | `upper` | `lower` | **range** between them |
-| `above_all` / `below_all` | — | — | **done** (no new call; retest logic later) |
+| `below_all` (revised 2026-12-07) | the lowest level (the way back) | — (the manager's day low beyond the map) | none → **up** once price turns `INVALIDATION_PTS` off the low |
+| `above_all` (revised 2026-12-07) | — (the manager's day high beyond the map) | the highest level (the way back) | none → **down** once price turns `INVALIDATION_PTS` off the high |
+
+**Outside the map (`OUTSIDE_MAP_BACK`, default on; revised 2026-12-07).** v1 said
+`done` — no call until price came back. Now the target is the way **back** to the
+last level crossed, because price often returns to it. The invalidation is a
+synthetic level: the day's extreme beyond the map (tracked by the manager); a
+fresh extreme by `INVALIDATION_PTS` past it ends the thesis. No lean is invented
+on the way out; once price has turned back by `INVALIDATION_PTS` off that
+extreme, the scenario leans back toward the map (counted once, like a level
+lean). Every other mechanism runs as inside the map — the premium tracker on the
+level's strikes, the watchers (progress measured from the extreme), the thesis
+lock, picks and grading; the back direction is exempt from the structure gate
+(no level event out there) and from `TIGHT_BOX_PTS` (level ↔ extreme is not a
+two-level box). `OUTSIDE_MAP_BACK=false` restores v1's `done`.
 
 **Both bracketing levels have events:** the **most recent** event sets the lean;
 `contested` on either always wins (range). Ties within one tick: the larger |d|
@@ -466,7 +480,8 @@ Decision (margins are on **probabilities**):
 - **Thin evidence:** `Σ|w| < THIN_FLOOR` this tick → re-run the derivatives and
   watcher agents over `2 × DETAIL_WINDOW_MIN` and re-apply step 3, at most
   `MAX_REPASS` times; still thin → keep the current call.
-- `done` when the zone is `above_all` / `below_all` (§7.2).
+- Outside the map: the way back to the last level (§7.2); `done` only with
+  `OUTSIDE_MAP_BACK=false`.
 
 Output per tick: call (up / down / range / wait / done), target and invalidation
 levels (from §7.2), confidence (`p` of the call; null on wait / done, with `reason`
@@ -476,8 +491,11 @@ listing the evidence that moved `ℓ` most, in order.
 
 **Commit, don't flip (revised 2026-12, `THESIS_LOCK` / `OPEN_WAIT`).** The goal
 is to pick up where the day is heading and hold it:
-- **Open wait:** no first call until a level settles (held / failed / broken)
-  or turns contested.
+- **Open wait — removed 2026-12-08 (`OPEN_WAIT=false`, the default):** it
+  blocked the day's first call until a level settled (a 10-min hold), so on a
+  clean trend through closely spaced levels the engine sat out the whole move
+  (2026-12-08: 35 pts down, no call). The engine decides from whatever levels
+  exist at any moment.
 - **Structure:** from `wait`, a directional call also needs the scenario's lean
   on its side (a reclaim / loss), so a broken thesis isn't re-entered on
   leftover probability.
@@ -512,7 +530,7 @@ positive ×0.85). Legacy bands with `BIAS_HYSTERESIS`; confidence high when
 | Wick back into the band for 30 s while `crossed_up` | timer pauses, not reset (`GRACE_SEC`) |
 | Derivatives say up, price flat | discounted; no call change |
 | Up call open, put premium builds and price retouches origin | down evidence accumulates; flip only past `FLIP_MARGIN` + dwell |
-| Passes the highest level | `done`; no new call (retest agent later) |
+| Passes the highest level | wait, then **down** back to it once price turns `INVALIDATION_PTS` off the high; a fresh high past it ends that call (`done` only with `OUTSIDE_MAP_BACK=false`) |
 | Levels edited mid-session | re-read next tick; strikes rebuilt; audit row |
 | Feed stale (ts not advancing) | no tick, no decision; status shows stale |
 

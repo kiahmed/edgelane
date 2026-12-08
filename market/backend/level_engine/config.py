@@ -78,11 +78,15 @@ class LevelConfig:
     invalidation_pts: float = 5.0
     tight_box_pts: float = 20.0       # target-to-invalidation narrower than this = chop:
                                       # range (or wait), never a direction; 0 = off
+    # outside the level map (above / below every level): target the way BACK to the
+    # last level (true), or stop for the day as the v1 spec did (false → 'done')
+    outside_map_back: bool = True
     # manager (brain/manager.py)
     thesis_lock: bool = True          # a directional / range call changes only when its
                                       # (ratcheting) invalidation breaks by BUFFER_PTS
-    open_wait: bool = True            # no first call until a level settles (held / failed /
-                                      # broken / contested)
+    open_wait: bool = False           # v1 open wait (no first call until a level settles) —
+                                      # OFF since 2026-12-08: the engine decides from the levels
+                                      # available at any moment
     lvl_db_url: str = ""
     lvl_replay_db_url: str = ""
     read_port: int = 8791

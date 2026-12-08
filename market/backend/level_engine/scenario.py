@@ -15,7 +15,11 @@ position-independent and reproduces every table row:
   failed_up (resistance held)           down   E                next below E
   contested (either bracketing level)   range  zone upper       zone lower
   no event on a bracketing level        none   zone upper       zone lower
-  above_all / below_all                 done   None             None
+  above_all / below_all                 none   back: the last   None
+                                               level (below_all: the lowest
+                                               level as up_target; above_all:
+                                               the highest as down_target)
+                                        (OUTSIDE_MAP_BACK=false → v1: done, no targets)
 
 (Check: "upper → failed_up | upper | lower | down": E=upper, next below upper =
 lower. "lower → failed_down | upper | lower | up": E=lower, next above = upper.)
@@ -38,7 +42,12 @@ Decisions (spec ambiguities, resolved conservatively)
 * `pending` is True only when the winning event is crossed_* (hold pending).
 * Invalidation: invalidation_up (level below which an up thesis is wrong) =
   down_target; invalidation_down = up_target. Set for every lean except done.
-* above_all / below_all: lean 'done', targets and invalidations None;
+* above_all / below_all (revised 2026-12-07, OUTSIDE_MAP_BACK): price left the
+  map — the target is the way BACK to the last level crossed (below_all →
+  up_target = the lowest level; above_all → down_target = the highest), lean
+  'none' (no further level in the direction of travel, so no lean is invented),
+  invalidations None — the manager supplies one from the day's extreme beyond
+  the map. OUTSIDE_MAP_BACK=false keeps v1: lean 'done', no targets.
   reference_level = the extreme level passed (its event state, if any, is
   reported in reference_event).
 * No clusters: lean 'none', everything None.
@@ -94,7 +103,11 @@ def map_scenario(level_map: LevelMap, spot: float) -> Scenario:
         ref = zone.lower if zone.kind == "above_all" else zone.upper
         t = level_map.tracker(ref.id)
         ev = t.state if t is not None and t.state in EVENT_STATES else None
-        return Scenario(zone, None, None, "done", ref, ev, False, None, None)
+        if not getattr(level_map.cfg, "outside_map_back", True):
+            return Scenario(zone, None, None, "done", ref, ev, False, None, None)
+        up = ref if zone.kind == "below_all" else None
+        down = ref if zone.kind == "above_all" else None
+        return Scenario(zone, up, down, "none", ref, ev, False, None, None)
 
     bracket = [zone.lower] if zone.kind == "in_band" else [zone.lower, zone.upper]
     if zone.kind == "in_band":
