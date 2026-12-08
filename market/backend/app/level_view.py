@@ -104,5 +104,9 @@ async def level_snapshot(settings, snap: dict, *, max_age: float | None = None) 
         out["strategies"] = copy.deepcopy(grid) if isinstance(grid, dict) else {}
     else:
         out["engine_pick"] = None
-        out["strategies"] = {}
+        # "no trade" (the call's best structure scored do-not-trade): the grid of
+        # what was considered still shows; otherwise (wait / done / down) empty
+        grid = decision.get("strategies") if isinstance(decision, dict) else None
+        out["strategies"] = (copy.deepcopy(grid) if (isinstance(grid, dict)
+                             and decision.get("no_trade")) else {})
     return out

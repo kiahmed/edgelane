@@ -187,5 +187,7 @@ def compact_decision(decision: dict | None) -> dict:
         "pick_id": pick.get("pick_id") if pick else None,
         # a call that will never be graded (late, target too close, …): the tile says so
         "graded": decision.get("graded"),
+        # the call stands but its best structure is "do not trade" → no pick
+        "no_trade": decision.get("no_trade"),
         "ungraded_reason": decision.get("ungraded_reason"),
     }

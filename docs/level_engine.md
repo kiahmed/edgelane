@@ -503,6 +503,11 @@ is to pick up where the day is heading and hold it:
   lead is under `DECIDE_MARGIN`). When a thesis breaks it moves straight to the
   next best call. It waits only when no scenario has levels. The gates below
   (structure, decide margin from wait) apply only with `ALWAYS_CALL=false`.
+- **No forced trade (`NO_TRADE_ON_SKIP`, default on; 2026-12-08, owner):** the
+  call always shows, but when its best structure's own verdict is "do not
+  trade" there is **no pick** — the decision carries `no_trade` {strategy,
+  composite, verdict}, the tile says "no trade worth taking — best was …", the
+  grid still shows what was considered, and nothing is graded.
 - **Live support / resistance (2026-12-08):** a level held above for `HOLD_MIN`
   becomes `support`, held below becomes `resistance` — written to the day's
   `lvl_levels` rows (audited; the admin page shows it). Labels only: no decision

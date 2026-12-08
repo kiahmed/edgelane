@@ -1022,7 +1022,8 @@
                                 ld: snap.level_decision, at: now, emptySince: 0 });
       return snap;
     }
-    const ended = ld.call === 'done' || ld.status === 'session_close';
+    // "no trade" is the engine's deliberate answer, not a gap — never hold over it
+    const ended = ld.call === 'done' || ld.status === 'session_close' || !!ld.no_trade;
     if (!_lvlHold.pick || ended) return snap;
     if (!_lvlHold.emptySince) _lvlHold.emptySince = now;
     if (now - _lvlHold.emptySince >= LEVEL_HOLD_MS) return snap;
@@ -1163,8 +1164,15 @@
       const done = ld.call === 'done' || ld.status === 'session_close';
       const down = ld.status === 'unavailable';
       $('pickCard').classList.remove('hidden');
-      $('pickName').textContent = down ? 'unavailable' : done ? 'done for the day' : 'waiting for a setup';
-      $('pickLabel').textContent = '';
+      // The call stands but its best structure scored "do not trade": say so,
+      // never force a pick that contradicts its own verdict (owner 2026-12-08).
+      const nt = ld.no_trade && typeof ld.no_trade === 'object' ? ld.no_trade : null;
+      $('pickName').textContent = down ? 'unavailable' : done ? 'done for the day'
+        : nt ? 'no trade worth taking' : 'waiting for a setup';
+      $('pickLabel').textContent = nt
+        ? `best was ${STRATEGY_NAMES[nt.strategy] || nt.name || nt.strategy || '—'}`
+          + (nt.composite != null ? ` · composite ${Number(nt.composite).toFixed(1)}` : '') + ' — do not trade'
+        : '';
       $('pickComposite').textContent = 'composite —';
       $('pickComposite').title = '';
       $('pickVerdict').textContent = '—';
@@ -1189,7 +1197,8 @@
     if (lvlMode && !order.length) {
       const ld = snap.level_decision || {};
       const done = ld.call === 'done' || ld.status === 'session_close';
-      const msg = ld.status === 'unavailable' ? 'unavailable' : done ? 'done for the day' : 'waiting for a setup';
+      const msg = ld.status === 'unavailable' ? 'unavailable' : done ? 'done for the day'
+        : (ld.no_trade ? 'no trade worth taking' : 'waiting for a setup');
       gridHTML = `<div class="card p-3 col-span-full text-xs text-slate-500">Level engine — ${msg}</div>`;
     }
     for (const key of order) gridHTML += renderStrategyPill(key, strats[key]);

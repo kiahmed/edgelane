@@ -788,7 +788,7 @@ class LevelBrain:
             reason = wait_reason(ctx, call, status, p)
 
         # [5]/[6] strategy (pass-through)
-        pick, grid = None, {}
+        pick, grid, no_trade = None, {}, None
         if call in CALLS and self._pick_fn is not None:
             try:
                 up_t, dn_t = (target, inv) if call == "range" else (sc.up_target, sc.down_target)
@@ -801,6 +801,15 @@ class LevelBrain:
                         "invalidation_level": _lvl(inv), "confidence": round(conf, 6),
                         "reason": reason}
                 grid = pick.pop("strategies", None) or {}   # decision only, never persisted
+                # The call stands, but a best structure the scorer itself marks
+                # "do not trade" is not a pick (owner 2026-12-08: never force a
+                # trade that contradicts its own verdict). The grid still shows
+                # what was considered; nothing is graded.
+                verdict = str((pick.get("composite_verdict") or {}).get("label") or "")
+                if getattr(cfg, "no_trade_on_skip", True) and verdict == "do not trade":
+                    no_trade = {"strategy": pick.get("strategy"), "name": pick.get("name"),
+                                "composite": pick.get("composite_score"), "verdict": verdict}
+                    pick = None
             else:
                 pick = None
 
@@ -854,6 +863,7 @@ class LevelBrain:
                     "call": call, "confidence": call_conf, "target_level": _lvl(target),
                     "invalidation_level": _lvl(inv), "zone": sc.zone.to_dict(), "lean": sc.lean,
                     "reason": reason, "pick": pick, "strategies": grid, "p": pr, "status": status, "trace": trace,
+                    "no_trade": no_trade,
                     "premium": self.premium.view, "bias": combined,
                     "leg": leg.summary() if leg else None,
                     "graded": graded, "ungraded_reason": ungraded}

@@ -54,6 +54,8 @@ INVALIDATION_PTS=5.0
 OUTSIDE_MAP_BACK=true
 # §8.5 always show the best call toward the next level (up / down / range); wait only with no levels
 ALWAYS_CALL=true
+# §8.5 a best structure scored "do not trade" is not a pick (the call + grid still show; not graded)
+NO_TRADE_ON_SKIP=true
 # §8.5 commit-and-hold: a call changes only when its (ratcheting) invalidation breaks
 THESIS_LOCK=true
 # OPEN_WAIT blocked the first call until a level settled — off since 2026-12-08
