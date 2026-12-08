@@ -264,9 +264,9 @@
                     list-style:disc; }
     .doc-prose li.dont { color:#fda4af; }
     .doc-prose li.dont::marker { color:#fb7185; }
-  /* Level mode: a pick held through a brief engine gap (_stableLevelSnap) is
-     shown dimmed and can't be placed — it is not the engine's current pick. */
-  .lvl-held { opacity: .7; }
+  /* Level mode: a pick held through a brief engine gap (_stableLevelSnap) can't
+     be placed — it is not the engine's current pick. Not dimmed (owner
+     2026-12-08): the "held — re-evaluating" note on the tile is enough. */
   .lvl-held button[data-action="place"] { pointer-events: none; opacity: .4; }
   </style>
 </head>
@@ -1260,6 +1260,8 @@
       if (t) parts.push(`target ${t}`);
       if (inv) parts.push(`invalidation ${inv}`);
       if (callSrc.confidence != null) parts.push(`conf ${Number(callSrc.confidence).toFixed(2)}`);
+      // ALWAYS_CALL: a low-lead best read is marked so it isn't taken for a decided call.
+      if (ld && ld.status === 'best_guess') parts.push('best guess — evidence not decisive');
       // A call the self-evaluation will not score (no pick, the pick already at its
       // target when shown, shown < 15 min): say so, so it isn't read as a graded call.
       if (ld && ld.graded === false && ['up', 'down', 'range'].includes(String(callSrc.call))) {
