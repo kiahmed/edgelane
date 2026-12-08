@@ -763,6 +763,7 @@ def test_overnight_route_active_regardless_of_readiness_expiry(monkeypatch):
 
     async def _row(sym, session):
         return {"symbol": sym, "expiration": "2026-11-13", "dir": "up", "gap": 0.05,
+                "baseline": {"100": 1.0},          # captured (not a pending RQ row)
                 "verdict": {"call": "sell_bull_put", "confidence": 66},
                 "updated_at": "2026-10-12T14:00:00Z"}
     monkeypatch.setattr(sroute.supabase_admin, "get_simmer_overnight_by_symbol", _row)
@@ -774,6 +775,23 @@ def test_overnight_route_active_regardless_of_readiness_expiry(monkeypatch):
     data = client.get("/simmer/overnight/MU").json()["data"]
     assert data["active"] is True and data["verdict"]["call"] == "sell_bull_put"
     assert "catalyst" not in data
+
+
+def test_overnight_route_pending_when_no_baseline(monkeypatch):
+    """A PENDING RQ row (imported pre-open, baseline not captured yet) surfaces as
+    active+pending with its gap/dir/thesis but NO verdict — so the card shows the
+    pre-market state, never a fabricated 'wait 0%'."""
+    client, sroute = _route_client()
+
+    async def _row(sym, session):
+        return {"symbol": sym, "expiration": "2026-11-13", "dir": "up", "gap": 0.05,
+                "crowd": "sector_wide", "thesis": "gapped up", "updated_at": "2026-10-12T14:00:00Z"}
+    monkeypatch.setattr(sroute.supabase_admin, "get_simmer_overnight_by_symbol", _row)
+
+    data = client.get("/simmer/overnight/CMCSA").json()["data"]
+    assert data["active"] is True and data["pending"] is True
+    assert data["dir"] == "up" and data["gap"] == 0.05 and data["thesis"] == "gapped up"
+    assert "verdict" not in data
 
 
 def test_overnight_route_inactive_when_no_row(monkeypatch):
@@ -791,21 +809,172 @@ def test_overnight_route_rejects_bad_symbol():
     assert client.get("/simmer/overnight/nope$bad").status_code in (404, 422)
 
 
-async def test_run_import_skips_name_without_a_baseline(mock_supabase, monkeypatch):
-    """Optional tightening: a mover we can't get a baseline for (e.g. no usable
-    chain) is NOT imported into any watchlist."""
-    class _NoChain(_FakeProvider):
-        async def chain(self, symbol, expiration):
-            return []                      # no strikes → capture_baseline returns {}
+class _NoChain(_FakeProvider):
+    async def chain(self, symbol, expiration):
+        return []                          # no strikes → capture_baseline returns {}
 
+
+async def test_run_import_imports_name_as_pending_without_baseline(mock_supabase, monkeypatch):
+    """Roster follows RelativeQs, NOT the option feed: a mover whose baseline can't be
+    captured yet (pre-open the front-weekly chain has no quotes) is STILL imported — as a
+    PENDING overnight row (dir/gap/crowd/thesis, no baseline) — so the name shows on the
+    list. It's imported exactly once; the baseline fills in on a later pass."""
     async def _fetch(base, token=None, timeout=10.0):
         return [{"symbol": "NVDA", "gap": -0.06, "dir": "down", "crowd": "sector_wide"}]
     monkeypatch.setattr(ov.simmer_relativeqs, "fetch_movers", _fetch)
 
     res = await ov.run_import(_NoChain(100.0))
-    assert res["imported"] == 0
-    assert mock_supabase["watchlist"] == []
-    assert mock_supabase["overnight"] == {}
+    assert res["imported"] == 2 and res["rows"] == 0     # imported for both users; nothing captured
+    # a PENDING overnight row exists: dir/gap/crowd/thesis, but NO baseline
+    row = mock_supabase["overnight"][("NVDA", _PIN, ov.session_date())]
+    assert row["dir"] == "down" and row["thesis"] and not row.get("baseline")
+    nvda = [r for r in mock_supabase["watchlist"] if r["symbol"] == "NVDA"]
+    assert len(nvda) == 2 and all(r["source"] == "rq" for r in nvda)
+
+
+async def test_run_import_pending_upgrades_to_captured_without_reimport(mock_supabase, monkeypatch):
+    """First pass (no quotes) imports the name as PENDING, once. A later pass WITH quotes
+    captures the baseline and upgrades the row — WITHOUT re-importing (so a name a user
+    deleted in between is never re-inserted)."""
+    async def _fetch(base, token=None, **kw):
+        return [{"symbol": "NVDA", "gap": -0.06, "dir": "down", "crowd": "sector_wide"}]
+    monkeypatch.setattr(ov.simmer_relativeqs, "fetch_movers", _fetch)
+
+    r1 = await ov.run_import(_NoChain(100.0))
+    assert r1["imported"] == 2 and r1["rows"] == 0           # pending import
+    key = ("NVDA", _PIN, ov.session_date())
+    assert not mock_supabase["overnight"][key].get("baseline")
+    wl_count = len(mock_supabase["watchlist"])
+
+    r2 = await ov.run_import(_FakeProvider(100.0))            # quotes now live
+    assert r2["rows"] == 1 and r2["imported"] == 0           # captured, NOT re-imported
+    assert len(mock_supabase["watchlist"]) == wl_count
+    row = mock_supabase["overnight"][key]
+    assert row["baseline"] and row["side"] == "put" and row["verdict"]["call"]
+
+
+async def test_prune_dropped_movers_removes_rq_rows_and_strips_overlays(monkeypatch):
+    """A name no longer on today's RQ board is removed from the roster: its source='rq'
+    rows are DELETED and the overnight overlay is STRIPPED from a user-owned row. A name
+    still on the board, and a user's own non-mover name, are untouched."""
+    rows = [
+        {"user_id": "u1", "symbol": "AMD",  "source": "rq",   "overrides": {"overnight": {"gap": 0.03}}},
+        {"user_id": "u2", "symbol": "AMD",  "source": "rq",   "overrides": {"overnight": {"gap": 0.03}}},
+        {"user_id": "u1", "symbol": "NVDA", "source": "user", "overrides": {"overnight": {"gap": 0.04}, "note": "mine"}},
+        {"user_id": "u1", "symbol": "TSLA", "source": "user", "overrides": {"note": "keep"}},     # no overlay
+        {"user_id": "u1", "symbol": "MELI", "source": "rq",   "overrides": {"overnight": {"gap": -0.03}}},  # still a mover
+    ]
+    deleted: dict = {}
+    stripped: list = []
+
+    async def _select_many(table, select="*", filters=None, **kw):
+        return list(rows)
+
+    async def _delete_rows(table, filters):
+        deleted.update(filters); return True
+
+    async def _upsert_row(table, row, on_conflict):
+        stripped.append(row); return True
+
+    monkeypatch.setattr(ov.supabase_admin, "select_many", _select_many)
+    monkeypatch.setattr(ov.supabase_admin, "delete_rows", _delete_rows)
+    monkeypatch.setattr(ov.supabase_admin, "upsert_row", _upsert_row)
+
+    res = await ov.prune_dropped_movers({"MELI"})            # only MELI still on the board
+    assert res["pruned_rq"] == 1                              # AMD (one symbol, both users)
+    assert deleted["source"] == "eq.rq" and deleted["symbol"] == "in.(AMD)"
+    assert res["pruned_overlays"] == 1                        # NVDA overlay stripped
+    assert stripped[0]["symbol"] == "NVDA"
+    assert "overnight" not in stripped[0]["overrides"] and stripped[0]["overrides"]["note"] == "mine"
+
+
+async def test_prune_dropped_movers_never_wipes_when_nothing_dropped(monkeypatch):
+    """Defence: when every rq row is still eligible, nothing is deleted or stripped."""
+    rows = [{"user_id": "u1", "symbol": "MELI", "source": "rq", "overrides": {"overnight": {"gap": -0.03}}}]
+    called = {"del": 0, "up": 0}
+
+    async def _select_many(table, select="*", filters=None, **kw):
+        return list(rows)
+
+    async def _delete_rows(table, filters):
+        called["del"] += 1; return True
+
+    async def _upsert_row(table, row, on_conflict):
+        called["up"] += 1; return True
+
+    monkeypatch.setattr(ov.supabase_admin, "select_many", _select_many)
+    monkeypatch.setattr(ov.supabase_admin, "delete_rows", _delete_rows)
+    monkeypatch.setattr(ov.supabase_admin, "upsert_row", _upsert_row)
+
+    res = await ov.prune_dropped_movers({"MELI"})
+    assert res == {"pruned_rq": 0, "pruned_overlays": 0}
+    assert called == {"del": 0, "up": 0}
+
+
+async def test_run_import_keeps_name_that_dips_under_2pct_but_stays_on_rq_board(mock_supabase, monkeypatch):
+    """A name whose pre-open gap merely DIPS under 2% on one pass is NOT pruned while it's
+    still on RQ's RAW board — prune compares against the raw board, not the ≥2% subset. If
+    it were pruned, its kept overnight row would block the re-import when it crosses back."""
+    async def _select_many(table, select="*", filters=None, **kw):
+        return list(mock_supabase["watchlist"])
+
+    async def _delete_rows(table, filters):
+        syms = filters.get("symbol", "")
+        inside = syms[syms.find("(") + 1:syms.find(")")] if "in.(" in syms else ""
+        drop = {s for s in inside.split(",") if s}
+        mock_supabase["watchlist"][:] = [
+            r for r in mock_supabase["watchlist"]
+            if not (r.get("source") == "rq" and r["symbol"] in drop)]
+        return True
+    monkeypatch.setattr(ov.supabase_admin, "select_many", _select_many)
+    monkeypatch.setattr(ov.supabase_admin, "delete_rows", _delete_rows)
+
+    board = {"NVDA": -0.025, "AMD": 0.030}            # both ≥2% on pass 1
+
+    async def _fetch(base, token=None, **kw):
+        return [{"symbol": s, "gap": g, "dir": "down" if g < 0 else "up", "crowd": "lone"}
+                for s, g in board.items()]
+    monkeypatch.setattr(ov.simmer_relativeqs, "fetch_movers", _fetch)
+
+    await ov.run_import(_FakeProvider(100.0))         # pass 1 — both imported
+    assert any(r["symbol"] == "NVDA" and r["source"] == "rq" for r in mock_supabase["watchlist"])
+
+    board["NVDA"] = -0.018                             # pass 2 — NVDA dips <2% but stays on RQ's board
+    await ov.run_import(_FakeProvider(100.0))          # AMD still ≥2% → prune runs (no early return)
+    # NVDA is on the RAW board, so it is NOT pruned — the name survives the dip.
+    assert any(r["symbol"] == "NVDA" and r["source"] == "rq" for r in mock_supabase["watchlist"])
+    assert any(r["symbol"] == "AMD" and r["source"] == "rq" for r in mock_supabase["watchlist"])
+
+
+async def test_run_import_prunes_a_name_that_fully_left_the_rq_board(mock_supabase, monkeypatch):
+    """A name RQ ITSELF dropped (gone from the raw board entirely) IS pruned, so the
+    roster mirrors RQ."""
+    async def _select_many(table, select="*", filters=None, **kw):
+        return list(mock_supabase["watchlist"])
+
+    async def _delete_rows(table, filters):
+        syms = filters.get("symbol", "")
+        inside = syms[syms.find("(") + 1:syms.find(")")] if "in.(" in syms else ""
+        drop = {s for s in inside.split(",") if s}
+        mock_supabase["watchlist"][:] = [
+            r for r in mock_supabase["watchlist"]
+            if not (r.get("source") == "rq" and r["symbol"] in drop)]
+        return True
+    monkeypatch.setattr(ov.supabase_admin, "select_many", _select_many)
+    monkeypatch.setattr(ov.supabase_admin, "delete_rows", _delete_rows)
+
+    board = {"NVDA": -0.025, "AMD": 0.030}
+
+    async def _fetch(base, token=None, **kw):
+        return [{"symbol": s, "gap": g, "dir": "down" if g < 0 else "up", "crowd": "lone"}
+                for s, g in board.items()]
+    monkeypatch.setattr(ov.simmer_relativeqs, "fetch_movers", _fetch)
+
+    await ov.run_import(_FakeProvider(100.0))
+    board.pop("NVDA")                                  # RQ dropped NVDA off the board entirely
+    await ov.run_import(_FakeProvider(100.0))
+    assert not any(r["symbol"] == "NVDA" and r["source"] == "rq" for r in mock_supabase["watchlist"])
+    assert any(r["symbol"] == "AMD" and r["source"] == "rq" for r in mock_supabase["watchlist"])
 
 
 def test_simmer_version_endpoint_is_public():

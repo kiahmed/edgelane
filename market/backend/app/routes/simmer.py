@@ -120,6 +120,16 @@ async def _overnight_block(sym: str) -> dict:
     row = await supabase_admin.get_simmer_overnight_by_symbol(sym, session)
     if not row:
         return {"active": False}
+    if not row.get("baseline"):
+        # PENDING: imported from RelativeQs but the premium baseline hasn't been
+        # captured yet (pre-open the front-weekly chain has no quotes). Surface the
+        # name + why-it-moved; the verdict fills in once the baseline lands at the open.
+        return {
+            "active": True, "pending": True,
+            "thesis": row.get("thesis"),
+            "dir": row.get("dir"), "gap": float(row.get("gap") or 0.0),
+            "crowd": row.get("crowd"), "as_of": row.get("updated_at"),
+        }
     an = await supabase_admin.get_simmer_overnight_analysis(sym, session)
     llm = (an or {}).get("llm") or {}
     comb = (an or {}).get("combiner") or {}
@@ -411,15 +421,24 @@ async def get_watchlist(request: Request,
     # frozen combiner still reads ~82%, and the filter must match the card. ONE batch
     # read; best-effort; absent → the row just has no overnight_conf.
     ovn_conf: dict[str, Any] = {}
+    # Names imported from RQ whose premium baseline hasn't been captured yet (pre-open
+    # the front-weekly chain has no quotes) — PENDING rows with no verdict/confidence.
+    # The min-conf filter must not hide these (they have nothing to judge), but a
+    # POST-capture row whose analysis merely lacks a confidence must still be filtered —
+    # so the frontend ties its bypass to THIS flag, not to a null confidence.
+    pending_syms: set[str] = set()
     try:
         from zoneinfo import ZoneInfo
         session = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
         analyses = await supabase_admin.list_simmer_overnight_analysis(session) or []
         prem_by = {}
         for ro in (await supabase_admin.list_simmer_overnight(session) or []):
+            sym_o = str(ro.get("symbol") or "").upper()
+            if not ro.get("baseline"):
+                pending_syms.add(sym_o)
             v = dict(ro.get("verdict") or {})
             v.update(dir=ro.get("dir"), gap=float(ro.get("gap") or 0.0), crowd=ro.get("crowd"))
-            prem_by[str(ro.get("symbol") or "").upper()] = v
+            prem_by[sym_o] = v
         drift_cfg = simmer_config.overnight_drift()
         for a in analyses:
             sym = str(a.get("symbol") or "").upper()
@@ -438,7 +457,8 @@ async def get_watchlist(request: Request,
             db = _db(request)
             if db is not None:
                 env = await asyncio.to_thread(db.latest_simmer_readiness, sym, exp)
-        out.append({**r, "readiness": env, "overnight_conf": ovn_conf.get(sym)})
+        out.append({**r, "readiness": env, "overnight_conf": ovn_conf.get(sym),
+                    "overnight_pending": sym in pending_syms})
     return {"watchlist": out, "supabase": supabase_ok,
             "write_model": "api",   # ALL data writes via this API; Supabase in the browser is sign-in only
             "last_sweep_at": simmer_state.last_sweep_at}

@@ -33,7 +33,18 @@
 		<span class="ml-auto text-[0.68rem] text-slate-500">overnight mover · not yet swept</span>
 	</div>
 
-	{#if data?.active}
+	{#if data?.pending}
+		<div class="text-sm text-slate-400">
+			{#if data.dir && data.gap != null}
+				<span class="font-semibold {data.dir === 'up' ? 'text-emerald-400' : 'text-rose-400'}">
+					{data.dir === 'up' ? '▲' : '▼'} {(Math.abs(data.gap) * 100).toFixed(1)}%
+				</span>
+				overnight{data.crowd ? ` · ${data.crowd.replace(/_/g, ' ')}` : ''}.
+			{/if}
+			<span class="text-slate-500">Evaluates at the open once quotes go live.</span>
+		</div>
+		{#if data.thesis}<div class="mt-1 text-xs text-slate-500">{data.thesis}</div>{/if}
+	{:else if data?.active}
 		<OvernightPanel {data} />
 	{:else}
 		<div class="text-sm text-slate-500">

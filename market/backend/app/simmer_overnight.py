@@ -165,21 +165,34 @@ async def _next_expiry(provider, symbol: str) -> Optional[str]:
 
 async def _ensure_overnight_row(provider, mover: dict, expiration: str, session: str,
                                 summarize=None) -> tuple[bool, bool]:
-    """Create the user-agnostic analysis row once: frozen baseline + thesis.
-    Never recaptures a baseline that already exists. Returns (ok, created): `ok`
-    True when a usable overnight row exists (baseline captured now or already
-    present); `created` True ONLY on the run that newly captured it. The caller
-    imports into watchlists only when `created`, so a per-minute import retry never
-    re-inserts a name a user has since deleted or re-applies its overlay."""
+    """Create/advance the user-agnostic analysis row. Returns (captured, created):
+      * `captured` — a usable FROZEN baseline now exists (freshly snapshotted this
+        pass or already present). Drives the "full board landed" gate.
+      * `created`  — a NEW row (PENDING or captured) was first written THIS pass.
+        The caller imports the name into watchlists exactly once, on this signal,
+        so a per-minute retry never re-inserts a name a user has since deleted.
+
+    The roster must follow RelativeQs, NOT the option feed: pre-open the front-weekly
+    chain often has no quotes yet, so the premium baseline can't be captured. We do
+    NOT drop the name for that — a PENDING row (dir/gap/crowd/thesis, empty baseline)
+    is planted so the name lands on the list now, and the baseline is captured on a
+    later pass once bid/ask go live (at the open). The baseline, once set, is immutable."""
     sym = mover["symbol"]
     existing = await supabase_admin.get_simmer_overnight(sym, expiration, session)
     if existing and existing.get("baseline"):
         return True, False                    # baseline is immutable, already have it
-    snap = await capture_baseline(provider, sym, expiration, mover["dir"])
-    if not snap:
-        return False, False
     thesis = await research_thesis(sym, mover["gap"], mover["dir"], mover.get("crowd"),
                                    summarize=summarize)
+    snap = await capture_baseline(provider, sym, expiration, mover["dir"])
+    if not snap:
+        # No quotes yet (pre-open weekly) — plant/refresh a PENDING row so the name
+        # still shows; the baseline fills in on a later pass. Never blocks the import.
+        await supabase_admin.upsert_simmer_overnight({
+            "symbol": sym, "expiration": expiration, "session_date": session,
+            "dir": mover["dir"], "gap": float(mover["gap"]),
+            "crowd": mover.get("crowd"), "thesis": thesis,
+        })
+        return False, existing is None        # created only when the row is brand-new
     verdict = pt.analyze(direction=mover["dir"], crowd=mover.get("crowd"),
                          gap=float(mover["gap"]), baseline=snap["baseline"], latest=None,
                          spot_baseline=snap["spot_baseline"])
@@ -193,7 +206,9 @@ async def _ensure_overnight_row(provider, mover: dict, expiration: str, session:
         "opp": {"side": snap.get("opp_side"), "strikes": snap.get("opp_strikes") or [],
                 "baseline": snap.get("opp_baseline") or {}, "latest": {}},
     })
-    return True, True
+    # `created` only when THIS pass first wrote the row (no pending row existed before),
+    # so a pending→captured upgrade doesn't re-fire the one-time watchlist import.
+    return True, existing is None
 
 
 async def _upsert_watchlist_rq(user_id: str, mover: dict, expiration: str) -> None:
@@ -237,7 +252,8 @@ async def run_import(provider, *, summarize=None) -> dict:
     base = await supabase_admin.get_app_config("relativeqs_api_base") \
         or getattr(get_settings(), "relativeqs_api_base", None)
     token = await supabase_admin.get_app_config("relativeqs_api_token")   # optional, future
-    movers = eligible_movers(await simmer_relativeqs.fetch_movers(base, token))
+    board = await simmer_relativeqs.fetch_movers(base, token)    # the RAW normalized board
+    movers = eligible_movers(board)                             # the ≥2%, tradeable subset
     if not movers:
         return {"movers": 0, "imported": 0, "analyzed": 0}
     # Toggle 1: import EVERY mover into these users' watchlists (adds new names).
@@ -254,32 +270,42 @@ async def run_import(provider, *, summarize=None) -> dict:
     for m in movers:
         exp = await _next_expiry(provider, m["symbol"])
         if not exp:
-            continue
-        # The analysis row (frozen baseline + thesis) is user-agnostic and must
-        # exist before any user can see the Overnight tab. Only create it for a
-        # name we can actually analyze (listed options + a usable baseline).
-        ok, created = await _ensure_overnight_row(provider, m, exp, session, summarize=summarize)
-        if not ok:
-            continue
-        rows += 1
-        if not created:
-            # Already captured. Pre-open the RQ gap/dir/crowd can still move, so REFRESH
-            # them on today's row; never re-import the name into a watchlist.
-            await _refresh_overnight_mover(provider, m, exp, session, summarize=summarize)
-            continue
-        for uid in import_users:                       # toggle 1 — import the name
-            await _upsert_watchlist_rq(uid, m, exp)
-            imported += 1
-        for uid in analyze_users:                      # toggle 2 — intersection only
-            if await supabase_admin.get_watchlist_row(uid, m["symbol"]):
-                # Non-destructive: _upsert_watchlist_rq only merges overrides.overnight
-                # on an existing row — never adds a name, never touches gate scoring.
+            continue                           # no listed options at all — nothing to pin
+        # The analysis row is user-agnostic. It lands as a PENDING row immediately
+        # (roster follows RQ) and upgrades to a captured baseline on a later pass once
+        # quotes go live — the import is NEVER blocked on the option feed.
+        captured, created = await _ensure_overnight_row(provider, m, exp, session,
+                                                        summarize=summarize)
+        if captured:
+            rows += 1
+        if created:
+            # First time this name is seen today → add to the roster exactly once.
+            for uid in import_users:                   # toggle 1 — import the name
                 await _upsert_watchlist_rq(uid, m, exp)
-                analyzed += 1
-    log.info("[overnight] import: %d movers, %d rows, %d imported, %d analyzed (intersection)",
-             len(movers), rows, imported, analyzed)
+                imported += 1
+            for uid in analyze_users:                  # toggle 2 — intersection only
+                if await supabase_admin.get_watchlist_row(uid, m["symbol"]):
+                    # Non-destructive: _upsert_watchlist_rq only merges overrides.overnight
+                    # on an existing row — never adds a name, never touches gate scoring.
+                    await _upsert_watchlist_rq(uid, m, exp)
+                    analyzed += 1
+        else:
+            # Already on the roster today → refresh the moving fields (gap/dir/crowd, with
+            # dir-flip side-safety for a captured row; a plain field update for a still-
+            # pending one). The pending→captured upgrade itself is handled in
+            # _ensure_overnight_row. Never re-import.
+            await _refresh_overnight_mover(provider, m, exp, session, summarize=summarize)
+    # Roster follows RelativeQs: a name that has FALLEN OFF today's board is pruned so
+    # the list tracks RQ between pulls. Prune against the RAW board (every symbol RQ
+    # still surfaces), NOT the ≥2% eligible subset — else a name whose pre-open gap
+    # merely dips under 2% on one pass would be pruned, and its kept overnight row would
+    # then block a re-import when it crosses back. Safe because the `if not movers`
+    # early-return above guarantees we never prune on a transient empty/failed fetch.
+    pruned = await prune_dropped_movers({str(m.get("symbol") or "").upper() for m in board})
+    log.info("[overnight] import: %d movers, %d rows, %d imported, %d analyzed (intersection), "
+             "pruned %s", len(movers), rows, imported, analyzed, pruned)
     return {"movers": len(movers), "rows": rows, "imported": imported, "analyzed": analyzed,
-            "import_users": len(import_users), "analyze_users": len(analyze_users)}
+            "import_users": len(import_users), "analyze_users": len(analyze_users), **pruned}
 
 
 async def _refresh_overnight_mover(provider, mover: dict, expiration: str, session: str,
@@ -299,6 +325,15 @@ async def _refresh_overnight_mover(provider, mover: dict, expiration: str, sessi
     try:
         existing = await supabase_admin.get_simmer_overnight(sym, expiration, session)
         if not existing:
+            return
+        if not existing.get("baseline"):
+            # PENDING row (no frozen baseline captured yet) — no side-safety concern,
+            # so just keep the moving fields current. The baseline capture itself is
+            # retried in _ensure_overnight_row on each pass until quotes go live.
+            await supabase_admin.upsert_simmer_overnight({
+                "symbol": sym, "expiration": expiration, "session_date": session,
+                "dir": mover["dir"], "gap": float(mover["gap"]), "crowd": mover.get("crowd"),
+            })
             return
         if str(existing.get("dir") or "").lower() == str(mover["dir"]).lower():
             await supabase_admin.upsert_simmer_overnight({
@@ -328,6 +363,47 @@ async def _refresh_overnight_mover(provider, mover: dict, expiration: str, sessi
                  sym, mover["dir"])
     except Exception:                          # noqa: BLE001 — best-effort
         log.warning("[overnight] pre-open refresh failed for %s", sym)
+
+
+async def prune_dropped_movers(board_symbols: set[str]) -> dict:
+    """Remove names no longer on today's RQ board from the roster, so the list tracks
+    RelativeQs between pulls (product decision: Simmer's roster mirrors RQ). For a
+    dropped name: DELETE its source='rq' watchlist rows, and STRIP the overnight
+    overlay from a user-owned row — the SAME split as the EOD reset. The frozen
+    simmer_overnight analysis row is deliberately kept as history. A user's own
+    non-mover names are never touched. Best-effort; returns a small summary.
+
+    `board_symbols` is the RAW normalized RQ board (every symbol RQ surfaced, BEFORE
+    the ≥2% / blocked filter) — so a name that merely dips under the 2% import floor
+    but is still on RQ's board is NOT pruned. Caller MUST pass this only from a
+    CONFIRMED board read — a transient empty/failed RQ fetch must not reach here
+    (run_import's early return guards that), or an empty set would prune every RQ
+    name on the list."""
+    rows = await supabase_admin.select_many(
+        "simmer_watchlist", "user_id,symbol,source,overrides", {}) or []
+    dropped_rq = sorted({str(r.get("symbol")).upper() for r in rows
+                         if r.get("source") == "rq"
+                         and str(r.get("symbol")).upper() not in board_symbols})
+    deleted = stripped = 0
+    if dropped_rq:
+        # Symbols are ingestion-validated (^[A-Z]{1,6}$), safe in a PostgREST in-list.
+        if await supabase_admin.delete_rows("simmer_watchlist", {
+                "source": "eq.rq", "symbol": f"in.({','.join(dropped_rq)})"}):
+            deleted = len(dropped_rq)
+    for r in rows:
+        if r.get("source") == "rq" or str(r.get("symbol")).upper() in board_symbols:
+            continue
+        ov = r.get("overrides") or {}
+        if isinstance(ov, dict) and ov.get("overnight"):
+            cleaned = {k: v for k, v in ov.items() if k != "overnight"}
+            await supabase_admin.upsert_row("simmer_watchlist", {
+                "user_id": r["user_id"], "symbol": r["symbol"], "overrides": cleaned,
+            }, on_conflict="user_id,symbol")
+            stripped += 1
+    if deleted or stripped:
+        log.info("[overnight] prune dropped movers: %d rq rows deleted, %d overlays stripped",
+                 deleted, stripped)
+    return {"pruned_rq": deleted, "pruned_overlays": stripped}
 
 
 async def reset_rq_end_of_day() -> dict:

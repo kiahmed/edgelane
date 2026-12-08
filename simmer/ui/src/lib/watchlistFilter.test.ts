@@ -36,4 +36,28 @@ describe('passesMinConf at min 80 — the reported bug', () => {
 	it('min 0 disables the filter (everything passes)', () => {
 		expect(passesMinConf(row({ overnight_conf: 5 }), 0)).toBe(true);
 	});
+	it('SHOWS a pending RQ mover (overnight_pending, no verdict yet) even at min 80', () => {
+		// pre-open: imported from RQ, baseline not captured → flagged pending; must not be hidden
+		const pending = row({
+			overrides: { overnight: { gap: 0.03 } },
+			overnight_pending: true,
+			overnight_conf: null
+		});
+		expect(passesMinConf(pending, 80)).toBe(true);
+	});
+	it('still FILTERS an RQ mover once its verdict lands below the floor', () => {
+		const scoredLow = row({ overrides: { overnight: { gap: 0.03 } }, overnight_conf: 30 });
+		expect(passesMinConf(scoredLow, 80)).toBe(false);
+	});
+	it('does NOT bypass a post-capture RQ row with null conf that is not pending', () => {
+		// baseline captured (not pending) but analysis has no confidence → judged on readiness,
+		// NOT silently shown; low readiness → hidden
+		const noConf = row({
+			overrides: { overnight: { gap: 0.03 } },
+			overnight_pending: false,
+			overnight_conf: null,
+			readiness: { confidence: 0.4 } as never
+		});
+		expect(passesMinConf(noConf, 80)).toBe(false);
+	});
 });

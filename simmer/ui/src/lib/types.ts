@@ -149,6 +149,9 @@ export interface WatchlistRow {
 	readiness: ReadinessEnvelope | null;
 	/** latest overnight catalyst confidence (0–100) for this name today, if any */
 	overnight_conf?: number | null;
+	/** imported from RQ but the premium baseline isn't captured yet (pre-open) — a
+	 *  PENDING mover with no verdict; shown pre-market regardless of the min-conf filter */
+	overnight_pending?: boolean;
 }
 
 export interface WatchlistResponse {
@@ -320,6 +323,10 @@ export interface OvernightVerdict {
 }
 export interface OvernightData {
 	active: boolean;
+	/** Imported from RelativeQs but the premium baseline hasn't been captured yet
+	 *  (pre-open the front-weekly chain has no quotes). Show the name + why-it-moved;
+	 *  the verdict fills in once the baseline lands at the open. */
+	pending?: boolean;
 	thesis?: string | null;
 	verdict?: OvernightVerdict;
 	dir?: 'up' | 'down';

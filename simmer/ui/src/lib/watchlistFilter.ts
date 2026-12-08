@@ -11,7 +11,19 @@ export function cardConf(r: WatchlistRow): number {
 	return r.overnight_conf != null ? r.overnight_conf : (r.readiness?.confidence ?? 0) * 100;
 }
 
-/** Does the row clear the min-confidence filter (percent)? `minConf` 0 disables it. */
+/** Is this an RQ overnight-mover row (carries the overnight overlay)? */
+export function isRQRow(r: WatchlistRow): boolean {
+	return !!(r.overrides && (r.overrides as Record<string, unknown>).overnight);
+}
+
+/** Does the row clear the min-confidence filter (percent)? `minConf` 0 disables it.
+ *  A PENDING RQ mover — imported from RelativeQs but with no premium baseline captured
+ *  yet (pre-open the chain has no quotes), flagged `overnight_pending` by the backend —
+ *  has nothing to judge, so it's shown rather than hidden from the pre-market list. The
+ *  bypass is tied to that explicit flag, NOT to a null confidence: a POST-capture row
+ *  whose analysis merely lacks a confidence is still filtered on its readiness. */
 export function passesMinConf(r: WatchlistRow, minConf: number): boolean {
-	return minConf <= 0 || cardConf(r) >= minConf;
+	if (minConf <= 0) return true;
+	if (isRQRow(r) && r.overnight_pending) return true;
+	return cardConf(r) >= minConf;
 }
