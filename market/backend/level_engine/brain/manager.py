@@ -465,6 +465,8 @@ class LevelBrain:
             if not self._thesis_broken(ctx):
                 return cur, "locked"
             # the structure broke: the decisive new call, else wait (no dwell)
+            if getattr(cfg, "always_call", False):
+                return self._best_call(ctx, p, exclude=cur)
             if top != cur and lead >= cfg.decide_margin and has_levels and not thin \
                     and (top == "range" or sc.lean == top or back):
                 if top in ("up", "down") and not back and self._tight(tgt, inv, cfg):
@@ -473,6 +475,8 @@ class LevelBrain:
             return "wait", "invalidated"
         if cur == "wait" and cfg.open_wait and not self.resolved:
             return "wait", "open_wait"
+        if cur == "wait" and getattr(cfg, "always_call", False):
+            return self._best_call(ctx, p)
         if thin:
             return cur, "thin"
         if cur == "wait":
@@ -492,6 +496,29 @@ class LevelBrain:
                 return top, "ok"
             return cur, "dwell"
         return cur, "ok"
+
+    def _best_call(self, ctx, p: dict, exclude: str | None = None) -> tuple[str, str]:
+        """ALWAYS_CALL (2026-12-08, owner): levels are hypotheses, not a
+        direction — the engine always shows its best read of where price goes
+        next: the most probable scenario that has its levels (target +
+        invalidation / range bounds), however slim the lead. `exclude` = the
+        call whose thesis just broke. Wait only when no scenario has levels."""
+        ranked = sorted(SCENARIOS, key=lambda s: (-p[s], SCENARIOS.index(s)))
+        for s_ in ranked:
+            if s_ == exclude:
+                continue
+            tgt, inv = self._targets_for(ctx, s_)
+            if tgt is None or inv is None:
+                continue
+            if s_ in ("up", "down") and self._back_dir(ctx) != s_ \
+                    and self._tight(tgt, inv, ctx.cfg):
+                up, dn = range_bounds(ctx.scenario, ctx.level_map)
+                if up is not None and dn is not None and exclude != "range":
+                    return "range", "tight_box"
+                continue
+            lead = p[s_] - max(p[o] for o in SCENARIOS if o != s_)
+            return s_, ("ok" if lead >= ctx.cfg.decide_margin else "best_guess")
+        return "wait", "no_levels"
 
     def _back_dir(self, ctx) -> str | None:
         """Outside the map, the direction back to it (below_all → up), else None."""
@@ -632,6 +659,8 @@ class LevelBrain:
             tail.append("waiting for the first level to settle")
         elif status == "no_structure":
             tail.append("no level reclaimed / lost on that side yet")
+        elif status == "best_guess":
+            tail.append("best read — the evidence is not decisive yet")
         elif status == "tight_box":
             tail.append("levels too close for a direction — range")
         text = head + ". Drivers: " + ("; ".join(lines) if lines else "none")

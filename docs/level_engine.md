@@ -496,6 +496,18 @@ is to pick up where the day is heading and hold it:
   clean trend through closely spaced levels the engine sat out the whole move
   (2026-12-08: 35 pts down, no call). The engine decides from whatever levels
   exist at any moment.
+- **Always a call (`ALWAYS_CALL`, default on; 2026-12-08, owner):** levels are
+  hypotheses, not a direction. The engine always shows its best read of where
+  price goes next — the most probable scenario that has its levels (up / down to
+  the next level, or range), however slim the lead (status `best_guess` when the
+  lead is under `DECIDE_MARGIN`). When a thesis breaks it moves straight to the
+  next best call. It waits only when no scenario has levels. The gates below
+  (structure, decide margin from wait) apply only with `ALWAYS_CALL=false`.
+- **Live support / resistance (2026-12-08):** a level held above for `HOLD_MIN`
+  becomes `support`, held below becomes `resistance` — written to the day's
+  `lvl_levels` rows (audited; the admin page shows it). Labels only: no decision
+  reads `kind`, and a kind-only change never counts as "levels changed" (no
+  re-strike, the level's state is kept).
 - **Structure:** from `wait`, a directional call also needs the scenario's lean
   on its side (a reclaim / loss), so a broken thesis isn't re-entered on
   leftover probability.

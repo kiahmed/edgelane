@@ -82,6 +82,8 @@ class LevelConfig:
     # last level (true), or stop for the day as the v1 spec did (false → 'done')
     outside_map_back: bool = True
     # manager (brain/manager.py)
+    always_call: bool = True          # 2026-12-08 owner: always show the best call toward the
+                                      # next level (up / down / range); wait only with no levels
     thesis_lock: bool = True          # a directional / range call changes only when its
                                       # (ratcheting) invalidation breaks by BUFFER_PTS
     open_wait: bool = False           # v1 open wait (no first call until a level settles) —

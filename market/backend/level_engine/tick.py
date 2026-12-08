@@ -393,6 +393,8 @@ class TickRunner:
             self.store.insert_tick(row)
         if self.persist_outputs and transitions:
             self.store.insert_many("level_state", [self._state_row(td, x) for x in transitions])
+        if self.persist_ticks and transitions:
+            self._flip_kinds(td, transitions)
 
         view = feed_from_tick_row(copy.deepcopy(row))
         prev_spot = self._prev_spot
@@ -422,14 +424,39 @@ class TickRunner:
         resolved, persist_rows = convert_levels(rows, ratio, self.cfg.buffer_pts)
         clusters = build_clusters(resolved, self.cfg.cluster_pts, self.cfg.strike_step)
         key = [c.to_dict() for c in clusters]
-        changed = key != self._cluster_key
-        if changed:
+        # a kind-only change (support ↔ resistance, flipped live by the engine
+        # itself) swaps the labels in but is NOT "levels changed": the trackers
+        # are kept by rebuild() and the strike plan must not re-strike over a label
+        core = [{k: v for k, v in d.items() if k != "kind"} for d in key]
+        changed = core != [{k: v for k, v in d.items() if k != "kind"}
+                           for d in (self._cluster_key or [])] or self._cluster_key is None
+        if key != self._cluster_key:
             self.level_map.rebuild(clusters)
             self.clusters, self._cluster_key = list(self.level_map.clusters), key
         if self.persist_ticks:
             self._persist_converted(td, persist_rows)
         self._levels_fp, self._ratio_val = fp, ratio
         return changed
+
+    def _flip_kinds(self, td: date, transitions: list[dict]) -> None:
+        """Support / resistance are live, not fixed at entry: a level held above
+        for HOLD_MIN becomes support, held below becomes resistance — written to
+        the day's lvl_levels rows (audited, shown on the admin page). Labels only:
+        no decision reads `kind`. Live runs only (replay reads them from the audit)."""
+        by_id = {c.id: c for c in self.clusters}
+        for x in transitions:
+            kind = {"held_up": "support", "held_down": "resistance"}.get(x.get("state"))
+            c = by_id.get(x.get("level_id"))
+            if kind is None or c is None:
+                continue
+            for lid in c.level_ids:
+                try:
+                    row = self.store.get_level(lid)
+                    if row is not None and row.get("kind") != kind:
+                        self.store.update_level(lid, {"kind": kind}, td)
+                        log.info("level %s (%s) is now %s", row.get("name"), lid, kind)
+                except Exception:
+                    log.exception("kind flip failed for level %s", lid)
 
     def _persist_converted(self, td: date, rows: list[dict]) -> None:
         try:
