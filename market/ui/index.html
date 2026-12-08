@@ -1023,7 +1023,9 @@
       return snap;
     }
     // "no trade" is the engine's deliberate answer, not a gap — never hold over it
-    const ended = ld.call === 'done' || ld.status === 'session_close' || !!ld.no_trade;
+    // nor over "outside the levels, waiting for the turn" — also a deliberate read
+    const ended = ld.call === 'done' || ld.status === 'session_close' || !!ld.no_trade
+      || ld.status === 'watching_back';
     if (!_lvlHold.pick || ended) return snap;
     if (!_lvlHold.emptySince) _lvlHold.emptySince = now;
     if (now - _lvlHold.emptySince >= LEVEL_HOLD_MS) return snap;
@@ -1271,11 +1273,15 @@
       if (callSrc.confidence != null) parts.push(`conf ${Number(callSrc.confidence).toFixed(2)}`);
       // ALWAYS_CALL: a low-lead best read is marked so it isn't taken for a decided call.
       if (ld && ld.status === 'best_guess') parts.push('best guess — evidence not decisive');
+      // outside the level map: the way back is called only once price turns
+      if (ld && ld.status === 'watching_back') parts.push('outside the levels — waiting for the turn back');
+      // the call's invalidation just broke; a new read follows on the next tick
+      if (ld && ld.status === 'invalidated') parts.push('call invalidated — re-reading');
       // A call the self-evaluation will not score (no pick, the pick already at its
-      // target when shown, shown < 15 min): say so, so it isn't read as a graded call.
+      // target when shown, shown under MIN_PICK_SHOWN_MIN): say so, so it isn't read as a graded call.
       if (ld && ld.graded === false && ['up', 'down', 'range'].includes(String(callSrc.call))) {
         const why = { no_pick: 'no pick', at_target: 'already at target', outside_zone: 'already outside the range',
-                      short: 'shown < 15 min', no_levels: 'no levels' }[ld.ungraded_reason] || 'not scored';
+                      short: 'shown too briefly', no_levels: 'no levels' }[ld.ungraded_reason] || 'not scored';
         parts.push(`not graded — ${why}`);
       }
       callTxt = parts.join(' · ');
