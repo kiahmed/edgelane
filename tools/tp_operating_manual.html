@@ -187,7 +187,7 @@ Modifier flags — <code>-L</code> (limit price), <code>-Q</code> (quantity), <c
 
 <h3>Example output</h3>
 <pre><span class="comment">$ tp</span>
-Tradier positions  <span class="out-dim">env: production  account: 6YB79610</span>
+Tradier positions  <span class="out-dim">env: production  account: 6YB00000</span>
 
   #  Ticker                                Acquired         Cost           Bid     Mid     Ask    P&amp;L $        P&amp;L %    Qty
   ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -204,7 +204,7 @@ Tradier positions  <span class="out-dim">env: production  account: 6YB79610</spa
 
 <h3>Example output</h3>
 <pre><span class="comment">$ tp -O</span>
-Tradier orders  <span class="out-dim">env: production  account: 6YB79610</span>
+Tradier orders  <span class="out-dim">env: production  account: 6YB00000</span>
 
   #         ID  Ticker                              Type      Price   Qty  Status            Submitted
   ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -221,7 +221,7 @@ Tradier orders  <span class="out-dim">env: production  account: 6YB79610</span>
 
 <h3>Example output</h3>
 <pre><span class="comment">$ tp -b</span>
-Tradier account balance  <span class="out-dim">env: production  account: 6YB79610</span>
+Tradier account balance  <span class="out-dim">env: production  account: 6YB00000</span>
 
   <span class="out-dim">account type: MARGIN</span>
 
@@ -394,10 +394,10 @@ NDX / SPX / RUT / XSP tickets auto-route to their canonical OCC root (NDXP, SPXW
 
 <!-- ─── 9 Modify ──────────────────────────────────────────────────── -->
 <h2 id="modify"><span class="num">9</span>Modify a working order</h2>
-<p>Change the limit price, quantity, or order type on a still-working order. At least one of <code>-L</code>, <code>-Q</code>, or <code>-M</code> must be supplied. Tradier accepts the modify via PUT — the order ID stays the same.</p>
+<p>Change the limit price, quantity, or order type on a still-working order. At least one of <code>-L</code>, <code>--stop</code>, <code>-Q</code>, or <code>-M</code> must be supplied. Tradier accepts the modify via PUT — the order ID stays the same.</p>
 
 <h3>Syntax</h3>
-<pre><span class="cmd">tp</span> <span class="flag">-O</span> <span class="arg">&lt;row#&gt;</span> [<span class="flag">-L</span> <span class="arg">&lt;price&gt;</span>] [<span class="flag">-Q</span> <span class="arg">&lt;qty&gt;</span>] [<span class="flag">-M</span>] [<span class="flag">--execute</span>]</pre>
+<pre><span class="cmd">tp</span> <span class="flag">-O</span> <span class="arg">&lt;row#&gt;</span> [<span class="flag">-L</span> <span class="arg">&lt;price&gt;</span>] [<span class="flag">-Q</span> <span class="arg">&lt;qty&gt;</span>] [<span class="flag">--stop</span> <span class="arg">&lt;price&gt;</span>] [<span class="flag">-M</span>] [<span class="flag">--execute</span>]</pre>
 
 <h3>Flags</h3>
 <table>
@@ -405,7 +405,8 @@ NDX / SPX / RUT / XSP tickets auto-route to their canonical OCC root (NDXP, SPXW
   <tbody>
     <tr><td>-O &lt;row#&gt;</td><td class="req">required</td><td>Working-order row number from <code>tp -O</code>.</td></tr>
     <tr><td>-L &lt;price&gt;</td><td class="opt">one of</td><td>New limit price. Auto-promotes a market order to limit. Multi-leg keeps existing credit/debit/even direction.</td></tr>
-    <tr><td>-Q &lt;qty&gt;</td><td class="opt">one of</td><td>New quantity.</td></tr>
+    <tr><td>-Q &lt;qty&gt;</td><td class="opt">one of</td><td>New quantity. Not allowed on a bracket leg.</td></tr>
+    <tr><td>-T, --stop &lt;price&gt;</td><td class="opt">one of</td><td>New stop trigger (stop / stop-limit orders only).</td></tr>
     <tr><td>-M</td><td class="opt">one of</td><td>Flip the order to MARKET (drops price). Mutually exclusive with <code>-L</code>.</td></tr>
     <tr><td>--execute</td><td class="opt">optional</td><td>Send PUT live. Without it, prints the PUT body and exits.</td></tr>
   </tbody>
@@ -423,6 +424,21 @@ NDX / SPX / RUT / XSP tickets auto-route to their canonical OCC root (NDXP, SPXW
 
 <span class="comment"># Combine price + quantity, live</span>
 <span class="cmd">tp</span> <span class="flag">-O</span> <span class="arg">2</span> <span class="flag">-L</span> <span class="arg">1.30</span> <span class="flag">-Q</span> <span class="arg">2</span> <span class="flag">--execute</span></pre>
+
+<h3>Bracket (OTO / OTOCO) legs</h3>
+<p><code>tp -O</code> lists each leg as its own row, labelled with the parent order and side. Check the row numbers every time.</p>
+<pre><span class="comment"># Take-profit leg</span>
+<span class="cmd">tp</span> <span class="flag">-O</span> <span class="arg">2</span> <span class="flag">-L</span> <span class="arg">15.00</span> <span class="flag">--execute</span>
+
+<span class="comment"># Stop leg: new trigger and limit</span>
+<span class="cmd">tp</span> <span class="flag">-O</span> <span class="arg">1</span> <span class="flag">--stop</span> <span class="arg">4.50</span> <span class="flag">-L</span> <span class="arg">4.20</span> <span class="flag">--execute</span></pre>
+<ul>
+  <li>A <code>--stop</code> already through the market (sell: at or above the bid; buy: at or below the ask) is refused, because it would trigger at once. <code>--force</code> overrides.</li>
+  <li>A stop-limit stays a stop-limit. For a sell, the limit must be at or below the trigger.</li>
+  <li><strong>Exits can only be repriced after the entry fills.</strong> Before that Tradier answers "ok" but changes nothing; cancel and resubmit instead.</li>
+  <li>After every modify <code>tp</code> reads the order back and prints <code>confirmed</code> or <code>NOT applied</code>.</li>
+  <li>Cancelling one leg may cancel the linked orders.</li>
+</ul>
 
 <!-- ─── 10 Cancel ──────────────────────────────────────────────────── -->
 <h2 id="cancel"><span class="num">10</span>Cancel a working order</h2>
@@ -443,12 +459,16 @@ NDX / SPX / RUT / XSP tickets auto-route to their canonical OCC root (NDXP, SPXW
 <p>Realized P&amp;L on closures within a date range. Multi-leg spread closes are aggregated so a 4-leg iron condor close shows as one row, not four. The bottom of the table sums total cost, proceeds, and P&amp;L for the range.</p>
 
 <div class="card"><span class="icon">info</span>
-<strong>Where the numbers come from.</strong> Tradier's <code>/orders</code> endpoint only returns the <em>current trading day</em>, and <code>/gainloss</code> only lists <em>fully-settled</em> closes (a position closed today doesn't appear there until it settles, next day). So <code>tp -G</code> merges sources, partitioned by date:
+<strong>Where the numbers come from.</strong> Tradier's <code>/orders</code> endpoint only returns the <em>current trading day</em>, and <code>/gainloss</code> lags by days and applies tax wash-sale adjustments that overstate losses when summed. So <code>tp -G</code> merges sources, partitioned by date:
 <ul>
-  <li><strong>Prior days</strong> → <code>/gainloss</code> (settled, fully-closed history).</li>
+  <li><strong>Prior days</strong> → account trade history: actual cash booked, net of fees. <code>--settled</code> shows Tradier's <code>/gainloss</code> view instead.</li>
   <li><strong>Today</strong> → live filled close orders, matched to their open to compute P&amp;L (includes partial closes, which <code>/gainloss</code> never shows).</li>
 </ul>
 <strong>Prior-day opens closed today.</strong> If you close a position today that you opened on an earlier day, its open order is already gone from <code>/orders</code>, the position is gone from <code>/positions</code>, and it hasn't settled into <code>/gainloss</code> yet. <code>tp</code> recovers the cost basis from <code>/accounts/{id}/history</code>, looking back up to <strong>7 days</strong> for the opening fills. Partial entries are averaged (qty-weighted) into one cost basis. These rows show the true open date in the <em>Opened</em> column. Use <code>-V</code> to see which source matched each close.
+</div>
+
+<div class="card"><span class="icon">info</span>
+<strong>Gross vs net.</strong> The table total is gross (it matches Tradier's "closed P&amp;L today"). For today, <code>tp</code> adds <em>Est. fees today</em> and <em>Net P&amp;L</em> underneath. Fees only post overnight, so they are estimated from your last 90 days of trades and listed per ticker. Prior days are already net.
 </div>
 
 <h3>Syntax</h3>
@@ -494,7 +514,7 @@ NDX / SPX / RUT / XSP tickets auto-route to their canonical OCC root (NDXP, SPXW
 
 <h3>Sample output</h3>
 <pre><span class="comment">$ tp -G</span>
-Tradier closed-position P&amp;L  <span class="out-dim">env: production  account: 6YB79610  range: 2026-06-04 (today)</span>
+Tradier closed-position P&amp;L  <span class="out-dim">env: production  account: 6YB00000  range: 2026-06-04 (today)</span>
 
   #  Ticker                                Expiration    Opened       Closed             Qty         Cost     Proceeds        P&amp;L $     P&amp;L %
   ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -517,6 +537,7 @@ This is purely informational — no row argument, no <code>--execute</code>, no 
     <tr><td>-L &lt;price&gt;</td><td class="both">close / add / new / modify</td><td>Limit price. Omit for MARKET.</td></tr>
     <tr><td>-Q &lt;qty&gt;</td><td class="both">close (partial) / add / new (contracts) / modify</td><td>Contract count. For close, defaults to full size. For add, REQUIRED.</td></tr>
     <tr><td>-M</td><td class="opt">modify only</td><td>Force MARKET on modify (clears price).</td></tr>
+    <tr><td>-T, --stop &lt;price&gt;</td><td class="opt">modify only</td><td>Stop trigger on a stop / stop-limit order.</td></tr>
     <tr><td>-D &lt;dur&gt;</td><td class="opt">new single-leg</td><td><code>day</code> / <code>gtc</code> / <code>pre</code> / <code>post</code>. Default <code>gtc</code>.</td></tr>
     <tr><td>--execute, -x</td><td class="both">all destructive ops</td><td>Required to submit live. Without it, PREVIEW-ONLY.</td></tr>
   </tbody>

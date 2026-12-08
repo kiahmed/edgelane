@@ -42,25 +42,34 @@ CLI summary
         tp -O 2 -M                               # flip order #2 to MARKET
         tp -O 2 -Q 3                             # change order #2 quantity to 3
         tp -O 2 -L 1.30 -Q 2 --execute           # live modify
+        tp -O 1 --stop 4.50 -L 4.20 --execute    # stop-limit: new trigger and limit
+
+      OTO/OTOCO legs are listed as separate rows. Their exits can only be
+      repriced AFTER the entry fills; -Q is not allowed on a bracket leg.
+
         tp -C 2                                  # Cancel order #2 (preview)
         tp -C 2 --execute                        # live cancel
 
     Closed-position P&L
         tp -G                                    # today's realized P&L (live close orders)
-        tp -G 2026-06-04                         # specific past date (settled /gainloss)
-        tp -G --since 7                          # last 7 days (settled history + today's live)
-        tp -G --settled                          # force Tradier /gainloss endpoint only
+        tp -G 2026-06-04                         # specific past date (trade history)
+        tp -G --since 7                          # last 7 days (trade history + today's live)
+        tp -G --settled                          # Tradier's tax view (lags; wash-sale adjusted)
         tp -G -V                                 # verbose: show match/no-match diagnostics
 
+      Today's total is gross; the line under it shows estimated fees and net.
+
       NOTE: Tradier's /orders endpoint only exposes the CURRENT trading day, so
-      multi-day ranges merge two sources: prior days come from the settled
-      /gainloss endpoint, today comes from live filled close orders (which alone
+      multi-day ranges merge two sources: prior days come from account history
+      (actual cash, net of fees), today comes from live filled close orders (which alone
       can capture intraday partial closes).
 
 Modifier flags (apply to whichever operation is active)
     -L <price>     limit price; omit for MARKET
     -Q <qty>       quantity (close: partial-close size; add/new: contract count)
     -M             modify: flip to MARKET (clears price)
+    -T, --stop     modify: stop trigger price (stop / stop-limit orders)
+    --force        send a --stop that is already through the market (fires at once)
     -D <duration>  day | gtc | pre | post   (default gtc)
     --execute, -x  REQUIRED to actually submit; otherwise PREVIEW-ONLY.
 
@@ -75,6 +84,7 @@ import urllib.parse
 import urllib.request
 import urllib.error
 from pathlib import Path
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 
@@ -243,6 +253,30 @@ def fetch_positions(token: str, base: str, account_id: str) -> list[dict]:
     return pos
 
 
+BRACKET_CLASSES = ("oto", "oco", "otoco")
+
+
+def flatten_brackets(orders: list[dict]) -> list[dict]:
+    """Replace each OTO/OCO/OTOCO parent with its child orders.
+
+    Tradier nests the children under `leg`, but each is a full order (own id,
+    side, price, status, fill), NOT a leg of a spread. Left nested, their fills
+    never match an open and the exits can't be modified individually.
+    """
+    out: list[dict] = []
+    for o in orders:
+        cls = (o.get("class") or "").lower()
+        children = o.get("leg") or o.get("legs") or []
+        if isinstance(children, dict):
+            children = [children]
+        if cls not in BRACKET_CLASSES or not children:
+            out.append(o)
+            continue
+        for child in children:
+            out.append({**child, "_parent_id": o.get("id"), "_parent_class": cls})
+    return out
+
+
 def fetch_recent_orders(token: str, base: str, account_id: str, limit_days: int = 90) -> list[dict]:
     """Tradier orders endpoint with explicit large limit + pagination.
 
@@ -273,7 +307,7 @@ def fetch_recent_orders(token: str, base: str, account_id: str, limit_days: int 
         page += 1
         if page > 10:  # safety cap — 10k orders
             break
-    return all_orders
+    return flatten_brackets(all_orders)
 
 
 def fetch_quotes(token: str, base: str, symbols: list[str]) -> dict:
@@ -322,6 +356,121 @@ def fetch_gainloss(token: str, base: str, account_id: str,
     if isinstance(rows, dict):
         rows = [rows]
     return rows
+
+
+def fetch_history_events(token: str, base: str, account_id: str, start: str) -> list[dict]:
+    out: list[dict] = []
+    for page in range(1, 21):
+        resp = tradier_get(f"accounts/{account_id}/history",
+                           {"start": start, "limit": "1000", "page": str(page)}, token, base)
+        hist = resp.get("history")
+        events = (hist.get("event") or []) if isinstance(hist, dict) else []
+        if isinstance(events, dict):
+            events = [events]
+        out.extend(events)
+        if len(events) < 1000:
+            return out
+    raise RuntimeError("Account history is longer than 20,000 events — narrow the range.")
+
+
+def realized_from_events(events: list[dict]) -> tuple[list[dict], dict[str, float]]:
+    """Rebuild closed positions from account history, in /gainloss row shape.
+
+    Used for past days instead of /gainloss, which lags and carries wash-sale
+    adjustments that count a loss twice when summed. `amount` is the cash
+    booked, so results are net of fees. Fills carry a date but
+    no time, so each day first closes carried lots (FIFO), then pairs that
+    day's buys with its sells. Returns (rows, {symbol: still-open quantity}).
+    """
+    days: dict[str, dict[str, list[list[float]]]] = {}
+    for e in events:
+        kind = e.get("type")
+        if kind not in ("trade", "option"):      # option = expiry/assignment
+            continue
+        d = e.get(kind) or {}
+        sym, qty = d.get("symbol"), _num(d.get("quantity"))
+        if not sym or not qty:
+            continue
+        unit_cash = (_num(e.get("amount")) or 0.0) / abs(qty)
+        days.setdefault((e.get("date") or "")[:10], {}).setdefault(sym, []).append([qty, unit_cash])
+
+    lots: dict[str, list[list]] = {}             # symbol -> [[qty, unit_cash, date]]
+    rows: list[dict] = []
+
+    def close(sym, a, b, opened, day):
+        n = min(abs(a[0]), abs(b[0]))
+        buy, sell = (a, b) if a[0] > 0 else (b, a)
+        cost, proceeds = -buy[1] * n, sell[1] * n
+        rows.append({"symbol": sym, "quantity": n, "cost": cost, "proceeds": proceeds,
+                     "gain_loss": proceeds - cost, "open_date": opened, "close_date": day})
+        for x in (a, b):
+            x[0] -= n if x[0] > 0 else -n
+
+    for day in sorted(days):
+        for sym, fills in days[day].items():
+            held = lots.setdefault(sym, [])
+            for lot in held:
+                for f in fills:
+                    if lot[0] * f[0] < 0:
+                        close(sym, lot, f, lot[2], day)
+            for buy in (f for f in fills if f[0] > 0):
+                for sell in (f for f in fills if f[0] < 0):
+                    if buy[0] and sell[0]:
+                        close(sym, buy, sell, day, day)
+            held[:] = [l for l in held if l[0]] + [[q, c, day] for q, c in fills if q]
+    return rows, {sym: sum(l[0] for l in held) for sym, held in lots.items() if held}
+
+
+def fee_rates(token: str, base: str, account_id: str) -> dict[tuple[str, str], float]:
+    """Typical per-contract fee by (option root, buy|sell), from the last 90
+    days of settled trades: the gap between price x 100 and the cash booked."""
+    start = (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d")
+    resp = tradier_get(f"accounts/{account_id}/history",
+                       {"start": start, "limit": "5000", "type": "trade"}, token, base)
+    hist = resp.get("history")
+    events = (hist.get("event") or []) if isinstance(hist, dict) else []
+    if isinstance(events, dict):
+        events = [events]
+    seen: dict[tuple[str, str], Counter] = {}
+    for e in events:
+        t = e.get("trade") or {}
+        dec = OCC_RE.match(t.get("symbol") or "")
+        qty, price, amount = _num(t.get("quantity")), _num(t.get("price")), _num(e.get("amount"))
+        if not dec or not qty or price is None or amount is None:
+            continue
+        key = (dec.group(1), "buy" if qty > 0 else "sell")
+        seen.setdefault(key, Counter())[round((-qty * price * 100 - amount) / abs(qty), 2)] += 1
+    return {k: c.most_common(1)[0][0] for k, c in seen.items()}
+
+
+# Used for a root with no recent history (plain equity-option pass-throughs).
+DEFAULT_FEES = {"buy": 0.11, "sell": 0.12}
+
+
+def estimate_fees(orders: list[dict], day: str, rates: dict,
+                  by_root: dict | None = None) -> float:
+    """Estimated fees on every option fill dated `day`. Tradier's order fills
+    and today's close_pl are gross; fees only post to history overnight."""
+    total = 0.0
+    for o in orders:
+        if (o.get("transaction_date") or o.get("create_date") or "")[:10] != day:
+            continue
+        legs = o.get("leg") or [o]
+        if isinstance(legs, dict):
+            legs = [legs]
+        for leg in legs:
+            qty = _num(leg.get("exec_quantity")) or 0
+            dec = OCC_RE.match(leg.get("option_symbol") or "")
+            if not qty or not dec:
+                continue
+            side = "buy" if str(leg.get("side") or "").lower().startswith("buy") else "sell"
+            fee = qty * rates.get((dec.group(1), side), DEFAULT_FEES[side])
+            total += fee
+            if by_root is not None:
+                row = by_root.setdefault(dec.group(1), [0, 0.0])
+                row[0] += int(qty)
+                row[1] += fee
+    return total
 
 
 def build_history_opens(token: str, base: str, account_id: str,
@@ -1910,8 +2059,9 @@ def render_orders_table(orders: list[dict], quotes: dict | None = None) -> None:
         ("#",         3,  "right"),
         ("ID",        10, "right"),
         ("Ticker",    34, "left"),
-        ("Type",      8,  "left"),
+        ("Type",      10, "left"),
         ("Price",     9,  "right"),
+        ("Stop",      8,  "right"),
         ("Bid",       8,  "right"),
         ("Mid",       8,  "right"),
         ("Ask",       8,  "right"),
@@ -1940,6 +2090,8 @@ def render_orders_table(orders: list[dict], quotes: dict | None = None) -> None:
         mid_str = f"${(bid + ask) / 2:.2f}" if (bid is not None and ask is not None) else "—"
         qty = o.get("quantity") or o.get("num_legs") or "—"
         status = (o.get("status") or "?").lower()
+        stop = _num(o.get("stop_price"))
+        stop_str = f"${stop:.2f}" if stop else "—"
         submitted = _format_date(o.get("create_date") or o.get("transaction_date"))
         row = "  ".join([
             _pad(str(i), cols[0][1], cols[0][2]),
@@ -1947,18 +2099,23 @@ def render_orders_table(orders: list[dict], quotes: dict | None = None) -> None:
             _pad(ticker, cols[2][1], cols[2][2]),
             _pad(otype.upper(), cols[3][1], cols[3][2]),
             _pad(price_str, cols[4][1], cols[4][2]),
-            _pad(bid_str, cols[5][1], cols[5][2]),
-            _pad(mid_str, cols[6][1], cols[6][2]),
-            _pad(ask_str, cols[7][1], cols[7][2]),
+            _pad(stop_str, cols[5][1], cols[5][2]),
+            _pad(bid_str, cols[6][1], cols[6][2]),
+            _pad(mid_str, cols[7][1], cols[7][2]),
+            _pad(ask_str, cols[8][1], cols[8][2]),
             _pad(str(int(float(qty))) if str(qty).replace('.','',1).isdigit() else str(qty),
-                 cols[8][1], cols[8][2]),
-            _pad(status, cols[9][1], cols[9][2]),
-            _pad(submitted, cols[10][1], cols[10][2]),
+                 cols[9][1], cols[9][2]),
+            _pad(status, cols[10][1], cols[10][2]),
+            _pad(submitted, cols[11][1], cols[11][2]),
         ])
+        if o.get("_parent_id"):
+            side = (o.get("side") or "").replace("_", " ")
+            row += f"  {DIM}{o['_parent_class'].upper()} {o['_parent_id']} · {side}{N}"
         print(row)
 
 
-def build_modify_order_body(order: dict, new_limit, new_qty, market_flag: bool) -> str:
+def build_modify_order_body(order: dict, new_limit, new_qty, market_flag: bool,
+                            new_stop=None) -> str:
     """Build form-urlencoded body for PUT /accounts/{id}/orders/{order_id}.
 
     Tradier modify supports: type, duration, price, stop. Quantity is also
@@ -1969,8 +2126,31 @@ def build_modify_order_body(order: dict, new_limit, new_qty, market_flag: bool) 
     existing_type = (order.get("type") or "").lower()
     existing_price = order.get("price")
     existing_duration = (order.get("duration") or "day").lower()
+    is_stop = existing_type in ("stop", "stop_limit")
 
-    if market_flag:
+    if order.get("_parent_id") and new_qty is not None:
+        raise ValueError("Quantity can't be changed on a bracket leg — cancel and resubmit.")
+    if new_stop is not None and not is_stop:
+        raise ValueError("--stop only applies to a stop or stop-limit order.")
+
+    if (is_stop or order.get("_parent_id")) and not market_flag:
+        # Send price/stop only. Sending type=limit would turn a stop into a
+        # resting limit that can fill immediately.
+        if new_limit is not None and existing_type == "stop":
+            raise ValueError("A stop order has no limit price — use --stop.")
+        price = new_limit if new_limit is not None else _num(existing_price)
+        stop = new_stop if new_stop is not None else _num(order.get("stop_price"))
+        if existing_type == "stop_limit" and price and stop:
+            selling = (order.get("side") or "").lower().startswith("sell")
+            if (price > stop) if selling else (price < stop):
+                raise ValueError(
+                    f"Stop-limit would not fill: limit ${price:.2f} must be at or "
+                    f"{'below' if selling else 'above'} stop ${stop:.2f}. Give both -L and --stop.")
+        if existing_type != "stop" and price:
+            params.append(("price", f"{price:.2f}"))
+        if is_stop and stop:
+            params.append(("stop", f"{stop:.2f}"))
+    elif market_flag:
         # Flip to market — drop price
         params.append(("type", "market"))
     elif new_limit is not None:
@@ -2007,7 +2187,52 @@ def build_modify_order_body(order: dict, new_limit, new_qty, market_flag: bool) 
     return urllib.parse.urlencode(params)
 
 
+def stop_through_market(order: dict, new_stop: float, quote: dict) -> str | None:
+    """Why `new_stop` is unsafe against the live quote, or None if it rests.
+    A sell stop at/above the bid (buy stop at/below the ask) fires at once."""
+    selling = (order.get("side") or "").lower().startswith("sell")
+    ref = _num(quote.get("bid" if selling else "ask"))
+    if not ref:
+        return "no live quote to check the stop against"
+    if (new_stop >= ref) if selling else (new_stop <= ref):
+        return (f"stop ${new_stop:.2f} is already through the {'bid' if selling else 'ask'} "
+                f"${ref:.2f} and would trigger immediately")
+    return None
+
+
+def unapplied_changes(order: dict, body: str) -> list[str]:
+    """Names of requested price/stop values the order doesn't show."""
+    want = dict(urllib.parse.parse_qsl(body))
+    return [name for name, key in (("price", "price"), ("stop", "stop_price"))
+            if name in want and abs((_num(order.get(key)) or 0) - float(want[name])) > 0.001]
+
+
 # ─── CLI ──────────────────────────────────────────────────────────────────
+
+ORANGE, BLUE = "\033[38;5;214m", "\033[38;5;111m"
+_HELP_FLAG = r"(?<![\w-])--?[A-Za-z][\w-]*"
+
+
+def colorize_help(doc: str) -> str:
+    """Same convention as the operating manual: flags orange, values blue."""
+    token = re.compile(rf"(?P<flag>{_HELP_FLAG})|(?P<val><[^>]+>)")
+
+    def paint(m):
+        return f"{ORANGE if m.lastgroup == 'flag' else BLUE}{m.group()}{N}"
+
+    out = []
+    for line in doc.split("\n"):
+        ex = re.match(r"^(\s*)tp( [^#]*?)?(\s*#.*)?$", line)
+        if not ex:
+            out.append(token.sub(paint, line))
+            continue
+        indent, rest, comment = ex.groups()
+        words = re.sub(r'"[^"]*"|[^\s"]+',
+                       lambda m: f"{ORANGE if m.group().startswith('-') else BLUE}{m.group()}{N}",
+                       rest or "")
+        out.append(f"{indent}{G}tp{N}{words}{DIM + comment + N if comment else ''}")
+    return "\n".join(out)
+
 
 def parse_args(argv):
     """Parse CLI args. See module docstring for the full flag scheme."""
@@ -2020,6 +2245,8 @@ def parse_args(argv):
         "execute": False,
         "duration": "gtc",
         "market": False,                  # -M (modify only)
+        "stop": None,                     # --stop (modify only)
+        "force": False,                   # --force (stop through the market)
         # --buy / --sell new-position params
         "new_verb": None,
         "new_symbol": None,
@@ -2181,6 +2408,10 @@ def parse_args(argv):
         elif a.startswith("-Q") and len(a) > 2:
             try: args["qty"] = int(a[2:])
             except ValueError: sys.exit(f"{R}-Q value not integer: {a[2:]}{N}")
+        elif a == "--force":
+            args["force"] = True
+        elif a in ("-T", "--stop"):
+            args["stop"] = _consume_float("--stop", it)
         elif a in ("-M", "--market"):
             args["market"] = True
         elif a in ("-D", "--duration"):
@@ -2192,7 +2423,7 @@ def parse_args(argv):
             except StopIteration:
                 sys.exit(f"{R}-D requires a duration value{N}")
         elif a in ("-h", "--help", "help"):
-            print(__doc__)
+            print(colorize_help(__doc__) if sys.stdout.isatty() else __doc__)
             sys.exit(0)
         else:
             sys.exit(f"{R}Unknown argument: {a!r}. Run `tp -h` for usage.{N}")
@@ -2310,8 +2541,9 @@ def main():
             sys.exit(f"{R}Order has no id field — cannot modify/cancel.{N}")
 
         if args["mode"] == "modify":
-            if args["limit"] is None and args["qty"] is None and not args["market"]:
-                sys.exit(f"{R}Modify requires at least one of -L <price>, -Q <qty>, or -M (market).{N}")
+            if (args["limit"] is None and args["qty"] is None and args["stop"] is None
+                    and not args["market"]):
+                sys.exit(f"{R}Modify requires at least one of -L <price>, --stop <price>, -Q <qty>, or -M (market).{N}")
             ticker = _summarize_order_legs(target)
             cur_type = (target.get("type") or "?").upper()
             cur_price = target.get("price")
@@ -2328,10 +2560,28 @@ def main():
                 change_parts.append("→ MARKET")
             elif args["limit"] is not None:
                 change_parts.append(f"→ LIMIT ${args['limit']:.2f}")
+            if args["stop"] is not None:
+                change_parts.append(f"→ STOP ${args['stop']:.2f}")
             if args["qty"] is not None:
                 change_parts.append(f"→ qty {args['qty']}")
             print(f"  {Y}changes: {'  '.join(change_parts)}{N}")
-            body = build_modify_order_body(target, args["limit"], args["qty"], args["market"])
+            if target.get("_parent_id"):
+                print(f"  {D}leg of {target['_parent_class'].upper()} {target['_parent_id']}: "
+                      f"{target.get('side')}  stop {target.get('stop_price') or '—'}{N}")
+            try:
+                body = build_modify_order_body(target, args["limit"], args["qty"], args["market"],
+                                               args["stop"])
+            except ValueError as e:
+                sys.exit(f"{R}{e}{N}")
+            if args["stop"] is not None:
+                sym = target.get("option_symbol") or target.get("symbol")
+                quote = fetch_quotes(token, base, [sym]).get(sym) or {}
+                print(f"  market: bid {quote.get('bid', '—')}  ask {quote.get('ask', '—')}")
+                why = stop_through_market(target, args["stop"], quote)
+                if why and not args["force"]:
+                    sys.exit(f"{R}Refused: {why}. Add --force to send it anyway.{N}")
+                if why:
+                    print(f"  {Y}--force: {why}{N}")
             print(f"\n{B}body{N}: {body}")
             if not args["execute"]:
                 print(f"\n{Y}Preview only.{N} Re-run with {BOLD}--execute{N} to actually modify.")
@@ -2343,6 +2593,20 @@ def main():
                 sys.exit(f"  {R}✗ {e}{N}")
             mo = resp.get("order") or resp
             print(f"  {G}✓ modify accepted{N}  status: {mo.get('status', '?')}")
+            # Tradier can answer "ok" and change nothing (seen on bracket exits
+            # whose entry hasn't filled), so read the order back.
+            time.sleep(2)
+            after = next((o for o in fetch_recent_orders(token, base, account_id)
+                          if o.get("id") == oid), {})
+            stale = unapplied_changes(after, body)
+            if stale:
+                print(f"  {R}✗ NOT applied: {', '.join(stale)} unchanged at the broker. "
+                      f"Check with tp -O.{N}")
+                if target.get("_parent_id"):
+                    print(f"  {Y}Bracket exits can't be repriced until the entry fills — "
+                          f"cancel and resubmit instead.{N}")
+                sys.exit(1)
+            print(f"  {G}✓ confirmed on the order{N}")
             return
 
         # Cancel
@@ -2357,6 +2621,9 @@ def main():
         print(f"  {ticker}")
         print(f"  current: {cur_type} {cur_price_str}  qty {target.get('quantity', '?')}  "
               f"status {target.get('status', '?')}")
+        if target.get("_parent_id"):
+            print(f"  {Y}This is a leg of {target['_parent_class'].upper()} {target['_parent_id']} — "
+                  f"cancelling it may cancel the linked orders too.{N}")
         if not args["execute"]:
             print(f"\n{Y}Preview only.{N} Re-run with {BOLD}--execute{N} to actually cancel.")
             return
@@ -2407,18 +2674,29 @@ def main():
             want_hist = start_date <= yesterday
             want_today = end_date >= today_local
             label_parts = []
-            if want_hist:  label_parts.append("settled /gainloss")
+            if want_hist:  label_parts.append("trade history, net of fees")
             if want_today: label_parts.append("live close orders")
             src = " + ".join(label_parts) or "filled close orders"
             print(f"{BOLD}Realized P&L ({src}){N}  {D}env: {env}  account: {account_id}  range: {date_label}{N}\n")
 
             merged_rows: list[dict] = []
+            fees_today = 0.0
+            fees_by_root: dict[str, list] = {}
             if want_hist:
                 hist_end = min(end_date, yesterday)
-                gl_rows = fetch_gainloss(token, base, account_id, start=start_date, end=hist_end)
-                # Tradier can return rows just outside the asked window — clamp by close_date.
-                gl_rows = [r for r in gl_rows
-                           if start_date <= (r.get("close_date") or "")[:10] <= hist_end]
+                lookback = (datetime.strptime(start_date, "%Y-%m-%d")
+                            - timedelta(days=90)).strftime("%Y-%m-%d")
+                events = fetch_history_events(token, base, account_id, lookback)
+                rebuilt, still_open = realized_from_events(events)
+                gl_rows = [r for r in rebuilt if start_date <= r["close_date"] <= hist_end]
+                # newest day first, one block per day (the converter groups on it)
+                gl_rows.sort(key=lambda r: r["close_date"], reverse=True)
+                expired = [sym for sym in still_open
+                           if (m := OCC_RE.match(sym))
+                           and start_date <= datetime.strptime(m.group(2), "%y%m%d").strftime("%Y-%m-%d") <= hist_end]
+                if expired:
+                    print(f"  {Y}expired legs with no closing record yet (not counted): "
+                          f"{', '.join(sorted(expired))}{N}")
                 merged_rows.extend(gainloss_to_intraday_rows(gl_rows))
             if want_today:
                 orders = fetch_recent_orders(token, base, account_id)
@@ -2436,9 +2714,18 @@ def main():
                     history_opens=history_opens,
                     verbose=args["gainloss_verbose"],
                 ))
+                fees_today = estimate_fees(orders, today_local,
+                                           fee_rates(token, base, account_id), fees_by_root)
             # Newest close first across both sources.
             merged_rows.sort(key=lambda r: r.get("close_date") or "", reverse=True)
             render_intraday_realized_table(merged_rows, date_label)
+            if fees_today:
+                net = sum(_num(r.get("gain_loss")) or 0 for r in merged_rows) - fees_today
+                print(f"  {BOLD}Est. fees today:{N} {R}{_sign_dollars(-fees_today)}{N}   "
+                      f"{BOLD}Net P&L:{N} {G if net >= 0 else R}{_sign_dollars(net)}{N}")
+                for root, (n, fee) in sorted(fees_by_root.items(), key=lambda kv: -kv[1][1]):
+                    print(f"    {root:<6} {n:>3} contracts  ${fee:>7.2f}")
+                print(f"  {D}(fees are estimated from your recent history, on all of today's fills){N}")
         return
 
     # List or close — both need positions
