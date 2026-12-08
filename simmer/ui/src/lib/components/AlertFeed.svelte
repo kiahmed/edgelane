@@ -142,9 +142,9 @@
 				>
 					<span class="pill {stateClass(a.state)}">{a.state}</span>
 					<span class="font-bold">{a.symbol}</span>
-					<span class="text-[0.7rem] text-slate-400">{a.expiration}</span>
+					<span class="text-[0.7rem] text-slate-300">{a.expiration}</span>
 					{#if a.structure}
-						<span class="text-[0.7rem] text-slate-400">{structureName(a.structure)}</span>
+						<span class="text-[0.7rem] text-slate-300">{structureName(a.structure)}</span>
 					{/if}
 					{#if isEarningsRunup(a)}
 						<span
@@ -162,8 +162,8 @@
 						title="Score when this alert fired — the card shows the current score, which moves"
 						>{money(a.score, 0)}</span
 					>
-					<span class="text-[0.6rem] text-slate-600">at fire</span>
-					<span class="text-[0.65rem] text-slate-600">{ago(a.created_at)}</span>
+					<span class="text-[0.7rem] text-slate-300">at fire</span>
+					<span class="text-[0.7rem] text-slate-300">{ago(a.created_at)}</span>
 					{#if !a.acknowledged}
 						<!-- stopPropagation: ack must not also open the detail dialog -->
 						<span
