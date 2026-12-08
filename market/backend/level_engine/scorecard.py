@@ -122,6 +122,28 @@ def grade_day(source, cfg: LevelConfig, d: date) -> DayCard | None:
     return card
 
 
+def check_day(source, cfg: LevelConfig, d: date) -> tuple[int, dict, dict]:
+    """Every tick of `d` through the current code; level_engine.coherence on each
+    decision. Returns (ticks, {check: count}, {check: first example})."""
+    from collections import Counter
+    from . import coherence
+    from .tick import AuditLevelSource, TickRunner, feed_from_tick_row
+    runner = TickRunner(cfg, MemoryStore(), brain=load_brain(cfg), today=lambda: d,
+                        persist_ticks=False, persist_outputs=True,
+                        level_source=AuditLevelSource(source, d))
+    found, ex, n = Counter(), {}, 0
+    for row in source.list_ticks(d):
+        out = runner.process(feed_from_tick_row(row))
+        dec = runner.latest_decision
+        if out is None or dec is None:
+            continue
+        n += 1
+        for c, msg in coherence.check(dec, float(out["spot"]), bool(runner.clusters), cfg):
+            found[c] += 1
+            ex.setdefault(c, f"{str(dec.get('ts'))[11:19]} {msg}")
+    return n, dict(found), ex
+
+
 def scorecard(source, cfg: LevelConfig, days: int) -> list[DayCard]:
     return [c for c in (grade_day(source, cfg, d) for d in recorded_days(source, days)) if c]
 
@@ -154,6 +176,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="level_engine.scorecard", description=__doc__.split("\n\n")[0])
     ap.add_argument("--days", type=int, default=10)
     ap.add_argument("--config", default=None)
+    ap.add_argument("--check", action="store_true",
+                    help="also run the coherence checks on every tick (level_engine/coherence.py)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     cfg = load_config(a.config)
@@ -165,6 +189,14 @@ def main(argv: list[str] | None = None) -> int:
     source = PgStore(cfg.lvl_replay_db_url)
     try:
         print_cards(scorecard(source, cfg, max(a.days, 1)))
+        if a.check:
+            print("\ncoherence (every tick, current code):")
+            for d in recorded_days(source, max(a.days, 1)):
+                n, found, ex = check_day(source, cfg, d)
+                print(f"  {d}  {n} ticks  " + (", ".join(f"{k} {v}" for k, v in found.items())
+                                               or "clean"))
+                for k, msg in ex.items():
+                    print(f"      {k}: {msg}")
     finally:
         source.close()
     return 0

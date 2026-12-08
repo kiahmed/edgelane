@@ -68,7 +68,9 @@ STRIKES (nearest LISTED strike present in the chain, half-up on ties; a
     the upper), longs ONE listed strike outside each short.
   * range flies: centre = listed strike nearest the zone midpoint.
 STRIKE PLAN (§8.4 "fixed for the day"): strikes are resolved lazily per call
-  type (up / down / range) the first time that call needs them and then frozen.
+  AND ITS LEVELS (up: its target; down: its target; range: both bounds —
+  revised 2026-12-08) the first time that combination needs them, then frozen;
+  a call re-made at different levels gets strikes at those levels.
   The whole plan is rebuilt only when ctx.levels_changed (or the cluster set /
   prices differ from the plan's), the trade date changes, or EVERY cluster on
   one side of the plan's anchor spot has been passed (spot beyond it by more
@@ -627,19 +629,25 @@ class StrategyAgent:
         if not chain.strikes or ctx.spot is None:
             return None
         plan = self._ensure_plan(ctx)
-        if call in plan.specs and _long_leg_itm(plan.specs[call], float(ctx.spot)):
-            del plan.specs[call]                  # re-strike OTM (see ITM RE-STRIKE)
+        # Strikes are frozen per (call, the call's own levels), not per call
+        # type: when a range's bounds or a direction's target move, the
+        # structure is re-struck at the NEW levels (2026-12-08: a range re-made
+        # at pml–long trigger kept the 10:06 pdc–pml condor, deep ITM).
+        lv = {"up": (up_target,), "down": (down_target,)}.get(call, (up_target, down_target))
+        key = call + "|" + "|".join(c.id if c is not None else "-" for c in lv)
+        if key in plan.specs and _long_leg_itm(plan.specs[key], float(ctx.spot)):
+            del plan.specs[key]                   # re-strike OTM (see ITM RE-STRIKE)
             plan.reason = "long_leg_itm"
             self.rebuilds += 1
             self.itm_restrikes += 1
-        if call not in plan.specs:
+        if key not in plan.specs:
             specs, targets = build_specs(call, ctx, chain, up_target, down_target)
-            plan.specs[call], plan.targets[call] = specs, targets
+            plan.specs[key], plan.targets[key] = specs, targets
         spot = float(ctx.spot)
         dte = float(feed.get("dte") or 0.0)
         em = _em(feed, chain, spot)
         cands = []
-        for spec in plan.specs[call]:
+        for spec in plan.specs[key]:
             s = score_spec(spec, chain, spot, dte, em)
             if s is not None:
                 cands.append(enrich(s, spec, ctx.trade_date))

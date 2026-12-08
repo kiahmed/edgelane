@@ -37,8 +37,14 @@ session since 2026-11-16 (plus the Reflex and portal sessions where they touch t
 - ~~**Tight levels = range:** when the bracketing levels are close (e.g. under ~2× `MIN_TARGET_PTS`), call range / wait instead of a direction. 2026-12-02 (pdc–yHOD 12 pts apart) drew 6 directional calls and most of the losses.~~ ✅ done 2026-12-03 (reviewed)
 - ~~**Grade against the ratcheted invalidation:** a leg keeps its opening invalidation while the thesis ratchets, so a call +12.7 in favor was graded "flipped" (loss) when the raised floor broke.~~ ✅ done 2026-12-03 (reviewed)
 - ~~**Label ungraded calls on the tile:** after `LAST_ENTRY` or with a target under `MIN_TARGET_PTS` a call still shows but is never graded — mark it "not graded — late / too close".~~ ✅ done 2026-12-03 (reviewed)
+- ~~**Stale range structure + range lock (2026-12-08):** a 10:06 condor was reused when the range re-formed a level higher (deep ITM) and the range lock held while p(up) 0.66. Strikes now follow the call's levels; range is never locked.~~ ✅ done 2026-12-08 (reviewed)
+- ~~**Systemic "up" bias on ties:** a 1/3 tie went to "up" by list order and the thesis lock froze the guess. Best guesses are never locked, ties go to range, contested releases a lock, outside the map waits for the turn.~~ ✅ done 2026-12-08 (reviewed)
+- ~~**Scenario matrix + coherence checks:** 13 synthetic tapes on production settings plus `make levels-scorecard CHECK=1` on every recorded tick.~~ ✅ done 2026-12-08 (reviewed)
+- **Pick churn within a call:** in an up call the pick swaps between bull call / call fly / long call every few minutes as scores cross; consider stickier picks within a call (your call).
+- **Place on do-not-trade grid cards:** reviewer suggested disabling Place on grid cards rated "do not trade" (your call).
+- **Config defaults vs live:** live runs `CONTEST_WINDOW_MIN=10`, `MIN_PICK_SHOWN_MIN=10`; code/example defaults are still 30 / 15.
 - **Levels missing → no trading:** 2026-11-27 and 2026-12-01 had no levels entered; consider an alert when the session opens with no levels.
-- **Tune thresholds in replay (`make levels-scorecard`):** buffer, hold, contested, flip margin, `PICK_SWITCH_MARGIN`, `HEALTH_HYSTERESIS`, the `PREMIUM_*` scales, combined-bias weights — all at defaults. Baseline 2026-11-27…12-03: legs 4–7, on side 41%, first call 90–169 min in.
+- **Tune thresholds in replay (`make levels-scorecard`):** buffer, hold, contested, flip margin, `PICK_SWITCH_MARGIN`, `HEALTH_HYSTERESIS`, `GUESS_MARGIN`, the `PREMIUM_*` scales, combined-bias weights — all at defaults. Baseline 2026-11-27…12-03: legs 4–7, on side 41%, first call 90–169 min in; 2026-12-08 code: 11-30…12-08 legs 13–9, first call 19–84 min.
 - **Phase 4, Torque level exits** (TP at next level, SL at invalidation): paused. The patch sits in a job temp dir (`~/.claude/jobs/37780452/tmp/phase4_torque_backup/`); move it somewhere durable.
 - **Phase 5:** Simmer and Reflex read the levels, later.
 - **Per-level-name rules:** names (Golden Gate, triggers, PM high, EMAs) and `condition_text` are placeholders in v1; per-name logic comes later.

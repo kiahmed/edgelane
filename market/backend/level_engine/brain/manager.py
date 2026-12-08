@@ -368,6 +368,7 @@ class LevelBrain:
         self.grader = Grader(self.cfg, self._reprice_fn)
         self.thesis: dict | None = None          # {"call", "inv"| "upper"/"lower": Cluster}
         self.out_extreme: float | None = None    # day's extreme since price left the map
+        self.guessing = False                    # the standing call is a best_guess (not locked)
         self.resolved = False                    # a level settled today (OPEN_WAIT)
         self.transitions: list[dict] = []
         self.summary_done = False
@@ -454,19 +455,33 @@ class LevelBrain:
         if sc.lean == "done":
             return "done", "done"
         cur = "wait" if b.call == "done" else b.call
+        # a best guess is never locked: it is re-read from the evidence every
+        # tick (2026-12-08 matrix: a coin-flip "up" locked by the thesis lock
+        # read every chop / fall as up)
+        if getattr(cfg, "always_call", False) and self.guessing and cur in CALLS:
+            return self._best_call(ctx, p, keep=cur)
         ranked = sorted(SCENARIOS, key=lambda s: (-p[s], SCENARIOS.index(s)))
         top, second = ranked[0], ranked[1]
         lead = p[top] - p[second]
         tgt, inv = self._targets_for(ctx, top)
         has_levels = tgt is not None and inv is not None
         back = self._back_dir(ctx) == top
-        if cfg.thesis_lock and cur in CALLS and self.thesis is not None \
+        # the lock holds DIRECTIONAL theses only (revised 2026-12-08): a range is
+        # "no direction", so clear directional evidence ends it through the
+        # normal flip rules below instead of waiting for price to leave a box
+        if cfg.thesis_lock and cur in ("up", "down") and self.thesis is not None \
                 and self.thesis.get("call") == cur:
-            if not self._thesis_broken(ctx):
+            # a contested level is chop, not a held reclaim: it releases the lock
+            if not self._thesis_broken(ctx) and sc.lean != "range":
                 return cur, "locked"
+            if not self._thesis_broken(ctx) and getattr(cfg, "always_call", False):
+                return self._best_call(ctx, p)
             # the structure broke: the decisive new call, else wait (no dwell)
             if getattr(cfg, "always_call", False):
-                return self._best_call(ctx, p, exclude=cur)
+                nxt, st = self._best_call(ctx, p, exclude=cur)
+                # nothing else has levels (e.g. a fresh extreme beyond the map
+                # just broke the way back): one tick of wait, labelled as such
+                return (nxt, st) if nxt != "wait" else ("wait", "invalidated")
             if top != cur and lead >= cfg.decide_margin and has_levels and not thin \
                     and (top == "range" or sc.lean == top or back):
                 if top in ("up", "down") and not back and self._tight(tgt, inv, cfg):
@@ -497,27 +512,49 @@ class LevelBrain:
             return cur, "dwell"
         return cur, "ok"
 
-    def _best_call(self, ctx, p: dict, exclude: str | None = None) -> tuple[str, str]:
+    def _best_call(self, ctx, p: dict, exclude: str | None = None,
+                   keep: str | None = None) -> tuple[str, str]:
         """ALWAYS_CALL (2026-12-08, owner): levels are hypotheses, not a
         direction — the engine always shows its best read of where price goes
         next: the most probable scenario that has its levels (target +
         invalidation / range bounds), however slim the lead. `exclude` = the
         call whose thesis just broke. Wait only when no scenario has levels."""
-        ranked = sorted(SCENARIOS, key=lambda s: (-p[s], SCENARIOS.index(s)))
+        # near-ties go to range — "no direction" is the honest read when nothing
+        # leans (a plain sort would hand a 1/3–1/3–1/3 tie to "up")
+        pref = {"range": 0, "up": 1, "down": 2}
+        ranked = sorted(SCENARIOS, key=lambda s: (-round(p[s], 2), pref[s]))
+        back = self._back_dir(ctx)
+        usable = []
         for s_ in ranked:
             if s_ == exclude:
                 continue
             tgt, inv = self._targets_for(ctx, s_)
             if tgt is None or inv is None:
                 continue
+            # outside the map the way back is called only once price has turned
+            # (the scenario leans back) — never mid-fall on a guess
+            if s_ == back and ctx.scenario.lean != s_:
+                continue
+            usable.append((s_, tgt, inv))
+        # a standing guess holds unless another read beats it by GUESS_MARGIN
+        # (no flicker between near-equal guesses)
+        top = usable[0][0] if usable else None
+        if keep is not None and top is not None and keep != top and \
+                any(u[0] == keep for u in usable) and \
+                p[keep] >= p[top] - float(getattr(ctx.cfg, "guess_margin", 0.05)):
+            usable.sort(key=lambda u: u[0] != keep)
+        for s_, tgt, inv in usable:
             if s_ in ("up", "down") and self._back_dir(ctx) != s_ \
                     and self._tight(tgt, inv, ctx.cfg):
                 up, dn = range_bounds(ctx.scenario, ctx.level_map)
                 if up is not None and dn is not None and exclude != "range":
                     return "range", "tight_box"
-                continue
+                # no box to range in (e.g. in the band of the top / bottom
+                # level): the direction is still the best read — not a wait
             lead = p[s_] - max(p[o] for o in SCENARIOS if o != s_)
             return s_, ("ok" if lead >= ctx.cfg.decide_margin else "best_guess")
+        if back is not None:
+            return "wait", "watching_back"
         return "wait", "no_levels"
 
     def _back_dir(self, ctx) -> str | None:
@@ -557,7 +594,13 @@ class LevelBrain:
         invalidated by the day's extreme beyond the map (a synthetic level)."""
         back = self._back_dir(ctx)
         if back is None:
-            return _targets(ctx.scenario, call, ctx.level_map)
+            tgt, inv = _targets(ctx.scenario, call, ctx.level_map)
+            z = ctx.scenario.zone
+            if tgt is not None and inv is None and call in ("up", "down") and z.kind == "in_band":
+                # in the band of the top / bottom level there is no level on the
+                # far side: the level price sits on is the invalidation
+                inv = z.lower
+            return tgt, inv
         if call != back or self.out_extreme is None:
             return None, None
         sc = ctx.scenario
@@ -618,10 +661,9 @@ class LevelBrain:
             elif (call == "up" and inv.price > th["inv"].price) or \
                     (call == "down" and inv.price < th["inv"].price):
                 th["inv"] = inv
-        elif call == "range":
-            if (th is None or th.get("call") != "range") and target is not None and inv is not None:
-                self.thesis = {"call": "range", "upper": target, "lower": inv}
         else:
+            # range is never frozen: its bounds follow the live scenario so the
+            # structure is struck at the CURRENT levels (2026-12-08)
             self.thesis = None
 
     def _thesis_levels(self, call, target, inv):
@@ -632,7 +674,7 @@ class LevelBrain:
             return target, inv
         if call in ("up", "down"):
             return target, th["inv"]
-        return th["upper"], th["lower"]
+        return target, inv
 
     def _trace(self, call, p, target, inv, status, applied_pass, window) -> tuple[str, str]:
         head = (f"call {call} · p up {p['up']:.2f} / down {p['down']:.2f} / range "
@@ -774,6 +816,7 @@ class LevelBrain:
         # (outside the map the way back is standing structure too: OUTSIDE_MAP_BACK)
         call, status = self._decide(
             ctx, thin and sc.lean not in SCENARIOS and self._back_dir(ctx) is None, p)
+        self.guessing = status == "best_guess"
         if call != b.call:
             b.call, b.call_since = call, ctx.ts
         target, inv = self._targets_for(ctx, call)

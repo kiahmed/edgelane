@@ -358,8 +358,8 @@ levels-import: ## Import levels from a CSV / bulk-text file: FILE=levels.csv [DA
 	@test -n "$(FILE)" || { echo "usage: make levels-import FILE=levels.csv [DATE=YYYY-MM-DD] [DRY=1] [FORCE=1]"; exit 2; }
 	@cd $(BACKEND) && $(LVL_PY) -m level_engine.levels_cli import "$(abspath $(FILE))" $(if $(DATE),--date $(DATE)) $(if $(DRY),--dry-run) $(if $(FORCE),--force)
 
-levels-scorecard: ## Grade the last N recorded days on today's code (offline; writes nothing): [DAYS=10] [CONFIG=…]
-	@cd $(BACKEND) && $(LVL_PY) -m level_engine.scorecard --days $(or $(DAYS),10) $(if $(CONFIG),--config "$(abspath $(CONFIG))")
+levels-scorecard: ## Grade the last N recorded days on today's code (offline; writes nothing): [DAYS=10] [CONFIG=…] [CHECK=1]
+	@cd $(BACKEND) && $(LVL_PY) -m level_engine.scorecard --days $(or $(DAYS),10) $(if $(CONFIG),--config "$(abspath $(CONFIG))") $(if $(CHECK),--check)
 
 levels-replay: ## Replay a recorded day through the level engine: DATE=YYYY-MM-DD [CONFIG=…] [CONFIG_B=…]
 	@test -n "$(DATE)" || { echo "usage: make levels-replay DATE=YYYY-MM-DD [CONFIG=path] [CONFIG_B=path]"; exit 2; }

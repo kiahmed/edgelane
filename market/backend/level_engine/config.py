@@ -85,6 +85,7 @@ class LevelConfig:
     # manager (brain/manager.py)
     no_trade_on_skip: bool = True     # a best structure scored "do not trade" → no pick (the
                                       # call and the grid still show; nothing is graded)
+    guess_margin: float = 0.05        # a standing best guess holds unless another beats it by this
     always_call: bool = True          # 2026-12-08 owner: always show the best call toward the
                                       # next level (up / down / range); wait only with no levels
     thesis_lock: bool = True          # a directional / range call changes only when its

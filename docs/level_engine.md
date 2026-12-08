@@ -504,6 +504,14 @@ is to pick up where the day is heading and hold it:
   lead is under `DECIDE_MARGIN`). When a thesis breaks it moves straight to the
   next best call. It waits only when no scenario has levels. The gates below
   (structure, decide margin from wait) apply only with `ALWAYS_CALL=false`.
+- **Best guesses stay fluid (2026-12-08, from the scenario matrix):** only a
+  decisive call (lead ≥ `DECIDE_MARGIN`) is locked; a `best_guess` is re-read
+  from the evidence every tick, and holds unless another read beats it by
+  `GUESS_MARGIN` (0.05) — no flicker. Near-ties go to **range** ("no
+  direction"), never to "up" by list order. A level turning **contested**
+  releases a directional lock (chop is not a held reclaim). Outside the map the
+  way back is called only after the turn (lean back); until then the status is
+  `watching_back`.
 - **No forced trade (`NO_TRADE_ON_SKIP`, default on; 2026-12-08, owner):** the
   call always shows, but when its best structure's own verdict is "do not
   trade" there is **no pick** — the decision carries `no_trade` {strategy,
@@ -522,7 +530,10 @@ is to pick up where the day is heading and hold it:
   becomes the new floor), so a target hit rolls the call to the **next level**
   with a tighter invalidation. The call changes only when spot breaks the
   frozen invalidation by `BUFFER_PTS` — to a decisive new call, else `wait`. A
-  range call is locked between its bounds until spot leaves them.
+  range call is NOT locked (revised 2026-12-08): it is "no direction", so clear
+  directional evidence ends it through the normal flip rules, and its bounds
+  follow the live scenario (never frozen) so its structure is struck at the
+  current levels. Strikes are frozen per call AND its levels (§8.4).
 - The probability / dwell rules above still run underneath (and alone with
   `THESIS_LOCK=false`).
 
@@ -637,7 +648,14 @@ through the current code into memory (writes nothing) and grades alignment:
 per call, target before invalidation; per day, the realized direction and its
 destination level, how long until the first directional call, the share of
 time on the right side, flips, and whether a leg aimed at the destination.
-Offline only — never an input to a live decision.
+Offline only — never an input to a live decision. `CHECK=1` also runs
+`level_engine/coherence.py` on every tick of every recorded day: a call while
+levels exist; the pick's family matches the call; strikes at the call's
+CURRENT levels (range: condor shorts at the bounds, fly body inside them); no
+ITM long leg; no do-not-trade pick; target ahead of spot. The same checks run
+on the synthetic scenario matrix (tests/level_engine/test_scenario_matrix.py:
+trends, stalls, reverts, breakouts, chop, knife, outside the map, premium
+against price, moving ranges) on production settings.
 
 ## 15. Torque (later phase)
 
