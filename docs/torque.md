@@ -591,6 +591,20 @@ log instead (`GET /torque/signals`, `news_reactor_signals`), so refusals —
 which never create an order — sound too: rising for placed, falling for
 refused, buzzing for cancel (`TORQUE_REFLEX_ALERT`, `_VOLUME`).
 
+### Per-account Reflex execution switch (migration 0041) and nudges
+
+- `torque_account_settings.reflex_enabled` (default true). `GET/POST /torque/account-settings`
+  (behind the Torque gate, keyed by the caller's broker account via `_sl_account_key`) back the
+  page's `REFLEX EXEC` header switch; the page polls every 5 s so all devices converge.
+- `place()` reads the account row once for Reflex entries (`_account_row`, last-known-good on a
+  failed read, refuse with 503 when nothing is known): `reflex_enabled = false` → 400 "Reflex
+  execution is turned off for this account"; then the $ cap. Cancels don't go through `place()`,
+  so they're never blocked.
+- Webhook state routing: missing / `confirmed` → entry, `cancel` → unwind, `active` → logged
+  nudge (`_handle_active_nudge`: needs `refers_to_event_id` of an entry in `torque_orders`;
+  outcome `logged`; never traded), anything else → ignored, never an entry. Contract for
+  Reflex: facades-news-reactor `docs/torque-integration-proposal.md` §B2–B3.
+
 ### Max $ per Reflex trade (migration 0037)
 
 `place()` refuses a Reflex entry (`tag_prefix` `torqueNews…`, confirmed, not a

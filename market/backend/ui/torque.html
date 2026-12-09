@@ -47,6 +47,11 @@
   .tag{font-size:11px;padding:2px 8px;border-radius:4px;border:1px solid var(--line2);color:var(--dim);letter-spacing:1px}
   .tag.sandbox{color:var(--debit);border-color:#5a4a1a;background:#1c1606}
   .tag.production{color:var(--put);border-color:#5a1a1a;background:#1c0606}
+  .rx-switch{display:inline-flex;align-items:center;gap:6px}
+  .rx-knob{position:relative;width:24px;height:12px;border-radius:6px;background:#5a4a1a;display:inline-block}
+  .rx-knob::after{content:"";position:absolute;top:1px;left:1px;width:10px;height:10px;border-radius:50%;background:#e6b84a;transition:left .15s}
+  .rx-knob.on{background:#1f5a3a}
+  .rx-knob.on::after{left:13px;background:#5fd39a}
   .tag.closed{color:#e6b84a;border-color:#5a4a1a;background:#1c1606;font-weight:700;margin-left:8px;cursor:help}
   .grow{flex:1}
   .clock{color:var(--dim);font-size:12px}
@@ -645,6 +650,21 @@ function App(){
   const toggleSound=()=>{const n=!soundOn;setSoundOn(n);lsSet('torque.reflexSound',n?'on':'off');
     if(n){playAlert('accepted');
       try{if(typeof Notification!=='undefined'&&Notification.permission==='default')Notification.requestPermission();}catch(e){}}};
+  // Reflex execution on/off for this broker account — stored server-side
+  // (torque_account_settings.reflex_enabled), polled so a change made on one
+  // device shows on the others within a few seconds.
+  const [reflexExec,setReflexExec]=useState(null);   // null = not loaded
+  const [reflexExecBusy,setReflexExecBusy]=useState(false);
+  useEffect(()=>{let live=true;
+    const run=()=>j('/torque/account-settings').then(r=>{if(live&&r&&!reflexExecBusy)setReflexExec(!!r.reflex_enabled);}).catch(()=>{});
+    run();const t=setInterval(run,5000);return()=>{live=false;clearInterval(t)};
+  },[reflexExecBusy]);   // eslint-disable-line
+  const toggleReflexExec=()=>{if(reflexExec===null||reflexExecBusy)return;const n=!reflexExec;
+    setReflexExecBusy(true);setReflexExec(n);
+    j('/torque/account-settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reflex_enabled:n})})
+      .then(r=>setReflexExec(!!r.reflex_enabled))
+      .catch(e=>{setReflexExec(!n);setErr('Reflex switch not saved: '+e.message);})
+      .finally(()=>setReflexExecBusy(false));};
   const seenSignals=useRef(null);   // null until primed — no alert for signals already there at load
   useEffect(()=>{let live=true;
     const run=()=>j('/torque/signals').then(r=>{
@@ -656,6 +676,8 @@ function App(){
       sigs.slice().reverse().forEach(x=>{
         if(!x.outcome||seenSignals.current.has(x.source_event_id))return;
         seenSignals.current.add(x.source_event_id);
+        if(x.outcome==='logged'||x.outcome==='ignored'){   // a building/fading nudge — info only, no tone
+          setLastSignal({...x,kind:'nudge'});return;}
         const kind=String(x.state||'').toLowerCase()==='cancel'||x.outcome==='cancel_processed'?'cancel'
           :x.outcome==='placed'?'accepted':'refused';
         setLastSignal({...x,kind});
@@ -742,6 +764,13 @@ function App(){
       </div>
       <span className={"tag "+(cfg.env==='sandbox'||cfg.devmode?'sandbox':'production')}>
         {cfg.devmode||cfg.env==='sandbox'?'SANDBOX':'PRODUCTION'} · {cfg.mode}</span>
+      {liveGate&&mktOpen&&extSession&&<span className="tag closed" title="Extended options session (Torque trading window outside 09:30-16:00) — this ticker trades now.">EXTENDED HOURS · LIVE</span>}
+      {!mktOpen&&<span className="tag closed" title="Polling pauses whenever this ticker can't trade — outside Torque's trading window (Tradier's calendar, so holidays and early closes are handled), or in the extended session for a ticker the broker doesn't trade in extended hours. Positioning/flow freeze; orders shown as of the pause (cancel/modify still work). Resumes automatically.">MARKET {mktLabel(mktClock)}{extSession&&!extTicker?' · '+ticker+' NO EXT-HOURS':''} · PAUSED</span>}
+      <div className="grow"></div>
+      <span className={"tag rx-switch "+(reflexExec?'sandbox':'closed')} role="switch" aria-checked={!!reflexExec}
+        style={{cursor:reflexExec===null?'default':'pointer',opacity:reflexExecBusy?0.6:1}} onClick={toggleReflexExec}
+        title={reflexExec===null?'Reflex execution — loading…':'Reflex signal execution for this account (all your devices). Click to turn '+(reflexExec?'OFF':'ON')+'. Off = new Reflex signals are not traded; cancels of Reflex orders still go through.'}>
+        <span className={"rx-knob"+(reflexExec?' on':'')}></span> REFLEX EXEC {reflexExec===null?'…':reflexExec?'ON':'OFF'}</span>
       <span className={"tag "+(soundOn?'sandbox':'closed')} style={{cursor:'pointer'}} onClick={toggleSound}
         title={'Reflex arrival alert ('+((cfg.reflex_alert||{}).style||'fanfare')+', set by TORQUE_REFLEX_ALERT) — click to turn '+(soundOn?'off':'on')+' in this browser'}>
         {soundOn?'🔔 REFLEX SOUND ON':'🔕 REFLEX SOUND OFF'}</span>
@@ -750,10 +779,7 @@ function App(){
         onClick={()=>{const c=getCtx();if(c)c.resume().then(()=>{setSoundBlocked(false);playAlert('accepted');}).catch(()=>{});}}>
         🔇 SOUND BLOCKED — CLICK TO ENABLE</span>}
       {lastSignal&&lastSignal.kind&&<span className="tag" title={(lastSignal.reason||'')+' · '+(lastSignal.received_at||'')}>
-        Reflex {lastSignal.symbol} {lastSignal.direction||''} · {lastSignal.kind==='accepted'?'placed':lastSignal.kind}</span>}
-      {liveGate&&mktOpen&&extSession&&<span className="tag closed" title="Extended options session (Torque trading window outside 09:30-16:00) — this ticker trades now.">EXTENDED HOURS · LIVE</span>}
-      {!mktOpen&&<span className="tag closed" title="Polling pauses whenever this ticker can't trade — outside Torque's trading window (Tradier's calendar, so holidays and early closes are handled), or in the extended session for a ticker the broker doesn't trade in extended hours. Positioning/flow freeze; orders shown as of the pause (cancel/modify still work). Resumes automatically.">MARKET {mktLabel(mktClock)}{extSession&&!extTicker?' · '+ticker+' NO EXT-HOURS':''} · PAUSED</span>}
-      <div className="grow"></div>
+        Reflex {lastSignal.symbol} {lastSignal.direction||''} · {lastSignal.kind==='accepted'?'placed':lastSignal.kind==='nudge'?'update':lastSignal.kind}</span>}
       <div className="clock">{now}</div>
     </header>
 

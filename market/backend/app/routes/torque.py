@@ -20,6 +20,7 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import json
 import re
 import time
 from datetime import datetime, timezone
@@ -622,7 +623,6 @@ def strike_too_far(spot: float, contracts: list[dict], side: str, strike: float)
 # can't be read uses its last value read OK, else the entry is refused; a failed
 # global read keeps the last good value, else the entry is refused.
 _CAP_CACHE: dict = {"t": 0.0, "global": None}
-_ACCOUNT_CAP_LKG: dict[str, float | None] = {}   # last-known-good override (None = no override)
 _CAP_BOUNDS = (0.01, 10_000_000)
 
 
@@ -644,23 +644,36 @@ async def _global_reflex_cap() -> float | None:
     return g
 
 
-async def _reflex_trade_cap(account_key: str) -> float | None:
+_ACCOUNT_ROW_LKG: dict[str, dict] = {}   # last-known-good torque_account_settings row ({} = none)
+
+
+async def _account_row(account_key: str) -> dict | None:
+    """This account's torque_account_settings row ({} if it has none). On a
+    failed read, the last row read OK is reused ONLY when it says Reflex is
+    off (reusing an "on" could mask a switch-off made on another device);
+    otherwise None — callers refuse (fail closed)."""
+    try:
+        row = await supabase_admin.get_account_settings(account_key)
+    except Exception as e:
+        log.warning("account settings read failed for %s: %s", account_key, e)
+        row = None
+    if row is None:
+        lkg = _ACCOUNT_ROW_LKG.get(account_key)
+        return dict(lkg) if lkg is not None and lkg.get("reflex_enabled") is False else None
+    _ACCOUNT_ROW_LKG[account_key] = dict(row)
+    return dict(row)
+
+
+async def _reflex_trade_cap(account_key: str, row: dict | None = None) -> float | None:
     """Max cost of one Reflex entry for this broker account: its
     torque_account_settings value, else app_config torque_reflex_max_trade_usd,
     else the TORQUE_REFLEX_MAX_TRADE_USD setting (500). None = can't be
     determined safely → the caller refuses the entry."""
-    try:
-        row = await supabase_admin.get_account_settings(account_key)
-    except Exception as e:
-        log.warning("reflex cap: account read failed for %s: %s", account_key, e)
-        row = None
-    if row is None:                                    # read failed
-        if account_key not in _ACCOUNT_CAP_LKG:
-            return None
-        acct = _ACCOUNT_CAP_LKG[account_key]
-    else:
-        acct = _pct_or_none(row.get("reflex_max_trade_usd"), *_CAP_BOUNDS)
-        _ACCOUNT_CAP_LKG[account_key] = acct
+    if row is None:
+        row = await _account_row(account_key)
+    if row is None:
+        return None
+    acct = _pct_or_none(row.get("reflex_max_trade_usd"), *_CAP_BOUNDS)
     if acct:
         return float(acct)
     return await _global_reflex_cap()
@@ -1321,7 +1334,13 @@ async def torque_place(req: PlaceRequest, request: Request,
             # cap, is refused rather than uncapped.
             if otype != "limit" or req.limit_price is None:
                 raise HTTPException(400, "Reflex entries must be limit orders (the trade cap needs a price)")
-            cap = await _reflex_trade_cap(guardian.account_key(client, account_id))
+            akey = guardian.account_key(client, account_id)
+            arow = await _account_row(akey)
+            if arow is None:
+                raise HTTPException(503, "couldn't read this account's Reflex settings — not placed")
+            if arow.get("reflex_enabled") is False:
+                raise HTTPException(400, "Reflex execution is turned off for this account")
+            cap = await _reflex_trade_cap(akey, arow)
             if cap is None:
                 raise HTTPException(503, "couldn't read the Reflex trade cap — not placed")
             cost = abs(float(req.limit_price)) * 100.0 * int(req.quantity)
@@ -1565,6 +1584,10 @@ class NewsSignalPayload(BaseModel):
     generated_at: str | None = None
     state: str | None = None                # None/"confirmed" = entry trigger; "cancel" = unwind a prior signal
     cancels_event_id: str | None = None     # required when state="cancel"
+    # state="active" nudge (Reflex: is the call building or fading?) — logged, muted
+    refers_to_event_id: str | None = None
+    trend: str | None = None                # "building" | "fading"
+    since_entry: dict | None = None
 
 
 _NEWS_DIRECTION_STRATEGY = {"bullish": "long_call", "bearish": "long_put"}
@@ -2281,10 +2304,35 @@ def _stale_reason(payload: NewsSignalPayload, max_age_sec: int) -> str | None:
     return None
 
 
+async def _handle_active_nudge(payload: NewsSignalPayload) -> dict:
+    """`state: "active"` — Reflex saying an entry it sent is building or fading.
+    Muted phase: logged with the entry it refers to (the claim already stored the
+    full payload), never acted on. Unknown / unplaced entry → not accepted."""
+    ref = (payload.refers_to_event_id or "").strip()
+    if not ref:
+        return {"ok": True, "accepted": False, "outcome": "ignored", "reason": "active nudge without refers_to_event_id"}
+    try:
+        rows = await supabase_admin.get_torque_orders_by_event(ref)
+    except Exception:
+        rows = []
+    if not rows:
+        return {"ok": True, "accepted": False, "outcome": "ignored", "reason": f"no order for {ref}"}
+    TXN.info("news_signal nudge %s for %s: %s %s", payload.source_event_id, ref,
+             payload.trend or "?", json.dumps(payload.since_entry or {})[:200])
+    return {"ok": True, "accepted": True, "outcome": "logged", "action": "logged"}
+
+
 async def _news_signal_after_claim(payload: NewsSignalPayload, request: Request, settings) -> dict:
     """Everything past the idempotency claim — split out so the route can
     record whatever this decides onto the signal's log row."""
-    is_cancel = (payload.state or "").lower() == "cancel"
+    state = (payload.state or "confirmed").strip().lower()
+    if state == "active":
+        return await _handle_active_nudge(payload)
+    if state not in ("confirmed", "cancel"):
+        # An unknown state is never treated as an entry.
+        return {"ok": True, "accepted": False, "outcome": "ignored",
+                "reason": f"unknown state {payload.state!r} — ignored"}
+    is_cancel = state == "cancel"
 
     # Staleness applies to entries only: a late CANCEL is still worth acting
     # on (unwinding is risk-reducing), a late ENTRY never is.
@@ -3047,12 +3095,53 @@ class SLSettingRequest(BaseModel):
 
 
 async def _sl_account_key(request: Request, user: dict, account_id: str | None) -> str:
+    """The broker-account key whose Supabase-held settings this caller may read
+    or write. A signed-in user's request account_id is IGNORED: it is only ever
+    the account resolved from their own broker connection (saved id, else the
+    broker profile's), so nobody can address another user's account. The
+    admin/dev (house) path may still name one."""
+    if user.get("auth") not in ("admin", "dev"):     # allow-list: only the house path may name one
+        account_id = None
     broker, client, aid, per_user = await _resolve_torque_broker(request, user, account_id)
     try:
         return guardian.account_key(client, aid)
     finally:
         if per_user:
             await client.close()
+
+
+class AccountSettingsRequest(BaseModel):
+    reflex_enabled: bool
+    account_id: str | None = None
+
+
+@router.get("/torque/account-settings", dependencies=_GATE)
+async def torque_account_settings_get(request: Request, account_id: str | None = None,
+                                      user: dict = Depends(get_current_user)):
+    """This user's broker-account settings: Reflex execution on/off (the
+    header switch) and the Reflex max $ per trade. Polled by the page so a
+    change on one device shows on the others."""
+    key = await _sl_account_key(request, user, account_id)
+    row = await supabase_admin.get_account_settings(key)
+    if row is None:
+        raise HTTPException(503, "couldn't read the account settings")
+    return {"reflex_enabled": row.get("reflex_enabled") is not False,
+            "reflex_max_trade_usd": row.get("reflex_max_trade_usd")}
+
+
+@router.post("/torque/account-settings", dependencies=_GATE)
+async def torque_account_settings_set(req: AccountSettingsRequest, request: Request,
+                                      user: dict = Depends(get_current_user)):
+    key = await _sl_account_key(request, user, req.account_id)
+    ok = await supabase_admin.upsert_account_settings({
+        "account_key": key, "reflex_enabled": bool(req.reflex_enabled),
+        "updated_by": str(user.get("id") or ""),
+        "updated_at": datetime.now(timezone.utc).isoformat()})
+    if not ok:
+        raise HTTPException(502, "could not save the setting")
+    _ACCOUNT_ROW_LKG.pop(key, None)
+    txn("reflex execution switched", account=key, enabled=req.reflex_enabled, user=user.get("id"))
+    return {"reflex_enabled": bool(req.reflex_enabled)}
 
 
 _ALERT_STYLES = ("fanfare", "siren", "chime", "klaxon", "arcade", "off")

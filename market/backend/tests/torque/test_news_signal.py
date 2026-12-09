@@ -802,3 +802,31 @@ async def test_refused_ticker_does_not_use_up_the_rate_cap(enabled, monkeypatch)
     _place_one(monkeypatch)
     r = await news_signal(_payload(source_event_id="on-1"), FakeRequest(FakeTradier()))
     assert r["accepted"] is True                 # the cap is still available for NDX
+
+
+# ── state routing: "active" nudges are logged, unknown states never trade ───
+async def test_active_nudge_for_a_placed_entry_is_logged_not_traded(enabled, monkeypatch):
+    async def _rows(eid):
+        return [{"source_event_id": eid, "order_id": "1"}]
+    monkeypatch.setattr(troute.supabase_admin, "get_torque_orders_by_event", _rows)
+    client = FakeTradier()
+    r = await news_signal(_payload(source_event_id="nr-1-active1", state="active", refers_to_event_id="nr-1",
+                                   trend="building", since_entry={"seconds": 49, "move_bps": 9.5}),
+                          FakeRequest(client))
+    assert r["accepted"] is True and r["action"] == "logged" and client.placed == []
+
+
+async def test_active_nudge_for_an_unknown_entry_is_ignored(enabled, monkeypatch):
+    async def _none(eid):
+        return []
+    monkeypatch.setattr(troute.supabase_admin, "get_torque_orders_by_event", _none)
+    client = FakeTradier()
+    r = await news_signal(_payload(source_event_id="nr-9-active1", state="active", refers_to_event_id="nr-9",
+                                   trend="fading"), FakeRequest(client))
+    assert r["accepted"] is False and "no order for nr-9" in r["reason"] and client.placed == []
+
+
+async def test_unknown_state_is_never_an_entry(enabled):
+    client = FakeTradier()
+    r = await news_signal(_payload(state="whatever"), FakeRequest(client))
+    assert r["accepted"] is False and "unknown state" in r["reason"] and client.placed == []

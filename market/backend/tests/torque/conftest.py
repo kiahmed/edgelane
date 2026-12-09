@@ -318,6 +318,9 @@ def _no_reflex_trade_cap_by_default(monkeypatch):
     """The synthetic NDX chain prices contracts in the thousands; the Reflex
     $ cap is exercised by its own tests (they restore the real function)."""
     from app.routes import torque as _troute
-    async def _huge(account_key):
+    async def _huge(account_key, row=None):
         return 1e12
     monkeypatch.setattr(_troute, "_reflex_trade_cap", _huge)
+    async def _no_row(account_key):
+        return {}                       # no per-account settings (switch on), never a real DB read
+    monkeypatch.setattr(_troute, "_account_row", _no_row)

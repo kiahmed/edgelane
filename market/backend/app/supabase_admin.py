@@ -433,6 +433,10 @@ async def get_account_settings(account_key: str) -> Optional[dict]:
     return rows[0] if rows else {}
 
 
+async def upsert_account_settings(row: dict) -> bool:
+    return await upsert_row("torque_account_settings", row, on_conflict="account_key")
+
+
 async def get_recent_news_signals(limit: int = 20) -> Optional[list[dict]]:
     """The latest received news-reactor signals with Torque's outcome, newest
     first — feeds the Torque page's arrival alert."""
