@@ -897,13 +897,21 @@ The aim is a better price when one is available, not the perfect price.</p>
   <li><strong>When it holds.</strong> The move since 3 minutes before is at least <em>N</em> × Reflex's
   threshold for that ETF (N = 5 by default), <em>and</em> the price has slipped back since the headline or
   dropped more than one normal hop from its best. Otherwise — still running, or Reflex didn't send the
-  numbers — Torque enters exactly as before.</li>
+  numbers — Torque enters exactly as before.<br>
+  <em>Example:</em> Reflex's threshold for SPY is 5 bps (0.05%), so SPY must already have moved at least
+  25 bps (0.25%) before Torque considers waiting. Smaller moves are entered right away.</li>
   <li><strong>The cheaper order.</strong> Priced for the ETF giving back about half of that move (Torque
   estimates the option price from the option's delta).</li>
   <li><strong>While it waits</strong> (default 3 minutes): if the price comes back, the cheaper order fills.
   If the ETF makes a new best by more than one normal hop, the move is running again — Torque cancels
   the cheap order and buys at the current price. If neither happens in time, it buys at the current price
-  too. <strong>A signal is never skipped.</strong></li>
+  too. <strong>A signal is never skipped.</strong> While the cheaper order rests it counts as the open
+  trade, so a repeat signal on the same ticker and direction is refused (one trade per ticker per direction).</li>
+  <li><strong>Hold off</strong> = Torque enters right away as before: at mid, stepping up one tick every
+  ~5 s (up to 5 times, never above the ask). The first out-of-the-money strike applies either way.</li>
+  <li><strong>Nothing to tune per ticker.</strong> Reflex sends fresh numbers with every signal, and Torque
+  decides from those. One global switch is all you need; every ticker then uses the defaults (5× threshold,
+  180 s wait). The per-ticker settings below are optional overrides.</li>
   <li><strong>Turning it on.</strong> Off until switched on: for every ticker set <code>REFLEX_HOLD=on</code>
   in <code>edgelane_market.config</code> and run <code>make db-push</code>; per ticker
   <code>make torque-ticker T=SMH SET="hold=on hold_mult=5 hold_sec=180"</code> (<code>hold=off</code> to
