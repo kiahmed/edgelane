@@ -1588,6 +1588,9 @@ class NewsSignalPayload(BaseModel):
     refers_to_event_id: str | None = None
     trend: str | None = None                # "building" | "fading"
     since_entry: dict | None = None
+    # Reflex's per-entry strength block (level, confidence, brains_agree, …) —
+    # stored with the signal (news_reactor_signals.payload); not acted on yet.
+    strength: dict | None = None
 
 
 _NEWS_DIRECTION_STRATEGY = {"bullish": "long_call", "bearish": "long_put"}

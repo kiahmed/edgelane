@@ -830,3 +830,11 @@ async def test_unknown_state_is_never_an_entry(enabled):
     client = FakeTradier()
     r = await news_signal(_payload(state="whatever"), FakeRequest(client))
     assert r["accepted"] is False and "unknown state" in r["reason"] and client.placed == []
+
+
+def test_strength_block_is_kept_in_the_stored_payload():
+    p = _payload(strength={"level": "strong", "confidence": 0.82, "brains_agree": True,
+                           "confirm_move_bps": 11.5, "confirm_volume_ratio": 3.4,
+                           "seconds_since_news": 42, "source": "brain"})
+    row = troute._signal_log_row(p)
+    assert row["payload"]["strength"]["level"] == "strong" and row["payload"]["strength"]["confidence"] == 0.82
