@@ -239,3 +239,193 @@ async def test_earnings_window_ready_names_do_alert(monkeypatch):
     no_window = {"MU|X": {"symbol": "MU", "decision": "ready", "score": 85.0}}
     await sw.process_alerts(no_window, {"state": "contango"})
     assert fired["n"] == 2                      # non-earnings name alerts too
+
+
+# ── Feature A: exit alert (downgrade + replace) ─────────────────────────────
+EXIT_BAND = THRESHOLD - 5.0     # ready − exit_margin
+
+
+@pytest.fixture()
+def exit_stub(monkeypatch):
+    """One user holds a READY bull_put alert on NVDA. Collects deletes + inserts."""
+    deletes: list[dict] = []
+    inserts: list[dict] = []
+
+    async def fake_select_many(table, select="*", filters=None, **kw):
+        assert table == "simmer_alerts"
+        assert (filters or {}).get("state") == "eq.ready"
+        return [{"id": "r1", "user_id": "u1", "structure": "bull_put"}]
+
+    async def fake_delete(table, filters):
+        deletes.append(filters)
+        return True
+
+    async def fake_insert(table, row):
+        inserts.append(row)
+        return True
+
+    monkeypatch.setattr(supabase_admin, "select_many", fake_select_many)
+    monkeypatch.setattr(supabase_admin, "delete_rows", fake_delete)
+    monkeypatch.setattr(supabase_admin, "insert_row", fake_insert)
+    return deletes, inserts
+
+
+async def test_exit_fires_on_score_drop_and_replaces(exit_stub):
+    deletes, inserts = exit_stub
+    env = readiness_env(score=60.0, structure="bull_put")   # decision=watch, below exit band
+    n = await sw.fanout_exit_alert(env, EXIT_BAND)
+    assert n == 1
+    assert deletes == [{"id": "eq.r1"}]                      # stale ready removed
+    assert inserts[0]["state"] == "exit" and inserts[0]["user_id"] == "u1"
+    assert "Dropped from ready" in inserts[0]["payload"]["exit"]["reason"]
+
+
+async def test_exit_fires_on_direction_reversal_even_while_ready(exit_stub):
+    deletes, inserts = exit_stub
+    env = readiness_env(score=80.0, structure="bear_call")   # still ready, but REVERSED
+    n = await sw.fanout_exit_alert(env, EXIT_BAND)
+    assert n == 1 and inserts[0]["state"] == "exit"
+    assert "reversed" in inserts[0]["payload"]["exit"]["reason"].lower()
+
+
+async def test_exit_noop_on_benign_same_side_repick(exit_stub):
+    # bull_put → iron_condor while STILL ready is not wrong-way (the condor keeps
+    # the put side). No exit — nagging a close here would be a false positive.
+    deletes, inserts = exit_stub
+    env = readiness_env(score=80.0, structure="iron_condor")
+    n = await sw.fanout_exit_alert(env, EXIT_BAND)
+    assert n == 0 and not deletes and not inserts
+
+
+async def test_exit_noop_when_still_ready_same_structure(exit_stub):
+    deletes, inserts = exit_stub
+    env = readiness_env(score=80.0, structure="bull_put")    # unchanged ready pick
+    n = await sw.fanout_exit_alert(env, EXIT_BAND)
+    assert n == 0 and not deletes and not inserts
+
+
+async def test_exit_noop_on_small_dip_inside_band(exit_stub):
+    deletes, inserts = exit_stub
+    env = readiness_env(score=67.0, structure="bull_put")    # 67 ∈ [65,70): anti-flap
+    n = await sw.fanout_exit_alert(env, EXIT_BAND)
+    assert n == 0 and not deletes and not inserts
+
+
+async def test_exit_fires_on_veto(exit_stub):
+    deletes, inserts = exit_stub
+    env = readiness_env(vetoed=True)                          # structure None, score 0
+    n = await sw.fanout_exit_alert(env, EXIT_BAND)
+    assert n == 1 and inserts[0]["state"] == "exit"
+    assert inserts[0]["payload"]["exit"]["reason"].startswith("Vetoed")
+
+
+# ── Feature B: erosion repricer + chip confirm-window ───────────────────────
+def _put_chain(short_mid: float, long_mid: float) -> list[dict]:
+    """A two-leg put book at the fixture's strikes (94/90). Package credit_mid =
+    short.mid − long.mid, so the caller dials the cost-to-close directly."""
+    return [
+        {"option_type": "put", "strike": 94.0, "bid": short_mid - 0.02, "ask": short_mid + 0.02},
+        {"option_type": "put", "strike": 90.0, "bid": long_mid - 0.02, "ask": long_mid + 0.02},
+    ]
+
+
+def test_reprice_close_cost_vertical():
+    cost = sw._reprice_close_cost(_put_chain(1.30, 0.26), "bull_put",
+                                  {"short": 94.0, "long": 90.0})
+    assert cost == pytest.approx(1.04)
+
+
+def test_short_strike_breached_bull_put():
+    assert sw._short_strike_breached("bull_put", {"short": 94.0, "long": 90.0}, 93.0) is True
+    assert sw._short_strike_breached("bull_put", {"short": 94.0, "long": 90.0}, 95.0) is False
+
+
+@pytest.fixture()
+def erosion_stub(monkeypatch):
+    """One open ready alert (entry credit 0.80). Drives the erosion pass with a
+    controllable clock and a settable live book; collects payload updates."""
+    sw.state.erosion_by_alert.clear()
+    sw.state.chain_by_key.clear()
+    updates: list[dict] = []
+    clock = {"t": 1_000_000.0}
+    book = {"chain": _put_chain(0.52, 0.26)}        # cost 0.26 (healthy, ratio 0.325)
+
+    monkeypatch.setattr(sw.time, "time", lambda: clock["t"])
+
+    async def fake_select_many(table, select="*", filters=None, **kw):
+        assert table == "simmer_alerts"
+        return [{"id": "a1", "payload": {"structure": "bull_put",
+                                         "strikes": {"short": 94.0, "long": 90.0},
+                                         "credit_mid": 0.80}}]
+
+    async def fake_update(table, filters, patch):
+        updates.append(patch["payload"].get("erosion"))
+        return True
+
+    monkeypatch.setattr(supabase_admin, "select_many", fake_select_many)
+    monkeypatch.setattr(supabase_admin, "update_rows", fake_update)
+    return clock, book, updates
+
+
+async def _run_erosion(book, spot=100.0):
+    key = f"NVDA|{EXP}"
+    sw.state.chain_by_key[key] = book["chain"]
+    env = {"symbol": "NVDA", "expiration": EXP, "spot": spot}
+    await sw.update_erosion_chips({key: env})
+
+
+async def test_erosion_flags_only_after_sustained_window(erosion_stub):
+    clock, book, updates = erosion_stub
+    book["chain"] = _put_chain(1.30, 0.26)          # cost 1.04 = 1.30× credit ≥ warn
+    await _run_erosion(book)                          # t0: clock starts, not yet eroding
+    assert updates == []                              # 0s < window → no chip
+    clock["t"] += 601                                 # past the ~10-min window
+    await _run_erosion(book)
+    assert updates and updates[-1]["level"] == "eroding"
+    assert updates[-1]["ratio"] == pytest.approx(1.3, abs=0.01)
+
+
+async def test_erosion_clears_on_recovery(erosion_stub):
+    clock, book, updates = erosion_stub
+    book["chain"] = _put_chain(1.30, 0.26)            # eroding
+    await _run_erosion(book)
+    clock["t"] += 601
+    await _run_erosion(book)
+    assert updates[-1]["level"] == "eroding"
+    book["chain"] = _put_chain(0.46, 0.26)            # cost 0.20 = 0.25× < clear → recovered
+    clock["t"] += 601
+    await _run_erosion(book)
+    assert updates[-1] is None                        # chip cleared
+
+
+async def test_erosion_deep_itm_immediate_regardless_of_window(erosion_stub):
+    clock, book, updates = erosion_stub
+    book["chain"] = _put_chain(0.52, 0.26)            # cost healthy, but...
+    await _run_erosion(book, spot=93.0)               # spot breached the 94 short strike
+    assert updates[-1]["level"] == "deep_itm" and updates[-1]["breached"] is True
+
+
+async def test_erosion_stale_chip_cleared_after_restart(monkeypatch):
+    # After a restart (erosion_by_alert empty) an alert whose payload still says
+    # "deep_itm" but is now healthy must be WRITTEN back to clear — not left stale
+    # because "none" happened to equal the in-memory default.
+    sw.state.erosion_by_alert.clear()
+    sw.state.chain_by_key.clear()
+    updates: list = []
+
+    async def fake_select_many(table, select="*", filters=None, **kw):
+        return [{"id": "a1", "payload": {"structure": "bull_put",
+                                         "strikes": {"short": 94.0, "long": 90.0},
+                                         "credit_mid": 0.80,
+                                         "erosion": {"level": "deep_itm"}}}]
+
+    async def fake_update(table, filters, patch):
+        updates.append(patch["payload"].get("erosion"))
+        return True
+
+    monkeypatch.setattr(supabase_admin, "select_many", fake_select_many)
+    monkeypatch.setattr(supabase_admin, "update_rows", fake_update)
+    key = f"NVDA|{EXP}"
+    sw.state.chain_by_key[key] = _put_chain(0.52, 0.26)   # healthy, spot clear of strike
+    await sw.update_erosion_chips({key: {"symbol": "NVDA", "expiration": EXP, "spot": 100.0}})
+    assert updates and updates[-1] is None                # stale deep_itm cleared

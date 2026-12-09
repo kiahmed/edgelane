@@ -269,6 +269,28 @@ OVERNIGHT_ALERT: dict[str, Any] = {
     "cap":              3,      # max NEW alerts per user per symbol per session
 }
 
+# ── Regular readiness: exit alert (A) + erosion chip (B) ────────────────────
+# DB-held in the `readiness_drift` section of simmer_engine_settings (no restart).
+# Feature A (exit alert): when a fired readiness pick LOSES ready — drops clearly
+# below the band, flips structure, or is vetoed — the stale alert is replaced by
+# an `exit`-state alert so the user is told to manage it. `exit_margin` mirrors the
+# ready hysteresis: a score dip inside [ready−margin, ready] does NOT fire an exit
+# (anti-flap); only a clear drop below ready−margin does. A structure flip fires
+# regardless of score.
+# Feature B (erosion chip, NOT an alert): each sweep the alert's OWN frozen legs
+# are repriced against the live chain → cost-to-close. The chip says "eroding" only
+# after that cost stays ≥ warn_ratio× the entry credit for a sustained window
+# (~10 min), and clears the instant it recovers below clear_ratio×. "deep ITM" is a
+# position fact (short strike breached), shown immediately.
+READINESS_DRIFT: dict[str, Any] = {
+    "exit_enabled":        True,
+    "exit_margin":         5.0,    # ready pick must drop below ready−this to fire an EXIT (score path)
+    "erosion_enabled":     True,
+    "erosion_window_sec":  600,    # cost-to-close must stay elevated this long (~10 min) before "eroding"
+    "erosion_warn_ratio":  1.20,   # elevated = cost-to-close ≥ entry credit × this
+    "erosion_clear_ratio": 1.05,   # chip clears when cost-to-close falls back below entry credit × this
+}
+
 # ── Regular sweep master switch (engine-level, all users) ───────────────────
 # DB-held in the `sweep` section of simmer_engine_settings (no restart). False =
 # PAUSE the regular readiness sweep for everyone; overnight/RQ-intersected
@@ -685,6 +707,12 @@ def overnight_alert() -> dict[str, Any]:
     Overridable in the `overnight_alert` section of simmer_engine_settings; see
     OVERNIGHT_ALERT for the shape."""
     return _section("overnight_alert", OVERNIGHT_ALERT)
+
+
+def readiness_drift() -> dict[str, Any]:
+    """Regular-readiness exit-alert (A) + erosion-chip (B) config. Overridable in
+    the `readiness_drift` section of simmer_engine_settings; see READINESS_DRIFT."""
+    return _section("readiness_drift", READINESS_DRIFT)
 
 
 def sweep_enabled() -> bool:

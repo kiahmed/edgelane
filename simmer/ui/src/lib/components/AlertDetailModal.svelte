@@ -22,6 +22,20 @@
 	const earnings = $derived(p.earnings as { in_window?: boolean } | undefined);
 	const isRunup = $derived(!!earnings?.in_window);
 
+	// Feature A: the from→to carried on an `exit` alert. Feature B: the live
+	// erosion read stamped on any open alert. Both are optional.
+	const exitInfo = $derived(
+		p.exit as
+			| { reason?: string; from_structure?: string; to_structure?: string; to_decision?: string }
+			| undefined
+	);
+	const erosion = $derived(
+		p.erosion as
+			| { level?: string; cost_now?: number; entry_credit?: number; ratio?: number }
+			| null
+			| undefined
+	);
+
 	// The exit plan is fixed BEFORE entry — same three rules the About modal and
 	// the engine docs state. Shown here because an alert is exactly the moment
 	// someone is deciding to put the trade on.
@@ -52,11 +66,39 @@
 					<strong>{alert.expiration}</strong>{alert.structure
 						? ` as a ${structureName(alert.structure).toLowerCase()}`
 						: ''}.
+				{:else if alert.state === 'exit'}
+					<strong class="text-rose-300">{alert.symbol}</strong> is no longer the ready setup it
+					was for <strong>{alert.expiration}</strong>. If you took it, this is your cue to manage
+					or close.
 				{:else}
 					<strong>{alert.symbol}</strong> moved to <strong>{alert.state}</strong> for
 					{alert.expiration}.
 				{/if}
 			</p>
+
+			{#if alert.state === 'exit' && exitInfo?.reason}
+				<div class="alert-exit">
+					<strong>What changed:</strong>
+					{exitInfo.reason}
+				</div>
+			{/if}
+
+			{#if erosion && (erosion.level === 'eroding' || erosion.level === 'deep_itm')}
+				<div class="alert-warn">
+					{#if erosion.level === 'deep_itm'}
+						<strong>Deep in the money.</strong> The short strike is breached.
+					{:else}
+						<strong>Moving against you.</strong> The cost to close has been climbing for a while.
+					{/if}
+					{#if num(erosion.cost_now) != null && num(erosion.entry_credit) != null}
+						It now costs about <strong>{money(num(erosion.cost_now))}</strong> to close versus the
+						<strong>{money(num(erosion.entry_credit))}</strong> credit taken{num(erosion.ratio) !=
+						null
+							? ` (${Math.round((num(erosion.ratio) ?? 0) * 100)}%)`
+							: ''}.
+					{/if}
+				</div>
+			{/if}
 
 			{#if isRunup}
 				<div class="alert-warn">
@@ -137,6 +179,16 @@
 		font-size: 0.78rem;
 		line-height: 1.5;
 		color: #fde68a;
+	}
+	.alert-exit {
+		margin: 0.6rem 0;
+		border-left: 3px solid rgba(251, 113, 133, 0.75);
+		background: rgba(251, 113, 133, 0.08);
+		padding: 0.55rem 0.7rem;
+		border-radius: 0 6px 6px 0;
+		font-size: 0.78rem;
+		line-height: 1.5;
+		color: #fecdd3;
 	}
 	.kv-grid {
 		display: grid;

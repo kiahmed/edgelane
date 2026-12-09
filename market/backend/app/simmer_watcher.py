@@ -117,6 +117,16 @@ class SimmerState:
         # the upstream event is a plain edge detector deduped downstream by a
         # per-UTC-day event_id.
         self.event_bands: dict[str, str] = {}
+        # Transient per-sweep chains, key -> contracts, populated by analyze_symbol
+        # on the persisted sweep path and cleared at the top of each sweep. Lets the
+        # erosion pass reprice an alert's FROZEN legs against the live book without
+        # bloating the persisted envelope or the alert payload with the chain.
+        self.chain_by_key: dict[str, list] = {}
+        # Erosion confirm-state per alert id: {"since": epoch|None, "level": str}.
+        # `since` is when cost-to-close first crossed the warn ratio and HAS stayed
+        # there; it resets to None the moment the position recovers below the clear
+        # ratio — so "eroding" needs a sustained window and self-clears on recovery.
+        self.erosion_by_alert: dict[str, dict] = {}
         # Slow loops
         self.last_outcome_run_at: str | None = None
         self.last_outcome_run_ts: float | None = None
@@ -1002,6 +1012,10 @@ async def analyze_symbol(tradier, db, symbol: str, expiration: str | None = None
     contracts = await provider.chain(symbol, chosen_exp)
     if not contracts:
         raise RuntimeError(f"empty chain for {symbol}@{chosen_exp}")
+    if persist:
+        # Keep this sweep's live book around so the erosion pass can reprice open
+        # alerts' frozen legs (transient; cleared at the top of every sweep).
+        state.chain_by_key[_key(symbol, chosen_exp)] = contracts
     dte = _dte_days(chosen_exp)
     walls = _compute_walls(contracts, spot, chosen_exp)
     flow = _flow_aggregates(contracts)
@@ -1315,14 +1329,17 @@ def _json_safe(obj: Any) -> Any:
     return json.loads(json.dumps(obj, default=str))
 
 
-async def _has_open_alert(user_id: str, symbol: str, expiration: str | None) -> bool:
-    """True if this user already has an UNACKNOWLEDGED alert for symbol+expiry.
-    Persistent dedup so a watcher restart (which clears in-memory hysteresis)
-    can't stack a duplicate alert / re-send its email. On a Supabase read error
-    returns False (fail-open: better a rare duplicate than a silently dropped
-    alert)."""
+async def _has_open_alert(user_id: str, symbol: str, expiration: str | None,
+                          alert_state: str = "ready") -> bool:
+    """True if this user already has an UNACKNOWLEDGED alert of `alert_state` for
+    symbol+expiry. Persistent dedup so a watcher restart (which clears in-memory
+    hysteresis) can't stack a duplicate alert / re-send its email. Scoped to the
+    state so an open `exit` (downgrade) alert does NOT block a genuine re-entry
+    `ready` — a recovered name supersedes its exit (see fanout_alert). On a Supabase
+    read error returns False (fail-open: better a rare duplicate than a silently
+    dropped alert)."""
     filters = {"user_id": f"eq.{user_id}", "symbol": f"eq.{symbol}",
-               "acknowledged": "eq.false"}
+               "acknowledged": "eq.false", "state": f"eq.{alert_state}"}
     if expiration:
         filters["expiration"] = f"eq.{expiration}"
     rows = await supabase_admin.select_many("simmer_alerts", "id", filters, limit=1)
@@ -1387,6 +1404,12 @@ async def fanout_alert(env: dict, regime: dict | None) -> int:
         # email, until they acknowledge (which re-arms the next genuine transition).
         if await _has_open_alert(str(uid), symbol, expiration):
             continue
+        # A genuine re-entry supersedes a prior downgrade: clear any open `exit`
+        # alert for this user+symbol+expiry so the feed shows the fresh ready, not
+        # a stale "it flipped" sitting next to it.
+        await supabase_admin.delete_rows("simmer_alerts", {
+            "user_id": f"eq.{uid}", "symbol": f"eq.{symbol}",
+            "expiration": f"eq.{expiration}", "state": "eq.exit"})
         ok = await supabase_admin.insert_row("simmer_alerts", {
             "user_id": uid,
             "symbol": symbol,
@@ -1404,6 +1427,199 @@ async def fanout_alert(env: dict, regime: dict | None) -> int:
             await _email_readiness_alert(str(uid), env)
     state.alerts_fired += 1
     return written
+
+
+# ── Regular-readiness exit alert (A) + erosion chip (B) ─────────────────────
+# The short side of a credit spread, by structure. bull_put is short the put
+# (bullish); bear_call is short the call (bearish). Used to reprice the alert's
+# frozen legs and to decide a short-strike breach.
+_SPREAD_SIDE = {"bull_put": "put", "bear_call": "call"}
+# Directional sign of a structure. A flip only matters for an EXIT when the sign
+# REVERSES (bull_put↔bear_call → product < 0): your credit spread is now wrong-way.
+# iron_condor is neutral (0), so a bull_put→iron_condor re-pick — which still
+# contains your put side and leaves the name tradable — never reads as a reversal.
+_STRUCT_DIR = {"bull_put": 1, "bear_call": -1, "iron_condor": 0}
+
+
+def _reprice_close_cost(chain: list, structure: str | None,
+                        strikes: dict | None) -> float | None:
+    """Current mid cost to CLOSE the exact frozen legs, from the live book.
+    For a credit spread this rises as the position moves against you (the thing
+    the user sees as "the ask getting higher"). None if the legs aren't on the
+    book. Reuses the engine's own package-quote so it stays consistent with how
+    the credit was priced at entry."""
+    from . import simmer_engine as se
+    if not chain or not structure or not strikes:
+        return None
+    try:
+        if structure in _SPREAD_SIDE:
+            pq = se._package_quote(chain, _SPREAD_SIDE[structure],
+                                   float(strikes["short"]), float(strikes["long"]))
+            return pq["credit_mid"] if pq.get("ok") else None
+        if structure == "iron_condor":
+            put, call = strikes.get("put") or {}, strikes.get("call") or {}
+            pqp = se._package_quote(chain, "put", float(put["short"]), float(put["long"]))
+            pqc = se._package_quote(chain, "call", float(call["short"]), float(call["long"]))
+            if pqp.get("ok") and pqc.get("ok"):
+                return pqp["credit_mid"] + pqc["credit_mid"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    return None
+
+
+def _short_strike_breached(structure: str | None, strikes: dict | None,
+                           spot: float | None) -> bool:
+    """True when spot has crossed the short strike — the position is in the money
+    on the side you're short (the "deep ITM" red state)."""
+    if not structure or not strikes or spot is None:
+        return False
+    try:
+        if structure == "bull_put":
+            return spot <= float(strikes["short"])
+        if structure == "bear_call":
+            return spot >= float(strikes["short"])
+        if structure == "iron_condor":
+            put, call = strikes.get("put") or {}, strikes.get("call") or {}
+            return spot <= float(put["short"]) or spot >= float(call["short"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return False
+
+
+async def fanout_exit_alert(env: dict, exit_band: float) -> int:
+    """Feature A — when a fired readiness pick LOSES ready, replace its alert.
+
+    A pick is 'lost' when the engine no longer offers the SAME structure as a
+    ready call: it flips structure, drops clearly below the band (score <
+    exit_band, with ready-hysteresis built into exit_band so a dip inside the band
+    does NOT fire), or is vetoed. For every user holding a `ready` alert on this
+    symbol+expiry — acknowledged or not — the stale alert is deleted and a new
+    `exit`-state alert takes its place, carrying the from→to in its payload so the
+    card and modal can say "manage it". No min-score gate: an exit is about a
+    position the user already took, not a fresh entry."""
+    symbol = str(env.get("symbol") or "").upper()
+    expiration = _iso_date(env.get("expiration"))
+    score = float(env.get("score") or 0.0)
+    cur_structure = env.get("structure")
+    cur_decision = env.get("decision")
+    vetoed = bool(env.get("veto_reasons"))
+    rows = await supabase_admin.select_many(
+        "simmer_alerts", "id,user_id,structure",
+        {"symbol": f"eq.{symbol}", "expiration": f"eq.{expiration}", "state": "eq.ready"})
+    if not rows:
+        return 0
+    written = 0
+    for row in rows:
+        prev_structure = row.get("structure")
+        # A still-ready flip is an EXIT only on a DIRECTIONAL reversal (your spread
+        # is now wrong-way). A same-side re-pick (bull_put→iron_condor) is not — the
+        # engine still rates the held position tradable, so nagging a close would be
+        # a false positive.
+        reversed_dir = _STRUCT_DIR.get(cur_structure, 0) * _STRUCT_DIR.get(prev_structure, 0) < 0
+        dropped = (cur_decision != "ready" or vetoed) and score < exit_band
+        if not (reversed_dir or dropped):
+            continue
+        if vetoed:
+            reason = f"Vetoed — {(env.get('veto_reasons') or ['no longer tradable'])[0]}"
+        elif reversed_dir and cur_decision == "ready":
+            reason = f"Direction reversed — engine now prefers {cur_structure} (was {prev_structure})"
+        elif cur_structure:
+            reason = f"Dropped from ready to {cur_decision} ({prev_structure} → {cur_structure}, score {score:.0f})"
+        else:
+            reason = f"No longer a ready setup — dropped to {cur_decision} (score {score:.0f})"
+        payload = _json_safe({**env, "exit": {
+            "from_structure": prev_structure, "to_structure": cur_structure,
+            "to_decision": cur_decision, "reason": reason, "score": round(score, 2)}})
+        await supabase_admin.delete_rows("simmer_alerts", {"id": f"eq.{row.get('id')}"})
+        ok = await supabase_admin.insert_row("simmer_alerts", {
+            "user_id": row.get("user_id"), "symbol": symbol, "expiration": expiration,
+            "score": round(score, 2), "state": "exit",
+            "structure": cur_structure or prev_structure, "payload": payload})
+        written += 1 if ok else 0
+    if written:
+        log.info("[exit] replaced %d ready alert(s) for %s@%s (now %s)",
+                 written, symbol, expiration, cur_decision)
+    return written
+
+
+async def update_erosion_chips(results: dict[str, dict]) -> None:
+    """Feature B — the inline erosion indicator (NOT an alert, no new row, no beep).
+
+    Each sweep, reprice every open `ready`/`exit` alert's OWN frozen legs against
+    the live book. The chip reads from `payload.erosion.level`:
+      · "eroding"  — cost-to-close has stayed ≥ warn_ratio× the entry credit for a
+                     sustained window (~10 min); clears the moment it recovers below
+                     clear_ratio× (self-clearing, never sticky).
+      · "deep_itm" — the short strike is breached right now (a position fact, shown
+                     immediately regardless of the window).
+    The alert payload is written ONLY when the level actually changes, so a quietly
+    deteriorating position costs at most a handful of writes a day."""
+    cfg = simmer_config.readiness_drift()
+    if not cfg.get("erosion_enabled", True):
+        return
+    window = float(cfg.get("erosion_window_sec", 600))
+    warn = float(cfg.get("erosion_warn_ratio", 1.20))
+    clear = float(cfg.get("erosion_clear_ratio", 1.05))
+    now = time.time()
+    seen_ids: set[str] = set()
+    for key, env in results.items():
+        symbol = str(env.get("symbol") or "").upper()
+        expiration = _iso_date(env.get("expiration"))
+        chain = state.chain_by_key.get(key)
+        spot = _num(env.get("spot"))
+        if not chain or spot is None:
+            continue
+        rows = await supabase_admin.select_many(
+            "simmer_alerts", "id,payload",
+            {"symbol": f"eq.{symbol}", "expiration": f"eq.{expiration}",
+             "state": "in.(ready,exit)"})
+        for row in rows or []:
+            payload = dict(row.get("payload") or {})
+            structure = payload.get("structure")
+            strikes = payload.get("strikes") or {}
+            entry_credit = _num(payload.get("credit_mid"))
+            if not structure or entry_credit is None or entry_credit <= 0:
+                continue
+            cost_now = _reprice_close_cost(chain, structure, strikes)
+            if cost_now is None:
+                continue
+            aid = str(row.get("id"))
+            seen_ids.add(aid)
+            ratio = cost_now / entry_credit
+            breached = _short_strike_breached(structure, strikes, spot)
+            st = state.erosion_by_alert.get(aid)
+            if st is None:
+                # First time we see this alert this process (fresh, or after a
+                # restart). Seed from whatever the stored payload already shows so a
+                # stale chip is corrected: without this, a restart recomputes "none"
+                # on an alert whose payload says "eroding", and since that equals the
+                # in-memory default nothing is written and the stale chip lingers.
+                prior = payload.get("erosion")
+                prior_level = prior.get("level") if isinstance(prior, dict) else None
+                st = {"since": None, "level": prior_level or "none"}
+                if prior_level == "eroding":
+                    # It was already past the window before the restart — keep it
+                    # flagged while still elevated; a recovery below clear resets it.
+                    st["since"] = now - window - 1.0
+            if ratio >= warn and st.get("since") is None:
+                st["since"] = now                 # started staying elevated
+            elif ratio < clear:
+                st["since"] = None                # recovered — reset the clock
+            eroding = st.get("since") is not None and (now - st["since"]) >= window
+            level = "deep_itm" if breached else ("eroding" if eroding else "none")
+            if level != st.get("level"):
+                st["level"] = level
+                erosion = None if level == "none" else {
+                    "level": level, "cost_now": round(cost_now, 4),
+                    "entry_credit": round(entry_credit, 4), "ratio": round(ratio, 3),
+                    "breached": bool(breached), "as_of": _utc_iso()}
+                await supabase_admin.update_rows(
+                    "simmer_alerts", {"id": f"eq.{aid}"},
+                    {"payload": _json_safe({**payload, "erosion": erosion})})
+            state.erosion_by_alert[aid] = st
+    # Drop confirm-state for alerts that are gone (acked/deleted) so the dict can't grow.
+    for gone in set(state.erosion_by_alert) - seen_ids:
+        state.erosion_by_alert.pop(gone, None)
 
 
 # ── Overnight catalyst alerts (docs/simmer_overnight_llm_spec.md) ────────────
@@ -1596,8 +1812,15 @@ async def process_alerts(results: dict[str, dict], regime: dict | None,
     bands = simmer_config.decision_bands()
     threshold = float(bands["ready"])
     watch_threshold = float(bands.get("watch", 50.0))
+    drift = simmer_config.readiness_drift()
+    exit_band = threshold - float(drift.get("exit_margin", HYSTERESIS_MARGIN))
     for key, env in results.items():
         try:
+            # Feature A: a fired pick that LOST ready → replace its alert with an
+            # `exit` so the user is told to manage it (acked or not). Runs before
+            # the ready path so a same-sweep flip can't both exit and re-fire.
+            if drift.get("exit_enabled", True):
+                await fanout_exit_alert(env, exit_band)
             # Fire on a genuine transition into "ready". Earnings-window names
             # ARE alerted (per product decision): an earnings "ready" is only ever
             # a consider+go run-up play — a no-go / cold-cache read is capped below
@@ -1630,6 +1853,13 @@ async def process_alerts(results: dict[str, dict], regime: dict | None,
             raise
         except Exception:
             log.exception("alert processing failed for %s", key)
+    # Feature B: refresh the inline erosion chip on every open alert (not an alert).
+    try:
+        await update_erosion_chips(results)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("erosion chip update failed")
 
 
 def _off_hours_catalyst(env: dict) -> bool:
@@ -2089,6 +2319,7 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
     peer_vrp = [v for v in state.peer_iv_rv.values() if _num(v) is not None]
 
     results: dict[str, dict] = {}
+    state.chain_by_key.clear()   # transient per-sweep books for the erosion pass
     for sym, exp in pairs:
         try:
             # Market-closed freeze: everything stays exactly as it was at the

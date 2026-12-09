@@ -251,6 +251,25 @@ export interface NewsResponse {
 	velocity: { p: number | null; tier: 'none' | 'warn' | 'alert' | null };
 }
 
+// Inline erosion indicator stamped onto an alert's payload by the backend sweep
+// (Feature B). Absent/null when the position is healthy. "eroding" = cost-to-close
+// has stayed elevated for the sustained window; "deep_itm" = short strike breached.
+export interface AlertErosion {
+	level: 'eroding' | 'deep_itm';
+	cost_now: number;
+	entry_credit: number;
+	ratio: number;
+	breached: boolean;
+	as_of: string;
+}
+// The from→to carried on an `exit`-state alert (Feature A).
+export interface AlertExit {
+	from_structure: string | null;
+	to_structure: string | null;
+	to_decision: string | null;
+	reason: string;
+	score: number;
+}
 export interface SimmerAlert {
 	id: string;
 	symbol: string;
@@ -258,7 +277,7 @@ export interface SimmerAlert {
 	score: number;
 	state: string;
 	structure: string | null;
-	payload: Record<string, unknown>;
+	payload: Record<string, unknown> & { erosion?: AlertErosion | null; exit?: AlertExit };
 	acknowledged: boolean;
 	created_at: string;
 }

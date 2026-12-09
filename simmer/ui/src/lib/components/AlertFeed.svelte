@@ -10,7 +10,7 @@
 	import AlertDetailModal from './AlertDetailModal.svelte';
 	import { ago, money, scoreClass, structureName } from '$lib/fmt';
 	import { toast } from '$lib/stores/toast.svelte';
-	import type { AlertsResponse, SimmerAlert } from '$lib/types';
+	import type { AlertErosion, AlertsResponse, SimmerAlert } from '$lib/types';
 
 	let alerts = $state<SimmerAlert[]>([]);
 	let error = $state<string | null>(null);
@@ -100,12 +100,22 @@
 				? 'badge-thin'
 				: s === 'cooling'
 					? 'badge-thin'
-					: 'badge-broken';
+					: 'badge-broken'; // includes `exit` — a lost pick reads as a red "manage it"
 
 	// An earnings-window "ready" is a run-up play — flag it so it's never mistaken
 	// for a plain hold-through sell.
 	const isEarningsRunup = (a: SimmerAlert) =>
 		!!(a.payload?.earnings as { in_window?: boolean } | undefined)?.in_window;
+
+	// Inline erosion indicator (Feature B): a bracketed word after the call when
+	// the position is moving against you. Empty bracket space = healthy. Numbers
+	// live in the click-through modal; the hover title carries a quick read.
+	const erosion = (a: SimmerAlert): AlertErosion | null =>
+		(a.payload?.erosion as AlertErosion | null | undefined) ?? null;
+	const erosionTip = (e: AlertErosion) =>
+		e.level === 'deep_itm'
+			? `Short strike breached — now deep in the money. Costs ${money(e.cost_now, 2)} to close vs ${money(e.entry_credit, 2)} credit taken.`
+			: `Cost to close has been rising for a while: ${money(e.cost_now, 2)} vs ${money(e.entry_credit, 2)} credit (${Math.round(e.ratio * 100)}%).`;
 </script>
 
 <div class="card p-4">
@@ -145,6 +155,17 @@
 					<span class="text-[0.7rem] text-slate-300">{a.expiration}</span>
 					{#if a.structure}
 						<span class="text-[0.7rem] text-slate-300">{structureName(a.structure)}</span>
+					{/if}
+					{#if erosion(a)}
+						{@const e = erosion(a)!}
+						<span
+							class="text-[0.7rem] font-semibold {e.level === 'deep_itm'
+								? 'text-rose-400'
+								: 'text-amber-300'}"
+							title={erosionTip(e)}
+						>
+							({e.level === 'deep_itm' ? 'deep ITM' : 'eroding'})
+						</span>
 					{/if}
 					{#if isEarningsRunup(a)}
 						<span
