@@ -89,14 +89,16 @@ def real_sizing(monkeypatch):
 
 async def test_global_read_uses_app_config_then_last_good_then_none(real_sizing):
     state = {"rows": [{"key": "torque_reflex_qty_strong", "value": "3"},
-                      {"key": "torque_reflex_strong_min_conf", "value": "0.8"}]}
+                      {"key": "torque_reflex_strong_min_conf", "value": "0.8"},
+                      {"key": "torque_reflex_signal_quantity", "value": "2"}]}
     async def _sel(table, select="*", filters=None, **kw):
         return state["rows"]
     real_sizing.setattr(troute.supabase_admin, "select_many", _sel)
-    assert await troute._global_reflex_sizing() == {"qty_strong": 3, "min_conf": 0.8}
+    want = {"qty_normal": 2, "qty_strong": 3, "min_conf": 0.8}
+    assert await troute._global_reflex_sizing() == want
     state["rows"] = None                                   # read fails → last good
     troute._SIZING_CACHE["t"] = 0.0
-    assert await troute._global_reflex_sizing() == {"qty_strong": 3, "min_conf": 0.8}
+    assert await troute._global_reflex_sizing() == want
     troute._SIZING_CACHE.update(t=0.0, v=None)             # nothing known → None
     assert await troute._global_reflex_sizing() is None
 
@@ -106,7 +108,7 @@ async def test_global_malformed_values_fall_back_to_config(real_sizing):
         return [{"key": "torque_reflex_qty_strong", "value": "lots"},
                 {"key": "torque_reflex_strong_min_conf", "value": "7"}]
     real_sizing.setattr(troute.supabase_admin, "select_many", _sel)
-    assert await troute._global_reflex_sizing() == {"qty_strong": None, "min_conf": 0.7}
+    assert await troute._global_reflex_sizing() == {"qty_normal": None, "qty_strong": None, "min_conf": 0.7}
 
 
 async def _fire(monkeypatch, strength, inserted):
@@ -141,3 +143,17 @@ async def test_normal_signal_keeps_the_configured_quantity_end_to_end(enabled, m
     r, client = await _fire(monkeypatch, {**STRONG, "level": "normal"}, inserted)
     assert client.placed[0]["quantity[0]"] == "2"        # reflex_signal_quantity from `enabled`
     assert inserted[0]["quantity"] == 2
+
+
+async def test_global_normal_quantity_from_the_db_beats_the_config(monkeypatch):
+    async def _g():
+        return {"qty_normal": 3, "qty_strong": None, "min_conf": 0.7}
+    monkeypatch.setattr(troute, "_global_reflex_sizing", _g)
+    assert await troute._reflex_entry_size({}, None, 1) == (3, "normal")          # app_config 3 > config 1
+    assert await troute._reflex_entry_size({"reflex_qty_normal": 2}, None, 1) == (2, "normal")  # account wins
+    assert await troute._reflex_entry_size({}, STRONG, 1) == (3, "strong")        # strong unset → normal size
+
+
+async def test_no_global_normal_quantity_uses_the_config_value(monkeypatch):
+    _glob(monkeypatch)
+    assert await troute._reflex_entry_size({}, None, 4) == (4, "normal")

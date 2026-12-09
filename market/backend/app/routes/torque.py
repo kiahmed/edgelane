@@ -708,15 +708,17 @@ def _conf_in(v) -> float | None:
 
 
 async def _global_reflex_sizing() -> dict | None:
-    """{"qty_strong": int|None, "min_conf": float} from app_config (60 s cache),
-    else the config defaults. None = couldn't read and nothing known."""
+    """{"qty_normal": int|None, "qty_strong": int|None, "min_conf": float} from
+    app_config (60 s cache), else the config defaults. None = couldn't read and
+    nothing known."""
     now = time.time()
     if _SIZING_CACHE["v"] is not None and now - _SIZING_CACHE["t"] <= _HOURS_TTL:
         return dict(_SIZING_CACHE["v"])
     try:
         rows = await supabase_admin.select_many(
             "app_config", select="key,value",
-            filters={"key": "in.(torque_reflex_qty_strong,torque_reflex_strong_min_conf)"})
+            filters={"key": "in.(torque_reflex_signal_quantity,torque_reflex_qty_strong,"
+                            "torque_reflex_strong_min_conf)"})
     except Exception as e:
         log.warning("reflex sizing: app_config read failed: %s", e)
         rows = None
@@ -724,9 +726,11 @@ async def _global_reflex_sizing() -> dict | None:
         return dict(_SIZING_CACHE["v"]) if _SIZING_CACHE["v"] is not None else None
     kv = {r.get("key"): r.get("value") for r in rows}
     st = get_settings()
+    qn = _int_in(kv.get("torque_reflex_signal_quantity"), *_QTY_BOUNDS)
     qs = _int_in(kv.get("torque_reflex_qty_strong"), *_QTY_BOUNDS)
     mc = _conf_in(kv.get("torque_reflex_strong_min_conf"))
-    v = {"qty_strong": qs if qs is not None else st.reflex_qty_strong,
+    v = {"qty_normal": qn,                     # None → the caller's REFLEX_SIGNAL_QUANTITY
+         "qty_strong": qs if qs is not None else st.reflex_qty_strong,
          "min_conf": mc if mc is not None else float(st.reflex_strong_min_conf)}
     _SIZING_CACHE.update(t=now, v=v)
     return dict(v)
@@ -747,12 +751,14 @@ def _is_strong(strength, min_conf: float) -> bool:
 
 async def _reflex_entry_size(row: dict, strength, base_qty: int) -> tuple[int, str]:
     """(contracts, why) for one Reflex entry on this account. Normal = the
-    account's reflex_qty_normal, else base_qty (REFLEX_SIGNAL_QUANTITY);
-    strong = the account's reflex_qty_strong, else the global, else normal."""
-    normal = _int_in(row.get("reflex_qty_normal"), *_QTY_BOUNDS) or int(base_qty)
+    account's reflex_qty_normal, else app_config torque_reflex_signal_quantity,
+    else base_qty (the REFLEX_SIGNAL_QUANTITY setting); strong = the account's
+    reflex_qty_strong, else the global, else normal."""
+    g = await _global_reflex_sizing()
+    normal = (_int_in(row.get("reflex_qty_normal"), *_QTY_BOUNDS)
+              or (g or {}).get("qty_normal") or int(base_qty))
     if not isinstance(strength, dict):
         return normal, "normal"
-    g = await _global_reflex_sizing()
     if g is None:
         return normal, "normal (sizing settings unreadable)"
     min_conf = _conf_in(row.get("reflex_strong_min_conf"))

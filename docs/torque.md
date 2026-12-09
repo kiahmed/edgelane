@@ -634,7 +634,7 @@ step 1's columns are migration 0042, steps 2–3 add theirs when built):
 
 | Column | Global key | Default | Meaning |
 |---|---|---|---|
-| `reflex_qty_normal` | `REFLEX_SIGNAL_QUANTITY` | 1 | contracts for a normal entry |
+| `reflex_qty_normal` | `REFLEX_SIGNAL_QUANTITY` (app_config `torque_reflex_signal_quantity`) | 1 | contracts for a normal entry; no restart |
 | `reflex_qty_strong` | `REFLEX_QTY_STRONG` | = normal (off) | contracts for a qualifying strong entry |
 | `reflex_strong_min_conf` | `REFLEX_STRONG_MIN_CONF` | 0.70 | strong needs `level=strong`, `confidence ≥` this, `brains_agree` not false |
 | `reflex_fade_action` | `REFLEX_FADE_ACTION` | `off` | `off` \| `reduce` \| `tighten` |

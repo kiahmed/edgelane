@@ -867,6 +867,86 @@ long call (bullish) or long put (bearish) on the nearest listed expiry, with the
 and stop-loss attached — as one broker-held bracket whenever the two exit prices are at least
 $0.10 apart, otherwise watched by Torque (see <a href="#autoclose">Auto-close</a>). They show up in <strong>Working</strong>
 like any other order and are labelled <strong>Reflex signal</strong> in Past Orders.</p>
+<h4>How a Reflex signal is executed</h4>
+<ol>
+  <li><strong>Arrives.</strong> Reflex posts a signed signal to Torque's webhook. Torque checks the
+  signature, that it's fresh (under ~3 minutes old), that it hasn't seen this signal before, and the
+  rate limit. <code>ACCEPT_REFLEX_SIGNALS=false</code> stops everything here.</li>
+  <li><strong>Checks the market and ticker.</strong> Inside Torque's trading window (07:30–16:15 ET;
+  outside regular hours only for the extended-hours tickers, limit orders only), the ticker is set up
+  in Torque, and Reflex isn't switched off for that ticker.</li>
+  <li><strong>Fans out to every opted-in account.</strong> Each account entitled to Torque and Reflex,
+  with an active broker connection, is handled on its own — one account's refusal never blocks another.</li>
+  <li><strong>Per account:</strong> its <code>REFLEX EXEC</code> switch is on; no open trade or working
+  entry in the same direction on that ticker; the <strong>number of contracts</strong> is chosen (below);
+  each contract is under the max $ per contract.</li>
+  <li><strong>Places the order.</strong> A long call (bullish) or long put (bearish) at the money on the
+  nearest expiry, at mid, with the ticker's profit target and stop attached. Unfilled after ~5 s it
+  steps up one tick, up to 5 times, never above the ask.</li>
+  <li><strong>Manages it.</strong> The bracket (or Torque's watcher) takes profit or stops out; the stop
+  guardian always enforces the stop on Reflex positions. A later <em>cancel</em> from Reflex unwinds it.</li>
+</ol>
+
+<h4>How many contracts</h4>
+<p><strong>Read this before changing anything:</strong></p>
+<ul>
+  <li><strong>Confidence never decides <em>whether</em> a signal is traded</strong> — only <em>how many</em>
+  contracts. A valid signal at 68% confidence is still placed, at the normal size.</li>
+  <li><strong>Where the values come from.</strong> An account's own value (<code>make torque-account</code>)
+  wins; else the global value in the database; else the default built into Torque.</li>
+  <li><strong>A key missing from <code>edgelane_market.config</code> isn't set at all — not even to null.</strong>
+  <code>make db-push</code> skips it, so the database gets no row for it, and Torque's built-in
+  default applies: normal size <strong>1</strong>, strong size <strong>unset = same as normal</strong>
+  (strong sizing off), strength bar <strong>0.70</strong>. Your config only lists the keys you set — the
+  full list with explanations is in <code>edgelane_market.config.example</code>.</li>
+  <li><strong>To change a global value:</strong> add or edit the key in <code>edgelane_market.config</code>,
+  then run <code>make db-push</code>. Live within ~60 s, no restart. Deleting a key from the config
+  later does <em>not</em> remove it from the database — set it to the value you want instead.</li>
+</ul>
+<table>
+  <tr><th>Signal</th><th>Contracts</th><th>Set it (no restart, live within ~60 s)</th></tr>
+  <tr><td>Normal</td><td><code>REFLEX_SIGNAL_QUANTITY</code> (default 1)</td>
+      <td>all accounts: edit the config, then <code>make db-push</code>;
+          one account: <code>make torque-account ACCOUNT=live:XXXX SET="qty_normal=2"</code></td></tr>
+  <tr><td>Strong</td><td><code>REFLEX_QTY_STRONG</code> (unset = same as normal)</td>
+      <td>all accounts: config + <code>make db-push</code>;
+          one account: <code>SET="qty_strong=3"</code></td></tr>
+  <tr><td>What counts as strong</td><td>level <em>strong</em>, confidence ≥ <code>REFLEX_STRONG_MIN_CONF</code>
+      (default 0.70), and Reflex's two brains not disagreeing</td>
+      <td>config + <code>make db-push</code>, or <code>SET="strong_min_conf=0.8"</code></td></tr>
+</table>
+<p>An account's own value wins over the global one; <code>=null</code> returns it to the global.
+<code>make torque-account</code> lists every account with its effective values. A strong entry can spend
+up to <em>contracts × max $ per contract</em>.</p>
+
+<h4>What Reflex sends (sample)</h4>
+<pre><code>{
+  "source_event_id": "nr-9885169-2c226d1a",
+  "headline": "Oil jumps after surprise OPEC+ cut",
+  "symbol": "XLE",
+  "direction": "bullish",
+  "confidence": 0.86,
+  "generated_at": "2026-12-09T14:31:05Z",
+  "strength": {
+    "level": "strong",            // strong | normal
+    "confidence": 0.86,           // 0–1
+    "brains_agree": true,         // true | false | null (no answer / neutral)
+    "confirm_move_bps": 12.4,     // price move that confirmed it
+    "confirm_volume_ratio": 3.1,  // volume vs the pre-news pace
+    "seconds_since_news": 41,
+    "source": "brain"             // brain | market_led
+  }
+}</code></pre>
+<p>Only <code>direction</code>, <code>symbol</code> and <code>strength</code> shape the trade; Torque picks the
+contract, price, size and exits itself. Two other kinds of message refer back to an entry:</p>
+<ul>
+  <li><strong>Cancel</strong> — <code>"state": "cancel", "cancels_event_id": "&lt;entry id&gt;"</code>: unwinds that entry.</li>
+  <li><strong>Still active</strong> — <code>"state": "active", "refers_to_event_id": "&lt;entry id&gt;",
+  "trend": "building" | "fading"</code>: an update on a live entry. Logged only today; later it can add a
+  contract on <em>building</em> or sell one / tighten the stop on <em>fading</em> (not built — Reflex
+  doesn't send these automatically yet).</li>
+</ul>
+
 <p><strong>Arrival alert.</strong> Every signal Reflex sends plays a loud alert the moment Torque has
 decided what to do with it: a <em>rising</em> tune when an order is being placed, a
 <em>falling</em> one when it was refused (e.g. already have an open trade in that direction,
@@ -895,14 +975,9 @@ The sound style and volume are set in <code>edgelane_market.config</code>
   <code>ACCEPT_REFLEX_SIGNALS</code> config switch still overrides it for everyone.</li>
   <li><strong>"Still active" updates.</strong> Reflex may send short updates on a signal it already sent
   (the move is <em>building</em> or <em>fading</em>). Torque logs them and shows them as the last-signal
-  "update" chip — no tone, and nothing is traded on them yet.</li>
-  <li><strong>Bigger size on strong signals.</strong> Reflex grades each entry. When it says
-  <em>strong</em> with confidence at or above the bar (default 0.70) and its brains don't disagree,
-  Torque buys the <em>strong</em> number of contracts instead of the normal one. Off until set:
-  globally with <code>REFLEX_QTY_STRONG</code> (pushed by <code>make db-push</code>) or per account with
-  <code>make torque-account ACCOUNT=live:XXXX SET="qty_strong=2"</code>
-  (also <code>qty_normal</code>, <code>strong_min_conf</code>; <code>=null</code> returns to the default).
-  Each contract still has to be under the max $ below.</li>
+  "update" chip — no tone, and nothing is traded on them yet (scaling in/out on them is planned).</li>
+  <li><strong>Bigger size on strong signals.</strong> See <em>How many contracts</em> above. Off until
+  <code>REFLEX_QTY_STRONG</code> or an account's <code>qty_strong</code> is set.</li>
   <li><strong>Max $ per Reflex contract.</strong> A Reflex entry whose option costs more than the cap
   per contract (limit × 100) is refused — reason "over the $500 max per Reflex contract", refused tune.
   The cap is per contract, so a 2-contract entry can cost up to twice the cap.

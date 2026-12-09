@@ -202,6 +202,9 @@ EXTENSION_POLICY_VERSION=1
 # blocks another qualified account. See docs/torque.md "Reflex signal
 # ingestion".
 ACCEPT_REFLEX_SIGNALS=false
+# Contracts per normal Reflex entry. Pushed to app_config by make db-push — live
+# within ~60 s, no restart (this file's value is only the fallback). Per account:
+# make torque-account ACCOUNT=… SET="qty_normal=2".
 REFLEX_SIGNAL_QUANTITY=1
 # REQUIRED before ever setting ACCEPT_REFLEX_SIGNALS=true — every check
 # above authenticates WHAT gets traded, this is the only one that checks WHO
