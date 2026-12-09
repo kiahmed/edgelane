@@ -351,9 +351,9 @@ create table if not exists public.simmer_alerts (
     symbol       text not null,
     expiration   date not null,
     score        numeric(5,2) not null,
-    state        text not null,             -- 'ready' | 'cooling' | 'vetoed'
+    state        text not null,             -- 'ready' | 'exit' | 'overnight' | 'cooling' | 'vetoed'
     structure    text,                      -- 'bull_put' | 'bear_call' | 'iron_condor'
-    payload      jsonb not null default '{}'::jsonb,
+    payload      jsonb not null default '{}'::jsonb,  -- full envelope; may carry payload.exit (A) / payload.erosion (B)
     acknowledged boolean not null default false,
     created_at   timestamptz not null default now()
 );
@@ -2002,6 +2002,49 @@ cold ──score ≥ user.min_score AND no veto──▶ ready ──score < min
 - Every alert row stores the **full component breakdown** in `payload` so the UI
   can show *why* it fired without recomputing, and so post-hoc calibration can
   ask which components actually predicted outcomes.
+
+### Exit alert — when a fired pick *loses* ready (`state="exit"`)
+
+A `ready` alert is a snapshot at fire time; the position it named can deteriorate
+while the alert sits in the feed. So a fired pick that **loses ready is replaced
+by an `exit` alert** (`fanout_exit_alert` in `simmer_watcher.py`), for every user
+holding the `ready` row — **acknowledged or not** — deleting the stale one and
+inserting a red `exit` carrying a from→to `payload.exit.reason`. It fires when:
+
+- the decision drops and the score falls below `ready − exit_margin` (the same
+  hysteresis band as re-arming, so a dip *inside* the band does **not** fire); or
+- the engine is **vetoed** (no tradable structure); or
+- the direction **reverses** — `bull_put ↔ bear_call` (`_STRUCT_DIR` sign flip).
+  A same-side re-pick that keeps you tradable (e.g. `bull_put → iron_condor`,
+  neutral) is **not** an exit — nagging a close there is a false positive.
+
+No `min_score` gate (an exit is about a position already held, not a new entry). A
+genuine re-entry later supersedes the exit: `fanout_alert` deletes any open `exit`
+before inserting a fresh `ready`, and `_has_open_alert` is scoped to `state=ready`
+so an open exit never blocks the re-entry.
+
+### Erosion chip — a live indicator, **not** an alert (`payload.erosion`)
+
+Each sweep, `update_erosion_chips` reprices every open `ready`/`exit` alert's **own
+frozen legs** against the live book (reusing `simmer_engine._package_quote`) and
+stamps `payload.erosion` — read by the UI as a bracketed word on the alert row,
+with detail in the click-through modal. It is enrichment only: **no new row, no
+beep**, and the payload is written **only when the level changes** (bounded to a
+handful of writes/day). Levels:
+
+- `eroding` — cost-to-close has stayed ≥ `erosion_warn_ratio ×` the entry credit
+  for a **sustained** `erosion_window_sec` (~10 min), and **self-clears** the
+  moment it recovers below `erosion_clear_ratio ×`. Never sticky. The confirm
+  clock (`state.erosion_by_alert[id].since`) starts at the warn crossing, keeps
+  running between clear and warn, and resets below clear. Seeded from the stored
+  payload on first pass so a chip can't stick stale across a backend restart.
+- `deep_itm` — the short strike is breached right now; shown immediately,
+  independent of the window (a position fact, not a trend).
+
+Thresholds live in the DB-overridable `readiness_drift` config section
+(`exit_margin`, `erosion_window_sec`, `erosion_warn_ratio`, `erosion_clear_ratio`);
+code defaults need a backend restart. Both passes run **market-hours only** (they
+ride inside `process_alerts`), since repricing off dead after-hours quotes is noise.
 
 ---
 

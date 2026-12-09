@@ -153,6 +153,12 @@
         <li><a href="#card-decision">Decision &amp; takeaway</a></li>
       </ol>
     </li>
+    <li><a href="#alerts">The alerts feed</a>
+      <ol>
+        <li><a href="#alerts-exit">Exit alerts — when a pick turns</a></li>
+        <li><a href="#alerts-erosion">The erosion chip</a></li>
+      </ol>
+    </li>
     <li><a href="#gates">The 10 gates, under the hood</a>
       <ol>
         <li><a href="#gates-locked">Locked (safety)</a></li>
@@ -367,6 +373,56 @@
     </ol>
     <div class="callout">
       <p style="margin:0"><strong>Decision bands:</strong> score ≥ <strong>70</strong> → <code>ready</code> · ≥ <strong>50</strong> → <code>watch</code> · below → <code>avoid</code>. Any hard gate failing overrides the score to <code>vetoed</code>.</p>
+    </div>
+  </section>
+
+  <section id="alerts">
+    <h2>The alerts feed</h2>
+    <p>The feed is the record of <em>moments</em>, not a live scoreboard — the cards already show the current
+    state. An alert fires <strong>once per readiness transition</strong> (with hysteresis so a score dithering
+    around 70 can't beep every sweep), and the row is a <strong>snapshot at fire time</strong>. That's why a
+    <code>READY</code> alert that fired at 72 can sit next to a card now reading 55: the alert is the history,
+    the card is now. Click any row for the full "why" and the fixed exit plan. Alerts fire during
+    <strong>market hours only</strong>.</p>
+
+    <h3 id="alerts-exit">Exit alerts — when a pick turns against you</h3>
+    <p>A fired pick can quietly stop being a good sell while its old <code>READY</code> alert still sits in the
+    feed. So when a pick <strong>loses ready</strong>, Simmer <strong>replaces</strong> that alert with a red
+    <code>EXIT</code> — whether or not you'd already acknowledged it — telling you to manage or close. The row
+    and the pop-up say exactly what changed. It fires when:</p>
+    <ol class="body">
+      <li><strong>The setup dropped.</strong> Score fell clearly below the ready band (not just a wobble at the
+      edge — a dip that stays inside the band is ignored on purpose), or the name got vetoed outright.</li>
+      <li><strong>The direction reversed</strong> — the engine flipped from a bull put to a bear call (or back).
+      Your credit spread is now on the wrong side. A harmless re-pick that keeps you tradable (e.g. it went from
+      a bull put to an iron condor, which still contains your put side) is <em>not</em> flagged.</li>
+    </ol>
+    <p>Exit alerts ignore your <code>min_score</code> filter — that bar is for new entries; an exit is about a
+    position you already hold. If the name genuinely becomes ready again later, a fresh <code>READY</code>
+    supersedes the exit.</p>
+
+    <h3 id="alerts-erosion">The erosion chip — "the ask is getting higher"</h3>
+    <p>On a credit spread, the first sign you're losing is the <strong>cost to buy it back creeping up</strong> —
+    often before the score formally turns. Simmer watches this on <em>your</em> exact legs and shows it as a
+    <strong>bracketed word right after the call</strong> on the alert row. <strong>Nothing in the brackets means
+    the position is healthy.</strong></p>
+    <ol class="body">
+      <li><code>(eroding)</code> <span style="color:#d6a200">(amber)</span> — the cost to close has been
+      <strong>rising for about 10 minutes straight</strong> (a real trend, not a one-tick blip). If it recovers,
+      the chip <strong>clears itself</strong> — it never stays stuck saying "eroding" after the position comes
+      back.</li>
+      <li><code>(deep ITM)</code> <span style="color:#e5484d">(red)</span> — the stock has crossed your short
+      strike. Shown immediately; this is a fact about where price is, not a trend.</li>
+    </ol>
+    <p>The chip is a <strong>heads-up, not an alert</strong> — it makes no sound and adds no new row; it just
+    appears and disappears on the existing alert. Click the row for the numbers: the credit you took vs. what it
+    costs to close now.</p>
+    <div class="callout">
+      <p style="margin:0"><strong>Tuning (admin):</strong> the thresholds — how far below the band an exit needs
+      (<code>exit_margin</code>), and the erosion window / warn / clear ratios
+      (<code>erosion_window_sec</code>, <code>erosion_warn_ratio</code>, <code>erosion_clear_ratio</code>) — live
+      in the DB-overridable <code>readiness_drift</code> settings section. Code defaults: 5&nbsp;points, ~10&nbsp;min,
+      1.20×, 1.05×. Changing the code defaults needs a backend restart; a DB override is live.</p>
     </div>
   </section>
 
