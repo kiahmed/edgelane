@@ -1018,6 +1018,7 @@ class BuildRequest(BaseModel):
     strategy: str
     adjustments: dict[str, int] = Field(default_factory=dict)
     anchor_spot: float | None = None   # Lock Strikes: derive strikes from this frozen spot instead of live
+    first_otm: bool = False            # Reflex: single legs take the first out-of-the-money strike
 
 
 @router.post("/torque/build", dependencies=_GATE)
@@ -1031,7 +1032,8 @@ async def torque_build(req: BuildRequest, request: Request):
     # from THAT (so they stop re-centering as price moves). Prices still come from
     # the live chain below, so premiums keep updating for the locked strikes.
     anchor = req.anchor_spot if (req.anchor_spot and req.anchor_spot > 0) else spot
-    struct = teng.build_structure(anchor, contracts, req.symbol, req.strategy, req.adjustments)
+    struct = teng.build_structure(anchor, contracts, req.symbol, req.strategy, req.adjustments,
+                                  first_otm=req.first_otm)
     px_map = {c["symbol"]: c for c in contracts if c.get("symbol")}
     price = teng.price_structure(struct["legs"], px_map)
     tick = struct["rule"]["tick"]          # TickSize — keep it, never float() it
@@ -1972,7 +1974,7 @@ async def _build_next_expiry(client, symbol: str, strategy: str, after_exp: str,
             continue
         if not contracts:
             continue
-        struct = teng.build_structure(spot, contracts, symbol, strategy, {})
+        struct = teng.build_structure(spot, contracts, symbol, strategy, {}, first_otm=True)
         if any(not lg.get("symbol") for lg in struct["legs"]):
             return None
         price = teng.price_structure(struct["legs"], {c["symbol"]: c for c in contracts if c.get("symbol")})
@@ -2077,6 +2079,231 @@ async def _cancel_or_close_entry(client, account_id, order_id, quantity):
 # ── Reflex entry step-up ─────────────────────────────────────────────
 _CANCELLED_SIGNALS: set[str] = set()    # source_event_ids a cancel signal has targeted (this container)
 _CHASE_TASKS: set = set()               # strong refs, so running step-ups aren't garbage-collected
+
+
+# ── Reflex entry hold (facades-news-reactor proposal §D8) ─────────────────────
+# Simple by design: when a signal arrives after most of the move (chase_bps ≥
+# N × threshold_bps) and the price is slipping, rest ONE cheaper limit — the
+# premium for the ETF giving back about half the chase — for a bounded wait.
+# A new best by more than one normal hop (noise_bps), or the wait running out,
+# → cancel it and enter as today (mid + step-up). Never skips. Anything missing
+# → as today.
+_HOLD_CACHE: dict = {"t": 0.0, "v": None}
+_HOLD_POLL_SEC = 2.0
+
+
+async def _global_reflex_hold() -> bool:
+    """app_config torque_reflex_hold (REFLEX_HOLD, pushed by make db-push),
+    else the config value (default off). A failed read keeps the last value,
+    else off — i.e. trade as today."""
+    now = time.time()
+    if _HOLD_CACHE["v"] is not None and now - _HOLD_CACHE["t"] <= _HOURS_TTL:
+        return bool(_HOLD_CACHE["v"])
+    try:
+        v = await supabase_admin.get_app_config("torque_reflex_hold")
+    except Exception as e:
+        log.warning("reflex hold: app_config read failed: %s", e)
+        return bool(_HOLD_CACHE["v"]) if _HOLD_CACHE["v"] is not None else False
+    on = (str(v).strip().lower() in ("on", "true")) if v is not None else bool(get_settings().reflex_hold)
+    _HOLD_CACHE.update(t=now, v=on)
+    return on
+
+
+async def reflex_hold_enabled(symbol: str) -> bool:
+    t = tcfg.reflex_hold_setting(symbol)
+    return t if t is not None else await _global_reflex_hold()
+
+
+def _num(v) -> float | None:
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f and f not in (float("inf"), float("-inf")) else None
+
+
+_HOLD_FIELDS = ("chase_bps", "threshold_bps", "since_news_bps", "off_best_bps", "noise_bps",
+                "price_3m_before_news", "price_at_confirm", "price_best_since_news")
+
+
+def reflex_hold_plan(pc, *, symbol: str, direction: str, mult: float) -> tuple[dict | None, str]:
+    """(plan, why). plan is None → enter as today. The test, once at arrival:
+    chase_bps ≥ mult × threshold_bps AND slipping (since_news_bps < 0 or
+    off_best_bps ≤ −noise_bps). All bps are in the signal's direction."""
+    if not isinstance(pc, dict):
+        return None, "no price_context"
+    if str(pc.get("symbol") or "").upper() != str(symbol).upper():
+        return None, f"price_context is for {pc.get('symbol')!r}, not {symbol}"
+    v: dict[str, float] = {}
+    for k in _HOLD_FIELDS:
+        f = _num(pc.get(k))
+        if f is None:
+            return None, f"{k} missing"
+        v[k] = f
+    if v["threshold_bps"] <= 0 or v["noise_bps"] < 0 or min(
+            v["price_3m_before_news"], v["price_at_confirm"], v["price_best_since_news"]) <= 0:
+        return None, "price_context values out of range"
+    line = mult * v["threshold_bps"]
+    if v["chase_bps"] < line:
+        return None, f"running: chase {v['chase_bps']:g} < {mult:g}x{v['threshold_bps']:g} bps"
+    if not (v["since_news_bps"] < 0 or v["off_best_bps"] <= -v["noise_bps"]):
+        return None, "running: moved far but not slipping"
+    dirn = 1 if str(direction).lower() == "bullish" else -1
+    best = v["price_best_since_news"]
+    return ({"dir": dirn,
+             "target_etf": (v["price_3m_before_news"] + v["price_at_confirm"]) / 2.0,
+             "run_px": best * (1 + dirn * v["noise_bps"] / 1e4),
+             "mult": mult, "numbers": v},
+            f"moved far and slipping: chase {v['chase_bps']:g} >= {line:g} bps")
+
+
+async def _reflex_hold_limit(client, plan: dict, build: dict, limit_price: float, tick) -> tuple[float | None, str]:
+    """The held entry's limit: today's limit minus delta × the ETF move back to
+    the target (the option's delta from a greeks quote, else 0.5)."""
+    spot = _num(build.get("spot"))
+    if not spot:
+        return None, "no live price"
+    gap = plan["dir"] * (spot - plan["target_etf"])
+    if gap <= 0:
+        return None, "price already back at the target"
+    delta, src = 0.5, "assumed"
+    try:
+        q = await client.quotes([build["legs"][0]["symbol"]], greeks=True)
+        d = _num(((q or [{}])[0].get("greeks") or {}).get("delta"))
+        if d is not None and 0.05 <= abs(d) <= 0.95:
+            delta, src = abs(d), "quote"
+    except Exception as e:
+        log.warning("reflex hold: greeks quote failed: %s", e)
+    px = teng.round_to_tick(float(limit_price) - delta * gap, tick)
+    if not px or px < teng._tick_at(px, tick) or px >= float(limit_price):
+        return None, f"no cheaper price ({px})"
+    return float(px), f"delta {delta:.2f} ({src}), ETF {spot:g} → {plan['target_etf']:.4f}"
+
+
+async def _hold_etf_price(client, symbol: str) -> float | None:
+    try:
+        q = await client.stock_quote(symbol) or {}
+    except Exception:
+        return None
+    return _quote_mid_if_fresh(q, time.time()) or _num(q.get("last"))
+
+
+def _spawn_hold(uid: str, entry_order_id: str, info: dict, common: dict, plan: dict) -> None:
+    t = asyncio.create_task(_hold_entry(uid, str(entry_order_id), plan=plan, common=common, **info))
+    _CHASE_TASKS.add(t)
+    t.add_done_callback(_CHASE_TASKS.discard)
+
+
+async def _hold_entry(uid: str, entry_order_id: str, *, plan: dict, limit_price: float, ask,
+                      tick, legs: list[dict], expiration, attempt: int, common: dict) -> None:
+    """Watch a held Reflex entry. Filled → done (its bracket exits are live).
+    The order dies or a cancel signal arrives → stop (the cancel handler owns
+    it). The ETF makes a new best beyond run_px, or the wait runs out → cancel
+    the hold, confirm, and enter as today: fresh mid + the usual step-up."""
+    sid, symbol = str(common["source_event_id"]), common["symbol"]
+    resolved = await resolve_client_for_uid(uid)
+    if not resolved:
+        log.warning("reflex hold: no broker for %s — leaving %s at %s", uid, entry_order_id, limit_price)
+        return
+    _broker, client, account_id = resolved
+    _sec = plan.get("sec")
+    deadline = time.monotonic() + float(_sec if _sec is not None else tcfg.DEFAULT_REFLEX_HOLD_SEC)
+    why = "wait ran out"
+
+    async def _state_of(oid):
+        try:
+            return _entry_state(await client.get_order(account_id, oid))
+        except Exception as e:
+            log.warning("reflex hold: could not read %s: %s", oid, e)
+            return None
+
+    async def _state():
+        return await _state_of(entry_order_id)
+
+    try:
+        while True:
+            await asyncio.sleep(_HOLD_POLL_SEC)
+            if await _signal_cancelled(sid):
+                return
+            st = await _state()
+            if st is not None and (st[1] > 0 or st[0] not in _WORKING_STATES):
+                txn("reflex hold ended", id=sid, uid=uid, order_id=entry_order_id,
+                    status=st[0], filled=st[1], price=limit_price)
+                return
+            px = await _hold_etf_price(client, symbol)
+            if px is not None and plan["dir"] * (px - plan["run_px"]) > 0:
+                why = f"running again ({px:g} beyond {plan['run_px']:.4f})"
+                break
+            if time.monotonic() >= deadline:
+                break
+        try:
+            await client.cancel_order(account_id, entry_order_id)
+            txn("order cancel requested", account=account_id, order_id=entry_order_id, via="reflex hold")
+        except Exception as e:
+            log.warning("reflex hold: cancel failed for %s (may have filled): %s", entry_order_id, e)
+        st = await _state()
+        if st is None:
+            return                         # can't confirm — leave it rather than risk a double entry
+        status, filled, _open = st
+        if status == "filled":
+            return                         # filled at the held price: exits live
+        if filled > 0:
+            await supabase_admin.update_torque_order_status(
+                entry_order_id, "needs_attention",
+                "held entry partly filled while being released; its bracket exits were cancelled — review")
+            return
+        if status not in ("canceled", "rejected", "expired"):
+            return                         # the cancel didn't take — don't stack a second entry
+        try:
+            await supabase_admin.update_torque_order_status(entry_order_id, "canceled", f"hold released: {why}")
+        except Exception as e:
+            log.warning("reflex hold: status update failed for %s: %s", entry_order_id, e)
+        if await _signal_cancelled(sid):
+            return
+        price = await _package_price(client, symbol, legs)
+        new_lim = teng.suggested_limit(price, tick) if price else None
+        new_ask = (price or {}).get("abs_ask")
+        if not new_lim:
+            new_lim, new_ask = float(plan.get("normal_limit") or limit_price), ask
+        txn("reflex hold released", id=sid, uid=uid, reason=why, price=new_lim)
+        res = await _place_reflex_signal_for_uid(
+            uid, legs=legs, tick=tick, limit_price=new_lim, expiration=expiration,
+            attempt=attempt, entry_ask=new_ask, **common)
+        res.pop("_chase", None)
+        if not res.get("accepted"):
+            log.warning("reflex hold: entry after release failed for %s: %s", uid, res.get("reason"))
+            return
+        new_id = str(res["entry_order_id"])
+        if await _signal_cancelled(sid):
+            # A CANCEL that landed while this order was being placed may have read
+            # torque_orders before its row existed — unwind it ourselves.
+            try:
+                await client.cancel_order(account_id, new_id)
+                txn("order cancel requested", account=account_id, order_id=new_id, via="reflex hold")
+            except Exception as e:
+                log.warning("reflex hold: cancel failed for %s (may have filled): %s", new_id, e)
+            st = await _state_of(new_id)
+            if st is not None and st[1] > 0:
+                await supabase_admin.update_torque_order_status(
+                    new_id, "needs_attention",
+                    "entry filled while a cancel signal was unwinding it; its bracket exits were cancelled — review")
+            elif st is not None and st[0] in ("canceled", "rejected", "expired"):
+                await supabase_admin.update_torque_order_status(
+                    new_id, "canceled", "cancel signal arrived during hold release")
+            return
+        if int(get_settings().reflex_signal_entry_steps) > 0:
+            await _chase_entry_fill(uid, new_id, limit_price=new_lim, ask=new_ask,
+                                    tick=tick, legs=legs, expiration=expiration, attempt=attempt,
+                                    common=common)
+    except Exception as e:                 # never let the task die silently
+        log.warning("reflex hold failed for %s/%s: %s", sid, uid, e)
+    finally:
+        try:
+            await client.close()
+        except Exception:
+            pass
 
 
 def _spawn_entry_chase(uid: str, entry_order_id: str, info: dict, common: dict) -> None:
@@ -2534,7 +2761,7 @@ async def _reflex_signal_after_claim(payload: ReflexSignalPayload, request: Requ
         return {"ok": True, "accepted": False, "reason": "no accounts entitled to Reflex (news-reactor)"}
 
     try:
-        build = await torque_build(BuildRequest(symbol=symbol, strategy=strategy), request)
+        build = await torque_build(BuildRequest(symbol=symbol, strategy=strategy, first_otm=True), request)
     except HTTPException as e:
         return {"ok": True, "accepted": False, "reason": f"build failed: {e.detail}"}
     if build.get("missing_legs"):
@@ -2562,6 +2789,25 @@ async def _reflex_signal_after_claim(payload: ReflexSignalPayload, request: Requ
     stop_pct, target_pct = _reflex_signal_exit_pcts(symbol)
     if await _in_extended_session(_client(request)):
         stop_pct, target_pct = await ext_exit_pcts(symbol)   # place() arms these anyway
+    # Entry hold (proposal §D8): decided once, here, from Reflex's price_context.
+    hold_plan, hold_why = None, "hold off for this ticker"
+    if await reflex_hold_enabled(symbol):
+        hold_plan, hold_why = reflex_hold_plan(payload.price_context, symbol=symbol,
+                                               direction=payload.direction or "",
+                                               mult=tcfg.reflex_hold_mult(symbol))
+        if hold_plan:
+            hl, how = await _reflex_hold_limit(_client(request), hold_plan, build, limit_price, build["tick"])
+            if hl:
+                hold_plan.update(limit=hl, normal_limit=limit_price, sec=tcfg.reflex_hold_sec(symbol), how=how)
+            else:
+                hold_plan, hold_why = None, f"as today: {how}"
+    hold_info = ({"case": "hold", "why": hold_why, "limit": hold_plan["limit"], "normal_limit": limit_price,
+                  "wait_sec": hold_plan["sec"], "target_etf": round(hold_plan["target_etf"], 4),
+                  "run_px": round(hold_plan["run_px"], 4), "how": hold_plan["how"]}
+                 if hold_plan else {"case": "as_today", "why": hold_why})
+    txn("reflex hold decision", id=payload.source_event_id, symbol=symbol, **hold_info)
+    entry_limit = hold_plan["limit"] if hold_plan else limit_price
+
     common = dict(request=request, source_event_id=payload.source_event_id, symbol=symbol,
                   strategy=strategy, is_single=True, entry_type="debit", stop_pct=stop_pct,
                   target_pct=target_pct,
@@ -2569,7 +2815,7 @@ async def _reflex_signal_after_claim(payload: ReflexSignalPayload, request: Requ
                   strength=payload.strength)
     results = [
         await _place_reflex_signal_for_uid(
-            uid, legs=build["legs"], tick=build["tick"], limit_price=limit_price,
+            uid, legs=build["legs"], tick=build["tick"], limit_price=entry_limit,
             expiration=build.get("expiration"), entry_ask=price.get("abs_ask"), **common)
         for uid in uids
     ]
@@ -2622,14 +2868,17 @@ async def _reflex_signal_after_claim(payload: ReflexSignalPayload, request: Requ
     for r in results:
         info = r.pop("_chase", None)
         if info and r.get("accepted"):
-            _spawn_entry_chase(r["uid"], r["entry_order_id"], info, common)
+            if hold_plan and int(r.get("attempt") or 1) == 1:
+                _spawn_hold(r["uid"], r["entry_order_id"], info, common, hold_plan)
+            else:                          # a later-expiry retry enters as today
+                _spawn_entry_chase(r["uid"], r["entry_order_id"], info, common)
 
     placed = [r for r in results if r["accepted"]]
     TXN.info("reflex_signal %s %s %s @ %.2f: %d/%d accounts placed",
              payload.source_event_id, symbol, strategy, limit_price, len(placed), len(results))
     out = {"ok": True, "accepted": len(placed) > 0, "symbol": symbol, "strategy": strategy,
-           "limit_price": limit_price, "stop_loss_pct": stop_pct, "close_target_pct": target_pct,
-           "results": results}
+           "limit_price": entry_limit, "stop_loss_pct": stop_pct, "close_target_pct": target_pct,
+           "hold": hold_info, "results": results}
     if not placed:
         # No account got a live order — say why on the signal log, and mark
         # broker rejections distinctly from a gate dropping it.

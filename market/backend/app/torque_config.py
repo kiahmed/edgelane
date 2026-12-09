@@ -348,6 +348,36 @@ def reflex_enabled(ticker: str) -> bool:
     return bool(_row(ticker).get("reflex_enabled", True))
 
 
+DEFAULT_REFLEX_HOLD_MULT = 5.0
+DEFAULT_REFLEX_HOLD_SEC = 180
+
+
+def reflex_hold_setting(ticker: str) -> bool | None:
+    """The ticker's reflex_hold switch (None = use the global REFLEX_HOLD)."""
+    v = _row(ticker).get("reflex_hold")
+    return None if v is None else bool(v)
+
+
+def reflex_hold_mult(ticker: str) -> float:
+    """N in the hold test chase_bps >= N x threshold_bps (default 5)."""
+    v = _row(ticker).get("reflex_hold_mult")
+    try:
+        f = float(v)
+        return f if 1 <= f <= 50 else DEFAULT_REFLEX_HOLD_MULT
+    except (TypeError, ValueError):
+        return DEFAULT_REFLEX_HOLD_MULT
+
+
+def reflex_hold_sec(ticker: str) -> int:
+    """The longest a held Reflex entry waits for a better price (default 180 s)."""
+    v = _row(ticker).get("reflex_hold_sec")
+    try:
+        i = int(v)
+        return i if 10 <= i <= 1800 else DEFAULT_REFLEX_HOLD_SEC
+    except (TypeError, ValueError):
+        return DEFAULT_REFLEX_HOLD_SEC
+
+
 def market_orders_allowed(ticker: str) -> bool:
     """A market order crosses to whatever the book shows — on DJX that silently
     pays ~2x fair value, so such tickers force a limit (market_orders_allowed

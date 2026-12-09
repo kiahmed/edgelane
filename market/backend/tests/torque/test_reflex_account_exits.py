@@ -52,15 +52,17 @@ async def test_reflex_entry_uses_the_account_stop_and_target(enabled, monkeypatc
     assert r["accepted"] is True, r
     assert r["results"][0]["place_result"]["stop_loss_pct"] == 45.0
     leg = client.placed[0]
-    assert leg["stop[2]"] == "165.00"                       # 300 × (1 − 45%)
-    assert leg["price[1]"].startswith("360")                # 300 × (1 + 20%) (+ fees)
+    entry = float(leg["price[0]"])
+    assert abs(float(leg["stop[2]"]) - entry * 0.55) <= 0.1      # entry × (1 − 45%)
+    assert abs(float(leg["price[1]"]) - entry * 1.20) <= 0.5     # entry × (1 + 20%) (+ fees)
 
 
 async def test_no_account_override_keeps_the_ticker_exits(enabled, monkeypatch):  # noqa: F811
     client = FakeTradier(place_responses=[{"order": {"id": 1, "status": "ok"}}])
     r = await _fire(monkeypatch, {}, client)
     assert r["results"][0]["place_result"]["stop_loss_pct"] == 30.0
-    assert client.placed[0]["stop[2]"] == "210.00"          # 300 × (1 − 30%)
+    leg = client.placed[0]
+    assert abs(float(leg["stop[2]"]) - float(leg["price[0]"]) * 0.70) <= 0.1   # entry × (1 − 30%)
 
 
 async def test_unreadable_account_row_refuses_instead_of_ticker_exits(enabled, monkeypatch):  # noqa: F811

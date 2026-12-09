@@ -261,6 +261,12 @@ TORQUE_REFLEX_MAX_TRADE_USD=500
 # still checked against the per-contract cap above. Pushed to app_config by
 # make db-push; per account: make torque-account ACCOUNT=… SET="qty_strong=2".
 # REFLEX_QTY_STRONG=2
+# Reflex entry hold (proposal §D8): when a signal arrives after most of the move
+# (chase_bps >= N x threshold_bps) and the price is slipping, rest one cheaper
+# limit for up to the wait, then enter as usual — never skipped. Global default
+# off; per ticker: make torque-ticker T=SMH SET="hold=on hold_mult=5 hold_sec=180".
+# Pushed to app_config by make db-push (no restart).
+REFLEX_HOLD=off
 REFLEX_STRONG_MIN_CONF=0.70
 TORQUE_REFLEX_ALERT=fanfare
 TORQUE_REFLEX_ALERT_VOLUME=0.8

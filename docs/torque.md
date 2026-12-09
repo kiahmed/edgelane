@@ -705,6 +705,29 @@ add / reduce / tighten → exits) runs against sandbox Tradier with no productio
 (`reduce`, then `tighten` on the last contract); adds per entry (1); whether "in profit" should
 require a margin (e.g. ≥ 5%).
 
+### Reflex strike and entry hold (migration 0044; proposal §D8)
+
+- **Strike:** Reflex builds use `BuildRequest(first_otm=True)` → `teng.build_structure(...,
+  first_otm=True)`: a single leg takes `first_otm_strike` (call: lowest strike strictly above spot;
+  put: highest strictly below), also on the next-expiry walk. Page builds are unchanged.
+- **Decision** (`reflex_hold_plan`, once per signal in the fan-out): hold when
+  `price_context.symbol` = the order symbol, every needed field is present, `chase_bps` ≥
+  `reflex_hold_mult` × `threshold_bps`, and (`since_news_bps` < 0 or `off_best_bps` ≤
+  −`noise_bps`). Else as today. Target ETF = midpoint of `price_3m_before_news` and
+  `price_at_confirm`; "running again" = beyond `price_best_since_news` by more than `noise_bps`.
+- **Hold limit** (`_reflex_hold_limit`): today's limit − |delta| × (ETF now − target), delta from a
+  greeks quote, else 0.5; skipped (as today) if the ETF is already back or no cheaper price.
+- **Watcher** (`_hold_entry`, replaces the step-up for that entry): every 2 s — filled → done; order
+  dead or cancel signal → stop; ETF beyond the running-again price or `reflex_hold_sec` elapsed →
+  cancel, confirm, re-place at fresh mid and run the usual step-up (`_chase_entry_fill`). A fill during
+  release never double-enters. Later-expiry retries enter as today. In-memory, like the step-up: a
+  restart during a hold leaves the cheap order resting (DAY) — never released to mid; it fills only if the price comes back. A CANCEL landing while the hold re-places is caught by a re-check after the re-place (as in the step-up).
+- **Settings:** `torque_tickers_setup.reflex_hold` (null = global `app_config.torque_reflex_hold`,
+  `REFLEX_HOLD`, default off), `reflex_hold_mult` (5), `reflex_hold_sec` (180). `make torque-ticker
+  T=SMH SET="hold=on hold_mult=5 hold_sec=180"`.
+- **Log:** txn `reflex hold decision` (case, why, limits, target, running-again price), `reflex hold
+  released` / `ended`; the webhook answer carries `hold`.
+
 ### Per-account Reflex stop / take-profit (migration 0043)
 
 `torque_account_settings.reflex_stop_loss_pct` / `reflex_close_target_pct` (NULL = no

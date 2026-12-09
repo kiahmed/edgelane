@@ -56,6 +56,7 @@ APP_CONFIG_SYNC = {
     "TORQUE_REFLEX_MAX_TRADE_USD": ("torque_reflex_max_trade_usd", r"^\d{1,7}(\.\d{1,2})?$"),
     "REFLEX_SIGNAL_QUANTITY": ("torque_reflex_signal_quantity", r"^([1-9]|1\d|20)$"),
     "REFLEX_QTY_STRONG": ("torque_reflex_qty_strong", r"^([1-9]|1\d|20)$"),
+    "REFLEX_HOLD": ("torque_reflex_hold", r"^(on|off|true|false)$"),
     "REFLEX_STRONG_MIN_CONF": ("torque_reflex_strong_min_conf", r"^(0(\.\d{1,3})?|1(\.0{1,3})?)$"),
 }
 MIGRATIONS_DIR = ROOT / "supabase" / "migrations"

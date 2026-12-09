@@ -219,8 +219,18 @@ def _by_strike(contracts: list[dict], side: str, strike: float) -> dict | None:
 
 
 # ── structure builder ──────────────────────────────────────────────────────
+def first_otm_strike(grid: list[float], spot: float, side: str) -> float | None:
+    """The first out-of-the-money strike: a call's lowest strike strictly above
+    spot, a put's highest strictly below. None if the grid has none."""
+    if side == "call":
+        above = [k for k in grid if k > spot]
+        return min(above) if above else None
+    below = [k for k in grid if k < spot]
+    return max(below) if below else None
+
+
 def build_structure(spot: float, contracts: list[dict], ticker: str, strategy: str,
-                    adjustments: dict[str, int] | None = None) -> dict:
+                    adjustments: dict[str, int] | None = None, first_otm: bool = False) -> dict:
     """Auto-fill legs for (ticker, strategy). `adjustments` maps a leg role
     (e.g. 'long','short','short_put','long_call','body') to a signed integer
     number of grid steps the user nudged that leg.
@@ -256,6 +266,10 @@ def build_structure(spot: float, contracts: list[dict], ticker: str, strategy: s
         side = rule["side"]
         off = float(rule.get("offset", 0))
         target = spot + off if side == "call" else spot - off
+        if first_otm:   # Reflex: the first OTM strike (QQQ 755.40 → 756 call / 755 put)
+            k = first_otm_strike(_grid(contracts, side), spot, side)
+            if k is not None:
+                target = k
         mk("long", side, target, +1)
 
     elif kind == "vertical":

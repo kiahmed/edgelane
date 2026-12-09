@@ -151,10 +151,10 @@ async def test_build_counter_failure_does_not_break_primary_build(monkeypatch):
     # a broken counter build must degrade to counter=None, never take down the
     # primary structure the user is actually trying to place.
     real_build = troute.teng.build_structure
-    def _boom(spot, contracts, symbol, strategy, adjustments=None):
+    def _boom(spot, contracts, symbol, strategy, adjustments=None, **kw):
         if strategy == "bear_put":
             raise RuntimeError("boom")
-        return real_build(spot, contracts, symbol, strategy, adjustments)
+        return real_build(spot, contracts, symbol, strategy, adjustments, **kw)
     monkeypatch.setattr(troute.teng, "build_structure", _boom)
     b = await torque_build(BuildRequest(symbol="NDX", strategy="bull_call"), FakeRequest(FakeTradier()))
     assert b["counter"] is None

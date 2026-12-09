@@ -862,8 +862,8 @@ that.</p>
 
 <h3>Reflex orders <em>(automatic)</em></h3>
 <p>When the Reflex news engine confirms a call, Torque can place the order on its own — no click
-needed — on every account opted into Reflex signals. These are always a single at-the-money
-long call (bullish) or long put (bearish) on the nearest listed expiry, with the profit target
+needed — on every account opted into Reflex signals. These are always a single long call (bullish) or long put (bearish) on the <strong>first
+out-of-the-money strike</strong> (QQQ at 755.40: the 756 call, the 755 put) on the nearest listed expiry, with the profit target
 and stop-loss attached — as one broker-held bracket whenever the two exit prices are at least
 $0.10 apart, otherwise watched by Torque (see <a href="#autoclose">Auto-close</a>). They show up in <strong>Working</strong>
 like any other order and are labelled <strong>Reflex signal</strong> in Past Orders.</p>
@@ -880,12 +880,38 @@ like any other order and are labelled <strong>Reflex signal</strong> in Past Ord
   <li><strong>Per account:</strong> its <code>REFLEX EXEC</code> switch is on; no open trade or working
   entry in the same direction on that ticker; the <strong>number of contracts</strong> is chosen (below);
   each contract is under the max $ per contract.</li>
-  <li><strong>Places the order.</strong> A long call (bullish) or long put (bearish) at the money on the
-  nearest expiry, at mid, with the ticker's profit target and stop attached. Unfilled after ~5 s it
-  steps up one tick, up to 5 times, never above the ask.</li>
+  <li><strong>Places the order.</strong> A long call (bullish) or long put (bearish) on the first
+  out-of-the-money strike of the nearest expiry, at mid, with the profit target and stop attached.
+  Unfilled after ~5 s it steps up one tick, up to 5 times, never above the ask — unless the
+  <em>entry hold</em> below applies.</li>
   <li><strong>Manages it.</strong> The bracket (or Torque's watcher) takes profit or stops out; the stop
   guardian always enforces the stop on Reflex positions. A later <em>cancel</em> from Reflex unwinds it.</li>
 </ol>
+
+<h4>Entry hold: a better price when the signal is late</h4>
+<p>Reflex sends with each entry how far the ETF already moved since 3 minutes before the news, and
+whether it's still going or slipping back. When <strong>most of the move has already happened and the
+price is slipping</strong>, Torque doesn't buy at the top: it rests one cheaper order and waits a short while.
+The aim is a better price when one is available, not the perfect price.</p>
+<ul>
+  <li><strong>When it holds.</strong> The move since 3 minutes before is at least <em>N</em> × Reflex's
+  threshold for that ETF (N = 5 by default), <em>and</em> the price has slipped back since the headline or
+  dropped more than one normal hop from its best. Otherwise — still running, or Reflex didn't send the
+  numbers — Torque enters exactly as before.</li>
+  <li><strong>The cheaper order.</strong> Priced for the ETF giving back about half of that move (Torque
+  estimates the option price from the option's delta).</li>
+  <li><strong>While it waits</strong> (default 3 minutes): if the price comes back, the cheaper order fills.
+  If the ETF makes a new best by more than one normal hop, the move is running again — Torque cancels
+  the cheap order and buys at the current price. If neither happens in time, it buys at the current price
+  too. <strong>A signal is never skipped.</strong></li>
+  <li><strong>Turning it on.</strong> Off until switched on: for every ticker set <code>REFLEX_HOLD=on</code>
+  in <code>edgelane_market.config</code> and run <code>make db-push</code>; per ticker
+  <code>make torque-ticker T=SMH SET="hold=on hold_mult=5 hold_sec=180"</code> (<code>hold=off</code> to
+  exclude one, <code>=null</code> back to the global). Live within ~60 s, no restart.
+  <code>make torque-ticker</code> shows each ticker's hold setting.</li>
+  <li><strong>Where to see it.</strong> Each signal's decision (hold or as today, why, the prices) is in
+  the backend log and in the answer Reflex records.</li>
+</ul>
 
 <h4>How many contracts</h4>
 <p><strong>Read this before changing anything:</strong></p>
