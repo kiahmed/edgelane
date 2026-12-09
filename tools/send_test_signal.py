@@ -92,6 +92,8 @@ def main() -> int:
     ap.add_argument("--symbol", default="NDX")
     ap.add_argument("--direction", choices=["bullish", "bearish"], default="bullish")
     ap.add_argument("--confidence", type=float, default=0.8)
+    ap.add_argument("--strength", choices=["strong", "normal"], default=None,
+                    help="attach a Reflex strength block (level; confidence = --confidence)")
     ap.add_argument("--source-event-id", default=None, help="defaults to a fresh uuid")
     ap.add_argument("--cancel", metavar="SOURCE_EVENT_ID", default=None,
                     help="send a cancel for a prior signal's source_event_id instead of a fresh entry")
@@ -120,6 +122,11 @@ def main() -> int:
             "rationale": "manual operator test — tools/send_test_signal.py",
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
+        if args.strength:
+            payload["strength"] = {"level": args.strength, "confidence": args.confidence,
+                                   "brains_agree": True, "confirm_move_bps": None,
+                                   "confirm_volume_ratio": None, "seconds_since_news": None,
+                                   "source": "brain"}
     _post(args.base_url, secret, payload)
     return 0
 

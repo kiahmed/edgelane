@@ -312,6 +312,13 @@ def cmd_set(ctx, a) -> int:
 
 _ACCOUNT = re.compile(r"^(live|sandbox):[A-Za-z0-9]{1,32}$")
 _CAP_RANGE = (1, 1_000_000)
+# make torque-account SET keys → torque_account_settings columns (type, min, max).
+_ACCT_ALIASES = {"reflex_max": "reflex_max_trade_usd", "max": "reflex_max_trade_usd",
+                 "qty_normal": "reflex_qty_normal", "qty_strong": "reflex_qty_strong",
+                 "strong_min_conf": "reflex_strong_min_conf"}
+_ACCT_COLS = {"reflex_max_trade_usd": (float, *_CAP_RANGE),
+              "reflex_qty_normal": (int, 1, 20), "reflex_qty_strong": (int, 1, 20),
+              "reflex_strong_min_conf": (float, 0.0, 1.0)}
 
 
 def cmd_account(ctx, a) -> int:
@@ -340,9 +347,10 @@ def cmd_account(ctx, a) -> int:
     vals = {}
     for p in raw_pairs:
         k, _, v = p.partition("=")
-        k = {"reflex_max": "reflex_max_trade_usd", "max": "reflex_max_trade_usd"}.get(k.strip(), k.strip())
-        if k != "reflex_max_trade_usd":
-            raise SystemExit(f"ERROR unknown account setting {k!r} (use reflex_max=<$>)")
+        k = _ACCT_ALIASES.get(k.strip(), k.strip())
+        if k not in _ACCT_COLS:
+            raise SystemExit(f"ERROR unknown account setting {k!r} (use {', '.join(_ACCT_ALIASES)})")
+        kind, lo, hi = _ACCT_COLS[k]
         v = v.strip().lstrip("$").replace(",", "")
         if v.lower() == "null":
             vals[k] = "null"
@@ -350,14 +358,18 @@ def cmd_account(ctx, a) -> int:
         try:
             num = float(v)
         except ValueError:
-            raise SystemExit(f"ERROR reflex_max needs a dollar amount or null, got {v!r}")
-        if not (_CAP_RANGE[0] <= num <= _CAP_RANGE[1]):
-            raise SystemExit(f"ERROR reflex_max={num:g} is outside {_CAP_RANGE[0]}..{_CAP_RANGE[1]}")
-        vals[k] = repr(num)
-    sql = (f"insert into public.torque_account_settings (account_key, reflex_max_trade_usd, updated_by, updated_at) "
-           f"values ({_q(acct)}, {vals['reflex_max_trade_usd']}, 'make torque-account', now()) "
-           f"on conflict (account_key) do update set reflex_max_trade_usd = excluded.reflex_max_trade_usd, "
-           f"updated_by = excluded.updated_by, updated_at = now() returning *;")
+            raise SystemExit(f"ERROR {k} needs a number or null, got {v!r}")
+        if kind is int and num != int(num):
+            raise SystemExit(f"ERROR {k} needs a whole number, got {v!r}")
+        if not (lo <= num <= hi):
+            raise SystemExit(f"ERROR {k}={num:g} is outside {lo}..{hi}")
+        vals[k] = str(int(num)) if kind is int else repr(num)
+    cols = list(vals)
+    sql = (f"insert into public.torque_account_settings (account_key, {', '.join(cols)}, updated_by, updated_at) "
+           f"values ({_q(acct)}, {', '.join(vals[c] for c in cols)}, 'make torque-account', now()) "
+           f"on conflict (account_key) do update set "
+           + "".join(f"{c} = excluded.{c}, " for c in cols)
+           + "updated_by = excluded.updated_by, updated_at = now() returning *;")
     print(f"SQL> {sql}")
     if a.dry_run:
         print("[dry-run] nothing executed")

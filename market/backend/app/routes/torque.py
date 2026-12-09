@@ -30,7 +30,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from .. import auth
 from ..auth import get_current_user
@@ -679,6 +679,90 @@ async def _reflex_trade_cap(account_key: str, row: dict | None = None) -> float 
     return await _global_reflex_cap()
 
 
+# ── Reflex strength sizing (docs/torque.md "Strength sizing…", step 1) ────────
+# Fails SMALL: an unreadable global falls back to the last good value, else
+# strong sizing is off for that entry (normal size) — a read failure can only
+# make Torque trade smaller, never bigger.
+_SIZING_CACHE: dict = {"t": 0.0, "v": None}
+_QTY_BOUNDS = (1, 20)
+
+
+def _int_in(v, lo: int, hi: int) -> int | None:
+    try:
+        if isinstance(v, bool):
+            return None
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return int(f) if f == int(f) and lo <= f <= hi else None
+
+
+def _conf_in(v) -> float | None:
+    try:
+        if isinstance(v, bool):
+            return None
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if 0.0 <= f <= 1.0 else None
+
+
+async def _global_reflex_sizing() -> dict | None:
+    """{"qty_strong": int|None, "min_conf": float} from app_config (60 s cache),
+    else the config defaults. None = couldn't read and nothing known."""
+    now = time.time()
+    if _SIZING_CACHE["v"] is not None and now - _SIZING_CACHE["t"] <= _HOURS_TTL:
+        return dict(_SIZING_CACHE["v"])
+    try:
+        rows = await supabase_admin.select_many(
+            "app_config", select="key,value",
+            filters={"key": "in.(torque_reflex_qty_strong,torque_reflex_strong_min_conf)"})
+    except Exception as e:
+        log.warning("reflex sizing: app_config read failed: %s", e)
+        rows = None
+    if rows is None:
+        return dict(_SIZING_CACHE["v"]) if _SIZING_CACHE["v"] is not None else None
+    kv = {r.get("key"): r.get("value") for r in rows}
+    st = get_settings()
+    qs = _int_in(kv.get("torque_reflex_qty_strong"), *_QTY_BOUNDS)
+    mc = _conf_in(kv.get("torque_reflex_strong_min_conf"))
+    v = {"qty_strong": qs if qs is not None else st.reflex_qty_strong,
+         "min_conf": mc if mc is not None else float(st.reflex_strong_min_conf)}
+    _SIZING_CACHE.update(t=now, v=v)
+    return dict(v)
+
+
+def _is_strong(strength, min_conf: float) -> bool:
+    """level=strong, confidence ≥ min_conf, and the brains not disagreeing.
+    Anything missing or malformed → not strong."""
+    if not isinstance(strength, dict):
+        return False
+    if str(strength.get("level") or "").lower() != "strong":
+        return False
+    conf = _conf_in(strength.get("confidence"))
+    if conf is None or conf < min_conf:
+        return False
+    return strength.get("brains_agree") is not False
+
+
+async def _reflex_entry_size(row: dict, strength, base_qty: int) -> tuple[int, str]:
+    """(contracts, why) for one Reflex entry on this account. Normal = the
+    account's reflex_qty_normal, else base_qty (REFLEX_SIGNAL_QUANTITY);
+    strong = the account's reflex_qty_strong, else the global, else normal."""
+    normal = _int_in(row.get("reflex_qty_normal"), *_QTY_BOUNDS) or int(base_qty)
+    if not isinstance(strength, dict):
+        return normal, "normal"
+    g = await _global_reflex_sizing()
+    if g is None:
+        return normal, "normal (sizing settings unreadable)"
+    min_conf = _conf_in(row.get("reflex_strong_min_conf"))
+    min_conf = g["min_conf"] if min_conf is None else min_conf
+    if not _is_strong(strength, min_conf):
+        return normal, "normal"
+    strong = _int_in(row.get("reflex_qty_strong"), *_QTY_BOUNDS) or g.get("qty_strong") or normal
+    return int(strong), "strong"
+
+
 async def _independent_price(client, sym: str) -> tuple[float | None, str]:
     """A fresh price fetched NOW, independent of the build's cached spot: the
     fresh bid/ask mid, else the newest time & sales bar. Never Yahoo, last or
@@ -1054,6 +1138,10 @@ class PlaceRequest(BaseModel):
     limit_price: float | None = None
     duration: str = "day"
     quantity: int = Field(default=1, ge=1, le=50)
+    # Reflex only (tag_prefix torqueNews…): the signal's strength block. place()
+    # sizes the entry from it and this account's settings, replacing quantity.
+    reflex_strength: dict | None = None
+    _reflex_size: str | None = PrivateAttr(default=None)   # set by place(): "strong" / "normal" …
     auto_close: bool = False
     close_target_pct: float = Field(default=tcfg.DEFAULT_CLOSE_TARGET_PCT, ge=1, le=500)
     # None → use the ticker's configured default (30% globally, DJX 50%).
@@ -1340,6 +1428,8 @@ async def torque_place(req: PlaceRequest, request: Request,
                 raise HTTPException(503, "couldn't read this account's Reflex settings — not placed")
             if arow.get("reflex_enabled") is False:
                 raise HTTPException(400, "Reflex execution is turned off for this account")
+            req.quantity, req._reflex_size = await _reflex_entry_size(arow, req.reflex_strength, req.quantity)
+            txn("reflex entry sized", symbol=req.symbol, quantity=req.quantity, size=req._reflex_size)
             cap = await _reflex_trade_cap(akey, arow)
             if cap is None:
                 raise HTTPException(503, "couldn't read the Reflex trade cap — not placed")
@@ -1695,7 +1785,8 @@ async def _place_reflex_signal_for_uid(uid, *, request, source_event_id, symbol,
                                      legs, is_single, entry_type, tick,
                                      limit_price, stop_pct, quantity, target_pct=None,
                                      sandbox_only: bool = False, expiration=None,
-                                     attempt: int = 1, entry_ask: float | None = None) -> dict:
+                                     attempt: int = 1, entry_ask: float | None = None,
+                                     strength: dict | None = None) -> dict:
     """One qualified account's attempt: entitlement + broker checks, then a
     fresh PlaceRequest through the real place() path. Never raises — every
     outcome (not entitled, no broker, rejected) comes back as a dict so one
@@ -1721,6 +1812,7 @@ async def _place_reflex_signal_for_uid(uid, *, request, source_event_id, symbol,
         limit_price=limit_price, quantity=quantity,
         auto_close=True, stop_loss_pct=stop_pct, confirm=True, tag_prefix="torqueNews",
         close_target_pct=(target_pct if target_pct is not None else _reflex_signal_exit_pcts(symbol)[1]),
+        reflex_strength=strength,
     )
     try:
         result = await torque_place(place_req, request, user=user)
@@ -1748,7 +1840,8 @@ async def _place_reflex_signal_for_uid(uid, *, request, source_event_id, symbol,
         await supabase_admin.insert_torque_order({
             "source_event_id": str(source_event_id), "uid": uid,
             "entry_order_id": entry_order_id, "symbol": symbol, "strategy": strategy,
-            "quantity": quantity, "is_single": is_single, "entry_type": entry_type,
+            # place() sizes Reflex entries (strength sizing) — record what it placed
+            "quantity": place_req.quantity, "is_single": is_single, "entry_type": entry_type,
             "legs": legs, "tick": tick, "expiration": expiration, "attempt": attempt,
             "status": status or "submitted", "status_reason": why,
             "status_at": datetime.now(timezone.utc).isoformat(),
@@ -1762,6 +1855,7 @@ async def _place_reflex_signal_for_uid(uid, *, request, source_event_id, symbol,
                 "reason": f"broker rejected: {why or 'no reason given'}"}
     return {"uid": uid, "accepted": True, "entry_order_id": entry_order_id,
             "expiration": expiration, "attempt": attempt, "place_result": result,
+            "quantity": place_req.quantity, "size": place_req._reflex_size,
             # internal — what the entry step-up needs; popped before responding
             "_chase": {"limit_price": limit_price, "ask": entry_ask, "tick": tick, "legs": legs,
                        "expiration": expiration, "attempt": attempt}}
@@ -2420,7 +2514,8 @@ async def _reflex_signal_after_claim(payload: ReflexSignalPayload, request: Requ
     common = dict(request=request, source_event_id=payload.source_event_id, symbol=symbol,
                   strategy=strategy, is_single=True, entry_type="debit", stop_pct=stop_pct,
                   target_pct=target_pct,
-                  quantity=settings.reflex_signal_quantity, sandbox_only=sandbox_only)
+                  quantity=settings.reflex_signal_quantity, sandbox_only=sandbox_only,
+                  strength=payload.strength)
     results = [
         await _place_reflex_signal_for_uid(
             uid, legs=build["legs"], tick=build["tick"], limit_price=limit_price,

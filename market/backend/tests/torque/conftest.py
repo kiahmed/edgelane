@@ -324,3 +324,6 @@ def _no_reflex_trade_cap_by_default(monkeypatch):
     async def _no_row(account_key):
         return {}                       # no per-account settings (switch on), never a real DB read
     monkeypatch.setattr(_troute, "_account_row", _no_row)
+    async def _sizing():
+        return {"qty_strong": None, "min_conf": 0.70}   # strong sizing off, never a real DB read
+    monkeypatch.setattr(_troute, "_global_reflex_sizing", _sizing)

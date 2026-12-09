@@ -896,6 +896,13 @@ The sound style and volume are set in <code>edgelane_market.config</code>
   <li><strong>"Still active" updates.</strong> Reflex may send short updates on a signal it already sent
   (the move is <em>building</em> or <em>fading</em>). Torque logs them and shows them as the last-signal
   "update" chip — no tone, and nothing is traded on them yet.</li>
+  <li><strong>Bigger size on strong signals.</strong> Reflex grades each entry. When it says
+  <em>strong</em> with confidence at or above the bar (default 0.70) and its brains don't disagree,
+  Torque buys the <em>strong</em> number of contracts instead of the normal one. Off until set:
+  globally with <code>REFLEX_QTY_STRONG</code> (pushed by <code>make db-push</code>) or per account with
+  <code>make torque-account ACCOUNT=live:XXXX SET="qty_strong=2"</code>
+  (also <code>qty_normal</code>, <code>strong_min_conf</code>; <code>=null</code> returns to the default).
+  Each contract still has to be under the max $ below.</li>
   <li><strong>Max $ per Reflex contract.</strong> A Reflex entry whose option costs more than the cap
   per contract (limit × 100) is refused — reason "over the $500 max per Reflex contract", refused tune.
   The cap is per contract, so a 2-contract entry can cost up to twice the cap.

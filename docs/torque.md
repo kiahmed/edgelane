@@ -615,15 +615,22 @@ refused, buzzing for cancel (`TORQUE_REFLEX_ALERT`, `_VOLUME`).
   outcome `logged`; never traded), anything else → ignored, never an entry. Contract for
   Reflex: facades-news-reactor `docs/torque-integration-proposal.md` §B2–B3.
 
-### Strength sizing and nudge scaling — SPEC (not built; 2026-12-09)
+### Strength sizing and nudge scaling — step 1 BUILT (2026-12-09); steps 2–3 SPEC
 
 **Goal.** Size a Reflex entry by its `strength`; act on `active` nudges: `fading` → scale down
 (or tighten), `building` → scale up. Everything is a DB setting per broker account with a global
 default, and **everything ships off**: until an account turns a step on, Torque behaves as today
 (fixed `REFLEX_SIGNAL_QUANTITY`, nudges only logged). Build order: 1 sizing → 2 fading → 3 building.
 
-**Settings** (migration 0042, `torque_account_settings`; NULL = global default in `app_config`,
-pushed by `make db-push` from `edgelane_market.config`; edited with `make torque-account SET=…`):
+**Status.** Step 1 (sizing) is built: migration 0042 (`reflex_qty_normal`, `reflex_qty_strong`,
+`reflex_strong_min_conf`), `_reflex_entry_size` in `place()`, `make torque-account
+SET="qty_strong=2 qty_normal=1 strong_min_conf=0.7"`, `send_test_signal.py --strength strong`.
+Steps 2–3 have no automatic source yet: Reflex's replay found no reliable price/volume nudge rule,
+so it sends no automatic `active` nudges (only announced manual tests).
+
+**Settings** (`torque_account_settings`; NULL = global default in `app_config`,
+pushed by `make db-push` from `edgelane_market.config`; edited with `make torque-account SET=…`;
+step 1's columns are migration 0042, steps 2–3 add theirs when built):
 
 | Column | Global key | Default | Meaning |
 |---|---|---|---|
@@ -639,11 +646,14 @@ Reads fail closed like the $ cap: a failed read falls back to the last good row,
 *off* values — a read failure can only make Torque trade smaller, never bigger.
 
 **1. Sizing at entry.** `qty = qty_strong` if the strength block qualifies, else `qty_normal`;
-a missing or malformed block is normal. The $ cap is **per contract**, so size doesn't change
+a missing or malformed block is normal. Sizing happens inside `place()` (Reflex block, from the
+same account row as the switch and the cap), replaces the request's quantity, and is re-done on
+every step-up / next-expiry re-place; the `torque_orders` row records the placed quantity and the
+txn log `reflex entry sized` the reason. A failed global read uses the last good value, else
+normal size. The $ cap is **per contract**, so size doesn't change
 whether an entry is allowed: a contract over the cap (checked at the **ask**, the highest the
 step-up chase can reach) is refused at any size. Total exposure is therefore up to
-`qty_strong × cap`. The chosen size and why (`strong` / `normal`) are stored on the
-`torque_orders` row.
+`qty_strong × cap`.
 
 **2. Fading nudge** (`fade_action`, per account, on that account's own row for
 `refers_to_event_id`). Acts only if the entry filled, its exits are still resting, the nudge is

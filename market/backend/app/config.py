@@ -372,6 +372,11 @@ class Settings(BaseModel):
     # a broker account can override it (torque_account_settings). Pushed to
     # app_config by make db-push and read from there first.
     torque_reflex_max_trade_usd: float = Field(default=500.0)
+    # Reflex strength sizing (docs/torque.md "Strength sizing…" step 1). Global
+    # defaults, mirrored to app_config by make db-push; per-account overrides in
+    # torque_account_settings. qty_strong None = strong entries get the normal size.
+    reflex_qty_strong: int | None = Field(default=None, ge=1, le=20)
+    reflex_strong_min_conf: float = Field(default=0.70, ge=0.0, le=1.0)
     torque_reflex_alert: str = Field(default="fanfare")
     torque_reflex_alert_volume: float = Field(default=0.8)
     torque_trading_hours: str = Field(default="07:30-16:15")
@@ -651,6 +656,10 @@ def _coerce(raw: dict[str, str]) -> dict[str, Any]:
         out["reflex_signal_entry_step_sec"] = float(raw["REFLEX_SIGNAL_ENTRY_STEP_SEC"])
     if "TORQUE_TICKERS_REFRESH_SEC" in raw:
         out["torque_tickers_refresh_sec"] = int(raw["TORQUE_TICKERS_REFRESH_SEC"])
+    if raw.get("REFLEX_QTY_STRONG", "").strip():
+        out["reflex_qty_strong"] = int(raw["REFLEX_QTY_STRONG"])
+    if raw.get("REFLEX_STRONG_MIN_CONF", "").strip():
+        out["reflex_strong_min_conf"] = float(raw["REFLEX_STRONG_MIN_CONF"])
     if raw.get("TORQUE_REFLEX_MAX_TRADE_USD", "").strip():
         out["torque_reflex_max_trade_usd"] = float(raw["TORQUE_REFLEX_MAX_TRADE_USD"])
     if raw.get("TORQUE_REFLEX_ALERT", "").strip():

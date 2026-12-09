@@ -252,6 +252,13 @@ TORQUE_EXT_CLOSE_TARGET_PCT=15
 # refused; a multi-contract entry may cost up to quantity × this. Per-account override: make torque-account ACCOUNT=… SET="reflex_max=400".
 # Pushed to app_config by make db-push.
 TORQUE_REFLEX_MAX_TRADE_USD=500
+# Strength sizing (step 1): contracts for a STRONG Reflex entry — level=strong,
+# confidence >= REFLEX_STRONG_MIN_CONF and the brains not disagreeing. Unset =
+# strong entries get REFLEX_SIGNAL_QUANTITY like any other. Each contract is
+# still checked against the per-contract cap above. Pushed to app_config by
+# make db-push; per account: make torque-account ACCOUNT=… SET="qty_strong=2".
+# REFLEX_QTY_STRONG=2
+REFLEX_STRONG_MIN_CONF=0.70
 TORQUE_REFLEX_ALERT=fanfare
 TORQUE_REFLEX_ALERT_VOLUME=0.8
 # Stop guardian: enforces stop-loss on EVERY open position in Torque tickers,
