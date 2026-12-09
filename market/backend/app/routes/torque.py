@@ -769,6 +769,34 @@ async def _reflex_entry_size(row: dict, strength, base_qty: int) -> tuple[int, s
     return int(strong), "strong"
 
 
+def _account_reflex_exits(row: dict | None) -> tuple[float | None, float | None]:
+    """This account's Reflex (stop %, take-profit %) override for every ticker —
+    torque_account_settings.reflex_stop_loss_pct / reflex_close_target_pct;
+    None = no override (the ticker's defaults apply). Regular session only."""
+    row = row or {}
+    return (_pct_or_none(row.get("reflex_stop_loss_pct"), 1, 99),
+            _pct_or_none(row.get("reflex_close_target_pct"), 1, 500))
+
+
+_REFLEX_EXITS_LKG: dict[str, tuple[float | None, float | None]] = {}
+
+
+async def account_reflex_exits(account_key: str) -> tuple[float | None, float | None]:
+    """The guardian's read of an account's Reflex exit override: a failed read
+    reuses the last value read OK (so a blip never moves a position's stop),
+    else no override."""
+    try:
+        row = await supabase_admin.get_account_settings(account_key)
+    except Exception as e:
+        log.warning("reflex exits: account settings read failed for %s: %s", account_key, e)
+        row = None
+    if row is None:
+        return _REFLEX_EXITS_LKG.get(account_key, (None, None))
+    vals = _account_reflex_exits(row)
+    _REFLEX_EXITS_LKG[account_key] = vals
+    return vals
+
+
 async def _independent_price(client, sym: str) -> tuple[float | None, str]:
     """A fresh price fetched NOW, independent of the build's cached spot: the
     fresh bid/ask mid, else the newest time & sales bar. Never Yahoo, last or
@@ -1434,6 +1462,19 @@ async def torque_place(req: PlaceRequest, request: Request,
                 raise HTTPException(503, "couldn't read this account's Reflex settings — not placed")
             if arow.get("reflex_enabled") is False:
                 raise HTTPException(400, "Reflex execution is turned off for this account")
+            # This account's own Reflex stop / take-profit (all tickers), from
+            # the SAME row as the switch and the cap (a failed read is the 503
+            # above, never silently the ticker's). Regular session only — the
+            # extended session keeps its extended exits.
+            acct_sl, acct_tp = _account_reflex_exits(arow)
+            if not ext_exits and (acct_sl or acct_tp):
+                if acct_sl:
+                    stop_pct = req.stop_loss_pct = float(acct_sl)
+                if acct_tp:
+                    close_target_clamped = float(acct_tp) < close_floor
+                    req.close_target_pct = round(max(float(acct_tp), close_floor), 2)
+                txn("reflex exits from account", symbol=req.symbol, account=akey,
+                    stop_loss_pct=stop_pct, close_target_pct=req.close_target_pct)
             req.quantity, req._reflex_size = await _reflex_entry_size(arow, req.reflex_strength, req.quantity)
             txn("reflex entry sized", symbol=req.symbol, quantity=req.quantity, size=req._reflex_size)
             cap = await _reflex_trade_cap(akey, arow)

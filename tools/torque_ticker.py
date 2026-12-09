@@ -315,10 +315,12 @@ _CAP_RANGE = (1, 1_000_000)
 # make torque-account SET keys → torque_account_settings columns (type, min, max).
 _ACCT_ALIASES = {"reflex_max": "reflex_max_trade_usd", "max": "reflex_max_trade_usd",
                  "qty_normal": "reflex_qty_normal", "qty_strong": "reflex_qty_strong",
-                 "strong_min_conf": "reflex_strong_min_conf"}
+                 "strong_min_conf": "reflex_strong_min_conf",
+                 "reflex_sl": "reflex_stop_loss_pct", "reflex_tp": "reflex_close_target_pct"}
 _ACCT_COLS = {"reflex_max_trade_usd": (float, *_CAP_RANGE),
               "reflex_qty_normal": (int, 1, 20), "reflex_qty_strong": (int, 1, 20),
-              "reflex_strong_min_conf": (float, 0.0, 1.0)}
+              "reflex_strong_min_conf": (float, 0.0, 1.0),
+              "reflex_stop_loss_pct": (float, 1, 99), "reflex_close_target_pct": (float, 1, 500)}
 
 
 def cmd_account(ctx, a) -> int:
@@ -329,7 +331,7 @@ def cmd_account(ctx, a) -> int:
     if not a.account:
         rows = sa.run_sql(*ctx, (
             "select k.account_key, s.reflex_max_trade_usd, s.reflex_qty_normal, s.reflex_qty_strong, "
-            "s.reflex_strong_min_conf from "
+            "s.reflex_strong_min_conf, s.reflex_stop_loss_pct, s.reflex_close_target_pct from "
             "(select account_key from public.torque_sl_settings union select account_key from public.torque_account_settings) k "
             "left join public.torque_account_settings s using (account_key) order by 1;"))
         print(f"global max $ per Reflex contract: ${glob}")
@@ -338,7 +340,11 @@ def cmd_account(ctx, a) -> int:
                                              else f"${glob} (global)"),
                           "qty_normal": r.get("reflex_qty_normal") or "(global)",
                           "qty_strong": r.get("reflex_qty_strong") or "(global)",
-                          "strong_min_conf": r.get("reflex_strong_min_conf") or "(global)"}
+                          "strong_min_conf": r.get("reflex_strong_min_conf") or "(global)",
+                          "reflex_sl": (f"{float(r['reflex_stop_loss_pct']):g}%" if r.get("reflex_stop_loss_pct") is not None
+                                        else "(ticker)"),
+                          "reflex_tp": (f"{float(r['reflex_close_target_pct']):g}%" if r.get("reflex_close_target_pct") is not None
+                                        else "(ticker)")}
                          for r in rows]) if rows else "  (no accounts yet)")
         return 0
     acct = a.account.strip()

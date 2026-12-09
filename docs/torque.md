@@ -705,6 +705,19 @@ add / reduce / tighten → exits) runs against sandbox Tradier with no productio
 (`reduce`, then `tighten` on the last contract); adds per entry (1); whether "in profit" should
 require a margin (e.g. ≥ 5%).
 
+### Per-account Reflex stop / take-profit (migration 0043)
+
+`torque_account_settings.reflex_stop_loss_pct` / `reflex_close_target_pct` (NULL = no
+override) give one broker account its own Reflex exits on every ticker. Precedence:
+account → ticker row (`stop_loss_default` / `close_target_default`) → code default.
+Applied in `place()`'s Reflex block from the same `torque_account_settings` row it reads
+for the switch and the cap (one read; unreadable → 503, never the looser ticker exits; the
+target is still floored at `close_target_min`), and by the guardian for Reflex positions
+(`account_reflex_exits` → `decide(reflex_stop=…)` and `regular_exit_pcts(…, reflex_exits)`,
+last-known-good on a failed read). Regular session only: in the extended session `place()`
+and the guardian use the extended exits. Edit with `make torque-account ACCOUNT=…
+SET="reflex_sl=40 reflex_tp=35"` (or `=null`).
+
 ### Max $ per Reflex contract (migration 0037)
 
 The cap is **per contract** (changed from per order on 2026-12-09; the column and key names

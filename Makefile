@@ -271,7 +271,7 @@ grant-product: ## Grant an existing user a product's tool: EMAIL=… PRODUCT=mat
 # per trade. make torque-account (all accounts + effective cap) |
 # make torque-account ACCOUNT=live:XXXX SET="reflex_max=400"  (or =null → global)
 torque-account: export TORQUE_SET := $(SET)
-torque-account: ## Per-account settings: [ACCOUNT=live:…] [SET="reflex_max=400 qty_strong=2 qty_normal=1 strong_min_conf=0.7 (or =null)"] [ARGS=-y|-n]
+torque-account: ## Per-account settings: [ACCOUNT=live:…] [SET="reflex_max=400 qty_strong=2 qty_normal=1 strong_min_conf=0.7 reflex_sl=40 reflex_tp=35 (or =null)"] [ARGS=-y|-n]
 	@$(PY) tools/torque_ticker.py account $(ACCOUNT) $(ARGS)
 
 torque-ticker: export TORQUE_SET := $(SET)

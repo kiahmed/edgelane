@@ -523,13 +523,18 @@ async def _place_take_profit(client, account_id: str, akey: str, unit: dict,
 
 
 def regular_exit_pcts(unit: dict, source: str, settings: dict | None,
-                      tp_saved: dict) -> tuple[float, float]:
+                      tp_saved: dict,
+                      reflex_exits: tuple[float | None, float | None] = (None, None)) -> tuple[float, float]:
     """(stop %, target %) a Torque / Reflex position uses in the regular
-    session: Reflex → the ticker's defaults; Torque-placed → the account's
-    saved setting, else the ticker's defaults."""
+    session: Reflex → the account's Reflex override, else the ticker's
+    defaults; Torque-placed → the account's saved setting, else the ticker's
+    defaults."""
     t = unit["ticker"]
     sl = default_stop_pct(t)
     tp = float(tcfg.close_target_default(t))
+    if source == "reflex":
+        sl = float(reflex_exits[0] or sl)
+        tp = float(reflex_exits[1] or tp)
     if source == "torque":
         sl = float((settings or {}).get(t, (True, sl))[1])
         saved = tp_saved.get(t)
@@ -687,7 +692,8 @@ async def _watcher_symbols() -> set[str]:
 def decide(unit: dict, *, row: dict | None, source: str, settings: dict | None,
            watcher_syms: set[str], px: dict | None, has_stop: bool, now: float,
            akey: str, takeover_sec: float,
-           ext_stop: float | None = None) -> tuple[str, str | None, float | None]:
+           ext_stop: float | None = None,
+           reflex_stop: float | None = None) -> tuple[str, str | None, float | None]:
     """(action, note, stop_pct) for one unit. Actions:
     'watcher_managed' | 'sl_off' | 'no_settings' | 'no_quote' | 'past_stop_alert'
     | 'watching' | 'broker_stop' | 'wide_book' | 'exit'.
@@ -707,7 +713,7 @@ def decide(unit: dict, *, row: dict | None, source: str, settings: dict | None,
     if ext_stop is not None and source in ("reflex", "torque"):
         enabled, pct = True, float(ext_stop)
     elif source == "reflex":
-        enabled, pct = True, default_stop_pct(t)
+        enabled, pct = True, float(reflex_stop or default_stop_pct(t))
     elif settings is None:
         return "no_settings", "stop-loss settings not loaded yet", None
     elif source == "torque":
@@ -877,6 +883,7 @@ async def guard_account(acct: dict, *, settings_obj, watcher_syms: set[str], now
                 "source": "outside", "state": "unconfirmed", "note": f["note"]})
     from .routes import torque as troute
     tp_saved = _TP_CACHE.get(akey) or {}
+    reflex_exits = await troute.account_reflex_exits(akey) if reflex else (None, None)
     for u in units:
         ukey = (akey, u["key"])
         if ukey in _ACTIVE_EXITS:
@@ -892,14 +899,15 @@ async def guard_account(acct: dict, *, settings_obj, watcher_syms: set[str], now
         if u["ticker"] in ext_tickers:
             ext_vals = await troute.ext_exit_pcts(u["ticker"])
             if source != "outside":
-                reg = regular_exit_pcts(u, source, settings, tp_saved)
+                reg = regular_exit_pcts(u, source, settings, tp_saved, reflex_exits)
                 await reprice_exits(acct["client"], aid, akey, u, orders, now=now,
                                     want=(ext_vals if session == "extended" else reg),
                                     only_from=(None if session == "extended" else ext_vals))
         ext_stop = ext_vals[0] if (ext_vals and session == "extended") else None
         action, note, pct = decide(u, row=row, source=source, settings=settings,
                                    watcher_syms=watcher_syms, px=px, has_stop=has_stop, now=now,
-                                   akey=akey, takeover_sec=takeover, ext_stop=ext_stop)
+                                   akey=akey, takeover_sec=takeover, ext_stop=ext_stop,
+                                   reflex_stop=reflex_exits[0])
         # Extended-session take-profit: judged on the EXECUTABLE side (what the
         # position could actually be closed for), never the mid and never on a
         # wide book. A resting limit close is left to fill at its own price;
