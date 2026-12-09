@@ -192,40 +192,40 @@ EXTENSION_POLICY_VERSION=1
 # The /levels/* allow-list proxy and the pick swap call this base and nothing else.
 # LEVEL_ENGINE_READ_URL=http://facades-levels-engine:8791
 
-# ── Torque news-signal ingestion (facades-news-reactor webhook) ──
+# ── Torque Reflex signal ingestion (Reflex webhook) ──
 # POST /webhook/news_signal always accepts the request; when this is false it
-# logs-and-drops instead of executing. Every account with "news-reactor" in
-# profiles.tools_enabled (a LIVE Supabase query, no allowlist to maintain
+# logs-and-drops instead of executing. Every account entitled to Reflex ("news-reactor" in
+# profiles.tools_enabled — a LIVE Supabase query, no allowlist to maintain
 # here) is checked independently and acted on if also qualified: "torque"
 # entitled too, plus its own active broker connection — missing any one of
 # those is a silent drop for THAT account only, never an error, and never
-# blocks another qualified account. See docs/torque.md "News-signal
+# blocks another qualified account. See docs/torque.md "Reflex signal
 # ingestion".
-ACCEPT_NEWS_REACTOR_SIGNALS=false
-NEWS_SIGNAL_QUANTITY=1
-# REQUIRED before ever setting ACCEPT_NEWS_REACTOR_SIGNALS=true — every check
+ACCEPT_REFLEX_SIGNALS=false
+REFLEX_SIGNAL_QUANTITY=1
+# REQUIRED before ever setting ACCEPT_REFLEX_SIGNALS=true — every check
 # above authenticates WHAT gets traded, this is the only one that checks WHO
 # is calling. Empty = the endpoint fails CLOSED (401 to everyone), never open.
 # facades-news-reactor must sign each request: hex HMAC-SHA256 of
 # "{X-Signal-Timestamp}.{raw body}" using this same secret, sent as
 # X-Signal-Signature, with X-Signal-Timestamp within 5 minutes of now.
-NEWS_REACTOR_WEBHOOK_SECRET=
+REFLEX_WEBHOOK_SECRET=
 # Backstop cap on signal-driven orders, independent of auth/entitlement — a
 # compromised secret or a malfunctioning sender still can't place unbounded
 # orders. Fixed window, not sliding.
-NEWS_SIGNAL_MAX_PER_WINDOW=10
-NEWS_SIGNAL_RATE_WINDOW_SEC=3600
+REFLEX_SIGNAL_MAX_PER_WINDOW=10
+REFLEX_SIGNAL_RATE_WINDOW_SEC=3600
 # Max age (seconds) of an ENTRY signal's generated_at when it arrives — older,
 # missing, or unparseable is dropped as stale, never traded. Cancels exempt.
-NEWS_SIGNAL_MAX_AGE_SEC=180
+REFLEX_SIGNAL_MAX_AGE_SEC=180
 # Same-contract rejection: walk this many later expiries (one at a time) looking
 # for one without a conflicting open bracket before giving up.
-NEWS_SIGNAL_MAX_EXPIRY_RETRIES=1
-# News-signal entry step-up: the entry goes in at mid; still unfilled after
-# NEWS_SIGNAL_ENTRY_STEP_SEC it's re-placed one price step higher, up to
-# NEWS_SIGNAL_ENTRY_STEPS times (never above the ask), then cancelled. 0 = off.
-NEWS_SIGNAL_ENTRY_STEPS=5
-NEWS_SIGNAL_ENTRY_STEP_SEC=5
+REFLEX_SIGNAL_MAX_EXPIRY_RETRIES=1
+# Reflex entry step-up: the entry goes in at mid; still unfilled after
+# REFLEX_SIGNAL_ENTRY_STEP_SEC it's re-placed one price step higher, up to
+# REFLEX_SIGNAL_ENTRY_STEPS times (never above the ask), then cancelled. 0 = off.
+REFLEX_SIGNAL_ENTRY_STEPS=5
+REFLEX_SIGNAL_ENTRY_STEP_SEC=5
 # How often each backend container re-reads Torque's ticker setup
 # (Supabase public.torque_tickers_setup). Edits there apply within this window.
 TORQUE_TICKERS_REFRESH_SEC=60
@@ -248,8 +248,8 @@ TORQUE_EXT_CLOSE_TARGET_PCT=15
 #   fanfare  rising four-note (default)      siren   two-tone sweep
 #   chime    bright bell triad               klaxon  square-wave horn
 #   arcade   fast 8-bit arpeggio             off     no sound
-# Max cost of ONE Reflex entry in $ (limit × 100 × quantity) — over it, the
-# signal is refused. Per-account override: make torque-account ACCOUNT=… SET="reflex_max=400".
+# Max cost of ONE Reflex CONTRACT in $ (limit × 100) — a contract over it is
+# refused; a multi-contract entry may cost up to quantity × this. Per-account override: make torque-account ACCOUNT=… SET="reflex_max=400".
 # Pushed to app_config by make db-push.
 TORQUE_REFLEX_MAX_TRADE_USD=500
 TORQUE_REFLEX_ALERT=fanfare

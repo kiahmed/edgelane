@@ -1,8 +1,8 @@
 """News-signal entry step-up + bracket-aware entry state.
 
-The entry goes in at mid; every NEWS_SIGNAL_ENTRY_STEP_SEC an unfilled entry
+The entry goes in at mid; every REFLEX_SIGNAL_ENTRY_STEP_SEC an unfilled entry
 is cancelled (confirmed) and re-placed one price step higher, never above the
-ask, up to NEWS_SIGNAL_ENTRY_STEPS times, then cancelled. Tradier reports a
+ask, up to REFLEX_SIGNAL_ENTRY_STEPS times, then cancelled. Tradier reports a
 bracket's entry fill on its first leg — the parent can read "open" after the
 entry filled — so every decision reads the entry leg.
 """
@@ -55,8 +55,8 @@ class BracketBook(FakeTradier):
 
 @pytest.fixture
 def world(monkeypatch):
-    s = troute.get_settings().model_copy(update={"news_signal_entry_steps": 5,
-                                                 "news_signal_entry_step_sec": 0.0})
+    s = troute.get_settings().model_copy(update={"reflex_signal_entry_steps": 5,
+                                                 "reflex_signal_entry_step_sec": 0.0})
     monkeypatch.setattr(troute, "get_settings", lambda: s)
     book = BracketBook()
     book.add(100)
@@ -72,7 +72,7 @@ def world(monkeypatch):
         w.placed.append(limit_price)
         book.add(oid)
         return {"uid": uid, "accepted": True, "entry_order_id": oid}
-    monkeypatch.setattr(troute, "_place_news_signal_for_uid", _place)
+    monkeypatch.setattr(troute, "_place_reflex_signal_for_uid", _place)
 
     async def _status(oid, status, reason=None):
         w.status[str(oid)] = (status, reason)
@@ -143,7 +143,7 @@ def test_spawn_is_off_when_steps_is_zero(monkeypatch):
     started = []
     monkeypatch.setattr(troute.asyncio, "create_task", lambda coro, **k: (started.append(1), coro.close()))
     for steps, expect in ((0, 0), (5, 1)):
-        s = troute.get_settings().model_copy(update={"news_signal_entry_steps": steps})
+        s = troute.get_settings().model_copy(update={"reflex_signal_entry_steps": steps})
         monkeypatch.setattr(troute, "get_settings", lambda s=s: s)
         started.clear()
         try:

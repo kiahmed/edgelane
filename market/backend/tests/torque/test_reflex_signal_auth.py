@@ -33,7 +33,7 @@ def client():
 
 @pytest.fixture(autouse=True)
 def _configured(monkeypatch):
-    config._cached = Settings(news_reactor_webhook_secret=SECRET, auth_enabled=False)
+    config._cached = Settings(reflex_webhook_secret=SECRET, auth_enabled=False)
     yield
     config._cached = None
 
@@ -79,7 +79,7 @@ def test_no_secret_configured_fails_closed(client, monkeypatch):
     """Unconfigured must mean closed, never open-to-anyone — even a
     well-formed signature (computed with whatever the caller wants) must not
     pass when the server has no secret set at all."""
-    config._cached = Settings(news_reactor_webhook_secret="", auth_enabled=False)
+    config._cached = Settings(reflex_webhook_secret="", auth_enabled=False)
     headers = _sign(BODY, secret="anything")
     headers["Content-Type"] = "application/json"
     r = client.post("/webhook/news_signal", content=BODY, headers=headers)
@@ -90,8 +90,8 @@ def test_valid_signature_reaches_the_handler(client):
     """A correctly authenticated request must pass the auth gate — verified
     by observing it reach the ordinary (feature-off) drop response rather
     than a 401. Execution behavior past this point (fan-out, placement,
-    idempotency) is covered directly against news_signal() in
-    test_news_signal.py, which needs FakeTradier/FakeNewsDB wiring this
+    idempotency) is covered directly against reflex_signal() in
+    test_reflex_signal.py, which needs FakeTradier/FakeNewsDB wiring this
     lightweight TestClient app instance doesn't have."""
     headers = _sign(BODY)
     headers["Content-Type"] = "application/json"
@@ -100,4 +100,4 @@ def test_valid_signature_reaches_the_handler(client):
     body = r.json()
     assert body["ok"] is True
     assert body["accepted"] is False
-    assert "ACCEPT_NEWS_REACTOR_SIGNALS" in body["reason"]   # reached real route logic, not the auth gate
+    assert "ACCEPT_REFLEX_SIGNALS" in body["reason"]   # reached real route logic, not the auth gate

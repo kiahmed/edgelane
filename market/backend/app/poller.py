@@ -446,7 +446,7 @@ async def poll_loop(tradier_client, db, settings) -> None:
                 state.market_open = open_
                 state.market_reason = reason
 
-                # Piggyback Torque's news-signal/order/watcher purge (Supabase
+                # Piggyback Torque's Reflex/order/watcher purge (Supabase
                 # — see app/supabase_admin.py) on this loop's own open->closed
                 # edge, rather than a second standalone scheduler — this loop
                 # already runs independent of any browser being open, and

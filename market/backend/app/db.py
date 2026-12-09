@@ -1280,7 +1280,7 @@ class Database:
 
     # Torque news-signal idempotency / order correlation / watcher
     # persistence moved to Supabase (see app/supabase_admin.py:
-    # claim_news_signal / insert_torque_order / upsert_torque_watcher /
+    # claim_reflex_signal / insert_torque_order / upsert_torque_watcher /
     # get_active_torque_watchers / purge_stale_torque_records) — DuckDB is
     # single-process and cannot safely be shared across multiple backend
     # containers, which this state needs to survive.

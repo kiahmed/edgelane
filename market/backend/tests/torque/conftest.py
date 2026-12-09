@@ -186,14 +186,14 @@ class FakeTradier:
 
 class FakeNewsDB:
     """Minimal Database stand-in for POST /webhook/news_signal's idempotency
-    check — claim_news_signal only. Always claims successfully by default so
+    check — claim_reflex_signal only. Always claims successfully by default so
     existing tests that don't care about replay/idempotency don't need to
     know this exists; pass a shared instance (or pre-seed `_seen`) to a test
     that specifically exercises duplicate-detection."""
     def __init__(self):
         self._seen = set()
 
-    def claim_news_signal(self, source_event_id):
+    def claim_reflex_signal(self, source_event_id):
         if source_event_id in self._seen:
             return False
         self._seen.add(source_event_id)

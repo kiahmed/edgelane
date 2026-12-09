@@ -723,7 +723,7 @@ names trade — AAPL, AMD, AMZN, AVGO, BABA, BAC, F, GOOG, GOOGL, HOOD, INTC, ME
 NFLX, NOK, NVDA, ORCL, PFE, PLTR, SNDK, TSLA, TSM, GLD, IWM, QQQ, SPY. Any other ticker shows
 <em>NO EXT-HOURS · PAUSED</em> and its orders are refused with <em>options don't trade in
 extended hours</em>. On an early-close day the window ends 15 minutes after the close (13:15).
-The same rule applies to orders from this page, automatic news signals and the stop guardian.
+The same rule applies to orders from this page, automatic Reflex signals and the stop guardian.
 The window and the ticker list are set in <code>edgelane_market.config</code>
 (<code>TORQUE_TRADING_HOURS</code>, <code>TORQUE_EXTENDED_HOURS_TICKERS</code>) and pushed to the
 database by <code>make db-push</code>. Outside the regular session market orders aren't accepted
@@ -860,13 +860,13 @@ broker's own live status. <em>An order rejected at submission never becomes a br
 won't appear here</em> — the red "✗ ENTRY REJECTED" panel right after you send is your record of
 that.</p>
 
-<h3>News-signal orders <em>(automatic)</em></h3>
+<h3>Reflex orders <em>(automatic)</em></h3>
 <p>When the Reflex news engine confirms a call, Torque can place the order on its own — no click
-needed — on every account opted into news signals. These are always a single at-the-money
+needed — on every account opted into Reflex signals. These are always a single at-the-money
 long call (bullish) or long put (bearish) on the nearest listed expiry, with the profit target
 and stop-loss attached — as one broker-held bracket whenever the two exit prices are at least
 $0.10 apart, otherwise watched by Torque (see <a href="#autoclose">Auto-close</a>). They show up in <strong>Working</strong>
-like any other order and are labelled <strong>news signal</strong> in Past Orders.</p>
+like any other order and are labelled <strong>Reflex signal</strong> in Past Orders.</p>
 <p><strong>Arrival alert.</strong> Every signal Reflex sends plays a loud alert the moment Torque has
 decided what to do with it: a <em>rising</em> tune when an order is being placed, a
 <em>falling</em> one when it was refused (e.g. already have an open trade in that direction,
@@ -892,12 +892,13 @@ The sound style and volume are set in <code>edgelane_market.config</code>
   your broker account. It's saved on the server, so it applies on all your devices and shows there within
   a few seconds. Off: new Reflex signals aren't traded (refused with "Reflex execution is turned off for
   this account"); cancels of Reflex orders already placed still go through. The global
-  <code>ACCEPT_NEWS_REACTOR_SIGNALS</code> config switch still overrides it for everyone.</li>
+  <code>ACCEPT_REFLEX_SIGNALS</code> config switch still overrides it for everyone.</li>
   <li><strong>"Still active" updates.</strong> Reflex may send short updates on a signal it already sent
   (the move is <em>building</em> or <em>fading</em>). Torque logs them and shows them as the last-signal
   "update" chip — no tone, and nothing is traded on them yet.</li>
-  <li><strong>Max $ per Reflex trade.</strong> A Reflex entry that would cost more than the cap
-  (limit × 100 × contracts) is refused — reason "over the $500 max per Reflex trade", refused tune.
+  <li><strong>Max $ per Reflex contract.</strong> A Reflex entry whose option costs more than the cap
+  per contract (limit × 100) is refused — reason "over the $500 max per Reflex contract", refused tune.
+  The cap is per contract, so a 2-contract entry can cost up to twice the cap.
   Default <strong>$500</strong> (<code>TORQUE_REFLEX_MAX_TRADE_USD</code>, pushed by <code>make db-push</code>);
   each broker account can have its own: <code>make torque-account</code> lists them,
   <code>make torque-account ACCOUNT=live:XXXX SET="reflex_max=400"</code> sets one
@@ -908,14 +909,14 @@ The sound style and volume are set in <code>edgelane_market.config</code>
   (the alert plays the <em>refused</em> tune, reason "Reflex signals are off for XLE") while it stays
   tradeable on this page; <code>reflex=on</code> turns it back on. Live within ~60s, no restart.
   Cancels for orders Reflex already placed still go through. To stop Reflex everywhere, set
-  <code>ACCEPT_NEWS_REACTOR_SIGNALS=false</code> in <code>edgelane_market.config</code> and restart
+  <code>ACCEPT_REFLEX_SIGNALS=false</code> in <code>edgelane_market.config</code> and restart
   the backend.</li>
   <li><strong>Unwound automatically.</strong> If later news invalidates the call, a cancel arrives
   and Torque closes it out on its own: a still-unfilled entry is simply cancelled; a filled one is
   closed at market for exactly the filled quantity, whatever its P/L.</li>
   <li><strong>Chasing a fill.</strong> The entry starts at mid; if it hasn't filled after about
   5 seconds, Torque raises it one price step and tries again — up to 5 steps, never above the ask.
-  Still no fill after that, the entry is cancelled. (Only automatic news-signal entries do this;
+  Still no fill after that, the entry is cancelled. (Only automatic Reflex entries do this;
   your own orders keep the price you set.)</li>
   <li><strong>Same contract already in use.</strong> If an earlier signal's bracket already sits on
   the exact same contract, the broker refuses a second one; Torque then tries the next listed
@@ -949,7 +950,7 @@ after 10s — the order itself lives on in Working/Past Orders below.</p>
   <tr><td>Lock Strikes</td><td>freeze strike selection while premiums keep updating live</td></tr>
   <tr><td>Dry Run</td><td>validate an order with the broker without placing it</td></tr>
   <tr><td>Price step</td><td>the smallest price change a ticker's options allow; typed prices snap to it</td></tr>
-  <tr><td>News signal</td><td>an order Torque placed on its own from a confirmed Reflex news call</td></tr>
+  <tr><td>Reflex signal</td><td>an order Torque placed on its own from a confirmed Reflex news call</td></tr>
 </table>
 
 <div class="footer">

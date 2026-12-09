@@ -10,7 +10,7 @@ import time
 import pytest
 
 from app.routes import torque as troute
-from app.routes.torque import NewsSignalPayload, news_signal
+from app.routes.torque import ReflexSignalPayload, reflex_signal
 from app import torque_config as tcfg
 
 from .conftest import FakeTradier, FakeRequest
@@ -30,7 +30,7 @@ def _payload(**kw):
         generated_at=_now_iso(),
     )
     base.update(kw)
-    return NewsSignalPayload(**base)
+    return ReflexSignalPayload(**base)
 
 
 @pytest.fixture
@@ -39,10 +39,10 @@ def enabled(monkeypatch):
     Settings is a frozen pydantic model, so this patches get_settings()
     itself to return a modified copy rather than mutating the singleton."""
     s = troute.get_settings().model_copy(update={
-        "accept_news_reactor_signals": True,
+        "accept_reflex_signals": True,
         # hermetic: never inherit DEVMODE/sandbox from the local config file
         "devmode": False, "tradier_env": "production",
-        "news_signal_quantity": 2,
+        "reflex_signal_quantity": 2,
     })
     monkeypatch.setattr(troute, "get_settings", lambda: s)
     return s
@@ -52,7 +52,7 @@ def _mock_qualified_uids(monkeypatch, uids):
     """Which accounts get fanned out to is now a live Supabase query
     (get_users_with_tool), not a static allowlist — see news_signal's own
     docstring. Per-account entitlement (get_user_tools, checked separately
-    inside _place_news_signal_for_uid) still needs its own mock in tests that
+    inside _place_reflex_signal_for_uid) still needs its own mock in tests that
     exercise it."""
     async def _q(tool):
         return list(uids)
@@ -66,12 +66,12 @@ def _qualified_uids(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _reset_rate_cap():
-    """_NEWS_SIGNAL_RATE is a module-level counter (by design — it must
+    """_REFLEX_SIGNAL_RATE is a module-level counter (by design — it must
     persist across requests, not reset per-request); reset it here so one
     test's calls don't count against another's cap budget."""
-    troute._NEWS_SIGNAL_RATE.update(window_start=0.0, count=0)
+    troute._REFLEX_SIGNAL_RATE.update(window_start=0.0, count=0)
     yield
-    troute._NEWS_SIGNAL_RATE.update(window_start=0.0, count=0)
+    troute._REFLEX_SIGNAL_RATE.update(window_start=0.0, count=0)
 
 
 @pytest.fixture(autouse=True)
@@ -83,7 +83,7 @@ def _fast_clock(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _idempotency_store(monkeypatch):
-    """Real claim_news_signal/insert_torque_order hit Supabase over the
+    """Real claim_reflex_signal/insert_torque_order hit Supabase over the
     network — replace with an in-memory stand-in so tests never depend on
     (or accidentally hit) a real project. `seen` is exposed on the fixture
     object so a test can pre-seed it or inspect it directly."""
@@ -100,13 +100,13 @@ def _idempotency_store(monkeypatch):
         inserted.append(row)
         return True
 
-    monkeypatch.setattr(troute.supabase_admin, "claim_news_signal", _claim)
+    monkeypatch.setattr(troute.supabase_admin, "claim_reflex_signal", _claim)
     outcomes = {}
 
     async def _outcome(source_event_id, outcome, reason):
         outcomes[source_event_id] = (outcome, reason)
         return True
-    monkeypatch.setattr(troute.supabase_admin, "record_news_signal_outcome", _outcome)
+    monkeypatch.setattr(troute.supabase_admin, "record_reflex_signal_outcome", _outcome)
     monkeypatch.setattr(troute.supabase_admin, "insert_torque_order", _insert_order)
 
     # _checkpoint_watcher fires a fire-and-forget asyncio.create_task for any
@@ -127,24 +127,24 @@ def _idempotency_store(monkeypatch):
 async def test_disabled_by_default_drops_without_placing(monkeypatch):
     # Explicit, not ambient — don't rely on whatever the real local config
     # file happens to have the flag set to.
-    s = troute.get_settings().model_copy(update={"accept_news_reactor_signals": False})
+    s = troute.get_settings().model_copy(update={"accept_reflex_signals": False})
     monkeypatch.setattr(troute, "get_settings", lambda: s)
     client = FakeTradier()
-    r = await news_signal(_payload(), FakeRequest(client))
-    assert r == {"ok": True, "accepted": False, "reason": "ACCEPT_NEWS_REACTOR_SIGNALS is off"}
+    r = await reflex_signal(_payload(), FakeRequest(client))
+    assert r == {"ok": True, "accepted": False, "reason": "ACCEPT_REFLEX_SIGNALS is off"}
     assert client.placed == []
 
 
 async def test_unrecognized_direction_is_dropped(enabled):
     client = FakeTradier()
-    r = await news_signal(_payload(direction="sideways"), FakeRequest(client))
+    r = await reflex_signal(_payload(direction="sideways"), FakeRequest(client))
     assert r["accepted"] is False and "direction" in r["reason"]
     assert client.placed == []
 
 
 async def test_unconfigured_ticker_is_dropped(enabled):
     client = FakeTradier()
-    r = await news_signal(_payload(symbol="ZZZZ"), FakeRequest(client))
+    r = await reflex_signal(_payload(symbol="ZZZZ"), FakeRequest(client))
     assert r["accepted"] is False and "ZZZZ" in r["reason"]
     assert client.placed == []
 
@@ -154,7 +154,7 @@ async def test_market_closed_defensive_check_drops(enabled, monkeypatch):
         return {"market_state": "CLOSED", "open": False}
     monkeypatch.setattr(troute, "torque_clock", _closed)
     client = FakeTradier()
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is False and "closed" in r["reason"]
     assert client.placed == []
 
@@ -162,7 +162,7 @@ async def test_market_closed_defensive_check_drops(enabled, monkeypatch):
 async def test_no_qualified_accounts_is_dropped(enabled, monkeypatch):
     _mock_qualified_uids(monkeypatch, [])
     client = FakeTradier()
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is False and "news-reactor" in r["reason"]
     assert client.placed == []
 
@@ -172,7 +172,7 @@ async def test_operator_missing_torque_tool_is_dropped(enabled, monkeypatch):
         return ["news-reactor"]   # has the news entitlement but not torque itself
     monkeypatch.setattr(troute.supabase_admin, "get_user_tools", _tools)
     client = FakeTradier()
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is False
     assert len(r["results"]) == 1 and r["results"][0]["accepted"] is False
     assert "torque" in r["results"][0]["reason"]
@@ -184,7 +184,7 @@ async def test_operator_missing_news_reactor_tool_is_dropped(enabled, monkeypatc
         return ["torque"]        # can use Torque, but never opted into news-reactor
     monkeypatch.setattr(troute.supabase_admin, "get_user_tools", _tools)
     client = FakeTradier()
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is False
     assert "news-reactor" in r["results"][0]["reason"]
     assert client.placed == []
@@ -204,7 +204,7 @@ async def test_operator_with_no_broker_connection_is_dropped_not_errored(enabled
     monkeypatch.setattr(troute, "resolve_broker", _no_broker)
 
     client = FakeTradier()
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is False
     assert "brokerage" in r["results"][0]["reason"]
     assert client.placed == []
@@ -229,7 +229,7 @@ async def test_two_qualified_accounts_both_get_the_order_from_one_post(enabled, 
     monkeypatch.setattr(troute, "resolve_broker", _fake_resolve)
 
     client = FakeTradier()   # the house client used for the shared build/price step
-    r = await news_signal(_payload(direction="bullish", symbol="NDX"), FakeRequest(client))
+    r = await reflex_signal(_payload(direction="bullish", symbol="NDX"), FakeRequest(client))
 
     assert r["accepted"] is True
     assert len(r["results"]) == 2
@@ -249,7 +249,7 @@ async def test_spread_too_wide_is_dropped(enabled, monkeypatch):
     monkeypatch.setattr(troute.teng, "price_structure", _wide_price)
 
     client = FakeTradier()
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is False and "spread too wide" in r["reason"]
     assert client.placed == []
 
@@ -266,7 +266,7 @@ async def test_bullish_signal_places_a_long_call_with_stop_and_news_tag(enabled,
         return "tradier", client, "TEST123", True
     monkeypatch.setattr(troute, "resolve_broker", _fake_resolve)
 
-    r = await news_signal(_payload(direction="bullish", symbol="NDX"), FakeRequest(client))
+    r = await reflex_signal(_payload(direction="bullish", symbol="NDX"), FakeRequest(client))
 
     assert r["accepted"] is True
     assert r["symbol"] == "NDX" and r["strategy"] == "long_call"
@@ -274,7 +274,7 @@ async def test_bullish_signal_places_a_long_call_with_stop_and_news_tag(enabled,
     assert len(client.placed) == 1
     entry = client.placed[0]
     assert entry["class"] == "otoco"                    # native bracket: TP + SL both broker-held
-    assert entry["quantity[0]"] == "2"                  # news_signal_quantity from the `enabled` fixture
+    assert entry["quantity[0]"] == "2"                  # reflex_signal_quantity from the `enabled` fixture
     assert entry["tag"].startswith("torqueNews")        # distinguishable from a normal UI-placed order
 
 
@@ -289,7 +289,7 @@ async def test_bearish_signal_places_a_long_put(enabled, monkeypatch):
         return "tradier", client, "TEST123", True
     monkeypatch.setattr(troute, "resolve_broker", _fake_resolve)
 
-    r = await news_signal(_payload(direction="bearish", symbol="NDX"), FakeRequest(client))
+    r = await reflex_signal(_payload(direction="bearish", symbol="NDX"), FakeRequest(client))
     assert r["accepted"] is True and r["strategy"] == "long_put"
 
 
@@ -297,7 +297,7 @@ async def test_bearish_signal_places_a_long_put(enabled, monkeypatch):
 async def test_replay_of_the_same_source_event_id_does_not_place_twice(enabled, monkeypatch):
     """The legitimate sender's own retry, or a captured-and-replayed request
     within the signature's timestamp window, must never place a second order.
-    claim_news_signal is Supabase-backed in production; the autouse
+    claim_reflex_signal is Supabase-backed in production; the autouse
     _idempotency_store fixture stands in for it here with the same
     claim-once semantics."""
     async def _tools(uid):
@@ -312,8 +312,8 @@ async def test_replay_of_the_same_source_event_id_does_not_place_twice(enabled, 
 
     req = FakeRequest(client)
     payload = _payload(source_event_id="evt-replay-1")
-    r1 = await news_signal(payload, req)
-    r2 = await news_signal(payload, req)   # identical event, same request
+    r1 = await reflex_signal(payload, req)
+    r2 = await reflex_signal(payload, req)   # identical event, same request
 
     assert r1["accepted"] is True
     assert r2["accepted"] is False and "duplicate" in r2["reason"]
@@ -321,14 +321,14 @@ async def test_replay_of_the_same_source_event_id_does_not_place_twice(enabled, 
 
 
 async def test_claim_failure_drops_rather_than_risk_a_double_place(enabled, monkeypatch):
-    """claim_news_signal returning False for ANY reason (real duplicate,
+    """claim_reflex_signal returning False for ANY reason (real duplicate,
     Supabase misconfigured, a transient error) must block placement the same
     way — refuse to guess, never place without confirmed replay protection."""
     async def _always_false(source_event_id, row=None):
         return False
-    monkeypatch.setattr(troute.supabase_admin, "claim_news_signal", _always_false)
+    monkeypatch.setattr(troute.supabase_admin, "claim_reflex_signal", _always_false)
     client = FakeTradier()
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is False and "duplicate" in r["reason"]
     assert client.placed == []
 
@@ -341,7 +341,7 @@ async def test_market_clock_failure_fails_closed_not_open(enabled, monkeypatch):
     monkeypatch.setattr(troute, "torque_clock", _boom)
 
     client = FakeTradier()
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is False and "market" in r["reason"]
     assert client.placed == []
 
@@ -352,12 +352,12 @@ async def test_market_open_unknown_fails_closed(enabled, monkeypatch):
     monkeypatch.setattr(troute, "torque_clock", _unknown)
 
     client = FakeTradier()
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is False and "market" in r["reason"]
 
 
 async def test_rate_cap_blocks_after_the_configured_limit(enabled, monkeypatch):
-    s = troute.get_settings().model_copy(update={"news_signal_max_per_window": 2})
+    s = troute.get_settings().model_copy(update={"reflex_signal_max_per_window": 2})
     monkeypatch.setattr(troute, "get_settings", lambda: s)
 
     async def _tools(uid):
@@ -371,7 +371,7 @@ async def test_rate_cap_blocks_after_the_configured_limit(enabled, monkeypatch):
         async def _fake_resolve(request, user, _c=client):
             return "tradier", _c, "TEST123", True
         monkeypatch.setattr(troute, "resolve_broker", _fake_resolve)
-        r = await news_signal(_payload(source_event_id=f"evt-rate-{i}"), FakeRequest(client))
+        r = await reflex_signal(_payload(source_event_id=f"evt-rate-{i}"), FakeRequest(client))
         results.append(r["accepted"])
 
     assert results == [True, True, False]   # third call in the same window is capped
@@ -388,14 +388,14 @@ def _capture_outcomes(monkeypatch):
     async def _outcome(source_event_id, outcome, reason):
         seen[source_event_id] = (outcome, reason)
         return True
-    monkeypatch.setattr(troute.supabase_admin, "record_news_signal_outcome", _outcome)
+    monkeypatch.setattr(troute.supabase_admin, "record_reflex_signal_outcome", _outcome)
     return seen
 
 
 async def test_entry_older_than_max_age_is_dropped_and_never_placed(enabled, monkeypatch):
     outcomes = _capture_outcomes(monkeypatch)
     client = FakeTradier()
-    r = await news_signal(_payload(generated_at=_iso_ago(enabled.news_signal_max_age_sec + 30)),
+    r = await reflex_signal(_payload(generated_at=_iso_ago(enabled.reflex_signal_max_age_sec + 30)),
                           FakeRequest(client))
     assert r["accepted"] is False and "stale signal" in r["reason"]
     assert client.placed == []
@@ -412,7 +412,7 @@ async def test_entry_just_inside_max_age_is_not_treated_as_stale(enabled, monkey
         return "tradier", client, "TEST123", True
     monkeypatch.setattr(troute, "resolve_broker", _fake_resolve)
     outcomes = _capture_outcomes(monkeypatch)
-    r = await news_signal(_payload(generated_at=_iso_ago(enabled.news_signal_max_age_sec - 30)),
+    r = await reflex_signal(_payload(generated_at=_iso_ago(enabled.reflex_signal_max_age_sec - 30)),
                           FakeRequest(client))
     assert r["accepted"] is True
     assert outcomes["evt-1"] == ("placed", None)
@@ -420,18 +420,18 @@ async def test_entry_just_inside_max_age_is_not_treated_as_stale(enabled, monkey
 
 async def test_entry_with_missing_generated_at_is_dropped(enabled):
     client = FakeTradier()
-    r = await news_signal(_payload(generated_at=None), FakeRequest(client))
+    r = await reflex_signal(_payload(generated_at=None), FakeRequest(client))
     assert r["accepted"] is False and "unknown age" in r["reason"]
     assert client.placed == []
 
 
 async def test_entry_with_unparseable_generated_at_is_dropped(enabled):
-    r = await news_signal(_payload(generated_at="yesterday-ish"), FakeRequest(FakeTradier()))
+    r = await reflex_signal(_payload(generated_at="yesterday-ish"), FakeRequest(FakeTradier()))
     assert r["accepted"] is False and "unknown age" in r["reason"]
 
 
 async def test_entry_generated_far_in_the_future_is_dropped(enabled):
-    r = await news_signal(_payload(generated_at=_iso_ago(-3600)), FakeRequest(FakeTradier()))
+    r = await reflex_signal(_payload(generated_at=_iso_ago(-3600)), FakeRequest(FakeTradier()))
     assert r["accepted"] is False and "in the future" in r["reason"]
 
 
@@ -440,7 +440,7 @@ async def test_stale_cancel_is_still_processed_not_dropped(enabled, monkeypatch)
     async def _by_event(eid):
         return []
     monkeypatch.setattr(troute.supabase_admin, "get_torque_orders_by_event", _by_event)
-    r = await news_signal(NewsSignalPayload(
+    r = await reflex_signal(ReflexSignalPayload(
         source_event_id="evt-1-cancel", headline="x", symbol="NDX", state="cancel",
         cancels_event_id="evt-1", generated_at=_iso_ago(3600)), FakeRequest(FakeTradier()))
     assert "stale" not in (r.get("reason") or "")
@@ -453,9 +453,9 @@ async def test_claim_carries_the_full_payload_in_the_same_insert(enabled, monkey
     async def _claim(source_event_id, row=None):
         rows[source_event_id] = row
         return True
-    monkeypatch.setattr(troute.supabase_admin, "claim_news_signal", _claim)
+    monkeypatch.setattr(troute.supabase_admin, "claim_reflex_signal", _claim)
     gen = _iso_ago(10)
-    await news_signal(_payload(direction="bearish", generated_at=gen), FakeRequest(FakeTradier()))
+    await reflex_signal(_payload(direction="bearish", generated_at=gen), FakeRequest(FakeTradier()))
     row = rows["evt-1"]
     assert row["symbol"] == "NDX" and row["direction"] == "bearish"
     assert row["payload"]["headline"] == "Fed signals pause"
@@ -471,8 +471,8 @@ async def test_unparseable_generated_at_is_kept_in_payload_but_not_the_typed_col
     async def _claim(source_event_id, row=None):
         rows[source_event_id] = row
         return True
-    monkeypatch.setattr(troute.supabase_admin, "claim_news_signal", _claim)
-    await news_signal(_payload(generated_at="garbage"), FakeRequest(FakeTradier()))
+    monkeypatch.setattr(troute.supabase_admin, "claim_reflex_signal", _claim)
+    await reflex_signal(_payload(generated_at="garbage"), FakeRequest(FakeTradier()))
     assert rows["evt-1"]["generated_at"] is None
     assert rows["evt-1"]["payload"]["generated_at"] == "garbage"
 
@@ -482,8 +482,8 @@ async def test_duplicate_never_overwrites_the_original_outcome(enabled, monkeypa
 
     async def _dup(source_event_id, row=None):
         return False
-    monkeypatch.setattr(troute.supabase_admin, "claim_news_signal", _dup)
-    r = await news_signal(_payload(), FakeRequest(FakeTradier()))
+    monkeypatch.setattr(troute.supabase_admin, "claim_reflex_signal", _dup)
+    r = await reflex_signal(_payload(), FakeRequest(FakeTradier()))
     assert "duplicate" in r["reason"]
     assert outcomes == {}
 
@@ -491,11 +491,11 @@ async def test_duplicate_never_overwrites_the_original_outcome(enabled, monkeypa
 async def test_news_reactor_real_payload_shapes_parse(enabled):
     """The exact shapes facades-news-reactor sends (no confidence; state=
     confirmed / cancel)."""
-    NewsSignalPayload(**{"source_event_id": "nr-9779493-97df2d09",
+    ReflexSignalPayload(**{"source_event_id": "nr-9779493-97df2d09",
                          "headline": "Senior Iranian Official: ...", "symbol": "SPY",
                          "state": "confirmed", "direction": "bearish",
                          "sentiment": "very_bearish", "generated_at": "2026-09-25T16:34:38.000Z"})
-    NewsSignalPayload(**{"source_event_id": "nr-9779493-b1d1b4ff-cancel",
+    ReflexSignalPayload(**{"source_event_id": "nr-9779493-b1d1b4ff-cancel",
                          "headline": "Senior Iranian Official: ...", "symbol": "SPY",
                          "state": "cancel", "cancels_event_id": "nr-9779493-b1d1b4ff",
                          "generated_at": "2026-09-25T16:36:13.000Z"})
@@ -540,14 +540,14 @@ async def test_production_mode_market_closed_still_drops_everything(enabled, mon
         return {"market_state": "CLOSED", "open": False}
     monkeypatch.setattr(troute, "torque_clock", _closed)
     clients = _two_accounts(monkeypatch, {"sbx": "sandbox", "prod": "production"})
-    r = await news_signal(_payload(), FakeRequest(FakeTradier()))
+    r = await reflex_signal(_payload(), FakeRequest(FakeTradier()))
     assert r["accepted"] is False and "market is closed" in r["reason"]
     assert all(c.placed == [] for c in clients.values())
 
 
 async def test_override_on_market_closed_trades_sandbox_only(sandbox_override, monkeypatch):
     clients = _two_accounts(monkeypatch, {"sbx": "sandbox", "prod": "production"})
-    r = await news_signal(_payload(), FakeRequest(FakeTradier()))
+    r = await reflex_signal(_payload(), FakeRequest(FakeTradier()))
     assert r["accepted"] is True and r["test_mode"]
     by = {x["uid"]: x for x in r["results"]}
     assert by["sbx"]["accepted"] is True and len(clients["sbx"].placed) == 1
@@ -560,7 +560,7 @@ async def test_override_on_but_market_open_behaves_normally(sandbox_override, mo
         return {"market_state": "REGULAR", "open": True}
     monkeypatch.setattr(troute, "torque_clock", _open)
     clients = _two_accounts(monkeypatch, {"sbx": "sandbox", "prod": "production"})
-    r = await news_signal(_payload(), FakeRequest(FakeTradier()))
+    r = await reflex_signal(_payload(), FakeRequest(FakeTradier()))
     assert "test_mode" not in r
     assert len(clients["prod"].placed) == 1 and len(clients["sbx"].placed) == 1
 
@@ -594,7 +594,7 @@ async def test_cancel_override_on_market_closed_unwinds_sandbox_only(sandbox_ove
     async def _resolve_uid(uid):
         return "tradier", {"sbx": sbx, "prod": prod}[uid], "ACC"
     monkeypatch.setattr(troute, "resolve_client_for_uid", _resolve_uid)
-    r = await news_signal(NewsSignalPayload(
+    r = await reflex_signal(ReflexSignalPayload(
         source_event_id="evt-1-cancel", headline="x", symbol="NDX", state="cancel",
         cancels_event_id="evt-1"), FakeRequest(FakeTradier()))
     by = {x["uid"]: x for x in r["results"]}
@@ -621,7 +621,7 @@ async def test_extended_session_listed_ticker_trades_in_production(enabled, monk
     async def _resolve(request, user):
         return "tradier", client, "TEST123", True
     monkeypatch.setattr(troute, "resolve_broker", _resolve)
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is True and "test_mode" not in r
     assert len(client.placed) == 1              # production account, real order
 
@@ -629,7 +629,7 @@ async def test_extended_session_listed_ticker_trades_in_production(enabled, monk
 async def test_extended_session_unlisted_ticker_is_rejected(enabled, monkeypatch):
     _ext_clock(monkeypatch, session="extended", tickers=("SPY",))
     client = FakeTradier()
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is False and "extended hours" in r["reason"]
     assert client.placed == []
 
@@ -637,7 +637,7 @@ async def test_extended_session_unlisted_ticker_is_rejected(enabled, monkeypatch
 async def test_outside_trading_window_drops(enabled, monkeypatch):
     _ext_clock(monkeypatch, session="closed")
     client = FakeTradier()
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is False and "market is closed" in r["reason"]
     assert client.placed == []
 
@@ -731,7 +731,7 @@ def _place_one(monkeypatch):
 async def test_reflex_tp_and_sl_come_from_the_ticker_row(enabled, monkeypatch):
     tcfg._SETUP["NDX"] = {**tcfg._SETUP["NDX"], "stop_loss_default": 40, "close_target_default": 55}
     _place_one(monkeypatch)
-    r = await news_signal(_payload(), FakeRequest(FakeTradier()))
+    r = await reflex_signal(_payload(), FakeRequest(FakeTradier()))
     assert r["accepted"] is True
     assert r["stop_loss_pct"] == 40 and r["close_target_pct"] == 55
 
@@ -739,7 +739,7 @@ async def test_reflex_tp_and_sl_come_from_the_ticker_row(enabled, monkeypatch):
 async def test_reflex_tp_and_sl_default_when_the_row_has_none(enabled, monkeypatch):
     tcfg._SETUP["NDX"] = {**tcfg._SETUP["NDX"], "stop_loss_default": None, "close_target_default": None}
     _place_one(monkeypatch)
-    r = await news_signal(_payload(), FakeRequest(FakeTradier()))
+    r = await reflex_signal(_payload(), FakeRequest(FakeTradier()))
     assert r["stop_loss_pct"] == tcfg.DEFAULT_STOP_LOSS_PCT
     assert r["close_target_pct"] == tcfg.DEFAULT_CLOSE_TARGET_PCT
 
@@ -747,7 +747,7 @@ async def test_reflex_tp_and_sl_default_when_the_row_has_none(enabled, monkeypat
 @pytest.mark.parametrize("stop,target", [(150, 900), (0, 0), (-5, -1)])
 def test_reflex_exit_pcts_out_of_range_fall_back(stop, target):
     tcfg._SETUP["NDX"] = {**tcfg._SETUP["NDX"], "stop_loss_default": stop, "close_target_default": target}
-    assert troute._news_signal_exit_pcts("NDX") == (tcfg.DEFAULT_STOP_LOSS_PCT, tcfg.DEFAULT_CLOSE_TARGET_PCT)
+    assert troute._reflex_signal_exit_pcts("NDX") == (tcfg.DEFAULT_STOP_LOSS_PCT, tcfg.DEFAULT_CLOSE_TARGET_PCT)
 
 
 async def test_reflex_ignores_the_pages_saved_stop_setting(enabled, monkeypatch):
@@ -758,7 +758,7 @@ async def test_reflex_ignores_the_pages_saved_stop_setting(enabled, monkeypatch)
         return [{"ticker": "NDX", "enabled": False, "pct": 10}]
     monkeypatch.setattr(troute.supabase_admin, "get_sl_settings", _saved)
     _place_one(monkeypatch)
-    r = await news_signal(_payload(), FakeRequest(FakeTradier()))
+    r = await reflex_signal(_payload(), FakeRequest(FakeTradier()))
     assert r["stop_loss_pct"] == 40 and r["close_target_pct"] == 55
 
 
@@ -766,7 +766,7 @@ async def test_reflex_ignores_the_pages_saved_stop_setting(enabled, monkeypatch)
 async def test_reflex_off_for_the_ticker_drops_the_entry(enabled, monkeypatch):
     tcfg._SETUP["NDX"] = {**tcfg._SETUP["NDX"], "reflex_enabled": False}
     client = _place_one(monkeypatch)
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is False and r["reason"] == "Reflex signals are off for NDX"
     assert client.placed == []
 
@@ -777,15 +777,15 @@ async def test_reflex_on_by_default_and_other_tickers_unaffected(enabled, monkey
     tcfg._SETUP["NDX"] = row
     assert tcfg.reflex_enabled("NDX") is True
     _place_one(monkeypatch)
-    r = await news_signal(_payload(), FakeRequest(FakeTradier()))
+    r = await reflex_signal(_payload(), FakeRequest(FakeTradier()))
     assert r["accepted"] is True
 
 
 async def test_global_switch_wins_over_reflex_enabled(monkeypatch):
-    s = troute.get_settings().model_copy(update={"accept_news_reactor_signals": False})
+    s = troute.get_settings().model_copy(update={"accept_reflex_signals": False})
     monkeypatch.setattr(troute, "get_settings", lambda: s)
-    r = await news_signal(_payload(), FakeRequest(FakeTradier()))
-    assert r["accepted"] is False and "ACCEPT_NEWS_REACTOR_SIGNALS" in r["reason"]
+    r = await reflex_signal(_payload(), FakeRequest(FakeTradier()))
+    assert r["accepted"] is False and "ACCEPT_REFLEX_SIGNALS" in r["reason"]
 
 
 def test_reflex_enabled_seed_rows_default_true():
@@ -793,14 +793,14 @@ def test_reflex_enabled_seed_rows_default_true():
 
 
 async def test_refused_ticker_does_not_use_up_the_rate_cap(enabled, monkeypatch):
-    s = enabled.model_copy(update={"news_signal_max_per_window": 1})
+    s = enabled.model_copy(update={"reflex_signal_max_per_window": 1})
     monkeypatch.setattr(troute, "get_settings", lambda: s)
     tcfg._SETUP["SPY"] = {**tcfg._SETUP["SPY"], "reflex_enabled": False}
     for i in range(3):
-        r = await news_signal(_payload(source_event_id=f"off-{i}", symbol="SPY"), FakeRequest(FakeTradier()))
+        r = await reflex_signal(_payload(source_event_id=f"off-{i}", symbol="SPY"), FakeRequest(FakeTradier()))
         assert r["reason"] == "Reflex signals are off for SPY"
     _place_one(monkeypatch)
-    r = await news_signal(_payload(source_event_id="on-1"), FakeRequest(FakeTradier()))
+    r = await reflex_signal(_payload(source_event_id="on-1"), FakeRequest(FakeTradier()))
     assert r["accepted"] is True                 # the cap is still available for NDX
 
 
@@ -810,7 +810,7 @@ async def test_active_nudge_for_a_placed_entry_is_logged_not_traded(enabled, mon
         return [{"source_event_id": eid, "order_id": "1"}]
     monkeypatch.setattr(troute.supabase_admin, "get_torque_orders_by_event", _rows)
     client = FakeTradier()
-    r = await news_signal(_payload(source_event_id="nr-1-active1", state="active", refers_to_event_id="nr-1",
+    r = await reflex_signal(_payload(source_event_id="nr-1-active1", state="active", refers_to_event_id="nr-1",
                                    trend="building", since_entry={"seconds": 49, "move_bps": 9.5}),
                           FakeRequest(client))
     assert r["accepted"] is True and r["action"] == "logged" and client.placed == []
@@ -821,14 +821,14 @@ async def test_active_nudge_for_an_unknown_entry_is_ignored(enabled, monkeypatch
         return []
     monkeypatch.setattr(troute.supabase_admin, "get_torque_orders_by_event", _none)
     client = FakeTradier()
-    r = await news_signal(_payload(source_event_id="nr-9-active1", state="active", refers_to_event_id="nr-9",
+    r = await reflex_signal(_payload(source_event_id="nr-9-active1", state="active", refers_to_event_id="nr-9",
                                    trend="fading"), FakeRequest(client))
     assert r["accepted"] is False and "no order for nr-9" in r["reason"] and client.placed == []
 
 
 async def test_unknown_state_is_never_an_entry(enabled):
     client = FakeTradier()
-    r = await news_signal(_payload(state="whatever"), FakeRequest(client))
+    r = await reflex_signal(_payload(state="whatever"), FakeRequest(client))
     assert r["accepted"] is False and "unknown state" in r["reason"] and client.placed == []
 
 

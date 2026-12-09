@@ -22,6 +22,20 @@ _PARENTS = Path(__file__).resolve().parents
 _DEFAULT_CONFIG = (_PARENTS[3] if len(_PARENTS) > 3 else _PARENTS[-1]) / "edgelane_market.config"
 
 
+
+# Old (news-reactor era) config key → new Reflex key.
+_REFLEX_KEY_RENAMES = {
+    "ACCEPT_NEWS_REACTOR_SIGNALS": "ACCEPT_REFLEX_SIGNALS",
+    "NEWS_REACTOR_WEBHOOK_SECRET": "REFLEX_WEBHOOK_SECRET",
+    "NEWS_SIGNAL_QUANTITY": "REFLEX_SIGNAL_QUANTITY",
+    "NEWS_SIGNAL_MAX_PER_WINDOW": "REFLEX_SIGNAL_MAX_PER_WINDOW",
+    "NEWS_SIGNAL_RATE_WINDOW_SEC": "REFLEX_SIGNAL_RATE_WINDOW_SEC",
+    "NEWS_SIGNAL_MAX_AGE_SEC": "REFLEX_SIGNAL_MAX_AGE_SEC",
+    "NEWS_SIGNAL_MAX_EXPIRY_RETRIES": "REFLEX_SIGNAL_MAX_EXPIRY_RETRIES",
+    "NEWS_SIGNAL_ENTRY_STEPS": "REFLEX_SIGNAL_ENTRY_STEPS",
+    "NEWS_SIGNAL_ENTRY_STEP_SEC": "REFLEX_SIGNAL_ENTRY_STEP_SEC",
+}
+
 def _strip_inline_comment(value: str) -> str:
     """Strip inline `#` comments from a config value, respecting quoted strings."""
     out: list[str] = []
@@ -304,35 +318,35 @@ class Settings(BaseModel):
     # catalyst window.
     simmer_earnings_provider: str = Field(default="off")
 
-    # Torque news-signal ingestion (facades-news-reactor webhook). Off by
-    # default — see docs/torque.md "News-signal ingestion". The endpoint always
+    # Torque Reflex ingestion (facades-news-reactor webhook). Off by
+    # default — see docs/torque.md "Reflex signal ingestion". The endpoint always
     # accepts the POST regardless of this flag (so the sender doesn't need to
     # know Torque's mode); when false it logs-and-drops instead of executing.
-    accept_news_reactor_signals: bool = Field(default=False)
-    news_signal_quantity: int = Field(default=1)
+    accept_reflex_signals: bool = Field(default=False)
+    reflex_signal_quantity: int = Field(default=1)
     # Shared HMAC secret authenticating the webhook caller — this endpoint
     # places real trades, so it fails CLOSED (401) whenever this is unset,
-    # never open-to-anyone. See require_news_signal_auth in routes/torque.py.
-    news_reactor_webhook_secret: str = Field(default="")
+    # never open-to-anyone. See require_reflex_signal_auth in routes/torque.py.
+    reflex_webhook_secret: str = Field(default="")
     # Backstop rate cap on signal-driven orders, independent of everything
     # else (auth, entitlement, idempotency) — a compromised secret or a
     # runaway sender still can't place unbounded orders.
-    news_signal_max_per_window: int = Field(default=10)
-    news_signal_rate_window_sec: int = Field(default=3600)
+    reflex_signal_max_per_window: int = Field(default=10)
+    reflex_signal_rate_window_sec: int = Field(default=3600)
     # An entry signal whose `generated_at` is older than this (or missing /
     # unparseable) when it arrives is dropped as stale — a queued, retried or
     # backfilled signal must never trade as if it were current. Cancels are
     # exempt: unwinding late is still risk-reducing.
-    news_signal_max_age_sec: int = Field(default=180)
+    reflex_signal_max_age_sec: int = Field(default=180)
     # Same-contract rejection: how many later expiries to walk (one at a time)
     # looking for one without a conflicting open bracket before giving up.
-    news_signal_max_expiry_retries: int = Field(default=1)
-    # Entry step-up for news-signal orders: placed at mid, and if not filled
-    # after NEWS_SIGNAL_ENTRY_STEP_SEC it's re-placed one price step higher, up
-    # to NEWS_SIGNAL_ENTRY_STEPS times (never above the ask); still unfilled
+    reflex_signal_max_expiry_retries: int = Field(default=1)
+    # Entry step-up for Reflex orders: placed at mid, and if not filled
+    # after REFLEX_SIGNAL_ENTRY_STEP_SEC it's re-placed one price step higher, up
+    # to REFLEX_SIGNAL_ENTRY_STEPS times (never above the ask); still unfilled
     # after the last step → cancelled. 0 steps = off (rest at mid).
-    news_signal_entry_steps: int = Field(default=5)
-    news_signal_entry_step_sec: float = Field(default=5.0)
+    reflex_signal_entry_steps: int = Field(default=5)
+    reflex_signal_entry_step_sec: float = Field(default=5.0)
     # How often each backend container re-reads public.torque_tickers_setup (s).
     # An edit in the table reaches every container within this window.
     torque_tickers_refresh_sec: int = Field(default=60)
@@ -350,7 +364,7 @@ class Settings(BaseModel):
     # 10% stop / 15% target.
     torque_ext_stop_loss_pct: str = Field(default="10")
     torque_ext_close_target_pct: str = Field(default="15")
-    # Torque page alert when a Reflex (news-reactor) signal arrives — one per
+    # Torque page alert when a Reflex signal arrives — one per
     # signal, a different tone for accepted / refused / cancel. Style: fanfare
     # (rising four-note), siren (two-tone sweep), chime (bright bell triad),
     # klaxon (square-wave horn), arcade (fast 8-bit arpeggio), off. Volume 0-1.
@@ -612,24 +626,29 @@ def _coerce(raw: dict[str, str]) -> dict[str, Any]:
         v = raw["SIMMER_EARNINGS_PROVIDER"].strip().lower()
         out["simmer_earnings_provider"] = v if v in ("off", "yahoo", "nasdaq") else "off"
 
-    if "ACCEPT_NEWS_REACTOR_SIGNALS" in raw:
-        out["accept_news_reactor_signals"] = raw["ACCEPT_NEWS_REACTOR_SIGNALS"].strip().lower() in ("true", "1", "yes", "on")
-    if "NEWS_SIGNAL_QUANTITY" in raw:
-        out["news_signal_quantity"] = int(raw["NEWS_SIGNAL_QUANTITY"])
-    if "NEWS_REACTOR_WEBHOOK_SECRET" in raw:
-        out["news_reactor_webhook_secret"] = raw["NEWS_REACTOR_WEBHOOK_SECRET"]
-    if "NEWS_SIGNAL_MAX_PER_WINDOW" in raw:
-        out["news_signal_max_per_window"] = int(raw["NEWS_SIGNAL_MAX_PER_WINDOW"])
-    if "NEWS_SIGNAL_RATE_WINDOW_SEC" in raw:
-        out["news_signal_rate_window_sec"] = int(raw["NEWS_SIGNAL_RATE_WINDOW_SEC"])
-    if "NEWS_SIGNAL_MAX_AGE_SEC" in raw:
-        out["news_signal_max_age_sec"] = int(raw["NEWS_SIGNAL_MAX_AGE_SEC"])
-    if "NEWS_SIGNAL_MAX_EXPIRY_RETRIES" in raw:
-        out["news_signal_max_expiry_retries"] = int(raw["NEWS_SIGNAL_MAX_EXPIRY_RETRIES"])
-    if "NEWS_SIGNAL_ENTRY_STEPS" in raw:
-        out["news_signal_entry_steps"] = int(raw["NEWS_SIGNAL_ENTRY_STEPS"])
-    if "NEWS_SIGNAL_ENTRY_STEP_SEC" in raw:
-        out["news_signal_entry_step_sec"] = float(raw["NEWS_SIGNAL_ENTRY_STEP_SEC"])
+    # Reflex keys were named after the sender's repo (news-reactor) before
+    # 2026-12; an old config file keeps working — a new key always wins.
+    for _old, _new in _REFLEX_KEY_RENAMES.items():
+        if _new not in raw and _old in raw:
+            raw[_new] = raw[_old]
+    if "ACCEPT_REFLEX_SIGNALS" in raw:
+        out["accept_reflex_signals"] = raw["ACCEPT_REFLEX_SIGNALS"].strip().lower() in ("true", "1", "yes", "on")
+    if "REFLEX_SIGNAL_QUANTITY" in raw:
+        out["reflex_signal_quantity"] = int(raw["REFLEX_SIGNAL_QUANTITY"])
+    if "REFLEX_WEBHOOK_SECRET" in raw:
+        out["reflex_webhook_secret"] = raw["REFLEX_WEBHOOK_SECRET"]
+    if "REFLEX_SIGNAL_MAX_PER_WINDOW" in raw:
+        out["reflex_signal_max_per_window"] = int(raw["REFLEX_SIGNAL_MAX_PER_WINDOW"])
+    if "REFLEX_SIGNAL_RATE_WINDOW_SEC" in raw:
+        out["reflex_signal_rate_window_sec"] = int(raw["REFLEX_SIGNAL_RATE_WINDOW_SEC"])
+    if "REFLEX_SIGNAL_MAX_AGE_SEC" in raw:
+        out["reflex_signal_max_age_sec"] = int(raw["REFLEX_SIGNAL_MAX_AGE_SEC"])
+    if "REFLEX_SIGNAL_MAX_EXPIRY_RETRIES" in raw:
+        out["reflex_signal_max_expiry_retries"] = int(raw["REFLEX_SIGNAL_MAX_EXPIRY_RETRIES"])
+    if "REFLEX_SIGNAL_ENTRY_STEPS" in raw:
+        out["reflex_signal_entry_steps"] = int(raw["REFLEX_SIGNAL_ENTRY_STEPS"])
+    if "REFLEX_SIGNAL_ENTRY_STEP_SEC" in raw:
+        out["reflex_signal_entry_step_sec"] = float(raw["REFLEX_SIGNAL_ENTRY_STEP_SEC"])
     if "TORQUE_TICKERS_REFRESH_SEC" in raw:
         out["torque_tickers_refresh_sec"] = int(raw["TORQUE_TICKERS_REFRESH_SEC"])
     if raw.get("TORQUE_REFLEX_MAX_TRADE_USD", "").strip():

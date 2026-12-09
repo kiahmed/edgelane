@@ -343,3 +343,11 @@ def test_bracket_prices_crossing_three_dollars_are_all_legal():
 def test_plain_float_ticks_behave_exactly_as_before():
     assert teng.round_to_tick(3.37, 0.05) == 3.35 and teng.round_to_tick(3.37, 0.01) == 3.37
     assert teng._ceil_tick(3.01, 0.05) == 3.05 and teng._floor_tick(3.09, 0.05) == 3.05
+
+
+def test_old_news_reactor_config_keys_still_work_new_keys_win():
+    from app.config import _coerce
+    out = _coerce({"ACCEPT_NEWS_REACTOR_SIGNALS": "true", "NEWS_SIGNAL_QUANTITY": "3"})
+    assert out["accept_reflex_signals"] is True and out["reflex_signal_quantity"] == 3
+    out = _coerce({"NEWS_SIGNAL_QUANTITY": "3", "REFLEX_SIGNAL_QUANTITY": "2"})
+    assert out["reflex_signal_quantity"] == 2

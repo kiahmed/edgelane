@@ -14,7 +14,7 @@ import time
 import pytest
 
 from app.routes import torque as troute
-from app.routes.torque import NewsSignalPayload, news_signal
+from app.routes.torque import ReflexSignalPayload, reflex_signal
 
 from .conftest import FakeTradier, FakeRequest
 
@@ -30,22 +30,22 @@ def _payload(**kw):
         rationale="test", tradier_confirmation=None, generated_at=_now_iso(),
     )
     base.update(kw)
-    return NewsSignalPayload(**base)
+    return ReflexSignalPayload(**base)
 
 
 def _cancel_payload(**kw):
     base = dict(source_event_id="evt-1-cancel", headline="retraction", symbol="NDX",
                state="cancel", cancels_event_id="evt-1")
     base.update(kw)
-    return NewsSignalPayload(**base)
+    return ReflexSignalPayload(**base)
 
 
 @pytest.fixture
 def enabled(monkeypatch):
     s = troute.get_settings().model_copy(update={
-        "accept_news_reactor_signals": True,
+        "accept_reflex_signals": True,
         # hermetic: never inherit DEVMODE/sandbox from the local config file
-        "devmode": False, "tradier_env": "production", "news_signal_quantity": 2,
+        "devmode": False, "tradier_env": "production", "reflex_signal_quantity": 2,
     })
     monkeypatch.setattr(troute, "get_settings", lambda: s)
     return s
@@ -67,9 +67,9 @@ def _tools(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _reset_rate_cap():
-    troute._NEWS_SIGNAL_RATE.update(window_start=0.0, count=0)
+    troute._REFLEX_SIGNAL_RATE.update(window_start=0.0, count=0)
     yield
-    troute._NEWS_SIGNAL_RATE.update(window_start=0.0, count=0)
+    troute._REFLEX_SIGNAL_RATE.update(window_start=0.0, count=0)
 
 
 @pytest.fixture(autouse=True)
@@ -89,7 +89,7 @@ def _reset_superseded():
 
 @pytest.fixture(autouse=True)
 def _idempotency_and_correlation(monkeypatch):
-    """Stand-in for Supabase: claim_news_signal + insert_torque_order (records
+    """Stand-in for Supabase: claim_reflex_signal + insert_torque_order (records
     into `inserted`) + get_torque_orders_by_event (reads `inserted` back by
     source_event_id — this IS what the real torque_orders correlation table
     does, just in memory for the test) + upsert_torque_watcher checkpoints."""
@@ -112,13 +112,13 @@ def _idempotency_and_correlation(monkeypatch):
     async def _upsert_watcher(row):
         return True
 
-    monkeypatch.setattr(troute.supabase_admin, "claim_news_signal", _claim)
+    monkeypatch.setattr(troute.supabase_admin, "claim_reflex_signal", _claim)
     outcomes = {}
 
     async def _outcome(source_event_id, outcome, reason):
         outcomes[source_event_id] = (outcome, reason)
         return True
-    monkeypatch.setattr(troute.supabase_admin, "record_news_signal_outcome", _outcome)
+    monkeypatch.setattr(troute.supabase_admin, "record_reflex_signal_outcome", _outcome)
     monkeypatch.setattr(troute.supabase_admin, "insert_torque_order", _insert_order)
     monkeypatch.setattr(troute.supabase_admin, "get_torque_orders_by_event", _by_event)
     monkeypatch.setattr(troute.supabase_admin, "upsert_torque_watcher", _upsert_watcher)
@@ -131,7 +131,7 @@ async def _place_entry(monkeypatch, client):
     async def _fake_resolve(request, user):
         return "tradier", client, "TEST123", True
     monkeypatch.setattr(troute, "resolve_broker", _fake_resolve)
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is True
     return r
 
@@ -147,7 +147,7 @@ async def test_cancel_of_a_never_filled_entry_just_cancels(enabled, monkeypatch)
         return "tradier", client, "TEST123"
     monkeypatch.setattr(troute, "resolve_client_for_uid", _resolve_uid)
 
-    r = await news_signal(_cancel_payload(), FakeRequest(client))
+    r = await reflex_signal(_cancel_payload(), FakeRequest(client))
     assert r["accepted"] is True
     assert r["results"][0]["action"] == "canceled"
     real_orders = [p for p in client.placed if "_modify" not in p]
@@ -166,7 +166,7 @@ async def test_cancel_of_a_filled_entry_closes_at_market_for_the_executed_qty(en
         return "tradier", client, "TEST123"
     monkeypatch.setattr(troute, "resolve_client_for_uid", _resolve_uid)
 
-    r = await news_signal(_cancel_payload(), FakeRequest(client))
+    r = await reflex_signal(_cancel_payload(), FakeRequest(client))
     assert r["accepted"] is True
     result = r["results"][0]
     assert result["action"] == "closed_at_market"
@@ -188,7 +188,7 @@ async def test_cancel_of_a_partially_filled_entry_closes_only_what_executed(enab
         return "tradier", client, "TEST123"
     monkeypatch.setattr(troute, "resolve_client_for_uid", _resolve_uid)
 
-    r = await news_signal(_cancel_payload(), FakeRequest(client))
+    r = await reflex_signal(_cancel_payload(), FakeRequest(client))
     result = r["results"][0]
     assert result["action"] == "closed_at_market"
     assert result["exec_quantity"] == 1.0   # not the full order quantity of 2
@@ -208,19 +208,19 @@ async def test_cancel_supersedes_a_still_running_watcher_on_the_same_entry(enabl
         return "tradier", client, "TEST123"
     monkeypatch.setattr(troute, "resolve_client_for_uid", _resolve_uid)
 
-    await news_signal(_cancel_payload(), FakeRequest(client))
+    await reflex_signal(_cancel_payload(), FakeRequest(client))
     assert "1" in troute._SUPERSEDED
     assert "superseded_reason" in w
 
 
 async def test_cancel_with_no_matching_signal_on_file_is_a_clean_no_op(enabled):
-    r = await news_signal(_cancel_payload(cancels_event_id="evt-never-seen"), FakeRequest(FakeTradier()))
+    r = await reflex_signal(_cancel_payload(cancels_event_id="evt-never-seen"), FakeRequest(FakeTradier()))
     assert r["accepted"] is False
     assert "no orders on file" in r["reason"]
 
 
 async def test_cancel_missing_cancels_event_id_is_dropped(enabled):
-    r = await news_signal(_cancel_payload(cancels_event_id=None), FakeRequest(FakeTradier()))
+    r = await reflex_signal(_cancel_payload(cancels_event_id=None), FakeRequest(FakeTradier()))
     assert r["accepted"] is False
     assert "cancels_event_id" in r["reason"]
 
@@ -229,7 +229,7 @@ async def test_cancel_fails_closed_when_market_is_closed(enabled, monkeypatch):
     async def _closed(request):
         return {"market_state": "CLOSED", "open": False}
     monkeypatch.setattr(troute, "torque_clock", _closed)
-    r = await news_signal(_cancel_payload(), FakeRequest(FakeTradier()))
+    r = await reflex_signal(_cancel_payload(), FakeRequest(FakeTradier()))
     assert r["accepted"] is False
     assert "market is closed" in r["reason"]
 
@@ -243,7 +243,7 @@ async def test_cancel_on_an_account_with_no_broker_connection_is_skipped_not_err
         return None
     monkeypatch.setattr(troute, "resolve_client_for_uid", _no_broker)
 
-    r = await news_signal(_cancel_payload(), FakeRequest(client))
+    r = await reflex_signal(_cancel_payload(), FakeRequest(client))
     assert r["accepted"] is True
     assert r["results"][0]["action"] == "skipped"
 
@@ -270,7 +270,7 @@ async def test_cancel_close_never_sends_market_where_market_orders_are_off(enabl
     monkeypatch.setattr(troute.tcfg, "market_orders_allowed", lambda t: False)
     monkeypatch.setattr(troute, "_package_price", _price)
 
-    r = await news_signal(_cancel_payload(), FakeRequest(client))
+    r = await reflex_signal(_cancel_payload(), FakeRequest(client))
     result = r["results"][0]
     assert result["action"] == action
     real_orders = [p for p in client.placed if "_modify" not in p]
@@ -300,7 +300,7 @@ async def test_cancel_close_in_the_extended_session_crosses_with_a_limit(enabled
     monkeypatch.setattr(troute, "_package_price", _price)
     monkeypatch.setattr(troute, "_in_extended_session", _ext)
 
-    r = await news_signal(_cancel_payload(), FakeRequest(client))
+    r = await reflex_signal(_cancel_payload(), FakeRequest(client))
     real_orders = [p for p in client.placed if "_modify" not in p]
     assert all(p.get("type") != "market" for p in real_orders)
     assert real_orders[-1]["type"] == "limit" and real_orders[-1]["tag"].startswith("torqueCancelLmt")
@@ -318,6 +318,6 @@ async def test_cancel_still_processed_when_reflex_is_off_for_the_ticker(enabled,
     monkeypatch.setattr(troute, "resolve_client_for_uid", _resolve_uid)
     for t in list(troute.tcfg._SETUP):
         troute.tcfg._SETUP[t] = {**troute.tcfg._SETUP[t], "reflex_enabled": False}
-    r = await news_signal(_cancel_payload(), FakeRequest(client))
+    r = await reflex_signal(_cancel_payload(), FakeRequest(client))
     assert "Reflex signals are off" not in str(r.get("reason"))
     assert r.get("results"), r                   # the cancel reached the accounts it fanned out to

@@ -3,9 +3,9 @@
 
 Reusable operator tool — not a pytest test — for verifying the deployed
 webhook end to end: auth, idempotency, market-hours gate, fan-out. Signs the
-request exactly like facades-news-reactor does (see require_news_signal_auth
+request exactly like facades-news-reactor does (see require_reflex_signal_auth
 in market/backend/app/routes/torque.py): HMAC-SHA256 of
-"{timestamp}.{raw body}" with NEWS_REACTOR_WEBHOOK_SECRET, sent as
+"{timestamp}.{raw body}" with REFLEX_WEBHOOK_SECRET, sent as
 X-Signal-Signature/X-Signal-Timestamp.
 
 THIS CAN PLACE A REAL ORDER on whichever account is currently entitled to
@@ -15,8 +15,8 @@ gate what CAN process a signal, not what it trades with. Nothing here checks
 that for you; know which account is qualified and what it's connected to
 before pointing this at a live, deployed backend during market hours.
 
-Config: reads NEWS_REACTOR_WEBHOOK_SECRET from edgelane_market.config (repo
-root) by default, or --secret / $NEWS_REACTOR_WEBHOOK_SECRET. Never prints
+Config: reads REFLEX_WEBHOOK_SECRET from edgelane_market.config (repo
+root) by default, or --secret / $REFLEX_WEBHOOK_SECRET. Never prints
 the secret itself.
 
 Usage:
@@ -57,7 +57,7 @@ def _load_secret(config_path: Path) -> str:
         return ""
     for line in config_path.read_text().splitlines():
         line = line.strip()
-        if line.startswith("NEWS_REACTOR_WEBHOOK_SECRET="):
+        if line.startswith("REFLEX_WEBHOOK_SECRET="):
             return line.split("=", 1)[1].strip().strip('"').strip("'")
     return ""
 
@@ -95,13 +95,13 @@ def main() -> int:
     ap.add_argument("--source-event-id", default=None, help="defaults to a fresh uuid")
     ap.add_argument("--cancel", metavar="SOURCE_EVENT_ID", default=None,
                     help="send a cancel for a prior signal's source_event_id instead of a fresh entry")
-    ap.add_argument("--secret", default=None, help="overrides NEWS_REACTOR_WEBHOOK_SECRET from config")
+    ap.add_argument("--secret", default=None, help="overrides REFLEX_WEBHOOK_SECRET from config")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     args = ap.parse_args()
 
     secret = args.secret or _load_secret(args.config)
     if not secret:
-        print(f"ERROR: no NEWS_REACTOR_WEBHOOK_SECRET found in {args.config} (or pass --secret)",
+        print(f"ERROR: no REFLEX_WEBHOOK_SECRET found in {args.config} (or pass --secret)",
               file=sys.stderr)
         return 1
 

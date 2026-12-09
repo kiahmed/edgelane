@@ -9,7 +9,7 @@ async def test_signals_feed_returns_latest_with_outcome(monkeypatch):
     async def _recent(limit=20):
         seen["limit"] = limit
         return rows
-    monkeypatch.setattr(troute.supabase_admin, "get_recent_news_signals", _recent)
+    monkeypatch.setattr(troute.supabase_admin, "get_recent_reflex_signals", _recent)
     r = await troute.torque_signals(limit=500)
     assert r == {"signals": rows, "ok": True} and seen["limit"] == 50     # capped
 
@@ -17,7 +17,7 @@ async def test_signals_feed_returns_latest_with_outcome(monkeypatch):
 async def test_signals_feed_read_failure_is_flagged(monkeypatch):
     async def _none(limit=20):
         return None
-    monkeypatch.setattr(troute.supabase_admin, "get_recent_news_signals", _none)
+    monkeypatch.setattr(troute.supabase_admin, "get_recent_reflex_signals", _none)
     assert await troute.torque_signals() == {"signals": [], "ok": False}
 
 

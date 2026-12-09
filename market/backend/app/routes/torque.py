@@ -181,7 +181,7 @@ _CLOSE_RETRY_DELAY = 2.0
 # entry_order_id -> watcher state dict (also holds the asyncio task ref so it's
 # not garbage-collected mid-flight).
 _WATCHERS: dict[str, dict] = {}
-# entry_order_id -> last recorded status, for news-signal orders placed in the
+# entry_order_id -> last recorded status, for Reflex orders placed in the
 # last 24h (from Supabase torque_orders, refreshed every _SIGNAL_ORDERS_TTL).
 # Lets the orders panel flag signal orders — Tradier drops the `tag` on OTOCO
 # brackets, so the torqueNews tag alone can't identify them — and keep each
@@ -618,7 +618,7 @@ def strike_too_far(spot: float, contracts: list[dict], side: str, strike: float)
     return abs(grid.index(strike) - near) > 1
 
 
-# ── max $ per Reflex trade ──────────────────────────────────────────────────
+# ── max $ per Reflex contract ──────────────────────────────────────────────────
 # Fails CLOSED: a failed read never loosens the cap. An account whose override
 # can't be read uses its last value read OK, else the entry is refused; a failed
 # global read keeps the last good value, else the entry is refused.
@@ -1065,7 +1065,7 @@ class PlaceRequest(BaseModel):
     dry_run: bool = False                 # preview-only: validate entry+close, place nothing
     account_id: str | None = None
     # Entry tag prefix — default "torque" for every normal UI-placed order.
-    # Internal callers (e.g. the news-signal webhook) override this so their
+    # Internal callers (e.g. the Reflex webhook) override this so their
     # orders are visibly distinguishable in the orders/history table and can
     # be detected client-side (for the sound alert) without special-casing
     # the execution path itself.
@@ -1343,9 +1343,11 @@ async def torque_place(req: PlaceRequest, request: Request,
             cap = await _reflex_trade_cap(akey, arow)
             if cap is None:
                 raise HTTPException(503, "couldn't read the Reflex trade cap — not placed")
-            cost = abs(float(req.limit_price)) * 100.0 * int(req.quantity)
+            # The cap is PER CONTRACT (one option = limit × 100), not per order:
+            # a 2-contract strong entry may cost up to 2 × cap.
+            cost = abs(float(req.limit_price)) * 100.0
             if cost > cap:
-                raise HTTPException(400, f"over the ${cap:,.0f} max per Reflex trade (this one ${cost:,.0f})")
+                raise HTTPException(400, f"over the ${cap:,.0f} max per Reflex contract (this one ${cost:,.0f})")
         if ext_exits:
             txn("extended-hours exits armed", symbol=req.symbol, strategy=req.strategy,
                 stop_pct=ext_exits[0], target_pct=ext_exits[1])
@@ -1562,9 +1564,9 @@ async def torque_place(req: PlaceRequest, request: Request,
             await client.close()
 
 
-# ── news-signal ingestion (facades-news-reactor) ────────────────────────────
-class NewsSignalPayload(BaseModel):
-    """See ../../docs/torque.md 'News-signal ingestion' and the sibling repo's
+# ── Reflex ingestion (facades-news-reactor) ────────────────────────────
+class ReflexSignalPayload(BaseModel):
+    """See ../../docs/torque.md 'Reflex signal ingestion' and the sibling repo's
     docs/torque-integration-proposal.md — this mirrors that payload exactly.
 
     `state`/`cancels_event_id` are the CANCEL extension: a normal directional
@@ -1593,36 +1595,36 @@ class NewsSignalPayload(BaseModel):
     strength: dict | None = None
 
 
-_NEWS_DIRECTION_STRATEGY = {"bullish": "long_call", "bearish": "long_put"}
-_NEWS_SIGNAL_TS_WINDOW_SEC = 300   # +/-5min — bounds how long a captured request stays replayable
-_NEWS_SIGNAL_RATE: dict = {"window_start": 0.0, "count": 0}
+_REFLEX_DIRECTION_STRATEGY = {"bullish": "long_call", "bearish": "long_put"}
+_REFLEX_SIGNAL_TS_WINDOW_SEC = 300   # +/-5min — bounds how long a captured request stays replayable
+_REFLEX_SIGNAL_RATE: dict = {"window_start": 0.0, "count": 0}
 
 
-async def require_news_signal_auth(request: Request) -> None:
+async def require_reflex_signal_auth(request: Request) -> None:
     """HMAC-signed webhook auth for POST /webhook/news_signal — this endpoint
     places real trades, so it authenticates the CALLER, not just what the
     payload is allowed to do (every other check on this route constrains
     WHAT gets traded; this is the only one that checks WHO is asking).
-    Fails CLOSED (401) whenever NEWS_REACTOR_WEBHOOK_SECRET is unset —
+    Fails CLOSED (401) whenever REFLEX_WEBHOOK_SECRET is unset —
     "unconfigured" must mean "closed," never "open to anyone who can reach
     this host."
 
     Signature: hex HMAC-SHA256 of "{X-Signal-Timestamp}.{raw body}" using the
     shared secret, in the `X-Signal-Signature` header. The timestamp must be
-    within _NEWS_SIGNAL_TS_WINDOW_SEC of now, so a captured request can't be
-    replayed indefinitely — source_event_id idempotency (claim_news_signal,
+    within _REFLEX_SIGNAL_TS_WINDOW_SEC of now, so a captured request can't be
+    replayed indefinitely — source_event_id idempotency (claim_reflex_signal,
     below) is the second, independent layer against replay, covering both
     the window itself and the sender's own legitimate retries."""
-    secret = (get_settings().news_reactor_webhook_secret or "").strip()
+    secret = (get_settings().reflex_webhook_secret or "").strip()
     if not secret:
-        raise HTTPException(401, "news-signal webhook not configured")
+        raise HTTPException(401, "Reflex webhook not configured")
     ts_header = request.headers.get("X-Signal-Timestamp", "")
     sig_header = request.headers.get("X-Signal-Signature", "")
     try:
         ts = int(ts_header)
     except ValueError:
         raise HTTPException(401, "missing or invalid X-Signal-Timestamp")
-    if abs(time.time() - ts) > _NEWS_SIGNAL_TS_WINDOW_SEC:
+    if abs(time.time() - ts) > _REFLEX_SIGNAL_TS_WINDOW_SEC:
         raise HTTPException(401, "stale timestamp")
     raw = await request.body()
     expected = hmac.new(secret.encode(), f"{ts_header}.".encode() + raw, hashlib.sha256).hexdigest()
@@ -1630,16 +1632,16 @@ async def require_news_signal_auth(request: Request) -> None:
         raise HTTPException(401, "invalid signature")
 
 
-def _news_signal_rate_ok(settings) -> bool:
+def _reflex_signal_rate_ok(settings) -> bool:
     """Fixed-window backstop cap on signal-driven orders, independent of
     auth/entitlement/idempotency — a compromised secret or a malfunctioning
     sender still can't place unbounded orders."""
     now = time.time()
-    if now - _NEWS_SIGNAL_RATE["window_start"] >= settings.news_signal_rate_window_sec:
-        _NEWS_SIGNAL_RATE.update(window_start=now, count=0)
-    if _NEWS_SIGNAL_RATE["count"] >= settings.news_signal_max_per_window:
+    if now - _REFLEX_SIGNAL_RATE["window_start"] >= settings.reflex_signal_rate_window_sec:
+        _REFLEX_SIGNAL_RATE.update(window_start=now, count=0)
+    if _REFLEX_SIGNAL_RATE["count"] >= settings.reflex_signal_max_per_window:
         return False
-    _NEWS_SIGNAL_RATE["count"] += 1
+    _REFLEX_SIGNAL_RATE["count"] += 1
     return True
 
 
@@ -1670,26 +1672,26 @@ async def _is_sandbox_account(uid) -> bool:
             and (cfg.get("tradier_env") or "").lower() == "sandbox")
 
 
-def _news_signal_exit_pcts(symbol: str) -> tuple[float, float]:
-    """(stop_loss_pct, close_target_pct) for a news-signal entry on `symbol`:
+def _reflex_signal_exit_pcts(symbol: str) -> tuple[float, float]:
+    """(stop_loss_pct, close_target_pct) for a Reflex entry on `symbol`:
     the ticker's torque_tickers_setup values, else the code defaults. A value
     outside what PlaceRequest accepts (stop 1-99, target 1-500) falls back to
     the default with a warning instead of failing the signal."""
     stop = tcfg.stop_loss_default(symbol)
     if stop is None or not (1 <= float(stop) <= 99):
         if stop is not None:
-            log.warning("news_signal: %s stop_loss_default=%s out of range — using %s",
+            log.warning("reflex_signal: %s stop_loss_default=%s out of range — using %s",
                         symbol, stop, tcfg.DEFAULT_STOP_LOSS_PCT)
         stop = tcfg.DEFAULT_STOP_LOSS_PCT
     target = tcfg.close_target_default(symbol)
     if not (1 <= float(target) <= 500):
-        log.warning("news_signal: %s close_target_default=%s out of range — using %s",
+        log.warning("reflex_signal: %s close_target_default=%s out of range — using %s",
                     symbol, target, tcfg.DEFAULT_CLOSE_TARGET_PCT)
         target = tcfg.DEFAULT_CLOSE_TARGET_PCT
     return float(stop), float(target)
 
 
-async def _place_news_signal_for_uid(uid, *, request, source_event_id, symbol, strategy,
+async def _place_reflex_signal_for_uid(uid, *, request, source_event_id, symbol, strategy,
                                      legs, is_single, entry_type, tick,
                                      limit_price, stop_pct, quantity, target_pct=None,
                                      sandbox_only: bool = False, expiration=None,
@@ -1709,7 +1711,7 @@ async def _place_news_signal_for_uid(uid, *, request, source_event_id, symbol, s
     if "torque" not in tools:
         return {"uid": uid, "accepted": False, "reason": "not entitled to torque"}
     if "news-reactor" not in tools:
-        return {"uid": uid, "accepted": False, "reason": "not entitled to news-reactor"}
+        return {"uid": uid, "accepted": False, "reason": "not entitled to Reflex (news-reactor)"}
     if sandbox_only and not await _is_sandbox_account(uid):
         return {"uid": uid, "accepted": False,
                 "reason": "market closed — out-of-hours test mode only trades Tradier sandbox accounts"}
@@ -1718,7 +1720,7 @@ async def _place_news_signal_for_uid(uid, *, request, source_event_id, symbol, s
         symbol=symbol, strategy=strategy, legs=legs, order_type="limit",
         limit_price=limit_price, quantity=quantity,
         auto_close=True, stop_loss_pct=stop_pct, confirm=True, tag_prefix="torqueNews",
-        close_target_pct=(target_pct if target_pct is not None else _news_signal_exit_pcts(symbol)[1]),
+        close_target_pct=(target_pct if target_pct is not None else _reflex_signal_exit_pcts(symbol)[1]),
     )
     try:
         result = await torque_place(place_req, request, user=user)
@@ -1834,7 +1836,7 @@ async def _build_next_expiry(client, symbol: str, strategy: str, after_exp: str,
     return None
 
 
-# ── news-signal CANCEL: unwind a prior signal by source_event_id ───────────
+# ── Reflex CANCEL: unwind a prior signal by source_event_id ───────────
 _SUPERSEDED: set[str] = set()   # entry_order_ids closed out-of-band by a cancel signal
 
 
@@ -1862,7 +1864,7 @@ _BRACKET_CLASSES = {"oto", "otoco", "oco"}
 def _entry_state(o: dict) -> tuple[str, float, float]:
     """(entry status, entry exec qty, qty still open) for an order.
 
-    A news-signal entry is an OTOCO bracket (entry + profit leg + stop leg).
+    A Reflex entry is an OTOCO bracket (entry + profit leg + stop leg).
     Tradier reports the ENTRY's fill on the bracket's first leg, not on the
     parent — the parent can still read "open" (exits resting) after the entry
     has filled, and carries no exec_quantity of its own. Reading the parent
@@ -1927,13 +1929,13 @@ async def _cancel_or_close_entry(client, account_id, order_id, quantity):
     return "needs_attention", 0.0
 
 
-# ── news-signal entry step-up ─────────────────────────────────────────────
+# ── Reflex entry step-up ─────────────────────────────────────────────
 _CANCELLED_SIGNALS: set[str] = set()    # source_event_ids a cancel signal has targeted (this container)
 _CHASE_TASKS: set = set()               # strong refs, so running step-ups aren't garbage-collected
 
 
 def _spawn_entry_chase(uid: str, entry_order_id: str, info: dict, common: dict) -> None:
-    if int(get_settings().news_signal_entry_steps) <= 0:
+    if int(get_settings().reflex_signal_entry_steps) <= 0:
         return
     t = asyncio.create_task(_chase_entry_fill(uid, str(entry_order_id), common=common, **info))
     _CHASE_TASKS.add(t)
@@ -1957,19 +1959,19 @@ async def _signal_cancelled(source_event_id: str) -> bool:
 
 async def _chase_entry_fill(uid: str, entry_order_id: str, *, limit_price: float, ask: float | None,
                             tick, legs: list[dict], expiration, attempt: int, common: dict) -> None:
-    """Step a news-signal entry up from mid until it fills.
+    """Step a Reflex entry up from mid until it fills.
 
-    Every NEWS_SIGNAL_ENTRY_STEP_SEC: if the entry is still unfilled, cancel
+    Every REFLEX_SIGNAL_ENTRY_STEP_SEC: if the entry is still unfilled, cancel
     it, confirm the cancel took (a fill can land in between — never re-place
     on top of one), then re-place the same bracket one price step higher,
-    never above the ask captured at build. After NEWS_SIGNAL_ENTRY_STEPS steps
+    never above the ask captured at build. After REFLEX_SIGNAL_ENTRY_STEPS steps
     a still-unfilled entry is cancelled. Stops the moment the entry fills, the
     order dies, or a cancel signal for this trade arrives (the cancel handler
     then owns the order). Each re-placed order is its own torque_orders row;
     each superseded one is recorded as canceled with the reason."""
     settings = get_settings()
-    steps = max(0, int(settings.news_signal_entry_steps))
-    wait = max(0.0, float(settings.news_signal_entry_step_sec))
+    steps = max(0, int(settings.reflex_signal_entry_steps))
+    wait = max(0.0, float(settings.reflex_signal_entry_step_sec))
     sid = str(common["source_event_id"])
     resolved = await resolve_client_for_uid(uid)
     if not resolved:
@@ -2028,7 +2030,7 @@ async def _chase_entry_fill(uid: str, entry_order_id: str, *, limit_price: float
                 return                     # filled (bracket exits live) or already closed out
             if n > steps:
                 if await _cancel_unfilled(cur_id, f"no fill after {steps} price steps (last {cur_px})") == "canceled":
-                    txn("news_signal entry gave up", id=sid, uid=uid, order_id=cur_id, last=cur_px)
+                    txn("reflex_signal entry gave up", id=sid, uid=uid, order_id=cur_id, last=cur_px)
                 return
             new_px = teng.round_to_tick(cur_px + teng._tick_at(cur_px, tick), tick)
             if ask:
@@ -2039,7 +2041,7 @@ async def _chase_entry_fill(uid: str, entry_order_id: str, *, limit_price: float
                 return
             if await _signal_cancelled(sid):
                 return
-            res = await _place_news_signal_for_uid(
+            res = await _place_reflex_signal_for_uid(
                 uid, legs=legs, tick=tick, limit_price=new_px, expiration=expiration,
                 attempt=attempt, entry_ask=ask, **common)
             res.pop("_chase", None)
@@ -2047,7 +2049,7 @@ async def _chase_entry_fill(uid: str, entry_order_id: str, *, limit_price: float
                 log.warning("entry step-up: re-place at %s failed for %s: %s", new_px, uid, res.get("reason"))
                 return
             cur_id, cur_px = str(res["entry_order_id"]), new_px
-            txn("news_signal entry stepped", id=sid, uid=uid, step=n, price=new_px, order_id=cur_id)
+            txn("reflex_signal entry stepped", id=sid, uid=uid, step=n, price=new_px, order_id=cur_id)
             if await _signal_cancelled(sid):
                 await _cancel_unfilled(cur_id, "cancel signal arrived during step-up")
                 return
@@ -2125,7 +2127,7 @@ async def _close_one_signal_order(row: dict, *, sandbox_only: bool = False) -> d
             pass
 
 
-async def _handle_cancel_signal(payload: "NewsSignalPayload", request: Request) -> dict:
+async def _handle_cancel_signal(payload: "ReflexSignalPayload", request: Request) -> dict:
     """Unwind every order a prior signal (`payload.cancels_event_id`) placed,
     across every account it fanned out to: close at market whatever actually
     executed (only the executed quantity), or simply let the cancel stand for
@@ -2158,7 +2160,7 @@ async def _handle_cancel_signal(payload: "NewsSignalPayload", request: Request) 
                 r.get("reason") or f"cancel signal {payload.source_event_id}")
         except Exception as e:
             log.warning("torque_orders status update failed for %s: %s", r.get("entry_order_id"), e)
-    TXN.info("news_signal cancel %s -> %s: %d account(s) processed",
+    TXN.info("reflex_signal cancel %s -> %s: %d account(s) processed",
              payload.source_event_id, payload.cancels_event_id, len(results))
     out = {"ok": True, "accepted": True, "cancels_event_id": payload.cancels_event_id,
            "results": results + skipped}
@@ -2196,9 +2198,9 @@ async def _market_gate_sandbox_only(request: Request, symbol: str | None = None
     return (True, reason) if (s.devmode or s.tradier_env == "sandbox") else (None, reason)
 
 
-@router.post("/webhook/news_signal", dependencies=[Depends(require_news_signal_auth)])
-async def news_signal(payload: NewsSignalPayload, request: Request):
-    """Receive a directional news signal ONCE and fan it out, backend-side,
+@router.post("/webhook/news_signal", dependencies=[Depends(require_reflex_signal_auth)])
+async def reflex_signal(payload: ReflexSignalPayload, request: Request):
+    """Receive a directional Reflex signal ONCE and fan it out, backend-side,
     to every qualified account — the sender posts a single time and forgets;
     Torque decides how many accounts act on it, not the reverse. Each
     qualifying account places it through Torque's own place() path — same
@@ -2223,7 +2225,7 @@ async def news_signal(payload: NewsSignalPayload, request: Request):
     across every qualified account, so they all act on the identical quote
     rather than staggered re-fetches drifting apart.
 
-    Authentication (require_news_signal_auth, above) happens before any of
+    Authentication (require_reflex_signal_auth, above) happens before any of
     this runs and fails CLOSED — everything below authenticates WHAT gets
     traded, not WHO is asking. ALWAYS returns 200/ok:true past that point
     regardless of outcome — the proposal is explicit that the sender must not
@@ -2233,9 +2235,9 @@ async def news_signal(payload: NewsSignalPayload, request: Request):
     is a log-and-drop, never an error response.
     """
     settings = get_settings()
-    if not settings.accept_news_reactor_signals:
-        TXN.info("news_signal dropped (feature off): %s", payload.source_event_id)
-        return {"ok": True, "accepted": False, "reason": "ACCEPT_NEWS_REACTOR_SIGNALS is off"}
+    if not settings.accept_reflex_signals:
+        TXN.info("reflex_signal dropped (feature off): %s", payload.source_event_id)
+        return {"ok": True, "accepted": False, "reason": "ACCEPT_REFLEX_SIGNALS is off"}
 
     # Idempotency: a replay of an already-authenticated request (within the
     # signature's timestamp window) or the sender's own legitimate retry must
@@ -2243,12 +2245,12 @@ async def news_signal(payload: NewsSignalPayload, request: Request):
     # never even reaches the rate cap or does any real work. The same insert
     # also persists the full signal (payload + key fields) — this table is the
     # first place a signal lands. Supabase, not DuckDB — see
-    # supabase_admin.claim_news_signal's docstring.
-    if not await supabase_admin.claim_news_signal(payload.source_event_id, _signal_log_row(payload)):
-        TXN.info("news_signal duplicate or idempotency check failed: %s", payload.source_event_id)
+    # supabase_admin.claim_reflex_signal's docstring.
+    if not await supabase_admin.claim_reflex_signal(payload.source_event_id, _signal_log_row(payload)):
+        TXN.info("reflex_signal duplicate or idempotency check failed: %s", payload.source_event_id)
         return {"ok": True, "accepted": False, "reason": "duplicate source_event_id or idempotency check failed"}
 
-    result = await _news_signal_after_claim(payload, request, settings)
+    result = await _reflex_signal_after_claim(payload, request, settings)
     # Outcome onto the log row — only for signals THIS request claimed (a
     # duplicate above must never overwrite the original's recorded outcome).
     try:
@@ -2256,12 +2258,12 @@ async def news_signal(payload: NewsSignalPayload, request: Request):
         outcome = result.get("outcome") or (
             "dropped" if not result.get("accepted") else
             "cancel_processed" if is_cancel else "placed")
-        txn("news_signal outcome", id=payload.source_event_id, state=payload.state or "entry",
+        txn("reflex_signal outcome", id=payload.source_event_id, state=payload.state or "entry",
             symbol=payload.symbol, outcome=outcome, reason=result.get("reason"))
-        await supabase_admin.record_news_signal_outcome(
+        await supabase_admin.record_reflex_signal_outcome(
             payload.source_event_id, outcome, result.get("reason"))
     except Exception as e:
-        log.warning("news_signal outcome log failed for %s: %s", payload.source_event_id, e)
+        log.warning("reflex_signal outcome log failed for %s: %s", payload.source_event_id, e)
     return result
 
 
@@ -2275,7 +2277,7 @@ def _parse_generated_at(value: str | None) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def _signal_log_row(payload: NewsSignalPayload) -> dict:
+def _signal_log_row(payload: ReflexSignalPayload) -> dict:
     """Everything the signal log stores beyond the key. `generated_at` is
     only included when it parses — a malformed value must not fail the claim
     insert (that would silently drop the signal as a "duplicate"); the raw
@@ -2291,7 +2293,7 @@ def _signal_log_row(payload: NewsSignalPayload) -> dict:
     }
 
 
-def _stale_reason(payload: NewsSignalPayload, max_age_sec: int) -> str | None:
+def _stale_reason(payload: ReflexSignalPayload, max_age_sec: int) -> str | None:
     """Why an ENTRY signal is too old (or of unknown age) to trade, or None.
     Measured from `generated_at` — when the signal was produced — not the
     request signature's timestamp, which only says when it was SENT: a
@@ -2307,7 +2309,7 @@ def _stale_reason(payload: NewsSignalPayload, max_age_sec: int) -> str | None:
     return None
 
 
-async def _handle_active_nudge(payload: NewsSignalPayload) -> dict:
+async def _handle_active_nudge(payload: ReflexSignalPayload) -> dict:
     """`state: "active"` — Reflex saying an entry it sent is building or fading.
     Muted phase: logged with the entry it refers to (the claim already stored the
     full payload), never acted on. Unknown / unplaced entry → not accepted."""
@@ -2320,12 +2322,12 @@ async def _handle_active_nudge(payload: NewsSignalPayload) -> dict:
         rows = []
     if not rows:
         return {"ok": True, "accepted": False, "outcome": "ignored", "reason": f"no order for {ref}"}
-    TXN.info("news_signal nudge %s for %s: %s %s", payload.source_event_id, ref,
+    TXN.info("reflex_signal nudge %s for %s: %s %s", payload.source_event_id, ref,
              payload.trend or "?", json.dumps(payload.since_entry or {})[:200])
     return {"ok": True, "accepted": True, "outcome": "logged", "action": "logged"}
 
 
-async def _news_signal_after_claim(payload: NewsSignalPayload, request: Request, settings) -> dict:
+async def _reflex_signal_after_claim(payload: ReflexSignalPayload, request: Request, settings) -> dict:
     """Everything past the idempotency claim — split out so the route can
     record whatever this decides onto the signal's log row."""
     state = (payload.state or "confirmed").strip().lower()
@@ -2340,9 +2342,9 @@ async def _news_signal_after_claim(payload: NewsSignalPayload, request: Request,
     # Staleness applies to entries only: a late CANCEL is still worth acting
     # on (unwinding is risk-reducing), a late ENTRY never is.
     if not is_cancel:
-        stale = _stale_reason(payload, settings.news_signal_max_age_sec)
+        stale = _stale_reason(payload, settings.reflex_signal_max_age_sec)
         if stale:
-            TXN.info("news_signal %s dropped: %s", payload.source_event_id, stale)
+            TXN.info("reflex_signal %s dropped: %s", payload.source_event_id, stale)
             return {"ok": True, "accepted": False, "reason": stale}
 
     if is_cancel:
@@ -2354,7 +2356,7 @@ async def _news_signal_after_claim(payload: NewsSignalPayload, request: Request,
 
     # Pure in-memory refusals first, so a signal refused for its direction or
     # ticker never uses up the rate cap meant for signals that can trade.
-    strategy = _NEWS_DIRECTION_STRATEGY.get((payload.direction or "").lower())
+    strategy = _REFLEX_DIRECTION_STRATEGY.get((payload.direction or "").lower())
     if not strategy:
         return {"ok": True, "accepted": False, "reason": f"unrecognized direction {payload.direction!r}"}
 
@@ -2364,7 +2366,7 @@ async def _news_signal_after_claim(payload: NewsSignalPayload, request: Request,
     if not tcfg.reflex_enabled(symbol):
         return {"ok": True, "accepted": False, "reason": f"Reflex signals are off for {symbol}"}
 
-    if not _news_signal_rate_ok(settings):
+    if not _reflex_signal_rate_ok(settings):
         return {"ok": True, "accepted": False, "reason": "signal rate cap exceeded"}
 
     # Defensive belt-and-suspenders — facades-news-reactor already enforces
@@ -2384,7 +2386,7 @@ async def _news_signal_after_claim(payload: NewsSignalPayload, request: Request,
     # config to keep in sync with the database.
     uids = await supabase_admin.get_users_with_tool("news-reactor")
     if not uids:
-        return {"ok": True, "accepted": False, "reason": "no accounts entitled to news-reactor"}
+        return {"ok": True, "accepted": False, "reason": "no accounts entitled to Reflex (news-reactor)"}
 
     try:
         build = await torque_build(BuildRequest(symbol=symbol, strategy=strategy), request)
@@ -2412,15 +2414,15 @@ async def _news_signal_after_claim(payload: NewsSignalPayload, request: Request,
     # torque_tickers_setup (stop_loss_default / close_target_default) when set,
     # else the code defaults (30% / 30%). Never the Torque page's saved per-
     # account stop setting — Reflex keeps its own rules.
-    stop_pct, target_pct = _news_signal_exit_pcts(symbol)
+    stop_pct, target_pct = _reflex_signal_exit_pcts(symbol)
     if await _in_extended_session(_client(request)):
         stop_pct, target_pct = await ext_exit_pcts(symbol)   # place() arms these anyway
     common = dict(request=request, source_event_id=payload.source_event_id, symbol=symbol,
                   strategy=strategy, is_single=True, entry_type="debit", stop_pct=stop_pct,
                   target_pct=target_pct,
-                  quantity=settings.news_signal_quantity, sandbox_only=sandbox_only)
+                  quantity=settings.reflex_signal_quantity, sandbox_only=sandbox_only)
     results = [
-        await _place_news_signal_for_uid(
+        await _place_reflex_signal_for_uid(
             uid, legs=build["legs"], tick=build["tick"], limit_price=limit_price,
             expiration=build.get("expiration"), entry_ask=price.get("abs_ask"), **common)
         for uid in uids
@@ -2428,7 +2430,7 @@ async def _news_signal_after_claim(payload: NewsSignalPayload, request: Request,
 
     # Same-contract conflict: an earlier signal's bracket already holds exit
     # orders on this exact contract, so the broker rejects a second bracket on
-    # it. Walk forward one expiry at a time (up to NEWS_SIGNAL_MAX_EXPIRY_RETRIES)
+    # it. Walk forward one expiry at a time (up to REFLEX_SIGNAL_MAX_EXPIRY_RETRIES)
     # until one takes — each an independent trade with its own bracket; a later
     # CANCEL for this signal finds it through torque_orders like any other order.
     conflicted = [i for i, r in enumerate(results) if r.get("position_conflict")]
@@ -2449,7 +2451,7 @@ async def _news_signal_after_claim(payload: NewsSignalPayload, request: Request,
                 next_after[after_exp] = (nxt, lim)
             return next_after[after_exp]
 
-        max_hops = max(0, int(settings.news_signal_max_expiry_retries))
+        max_hops = max(0, int(settings.reflex_signal_max_expiry_retries))
         for i in conflicted:
             cur, first_reason = results[i], results[i].get("reason")
             last_exp = build.get("expiration") or ""
@@ -2458,7 +2460,7 @@ async def _news_signal_after_claim(payload: NewsSignalPayload, request: Request,
                 if not lim:
                     cur["reason"] += " — no usable next expiry to retry on"
                     break
-                cur = await _place_news_signal_for_uid(
+                cur = await _place_reflex_signal_for_uid(
                     cur["uid"], legs=nxt["legs"], tick=nxt["tick"], limit_price=lim,
                     expiration=nxt["expiration"], attempt=attempt,
                     entry_ask=nxt["price"].get("abs_ask"), **common)
@@ -2477,7 +2479,7 @@ async def _news_signal_after_claim(payload: NewsSignalPayload, request: Request,
             _spawn_entry_chase(r["uid"], r["entry_order_id"], info, common)
 
     placed = [r for r in results if r["accepted"]]
-    TXN.info("news_signal %s %s %s @ %.2f: %d/%d accounts placed",
+    TXN.info("reflex_signal %s %s %s @ %.2f: %d/%d accounts placed",
              payload.source_event_id, symbol, strategy, limit_price, len(placed), len(results))
     out = {"ok": True, "accepted": len(placed) > 0, "symbol": symbol, "strategy": strategy,
            "limit_price": limit_price, "stop_loss_pct": stop_pct, "close_target_pct": target_pct,
@@ -3058,7 +3060,7 @@ def _signal_status_code(o: dict) -> str:
 
 
 async def _known_signal_orders() -> dict[str, str | None]:
-    """entry_order_id -> recorded status for news-signal orders from the last
+    """entry_order_id -> recorded status for Reflex orders from the last
     24h, cached _SIGNAL_ORDERS_TTL. On a read failure keeps serving the last
     good copy — the orders panel must never break over this."""
     now = time.time()
@@ -3157,11 +3159,11 @@ def _alert_style() -> str:
 
 @router.get("/torque/signals", dependencies=_GATE)
 async def torque_signals(limit: int = 20):
-    """Latest Reflex (news-reactor) signals Torque received, newest first, with
+    """Latest Reflex signals Torque received, newest first, with
     the outcome it reached (placed / dropped / cancel_processed; null while
     still being processed). The page polls this to play its arrival alert —
     a refusal never creates an order, so the orders feed can't show it."""
-    rows = await supabase_admin.get_recent_news_signals(max(1, min(int(limit), 50)))
+    rows = await supabase_admin.get_recent_reflex_signals(max(1, min(int(limit), 50)))
     return {"signals": rows or [], "ok": rows is not None}
 
 
@@ -3273,7 +3275,7 @@ async def torque_orders(request: Request, account_id: str | None = None,
                 "price": teng._f(o.get("price")), "avg_fill_price": teng._f(o.get("avg_fill_price")),
                 "duration": o.get("duration"), "tag": tag,
                 "create_date": o.get("create_date"),
-                "news_signal": is_signal,
+                "reflex_signal": is_signal,
                 # what a bracket actually has live (entry / TP / SL / guardian)
                 "bracket_status": _bracket_label(o, g_by_sym, g_settings),
             }
@@ -3283,7 +3285,7 @@ async def torque_orders(request: Request, account_id: str | None = None,
             # (pending → filled/canceled/rejected/expired). Account-scoped, so it's the
             # same list from every tab, and the status is the broker's own — no per-tab
             # tracking to drift. Torque tags its orders "torque…" / "torqueClose…", but
-            # Tradier drops the tag on OTOCO brackets, so news-signal orders are also
+            # Tradier drops the tag on OTOCO brackets, so Reflex orders are also
             # recognised by id (torque_orders).
             if tag.lower().startswith("torque") or is_signal:
                 history.append(row)

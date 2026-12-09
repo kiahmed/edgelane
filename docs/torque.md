@@ -307,13 +307,13 @@ backend container reads the same data:
 
 | Column | Meaning |
 |---|---|
-| `ticker`, `enabled`, `sort_order` | Which tickers trade and in what list order (first enabled = page default). A disabled ticker leaves the list and is ignored by news signals, but its settings still apply to anything already open on it. |
+| `ticker`, `enabled`, `sort_order` | Which tickers trade and in what list order (first enabled = page default). A disabled ticker leaves the list and is ignored by Reflex signals, but its settings still apply to anything already open on it. |
 | `tick`, `tick_above_3` | Price step. `tick_above_3` is the step once a price is ≥ $3 — penny-pilot names $0.01 below / $0.05 at or above; SPX/NDX/RUT $0.05 below / $0.10 at or above. null = `tick` at every price. It is a **single-option** rule: a multi-leg spread is a complex order priced in the base `tick` at any net price. For single legs every limit, profit target and stop rounds to the step valid **at its own price**, so a bracket that straddles $3 stays legal on both sides. |
 | `offsets` (jsonb) | Strike offsets per strategy shape (`single` / `vertical` / `condor` / `iron_fly` / `butterfly`), merged over the built-in base offsets. |
 | `yahoo_symbol` | Primary live spot quote (null = Tradier put-call parity). |
 | `allowed_roots` | Option roots allowed (null = any; DJX trades `DJXW` only). |
 | `commission_per_contract`, `extra_fee_per_contract` | Per contract per leg, one way (null = global default). |
-| `stop_loss_default`, `close_target_default`, `close_target_min`, `close_target_spread_scaled`, `close_target_required` | Exit defaults / floors (null = global default, 30% / 30%): the starting stop-loss / take-profit wherever an account has no saved setting (`torque_sl_settings`: stop-loss `enabled`/`pct`, take-profit `tp_enabled`/`tp_pct`, migration `0032`), and the stop / target of news-signal entries. Out-of-range values fall back to the defaults. |
+| `stop_loss_default`, `close_target_default`, `close_target_min`, `close_target_spread_scaled`, `close_target_required` | Exit defaults / floors (null = global default, 30% / 30%): the starting stop-loss / take-profit wherever an account has no saved setting (`torque_sl_settings`: stop-loss `enabled`/`pct`, take-profit `tp_enabled`/`tp_pct`, migration `0032`), and the stop / target of Reflex entries. Out-of-range values fall back to the defaults. |
 | `market_orders_allowed` | False forces limits (DJX). |
 | `max_spread_pct` | Widest package bid/ask, as % of mid, the ticker trades, arms a profit target on, or calls tradeable (null = global 100; XLE/XLF 150 — their 0DTE books routinely run 50–120%). Entries are priced at mid either way; this only decides whether to trade at all. Migration `0023`. |
 | `richness_floor` | Counter Read noise floor in $ (null = global default 0.03) — see [Counter Read](torque_operating_manual.html#counter). |
@@ -339,7 +339,7 @@ make torque-ticker T=NVDA CREATE=1 SET="tick=0.05 yahoo_symbol=NVDA sort_order=1
 `TORQUE_TICKERS_REFRESH_SEC` (default 60) — **an edit in the table reaches every
 container within that window, no restart or redeploy**. It **fails closed**:
 until the table has been read once, Torque has no tickers (the page lists none,
-news signals drop as "not a configured Torque ticker"; `GET /torque/config`
+Reflex signals drop as "not a configured Torque ticker"; `GET /torque/config`
 reports `tickers_loaded: false`). A failed refresh keeps the last good copy.
 **New entries are refused** — `/torque/build`, `/torque/price` and
 `/torque/place` return 503 while the setup hasn't loaded and 400 for a ticker
@@ -372,7 +372,7 @@ shown — condor/fly widths match):
 | SMH | 0.01 / 0.05 ≥ $3 | 2 | 5 | penny pilot |
 
 IWM, XLF, XLE and SMH were added for Reflex `engine_v2`; their spread offsets
-are starting points (news signals only trade the ATM single leg). Torque always
+are starting points (Reflex signals only trade the ATM single leg). Torque always
 trades the **next listed expiry** from the chain, whether that's same-day (0DTE)
 or a week out for weekly-only names, and the same-contract retry moves to the
 following listed expiry.
@@ -439,7 +439,7 @@ global `app_config` `torque_ext_stop_loss_pct` / `torque_ext_close_target_pct`
 - After 16:15 nothing runs; exits rest at the extended prices overnight.
 
 **One trade per ticker per direction** (`_same_direction_block`, every hour).
-`/torque/place` (page and news signals alike) refuses — 409 — an entry when the
+`/torque/place` (page and Reflex signals alike) refuses — 409 — an entry when the
 account already holds a position or a working entry on the ticker in the same
 direction (`torque_guardian.structure_dir`: singles, verticals, same-type flies;
 mixed call/put structures are neutral and not limited). Read failure refuses.
@@ -498,7 +498,17 @@ linger).
 orders panel fills the remaining height and scrolls **internally** when it has
 more rows than fit.
 
-## News-signal ingestion (facades-news-reactor)
+## Reflex signal ingestion (facades-news-reactor)
+
+> **Naming (2026-12).** The sender is **Reflex** (repo `facades-news-reactor`). Torque's own
+> names now say Reflex: config `ACCEPT_REFLEX_SIGNALS`, `REFLEX_WEBHOOK_SECRET`,
+> `REFLEX_SIGNAL_*` (the old `ACCEPT_NEWS_REACTOR_SIGNALS` / `NEWS_REACTOR_WEBHOOK_SECRET` /
+> `NEWS_SIGNAL_*` keys still work as a fallback; a new key wins), settings `reflex_signal_*`,
+> handler `reflex_signal`, `ReflexSignalPayload`. **Kept on purpose** (external contracts or
+> stored data): the webhook path `/webhook/news_signal` (Reflex calls it), the
+> `news_reactor_signals` table, the `news-reactor` entitlement value in `profiles.tools_enabled`,
+> and the `torqueNews…` tag on broker orders.
+
 
 `POST /webhook/news_signal` receives a directional signal (bullish/bearish, no
 strike/spread guidance) from the sibling repo's news-sentiment pipeline and, if
@@ -509,15 +519,15 @@ gate (below), it always returns `200 ok:true` regardless of outcome (the
 sender doesn't need to know Torque's mode); every non-execution path is a
 log-and-drop `accepted:false` with a `reason`, never an error:
 
-- **Authentication (`require_news_signal_auth`) — checked before anything
+- **Authentication (`require_reflex_signal_auth`) — checked before anything
   else, and the only gate that verifies WHO is calling** (every other gate
   here constrains WHAT gets traded). HMAC-SHA256 over `{X-Signal-Timestamp}.
-  {raw body}` with the shared `NEWS_REACTOR_WEBHOOK_SECRET`, sent as
+  {raw body}` with the shared `REFLEX_WEBHOOK_SECRET`, sent as
   `X-Signal-Signature`; the timestamp must be within 5 minutes of now. Fails
   **closed** (401) when the secret is unset — unconfigured must mean closed,
   never open-to-anyone reaching `edge.facades.trade`. A real anonymous POST
   used to reach the handler and place a live order before this existed.
-- **Idempotency (`claim_news_signal`, Supabase — `news_reactor_signals`)** —
+- **Idempotency (`claim_reflex_signal`, Supabase — `news_reactor_signals`)** —
   `source_event_id` is claimed atomically before any other work; a replay of
   an already-signed request (within the timestamp window) or the sender's own
   retry never places a second order. Claimed IDs are purged after 24h,
@@ -528,7 +538,7 @@ log-and-drop `accepted:false` with a `reason`, never an error:
   `symbol`/`state`/`direction`/`cancels_event_id`/`generated_at` — and the
   handler stamps `outcome` (`placed`/`dropped`/`cancel_processed`) + `reason`
   when it decides, so every signal is traceable (migration 0015).
-- **Staleness (`NEWS_SIGNAL_MAX_AGE_SEC`, default 180)** — an **entry**
+- **Staleness (`REFLEX_SIGNAL_MAX_AGE_SEC`, default 180)** — an **entry**
   signal whose `generated_at` is older than this on arrival, missing,
   unparseable, or that far in the future is dropped, never traded. This is
   the signal's own age, not the request signature's timestamp (which only
@@ -543,10 +553,10 @@ log-and-drop `accepted:false` with a `reason`, never an error:
   client, never a user's own connection, so every production account is
   still skipped exactly as the closed-market gate would. Responses carry
   `test_mode`. In production mode, closed = dropped, as before.
-- **A per-window rate cap** (`NEWS_SIGNAL_MAX_PER_WINDOW`, default 10/hour) —
+- **A per-window rate cap** (`REFLEX_SIGNAL_MAX_PER_WINDOW`, default 10/hour) —
   independent backstop; a compromised secret or a malfunctioning sender still
   can't place unbounded orders.
-- **`ACCEPT_NEWS_REACTOR_SIGNALS`** (default `false`) — the hard kill switch.
+- **`ACCEPT_REFLEX_SIGNALS`** (default `false`) — the hard kill switch.
 - **Ticker configured**, **market open** — fails **closed**: anything other
   than a confirmed `open is True` (including a calendar-fetch failure) drops
   the signal. An unattended trader should never act on an uncertain read, even
@@ -581,7 +591,7 @@ the only structure that gets the fully broker-native OTOCO bracket for both
 the profit target and the stop, the safest execution path for something that
 fires with no one watching it. Multi-leg strategy selection is a possible
 later addition once the signal payload itself carries more to base that
-choice on. Quantity is `NEWS_SIGNAL_QUANTITY` (default 1); the stop-loss is
+choice on. Quantity is `REFLEX_SIGNAL_QUANTITY` (default 1); the stop-loss is
 armed at the ticker's own configured default, same as any other order.
 
 Every resulting order carries the `torqueNews…` tag (vs. the normal
@@ -605,14 +615,96 @@ refused, buzzing for cancel (`TORQUE_REFLEX_ALERT`, `_VOLUME`).
   outcome `logged`; never traded), anything else → ignored, never an entry. Contract for
   Reflex: facades-news-reactor `docs/torque-integration-proposal.md` §B2–B3.
 
-### Max $ per Reflex trade (migration 0037)
+### Strength sizing and nudge scaling — SPEC (not built; 2026-12-09)
 
-`place()` refuses a Reflex entry (`tag_prefix` `torqueNews…`, confirmed, not a
-dry run) whose cost `limit × 100 × quantity` is over `_reflex_trade_cap(account_key)`:
+**Goal.** Size a Reflex entry by its `strength`; act on `active` nudges: `fading` → scale down
+(or tighten), `building` → scale up. Everything is a DB setting per broker account with a global
+default, and **everything ships off**: until an account turns a step on, Torque behaves as today
+(fixed `REFLEX_SIGNAL_QUANTITY`, nudges only logged). Build order: 1 sizing → 2 fading → 3 building.
+
+**Settings** (migration 0042, `torque_account_settings`; NULL = global default in `app_config`,
+pushed by `make db-push` from `edgelane_market.config`; edited with `make torque-account SET=…`):
+
+| Column | Global key | Default | Meaning |
+|---|---|---|---|
+| `reflex_qty_normal` | `REFLEX_SIGNAL_QUANTITY` | 1 | contracts for a normal entry |
+| `reflex_qty_strong` | `REFLEX_QTY_STRONG` | = normal (off) | contracts for a qualifying strong entry |
+| `reflex_strong_min_conf` | `REFLEX_STRONG_MIN_CONF` | 0.70 | strong needs `level=strong`, `confidence ≥` this, `brains_agree` not false |
+| `reflex_fade_action` | `REFLEX_FADE_ACTION` | `off` | `off` \| `reduce` \| `tighten` |
+| `reflex_fade_qty` | `REFLEX_FADE_QTY` | 1 | contracts sold per fading nudge |
+| `reflex_build_action` | `REFLEX_BUILD_ACTION` | `off` | `off` \| `add` |
+| `reflex_build_qty` / `reflex_build_max_adds` | `REFLEX_BUILD_QTY` / `REFLEX_BUILD_MAX_ADDS` | 1 / 1 | contracts per add; adds per entry |
+
+Reads fail closed like the $ cap: a failed read falls back to the last good row, else to the
+*off* values — a read failure can only make Torque trade smaller, never bigger.
+
+**1. Sizing at entry.** `qty = qty_strong` if the strength block qualifies, else `qty_normal`;
+a missing or malformed block is normal. The $ cap is **per contract**, so size doesn't change
+whether an entry is allowed: a contract over the cap (checked at the **ask**, the highest the
+step-up chase can reach) is refused at any size. Total exposure is therefore up to
+`qty_strong × cap`. The chosen size and why (`strong` / `normal`) are stored on the
+`torque_orders` row.
+
+**2. Fading nudge** (`fade_action`, per account, on that account's own row for
+`refers_to_event_id`). Acts only if the entry filled, its exits are still resting, the nudge is
+fresh (`REFLEX_SIGNAL_MAX_AGE_SEC`), and Torque is in session (extended hours: limit orders only).
+- `reduce`, while held > `fade_qty`: Tradier can't change a resting bracket's quantity, so
+  cancel the OCO exits → confirm cancelled → sell `fade_qty` at a limit on the executable side
+  (same step-down chase as exits) → confirm the fill → re-place the OCO for the remainder at the
+  same TP/stop prices. **Rollback:** if the sale is rejected, or unfilled after the chase (N s),
+  cancel it and immediately re-place the FULL original exits. The position has no broker exits in
+  this window and the guardian can't be relied on (options pause, no quote, ~10 s cycle), so:
+  refuse a reduce during `in_options_pause()` or without a fresh two-sided quote, and persist a
+  `reducing` state on the order row before cancelling — on restart, resume either finishes the
+  reduce or restores the exits.
+- With only `fade_qty` or fewer left, or `fade_action = tighten`: move the stop leg to
+  **breakeven** (the entry's average fill) by modifying the leg's price (works on Tradier), only
+  if breakeven is below the current bid; otherwise log and do nothing. The tightened stop is
+  stored on the order row as a **floor**: `reprice_exits` (07:30 extended, 09:30 regular) and
+  every guardian re-arm use the tighter of (ticker/session stop, stored stop) — never looser.
+  Tested across both session flips.
+- Idempotency: the claim on `source_event_id` dedupes *delivery*; *meaning* is keyed on
+  (`refers_to_event_id`, action) with a persisted `last_nudge_at` per episode, so two distinct
+  nudges can't double-act, and the reduce/add counts live in the DB, not in memory.
+
+**3. Building nudge** (`build_action = add`). Places a **new linked bracket** on the same
+option contract: `build_qty` at mid with the usual step-up, TP/stop from its own fill like a
+normal entry. Gates (all must hold): adds so far < `build_max_adds`; the entry is filled and not
+cancelled or closed; the position is **in profit** (mid ≥ entry average fill; never averaging
+down); `since_entry.move_bps > 0`; the account and ticker Reflex switches are on; in session;
+nudge fresh; and each added contract is under the **per-contract** $ cap at the ask the chase can
+reach, re-checked on every add step-up. Exposure is bounded by
+`(qty + build_qty × build_max_adds) × cap`; adds per episode are counted in the DB. The add's row carries
+`parent_event_id = <entry id>`; the one-trade-per-ticker-per-direction rule exempts it only when
+the parent resolves to an OPEN position on the SAME account, verified against the broker — never
+on the nudge's say-so. A CANCEL for the entry unwinds every linked leg: cancel all working adds
+and exits first, then close, with the same rollback rule as a reduce.
+
+**Webhook answer.** `action` becomes `scaled_in` / `scaled_out` / `tightened`, or `logged` with a
+`reason` when a step is off or a gate fails; nothing else in the contract changes. The page
+shows nudge actions in the orders table (`Reflex +1`, `Reflex −1`, `stop → BE`) and the tone
+stays muted for nudges.
+
+**Testing.** Hermetic tests with the fake Tradier for every gate and failure path (sale unfilled,
+re-place refused, read failures). Then end to end on **sandbox** (`make run-dev`):
+`tools/send_test_signal.py` gains `--strength strong|normal`, `--state active --refers <id>
+--trend building|fading`, signed exactly like Reflex, so the full flow (sized entry → fill →
+add / reduce / tighten → exits) runs against sandbox Tradier with no production traffic.
+
+**Open decisions (user):** strong size (suggest 2); confidence bar (0.70); fade default
+(`reduce`, then `tighten` on the last contract); adds per entry (1); whether "in profit" should
+require a margin (e.g. ≥ 5%).
+
+### Max $ per Reflex contract (migration 0037)
+
+The cap is **per contract** (changed from per order on 2026-12-09; the column and key names
+keep "trade" for compatibility). `place()` refuses a Reflex entry (`tag_prefix` `torqueNews…`,
+confirmed, not a dry run) whose cost per contract `limit × 100` is over
+`_reflex_trade_cap(account_key)`, so an N-contract entry may cost up to N × cap. The cap is:
 `torque_account_settings.reflex_max_trade_usd` for that broker account, else
 `app_config.torque_reflex_max_trade_usd` (`TORQUE_REFLEX_MAX_TRADE_USD=500`, pushed by
 `make db-push`; 60 s cache), else 500. Checked on every entry step-up re-place, so a
-chase can't cross it. **Fails closed:** a failed account read uses that account's
+chase can't push one contract over it. **Fails closed:** a failed account read uses that account's
 last value read OK, a failed global read the last good global — never a looser
 default; with nothing known the entry is refused (503). A Reflex entry without a limit
 price (or a market order) is refused. Page orders are unaffected. Manage with
@@ -621,7 +713,7 @@ price (or a market order) is refused. Page orders are unaffected. Manage with
 ### Per-ticker Reflex on/off (`reflex_enabled`, migration 0034)
 
 **Need.** Today Reflex can be stopped only globally
-(`ACCEPT_NEWS_REACTOR_SIGNALS`, needs a restart), per account (`news-reactor`
+(`ACCEPT_REFLEX_SIGNALS`, needs a restart), per account (`news-reactor`
 in `profiles.tools_enabled`), or by disabling a ticker outright
 (`torque_tickers_setup.enabled=false`), which also removes it from the Torque
 page. There is no way to keep a ticker tradeable on the page while refusing
@@ -640,14 +732,14 @@ default `true`, so every existing ticker keeps today's behaviour. No seed.
 
 **Behaviour.**
 
-- Gate order in `news_signal` (entry): global switch → … → **ticker configured**
+- Gate order in `reflex_signal` (entry): global switch → … → **ticker configured**
   → **`reflex_enabled`** → market gate → fan-out. Refusal is a normal
   log-and-drop: `accepted:false`, outcome `dropped`, reason
   `"Reflex signals are off for XLE"` — so it lands in `news_reactor_signals`,
-  news-reactor records it, and the page plays the *refused* tone.
+  Reflex records it, and the page plays the *refused* tone.
 - **Cancels are never blocked** by it: unwinding an order a signal already
   placed is always allowed, even after the ticker is switched off.
-- Precedence: the global `ACCEPT_NEWS_REACTOR_SIGNALS=false` wins; a ticker
+- Precedence: the global `ACCEPT_REFLEX_SIGNALS=false` wins; a ticker
   with `enabled=false` is refused as "not a configured Torque ticker" as today;
   `reflex_enabled` only matters for an enabled ticker.
 - Takes effect within `TORQUE_TICKERS_REFRESH_SEC` (60 s) — no restart, no
@@ -656,7 +748,7 @@ default `true`, so every existing ticker keeps today's behaviour. No seed.
   protection unchanged.
 
 **Code.** `torque_config.reflex_enabled(ticker)` (row value, default `True`);
-one check in `routes/torque.py` `news_signal` right after the configured-ticker
+one check in `routes/torque.py` `reflex_signal` right after the configured-ticker
 check. Nothing in `place()`, the guardian or the page changes.
 
 **Operating it** (`make torque-ticker`):
@@ -671,7 +763,7 @@ make torque-ticker T=XLE SET="reflex_enabled=true"  # back on
 cancel still processed when off; default true for rows without the column;
 global switch still wins; the tool shows and sets it (alias `reflex`).
 
-**Docs.** Operating manual: one line in *News-signal orders* on switching a
+**Docs.** Operating manual: one line in *Reflex orders* on switching a
 ticker off for Reflex.
 
 ### After submission: confirmation, same-contract retry, status
@@ -684,7 +776,7 @@ ticker off for Reflex.
   already holds exit orders on the exact contract, Tradier rejects a second
   bracket (*"Sell order is for more shares than your current long
   position…"*). That rejection walks forward one tradeable expiry at a time
-  (`_build_next_expiry`, up to `NEWS_SIGNAL_MAX_EXPIRY_RETRIES`, default 1)
+  (`_build_next_expiry`, up to `REFLEX_SIGNAL_MAX_EXPIRY_RETRIES`, default 1)
   until one takes — each an independent trade (`attempt` = 2, 3, …); a
   later CANCEL for the signal finds and unwinds it via `torque_orders` like
   any other order. Other rejections are not retried.
@@ -697,20 +789,20 @@ ticker off for Reflex.
   (`closed_at_market`, `close_rejected`, `needs_attention`) is never
   overwritten by the entry's raw broker status.
 - **Recognised by id, not tag.** Tradier drops the `tag` on OTOCO brackets,
-  so `/torque/orders` flags signal orders (`news_signal: true`) from
+  so `/torque/orders` flags signal orders (`reflex_signal: true`) from
   `torque_orders`; the page's sound alert and Past Orders use that flag.
 - **Cancels are exempt from the rate cap** (as from the age limit): the cap
   bounds new positions; an unwind only reduces risk.
-- **Quantity** is `NEWS_SIGNAL_QUANTITY` (default 1) — raise it once the flow
+- **Quantity** is `REFLEX_SIGNAL_QUANTITY` (default 1) — raise it once the flow
   is proven.
 
 ### Entry step-up (fill chasing)
 
-A news-signal entry goes in at **mid**. If it hasn't filled after
-`NEWS_SIGNAL_ENTRY_STEP_SEC` (default 5s), it's re-placed **one price step
-higher** — up to `NEWS_SIGNAL_ENTRY_STEPS` times (default 5), never above the
+A Reflex entry goes in at **mid**. If it hasn't filled after
+`REFLEX_SIGNAL_ENTRY_STEP_SEC` (default 5s), it's re-placed **one price step
+higher** — up to `REFLEX_SIGNAL_ENTRY_STEPS` times (default 5), never above the
 ask captured at build — and if it still hasn't filled after the last step it's
-**cancelled** (no fill, no trade). News signals only; manual orders keep the
+**cancelled** (no fill, no trade). Reflex signals only; manual orders keep the
 price you set. Each step cancels the resting bracket, confirms the cancel
 took, then re-places a fresh bracket at the new price (its own `torque_orders`
 row; the superseded one is recorded `canceled` with `repriced: step N → price`).
@@ -787,7 +879,7 @@ what each account actually **holds**:
   other naked.
 - **Which stop applies — by who opened it** (the source is saved in the guard
   row once seen, so it survives today's orders rolling off; the strongest wins):
-  - **Reflex** (its contract is on a news-signal order in `torque_orders`):
+  - **Reflex** (its contract is on a Reflex order in `torque_orders`):
     **always** protected at the ticker default (or 30%), whatever the page says.
   - **Torque** (a filled entry today tagged `torque…` — Torque's exits,
     `torqueClose/Stop/Cancel…`, don't count): the page's saved per-ticker
@@ -897,8 +989,8 @@ latency to the actual trading logic). What's built on top is a
 - **Purge** — piggybacked on `poller.py`'s own open→closed transition (the
   same background loop that already recomputes market state every cycle,
   independent of any browser being open), not a second standalone scheduler.
-  `supabase_admin.purge_stale_torque_records()` drops claimed news signals,
-  their order-correlation rows (`torque_orders` — see News-signal ingestion,
+  `supabase_admin.purge_stale_torque_records()` drops claimed Reflex signals,
+  their order-correlation rows (`torque_orders` — see Reflex signal ingestion,
   above), and `done=true` watcher rows older than **24h** — matching the
   Orders panel's own "Past Orders" window, so persisted state never outlives
   what the UI itself already treats as current.

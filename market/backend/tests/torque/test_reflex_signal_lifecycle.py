@@ -15,7 +15,7 @@ import time
 import pytest
 
 from app.routes import torque as troute
-from app.routes.torque import NewsSignalPayload, news_signal, torque_cancel, torque_orders
+from app.routes.torque import ReflexSignalPayload, reflex_signal, torque_cancel, torque_orders
 
 from .conftest import FakeRequest, FakeTradier, raw_chain
 
@@ -28,7 +28,7 @@ def _payload(**kw):
     base = dict(source_event_id="evt-1", headline="h", symbol="NDX", direction="bullish",
                 generated_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     base.update(kw)
-    return NewsSignalPayload(**base)
+    return ReflexSignalPayload(**base)
 
 
 class TwoExpiryTradier(FakeTradier):
@@ -47,8 +47,8 @@ class TwoExpiryTradier(FakeTradier):
 @pytest.fixture
 def enabled(monkeypatch):
     s = troute.get_settings().model_copy(update={
-        "accept_news_reactor_signals": True, "news_signal_quantity": 1,
-        "devmode": False, "tradier_env": "production", "news_signal_max_per_window": 10})
+        "accept_reflex_signals": True, "reflex_signal_quantity": 1,
+        "devmode": False, "tradier_env": "production", "reflex_signal_max_per_window": 10})
     monkeypatch.setattr(troute, "get_settings", lambda: s)
     return s
 
@@ -56,7 +56,7 @@ def enabled(monkeypatch):
 @pytest.fixture(autouse=True)
 def _world(monkeypatch):
     """One qualified account, market open, in-memory Supabase."""
-    troute._NEWS_SIGNAL_RATE.update(window_start=0.0, count=0)
+    troute._REFLEX_SIGNAL_RATE.update(window_start=0.0, count=0)
     troute._SUPERSEDED.clear()
     db = type("DB", (), {})()
     db.seen, db.inserted, db.outcomes, db.status = set(), [], {}, {}
@@ -94,14 +94,14 @@ def _world(monkeypatch):
     async def _noop(row):
         return True
     for name, fn in (("get_users_with_tool", _q), ("get_user_tools", _tools),
-                     ("claim_news_signal", _claim), ("insert_torque_order", _insert),
-                     ("record_news_signal_outcome", _outcome),
+                     ("claim_reflex_signal", _claim), ("insert_torque_order", _insert),
+                     ("record_reflex_signal_outcome", _outcome),
                      ("get_torque_orders_by_event", _by_event),
                      ("update_torque_order_status", _status), ("upsert_torque_watcher", _noop)):
         monkeypatch.setattr(troute.supabase_admin, name, fn)
     monkeypatch.setattr(troute, "torque_clock", _open)
     yield db
-    troute._NEWS_SIGNAL_RATE.update(window_start=0.0, count=0)
+    troute._REFLEX_SIGNAL_RATE.update(window_start=0.0, count=0)
     troute._SUPERSEDED.clear()
 
 
@@ -121,7 +121,7 @@ def _broker(monkeypatch, client, statuses):
 async def test_broker_rejection_after_submit_is_reported_as_rejected(enabled, monkeypatch, _world):
     client = FakeTradier(place_responses=[{"order": {"id": 1, "status": "ok"}}])
     _broker(monkeypatch, client, {"1": ("rejected", "insufficient buying power")})
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is False
     assert r["results"][0]["rejected"] is True and "insufficient buying power" in r["reason"]
     assert _world.outcomes["evt-1"][0] == "rejected"
@@ -133,14 +133,14 @@ async def test_immediate_rejection_is_not_reported_as_accepted(enabled, monkeypa
     client = FakeTradier(place_responses=[{"order": {"id": 1, "status": "rejected",
                                                      "reason_description": "bad"}}])
     _broker(monkeypatch, client, {})
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is False and r["results"][0]["rejected"] is True
 
 
 async def test_live_order_records_status_and_expiration(enabled, monkeypatch, _world):
     client = FakeTradier(place_responses=[{"order": {"id": 1, "status": "ok"}}])
     _broker(monkeypatch, client, {"1": ("pending", None)})
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is True
     row = _world.inserted[0]
     assert row["status"] == "pending" and row["attempt"] == 1 and row["expiration"]
@@ -151,7 +151,7 @@ async def test_same_contract_conflict_retries_once_on_the_next_expiry(enabled, m
     client = TwoExpiryTradier(["2030-01-02", "2030-01-03"], place_responses=[
         {"order": {"id": 1, "status": "ok"}}, {"order": {"id": 2, "status": "ok"}}])
     _broker(monkeypatch, client, {"1": ("rejected", CONFLICT), "2": ("pending", None)})
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
 
     assert r["accepted"] is True
     res = r["results"][0]
@@ -170,12 +170,12 @@ async def test_cancel_after_a_retry_unwinds_the_retried_order(enabled, monkeypat
         {"order": {"id": 1, "status": "ok"}}, {"order": {"id": 2, "status": "ok"}}],
         order_status_by_id={"1": {"status": "rejected"}, "2": {"status": "open", "exec_quantity": 0.0}})
     _broker(monkeypatch, client, {"1": ("rejected", CONFLICT), "2": ("pending", None)})
-    await news_signal(_payload(), FakeRequest(client))
+    await reflex_signal(_payload(), FakeRequest(client))
 
     async def _uid(uid):
         return "tradier", client, "ACC"
     monkeypatch.setattr(troute, "resolve_client_for_uid", _uid)
-    r = await news_signal(NewsSignalPayload(source_event_id="evt-1-cancel", headline="h",
+    r = await reflex_signal(ReflexSignalPayload(source_event_id="evt-1-cancel", headline="h",
                                             symbol="NDX", state="cancel", cancels_event_id="evt-1"),
                           FakeRequest(client))
     by_order = {x["entry_order_id"]: x["action"] for x in r["results"]}
@@ -187,7 +187,7 @@ async def test_cancel_after_a_retry_unwinds_the_retried_order(enabled, monkeypat
 async def test_conflict_with_no_later_expiry_stays_rejected(enabled, monkeypatch, _world):
     client = TwoExpiryTradier(["2030-01-02"], place_responses=[{"order": {"id": 1, "status": "ok"}}])
     _broker(monkeypatch, client, {"1": ("rejected", CONFLICT)})
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is False
     assert "no usable next expiry" in r["results"][0]["reason"]
     assert len(_world.inserted) == 1
@@ -197,7 +197,7 @@ async def test_other_rejections_are_not_retried(enabled, monkeypatch, _world):
     client = TwoExpiryTradier(["2030-01-02", "2030-01-03"], place_responses=[
         {"order": {"id": 1, "status": "ok"}}])
     _broker(monkeypatch, client, {"1": ("rejected", "insufficient buying power")})
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is False and len([p for p in client.placed if "_modify" not in p]) == 1
 
 
@@ -209,10 +209,10 @@ def test_position_conflict_matches_tradiers_actual_message():
 
 # ── cancels are never rate-capped ───────────────────────────────────────────
 async def test_cancel_is_processed_even_when_the_rate_cap_is_exhausted(enabled, monkeypatch, _world):
-    troute._NEWS_SIGNAL_RATE.update(window_start=time.time(), count=enabled.news_signal_max_per_window)
-    r = await news_signal(_payload(), FakeRequest(FakeTradier()))
+    troute._REFLEX_SIGNAL_RATE.update(window_start=time.time(), count=enabled.reflex_signal_max_per_window)
+    r = await reflex_signal(_payload(), FakeRequest(FakeTradier()))
     assert "rate cap" in r["reason"]                      # entries ARE capped
-    r = await news_signal(NewsSignalPayload(source_event_id="evt-9-cancel", headline="h",
+    r = await reflex_signal(ReflexSignalPayload(source_event_id="evt-9-cancel", headline="h",
                                             symbol="NDX", state="cancel", cancels_event_id="evt-9"),
                           FakeRequest(FakeTradier()))
     assert "rate cap" not in (r.get("reason") or "")      # cancels are not
@@ -230,7 +230,7 @@ async def test_orders_panel_flags_untagged_signal_orders_and_syncs_status(monkey
     ])
     r = await torque_orders(FakeRequest(client), account_id="T", user=DEV)
     hist = {h["id"]: h for h in r["history"]}
-    assert hist["77"]["news_signal"] is True               # untagged OTOCO still recognised
+    assert hist["77"]["reflex_signal"] is True               # untagged OTOCO still recognised
     assert "78" not in hist                                # an unrelated untagged order is not
     assert _world.status["77"][0] == "canceled"            # e.g. cancelled directly at the broker
 
@@ -260,12 +260,12 @@ async def test_cancel_skips_a_rejected_attempt_and_unwinds_only_the_live_retry(e
         {"order": {"id": 1, "status": "ok"}}, {"order": {"id": 2, "status": "ok"}}],
         order_status_by_id={"1": {"status": "rejected"}, "2": {"status": "open", "exec_quantity": 0.0}})
     _broker(monkeypatch, client, {"1": ("rejected", CONFLICT), "2": ("pending", None)})
-    await news_signal(_payload(), FakeRequest(client))
+    await reflex_signal(_payload(), FakeRequest(client))
 
     async def _uid(uid):
         return "tradier", client, "ACC"
     monkeypatch.setattr(troute, "resolve_client_for_uid", _uid)
-    r = await news_signal(NewsSignalPayload(source_event_id="evt-1-cancel", headline="h",
+    r = await reflex_signal(ReflexSignalPayload(source_event_id="evt-1-cancel", headline="h",
                                             symbol="NDX", state="cancel", cancels_event_id="evt-1"),
                           FakeRequest(client))
     by_order = {x["entry_order_id"]: x["action"] for x in r["results"]}
@@ -276,25 +276,25 @@ async def test_cancel_skips_a_rejected_attempt_and_unwinds_only_the_live_retry(e
 
 async def test_repeated_conflicts_walk_forward_until_an_expiry_takes(enabled, monkeypatch, _world):
     """With a cap of 2+: 01-02 and 01-03 both already taken → lands on the third."""
-    s = enabled.model_copy(update={"news_signal_max_expiry_retries": 4})
+    s = enabled.model_copy(update={"reflex_signal_max_expiry_retries": 4})
     monkeypatch.setattr(troute, "get_settings", lambda: s)
     client = TwoExpiryTradier(["2030-01-02", "2030-01-03", "2030-01-04"], place_responses=[
         {"order": {"id": n, "status": "ok"}} for n in (1, 2, 3)])
     _broker(monkeypatch, client, {"1": ("rejected", CONFLICT), "2": ("rejected", CONFLICT),
                                   "3": ("pending", None)})
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     res = r["results"][0]
     assert r["accepted"] is True and res["attempt"] == 3 and res["expiration"] == "2030-01-04"
     assert [row["status"] for row in _world.inserted] == ["rejected", "rejected", "pending"]
 
 
 async def test_walk_stops_at_the_configured_cap(enabled, monkeypatch, _world):
-    s = enabled.model_copy(update={"news_signal_max_expiry_retries": 1})
+    s = enabled.model_copy(update={"reflex_signal_max_expiry_retries": 1})
     monkeypatch.setattr(troute, "get_settings", lambda: s)
     client = TwoExpiryTradier(["2030-01-02", "2030-01-03", "2030-01-04"], place_responses=[
         {"order": {"id": n, "status": "ok"}} for n in (1, 2, 3)])
     _broker(monkeypatch, client, {"1": ("rejected", CONFLICT), "2": ("rejected", CONFLICT)})
-    r = await news_signal(_payload(), FakeRequest(client))
+    r = await reflex_signal(_payload(), FakeRequest(client))
     assert r["accepted"] is False and "after 1 later expiries" in r["results"][0]["reason"]
     assert len(_world.inserted) == 2                       # never tried the third expiry
 
@@ -332,7 +332,7 @@ async def test_xle_signal_trades_the_next_listed_expiry_with_legal_bracket_price
     client = WeeklyTradier(["2030-01-04", "2030-01-11"], root="XLE", premium=premium, spot=90.0,
                            place_responses=[{"order": {"id": 1, "status": "ok"}}])
     _broker(monkeypatch, client, {"1": ("pending", None)})
-    r = await news_signal(_payload(symbol="XLE"), FakeRequest(client))
+    r = await reflex_signal(_payload(symbol="XLE"), FakeRequest(client))
     assert r["accepted"] is True and r["symbol"] == "XLE"
     assert _world.inserted[0]["expiration"] == "2030-01-04"           # next listed, not "today"
     entry = client.placed[0]
@@ -344,7 +344,7 @@ async def test_weekly_name_conflict_retries_on_the_following_listed_expiry(enabl
     client = WeeklyTradier(["2030-01-04", "2030-01-11"], root="SMH", premium=4.12, spot=280.0,
                            place_responses=[{"order": {"id": n, "status": "ok"}} for n in (1, 2)])
     _broker(monkeypatch, client, {"1": ("rejected", CONFLICT), "2": ("pending", None)})
-    r = await news_signal(_payload(symbol="SMH"), FakeRequest(client))
+    r = await reflex_signal(_payload(symbol="SMH"), FakeRequest(client))
     assert r["accepted"] is True
     assert [row["expiration"] for row in _world.inserted] == ["2030-01-04", "2030-01-11"]
 
@@ -364,7 +364,7 @@ async def test_wide_xle_signal_is_traded_at_mid(enabled, monkeypatch, _world):
     client = WeeklyTradier(["2030-01-04"], root="XLE", premium=WIDE, spot=90.0,
                            place_responses=[{"order": {"id": 1, "status": "ok"}}])
     _broker(monkeypatch, client, {"1": ("pending", None)})
-    r = await news_signal(_payload(symbol="XLE"), FakeRequest(client))
+    r = await reflex_signal(_payload(symbol="XLE"), FakeRequest(client))
     assert r["accepted"] is True and r["limit_price"] == WIDE        # entry at mid
     assert client.placed and client.placed[0]["price[0]"] == f"{WIDE:.2f}"
 
@@ -372,7 +372,7 @@ async def test_wide_xle_signal_is_traded_at_mid(enabled, monkeypatch, _world):
 async def test_same_wide_book_on_spy_is_still_refused(enabled, monkeypatch, _world):
     client = WeeklyTradier(["2030-01-04"], root="SPY", premium=WIDE, spot=700.0)
     _broker(monkeypatch, client, {})
-    r = await news_signal(_payload(symbol="SPY"), FakeRequest(client))
+    r = await reflex_signal(_payload(symbol="SPY"), FakeRequest(client))
     assert r["accepted"] is False and "spread too wide" in r["reason"]
     assert client.placed == []
 
@@ -391,18 +391,18 @@ async def test_near_empty_xle_book_is_still_refused(enabled, monkeypatch, _world
     """150% cap: a book with almost no bid (≈190% of mid) is still refused."""
     client = WeeklyTradier(["2030-01-04"], root="XLE", premium=1.05, spot=90.0)   # bid 0.05 / ask 2.05
     _broker(monkeypatch, client, {})
-    r = await news_signal(_payload(symbol="XLE"), FakeRequest(client))
+    r = await reflex_signal(_payload(symbol="XLE"), FakeRequest(client))
     assert r["accepted"] is False and "spread too wide" in r["reason"]
 
 
-async def test_news_signal_hands_the_step_up_its_mid_ask_and_step(enabled, monkeypatch, _world):
+async def test_reflex_signal_hands_the_step_up_its_mid_ask_and_step(enabled, monkeypatch, _world):
     client = WeeklyTradier(["2030-01-04"], root="XLE", premium=2.37, spot=90.0,
                            place_responses=[{"order": {"id": 1, "status": "ok"}}])
     _broker(monkeypatch, client, {"1": ("pending", None)})
     spawned = []
     monkeypatch.setattr(troute, "_spawn_entry_chase",
                         lambda uid, oid, info, common: spawned.append((uid, oid, info, common)))
-    r = await news_signal(_payload(symbol="XLE"), FakeRequest(client))
+    r = await reflex_signal(_payload(symbol="XLE"), FakeRequest(client))
     assert r["accepted"] is True and "_chase" not in r["results"][0]      # internal key never leaks
     (uid, oid, info, common), = spawned
     assert uid == "u1" and oid == "1"
@@ -417,5 +417,5 @@ async def test_rejected_entries_are_not_stepped(enabled, monkeypatch, _world):
     _broker(monkeypatch, client, {"1": ("rejected", "insufficient buying power")})
     spawned = []
     monkeypatch.setattr(troute, "_spawn_entry_chase", lambda *a: spawned.append(a))
-    await news_signal(_payload(symbol="XLE"), FakeRequest(client))
+    await reflex_signal(_payload(symbol="XLE"), FakeRequest(client))
     assert spawned == []

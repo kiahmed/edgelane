@@ -239,7 +239,7 @@ def cmd_show(ctx, a) -> int:
     print(f"extended-hours tickers ({len(ext)}): {', '.join(sorted(ext)) or '(none)'}")
     print(f"extended-hours entries: stop {_EXT_GLOBAL.get('sl') or '—'}% / target {_EXT_GLOBAL.get('tp') or '—'}% "
           "(global; a ticker's ext_sl / ext_tp wins)")
-    print(f"max $ per Reflex trade: ${_EXT_GLOBAL.get('cap') or '500 (code default)'} "
+    print(f"max $ per Reflex contract: ${_EXT_GLOBAL.get('cap') or '500 (code default)'} "
           "(global; per account: make torque-account)")
     if a.ticker:
         r = _row(ctx, _ticker(a.ticker))
@@ -324,7 +324,7 @@ def cmd_account(ctx, a) -> int:
             "select k.account_key, s.reflex_max_trade_usd from "
             "(select account_key from public.torque_sl_settings union select account_key from public.torque_account_settings) k "
             "left join public.torque_account_settings s using (account_key) order by 1;"))
-        print(f"global max $ per Reflex trade: ${glob}")
+        print(f"global max $ per Reflex contract: ${glob}")
         print(sa.render([{"account": r["account_key"],
                           "reflex_max_usd": (f"${float(r['reflex_max_trade_usd']):g}" if r.get("reflex_max_trade_usd") is not None
                                              else f"${glob} (global)")} for r in rows]) if rows else "  (no accounts yet)")

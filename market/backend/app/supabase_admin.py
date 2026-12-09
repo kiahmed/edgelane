@@ -109,7 +109,7 @@ async def get_users_with_tool(tool: str) -> list[str]:
     """Every profile id currently entitled to `tool` (tools_enabled contains
     it), read live from Supabase — the database is the source of truth for
     "who can use this," not a separately-maintained allowlist. Used by the
-    news-signal webhook's fan-out: granting or revoking a user's
+    Reflex webhook's fan-out: granting or revoking a user's
     news-reactor entitlement takes effect on the very next signal, no
     backend restart needed, and no TORQUE_OPERATOR_UIDS entry to remember to
     add. Returns [] if Supabase isn't configured or the query fails — the
@@ -384,9 +384,9 @@ async def upsert_row(table: str, row: dict, on_conflict: str) -> bool:
         return False
 
 
-# ── Torque news-signal persistence (see docs/torque.md) ─────────────────────
+# ── Torque Reflex persistence (see docs/torque.md) ─────────────────────
 
-async def claim_news_signal(source_event_id: str, row: Optional[dict] = None) -> bool:
+async def claim_reflex_signal(source_event_id: str, row: Optional[dict] = None) -> bool:
     """Atomically claim a source_event_id for POST /webhook/news_signal —
     True the first time (safe to place the order), False if already claimed
     (a replay, or the sender's own retry). `row` carries the rest of the
@@ -397,7 +397,7 @@ async def claim_news_signal(source_event_id: str, row: Optional[dict] = None) ->
     an error worth logging loudly."""
     settings = get_settings()
     if not (settings.supabase_url and settings.supabase_service_key):
-        log.warning("[supabase] URL/service key not configured; cannot claim news signal")
+        log.warning("[supabase] URL/service key not configured; cannot claim Reflex signal")
         return False
     base, headers = _rest(settings)
     headers = {**headers, "Content-Type": "application/json", "Prefer": "return=minimal"}
@@ -409,14 +409,14 @@ async def claim_news_signal(source_event_id: str, row: Optional[dict] = None) ->
                 return True
             if r.status_code == 409:
                 return False   # already claimed — expected, not an error
-            log.error("[supabase] claim_news_signal failed (%s): %s", r.status_code, r.text[:200])
+            log.error("[supabase] claim_reflex_signal failed (%s): %s", r.status_code, r.text[:200])
             return False
     except Exception as exc:
-        log.error("[supabase] claim_news_signal error: %s", exc)
+        log.error("[supabase] claim_reflex_signal error: %s", exc)
         return False
 
 
-async def record_news_signal_outcome(source_event_id: str, outcome: str, reason: Optional[str]) -> bool:
+async def record_reflex_signal_outcome(source_event_id: str, outcome: str, reason: Optional[str]) -> bool:
     """Stamp what Torque decided (placed / dropped / cancel_processed, and
     why) onto a claimed signal's log row."""
     return await update_rows("news_reactor_signals",
@@ -437,8 +437,8 @@ async def upsert_account_settings(row: dict) -> bool:
     return await upsert_row("torque_account_settings", row, on_conflict="account_key")
 
 
-async def get_recent_news_signals(limit: int = 20) -> Optional[list[dict]]:
-    """The latest received news-reactor signals with Torque's outcome, newest
+async def get_recent_reflex_signals(limit: int = 20) -> Optional[list[dict]]:
+    """The latest received Reflex signals with Torque's outcome, newest
     first — feeds the Torque page's arrival alert."""
     return await select_many(
         "news_reactor_signals",
@@ -447,14 +447,14 @@ async def get_recent_news_signals(limit: int = 20) -> Optional[list[dict]]:
 
 
 async def insert_torque_order(row: dict) -> bool:
-    """Record which order, on which account, resulted from which news-signal
+    """Record which order, on which account, resulted from which Reflex
     event — one row per (signal, qualified account). Correlation index for a
     future CANCEL signal to find and act on exactly the right order(s)."""
     return await insert_row("torque_orders", row)
 
 
 async def get_torque_orders_by_event(source_event_id: str) -> list[dict]:
-    """Every (account, order) pair a prior news-signal fanned out to — the
+    """Every (account, order) pair a prior Reflex fanned out to — the
     correlation a CANCEL signal (state="cancel") needs to find and act on
     exactly the right order(s) across every account that received the
     original signal."""
@@ -673,7 +673,7 @@ async def acquire_guardian_lease(name: str, holder: str, ttl_sec: float) -> bool
 
 
 async def get_open_reflex_orders(uid: str) -> Optional[list[dict]]:
-    """A user's Reflex (news-signal) orders still on file — the guardian marks
+    """A user's Reflex orders still on file — the guardian marks
     positions in these contracts as Reflex (always protected)."""
     return await select_many("torque_orders", select="entry_order_id,legs,symbol,status",
                              filters={"uid": f"eq.{uid}"})
@@ -695,7 +695,7 @@ async def get_active_torque_watchers() -> list[dict]:
 
 
 async def purge_stale_torque_records(older_than_hours: int = 24) -> None:
-    """Delete claimed news signals, their order-correlation rows, and
+    """Delete claimed Reflex signals, their order-correlation rows, and
     completed watcher rows past the retention window. Hooked into
     poller.py's own open->closed transition — not a standalone scheduler."""
     from datetime import datetime, timedelta, timezone

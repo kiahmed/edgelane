@@ -72,12 +72,12 @@ session since 2026-11-16 (plus the Reflex and portal sessions where they touch t
 - **Early-close end (13:15):** configured, not broker-verified; Tradier's calendar doesn't publish options extended hours.
 - **Tradier $0.10 gap rule:** brackets on cheap contracts can't be re-priced, so the guardian falls back; watch the logs.
 - **No subdomain / multi-user login yet:** add it to the CORS regex when its DNS is set up.
-- **Max $ per Reflex trade — built, pending review/deploy (delete when shipped):** refuse a Reflex entry when its cost (limit × 100 × quantity) is over a cap. Default **$500**, set **per Torque user / broker account**: a new nullable column (e.g. `reflex_max_trade_usd`) on that account's settings row in `torque_sl_settings`, falling back to a global `app_config` default. A refused signal gets a clear reason ("over the $500 max per trade") and the refused alert tone. Reflex only; page orders unaffected. A make target (`make torque-ticker` or an account-level sibling) must show and update it.
+- **Max $ per Reflex contract (was per trade) — built, pending review/deploy (delete when shipped):** refuse a Reflex entry when its cost (limit × 100 × quantity) is over a cap. Default **$500**, set **per Torque user / broker account**: a new nullable column (e.g. `reflex_max_trade_usd`) on that account's settings row in `torque_sl_settings`, falling back to a global `app_config` default. A refused signal gets a clear reason ("over the $500 max per trade") and the refused alert tone. Reflex only; page orders unaffected. A make target (`make torque-ticker` or an account-level sibling) must show and update it.
 
 ## TP (`tools/tradier_positions.py`, the `tp` trade client)
 - **OTOCO orders:** let `tp` manage OTOCO brackets: open one, list it with its legs, re-price a leg, cancel. Today it handles plain positions and orders only.
 
-## Reflex (news-reactor touchpoints)
+## Reflex touchpoints
 - **Restart rule:** its CLAUDE.md says no restarts 04:00–16:00, but signal hours now run to 16:15. Update if wanted.
 - **Old non-SPY posts 28 / 29 / 33:** still show `$SPY` / `#SPY`; re-rendering them is your call.
 - **Pre-analysis:** confirm on the first live labelled headline, then review two weeks of results.

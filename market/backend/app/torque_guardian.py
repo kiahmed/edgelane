@@ -9,7 +9,7 @@ HOLDS, whoever placed it — Torque, Reflex, Tradier's own site, the tp CLI:
     option positions, group them into units (one single option, or a spread
     the day's order history confirms was one order — anything it can't
     confirm is left alone and flagged), and decide each unit's stop:
-      - a Reflex (news-signal) position: ALWAYS, at the ticker default (or 30%);
+      - a Reflex position: ALWAYS, at the ticker default (or 30%);
       - anything else: the Torque page's saved stop-loss setting for that
         ticker (torque_sl_settings; no row = on at the ticker default);
   * leave a unit alone while Torque's own watcher manages it;

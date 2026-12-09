@@ -1,4 +1,4 @@
-"""Max $ per Reflex trade: per account, else global (app_config), else 500."""
+"""Max $ per Reflex CONTRACT: per account, else global (app_config), else 500."""
 import pytest
 from fastapi import HTTPException
 
@@ -54,20 +54,24 @@ async def _place(req):
 async def test_reflex_entry_over_the_default_cap_is_refused(caps):
     with pytest.raises(HTTPException) as ei:
         await _place(_req(6.00))                         # $600 > $500
-    assert ei.value.status_code == 400 and "over the $500 max per Reflex trade" in ei.value.detail
+    assert ei.value.status_code == 400 and "over the $500 max per Reflex contract" in ei.value.detail
 
 
 async def test_reflex_entry_under_the_cap_goes_through(caps):
     try:
         await _place(_req(4.44))                         # $444
     except HTTPException as e:
-        assert "max per Reflex trade" not in str(e.detail)
+        assert "max per Reflex contract" not in str(e.detail)
 
 
-async def test_quantity_counts_toward_the_cost(caps):
+async def test_cap_is_per_contract_not_per_order(caps):
+    try:
+        await _place(_req(3.00, qty=2))                  # $300/contract, $600 order — allowed
+    except HTTPException as e:
+        assert "max per Reflex contract" not in str(e.detail)
     with pytest.raises(HTTPException) as ei:
-        await _place(_req(3.00, qty=2))                  # $600
-    assert "this one $600" in ei.value.detail
+        await _place(_req(5.50, qty=1))                  # $550/contract > $500
+    assert "this one $550" in ei.value.detail
 
 
 async def test_global_app_config_cap_then_account_override(caps):
@@ -75,7 +79,7 @@ async def test_global_app_config_cap_then_account_override(caps):
     try:
         await _place(_req(6.00))                         # $600 < $1000 global
     except HTTPException as e:
-        assert "max per Reflex trade" not in str(e.detail)
+        assert "max per Reflex contract" not in str(e.detail)
     troute._CAP_CACHE.update(t=0.0, **{"global": None})
     caps["account"]["live:T"] = {"reflex_max_trade_usd": 300}
     with pytest.raises(HTTPException) as ei:
@@ -88,7 +92,7 @@ async def test_page_orders_and_dry_runs_are_not_capped(caps):
         try:
             await _place(req)
         except HTTPException as e:
-            assert "max per Reflex trade" not in str(e.detail)
+            assert "max per Reflex contract" not in str(e.detail)
 
 
 async def test_failed_account_read_never_loosens_anything(caps):

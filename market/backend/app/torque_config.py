@@ -11,7 +11,7 @@ edit in the table reaches every container without a redeploy. The accessors
 below are synchronous reads of that snapshot.
 
 Fails closed: until the table has been read once, no ticker is configured —
-the page lists nothing and news signals are dropped as "not a configured
+the page lists nothing and Reflex signals are dropped as "not a configured
 Torque ticker". A failed refresh keeps the last good copy.
 
 Anchoring model (all distances are in index/underlying POINTS, snapped to the
@@ -342,7 +342,7 @@ STOP_LIMIT_BUFFER_TICKS = 3
 # entry silently pays ~2x fair value. There is no legitimate reason to send a
 # market order into that book — force a limit and let the user see the price.
 def reflex_enabled(ticker: str) -> bool:
-    """Whether Reflex (news-reactor) entry signals are accepted for this ticker
+    """Whether Reflex entry signals are accepted for this ticker
     (reflex_enabled in torque_tickers_setup, default true). Page trading and
     Reflex cancels don't depend on it."""
     return bool(_row(ticker).get("reflex_enabled", True))

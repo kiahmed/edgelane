@@ -1,7 +1,7 @@
 """Backend-wide log verbosity (LOG_LEVEL in edgelane_market.config).
 
   quiet (default) — only transactions (orders placed / cancelled / modified,
-                    news signals and their outcome) plus warnings and errors.
+                    Reflex signals and their outcome) plus warnings and errors.
                     No per-request access lines, no per-call httpx lines, no
                     per-cycle poller chatter.
   info            — everything at INFO (the old behavior).
