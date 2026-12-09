@@ -1689,6 +1689,10 @@ class ReflexSignalPayload(BaseModel):
     # Reflex's per-entry strength block (level, confidence, brains_agree, …) —
     # stored with the signal (news_reactor_signals.payload); not acted on yet.
     strength: dict | None = None
+    # Reflex's entry price context (ETF prices around the headline, chase/slip
+    # bps, threshold_bps, noise_bps, vol_scale) — stored with the signal; the
+    # holding-period rule (facades-news-reactor proposal §D8) isn't built yet.
+    price_context: dict | None = None
 
 
 _REFLEX_DIRECTION_STRATEGY = {"bullish": "long_call", "bearish": "long_put"}

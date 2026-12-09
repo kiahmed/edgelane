@@ -838,3 +838,17 @@ def test_strength_block_is_kept_in_the_stored_payload():
                            "seconds_since_news": 42, "source": "brain"})
     row = troute._signal_log_row(p)
     assert row["payload"]["strength"]["level"] == "strong" and row["payload"]["strength"]["confidence"] == 0.82
+
+
+def test_price_context_block_is_kept_in_the_stored_payload():
+    pc = {"symbol": "SMH", "price_3m_before_news": 427.30, "price_at_news": 431.41,
+          "price_best_since_news": 431.60, "price_at_confirm": 430.92, "chase_bps": 85,
+          "since_news_bps": -11, "off_best_bps": -16, "seconds_since_news": 53,
+          "threshold_bps": 10.0, "noise_bps": 9.8, "vol_scale": 2.0}
+    row = troute._signal_log_row(_payload(price_context=pc))
+    assert row["payload"]["price_context"] == pc
+
+
+def test_price_context_with_nulls_is_accepted():
+    p = _payload(price_context={"symbol": "SMH", "price_3m_before_news": None, "chase_bps": None})
+    assert troute._signal_log_row(p)["payload"]["price_context"]["chase_bps"] is None
