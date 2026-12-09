@@ -908,8 +908,9 @@ latency to the actual trading logic). What's built on top is a
 Logo and favicon live in `market/backend/ui/assets/` (`torque-logo.svg`,
 `favicon.svg` — a torque-gauge mark, emerald→blue gradient), served at
 `GET /torque/assets/{name}` (path-traversal guarded). The header shows the logo +
-**TORQUE** with a small italic **"by EDGELANE"** byline in the EdgeLane emerald
-(`#36d399`). Muted label colors were brightened (`--dim #aab7c5`, `--dim2
+**TORQUE** wordmark in the Facades emerald (`#36d399`) with a smaller italic white
+**"by Facades"** byline, matching Matrix and Simmer ("by Facades"); the operating
+manual uses the same lockup. Muted label colors were brightened (`--dim #aab7c5`, `--dim2
 #8d9bab`) and small label fonts bumped ~1px for readability on the dark theme.
 
 ## Files

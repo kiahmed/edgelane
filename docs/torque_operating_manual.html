@@ -20,6 +20,10 @@
   .wrap { max-width: 980px; margin: 0 auto; }
   h1 { font-size: 32px; font-weight: 800; letter-spacing: -0.5px; margin: 0 0 4px; color: #e2e8f0; }
   h1 .tagline { font-weight: 400; color: var(--text-faint); font-size: 16px; letter-spacing: 0; }
+  /* Brand lockup, same as the Torque page: green wordmark, small white italic "by Facades" */
+  h1 .wm { color: #36d399; letter-spacing: 1px; }
+  .byline { font-style: italic; font-size: 12px; letter-spacing: 1.2px; color: #ffffff; font-weight: 500;
+            margin: 0 0 14px; }
   h2 { font-size: 22px; font-weight: 700; margin: 56px 0 16px; color: #e2e8f0;
        border-bottom: 1px solid var(--border); padding-bottom: 10px; }
   h2 .num { color: var(--accent); font-family: var(--mono); font-size: 18px; margin-right: 8px; }
@@ -73,7 +77,8 @@
 <body>
 <div class="wrap">
 
-<h1>Torque <span class="tagline">— Operating Manual</span></h1>
+<h1><span class="wm">Torque</span> <span class="tagline">— Operating Manual</span></h1>
+<p class="byline">by Facades</p>
 <p style="color: var(--text-dim); font-size: 14px;">
   What every control does and what every reading on screen means, in plain
   language. This is the <em>user-facing</em> guide — for how Torque is built,
@@ -275,7 +280,7 @@ Torque reads a strong pin as worth selling directly at, not around.</p>
 
 <p>The tile is labeled <strong>"(raw OI)"</strong> on purpose, and hovering it explains why: this
 is plain open-interest concentration, with <strong>no gamma weighting</strong> — a much simpler
-read than a GEX-based dealer-hedging wall (the kind the main EdgeLane app computes). A strike can
+read than a GEX-based dealer-hedging wall (the kind Matrix computes). A strike can
 carry heavy OI but low gamma (stale, far-out positioning) or modest OI but high gamma (tight
 near-spot 0DTE concentration) — raw OI and GEX routinely point at different strikes. Magnet here
 is a rough context number feeding the non-predictive Lean, not a directional call the way a GEX
