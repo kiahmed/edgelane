@@ -336,3 +336,11 @@ def _hold_cushion(monkeypatch):
     async def _c():
         return 25.0
     monkeypatch.setattr(troute, "_reflex_hold_cushion", _c)
+
+
+@pytest.fixture(autouse=True)
+def _hold_wait_global(monkeypatch):
+    """Never read the live app_config for the global hold wait in tests."""
+    async def _w():
+        return 180
+    monkeypatch.setattr(troute, "_global_reflex_hold_sec", _w)

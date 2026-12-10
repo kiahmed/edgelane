@@ -382,6 +382,8 @@ class Settings(BaseModel):
     reflex_hold: bool = Field(default=False)
     # Share (%) of the hold's discount given back so a near miss still fills (0 = full discount).
     reflex_hold_cushion_pct: float = Field(default=25.0, ge=0.0, le=90.0)
+    # Global hold wait (s); a ticker's own reflex_hold_sec wins.
+    reflex_hold_sec: int = Field(default=180, ge=10, le=1800)
     torque_reflex_alert: str = Field(default="fanfare")
     torque_reflex_alert_volume: float = Field(default=0.8)
     torque_trading_hours: str = Field(default="07:30-16:15")
@@ -663,6 +665,13 @@ def _coerce(raw: dict[str, str]) -> dict[str, Any]:
         out["torque_tickers_refresh_sec"] = int(raw["TORQUE_TICKERS_REFRESH_SEC"])
     if raw.get("REFLEX_QTY_STRONG", "").strip():
         out["reflex_qty_strong"] = int(raw["REFLEX_QTY_STRONG"])
+    if raw.get("REFLEX_HOLD_SEC", "").strip():
+        try:
+            v = int(raw["REFLEX_HOLD_SEC"].strip())
+            if 10 <= v <= 1800:
+                out["reflex_hold_sec"] = v
+        except ValueError:
+            pass                      # keep the default (180) rather than fail startup
     if raw.get("REFLEX_HOLD_CUSHION_PCT", "").strip():
         try:
             v = float(raw["REFLEX_HOLD_CUSHION_PCT"].strip().rstrip("%"))

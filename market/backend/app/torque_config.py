@@ -368,14 +368,26 @@ def reflex_hold_mult(ticker: str) -> float:
         return DEFAULT_REFLEX_HOLD_MULT
 
 
-def reflex_hold_sec(ticker: str) -> int:
-    """The longest a held Reflex entry waits for a better price (default 180 s)."""
-    v = _row(ticker).get("reflex_hold_sec")
+def hold_sec_ok(v) -> int | None:
+    """A valid hold wait (whole seconds 10-1800), else None."""
     try:
-        i = int(v)
-        return i if 10 <= i <= 1800 else DEFAULT_REFLEX_HOLD_SEC
+        f = float(str(v).strip())
     except (TypeError, ValueError):
-        return DEFAULT_REFLEX_HOLD_SEC
+        return None
+    return int(f) if f.is_integer() and 10 <= f <= 1800 else None
+
+
+def reflex_hold_sec_setting(ticker: str) -> int | None:
+    """The ticker's own reflex_hold_sec (None = use the global REFLEX_HOLD_SEC)."""
+    v = _row(ticker).get("reflex_hold_sec")
+    return None if v is None else hold_sec_ok(v)
+
+
+def reflex_hold_sec(ticker: str) -> int:
+    """The ticker's hold wait, else the built-in default (180 s). The live path
+    uses routes.torque.reflex_hold_wait, which puts the global in between."""
+    v = reflex_hold_sec_setting(ticker)
+    return v if v is not None else DEFAULT_REFLEX_HOLD_SEC
 
 
 def market_orders_allowed(ticker: str) -> bool:

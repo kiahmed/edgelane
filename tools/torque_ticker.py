@@ -260,7 +260,8 @@ def cmd_show(ctx, a) -> int:
         out.append({"ticker": r["ticker"], "on": "yes" if r.get("enabled") else "no",
                     "reflex": "off" if r.get("reflex_enabled") is False else "on",
                     "hold": ("global" if r.get("reflex_hold") is None else ("on" if r.get("reflex_hold") else "off"))
-                            + f" {r.get('reflex_hold_mult') or 5:g}x/{r.get('reflex_hold_sec') or 180}s",
+                            + f" {r.get('reflex_hold_mult') or 5:g}x/"
+                            + (f"{r['reflex_hold_sec']}s" if r.get("reflex_hold_sec") is not None else "global s"),
                     "ext_hrs": e["extended_hours"],
                     "sl": e["sl"].replace(" (default)", "*"),
                     "tp": e["tp"].replace(" (default)", "*"),

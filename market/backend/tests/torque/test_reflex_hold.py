@@ -3,6 +3,8 @@ import pytest
 
 from app import torque_engine as teng
 from app.routes import torque as troute
+
+_REAL_GLOBAL_HOLD_SEC = troute._global_reflex_hold_sec      # captured before the autouse stub
 from tests.torque.conftest import FakeRequest, FakeTradier
 from tests.torque.test_reflex_signal import (  # noqa: F401  (fixtures, incl. autouse stubs)
     _fast_clock, _idempotency_store, _payload, _qualified_uids, _reset_rate_cap, enabled)
@@ -280,3 +282,40 @@ async def test_webhook_applies_the_global_cushion(enabled, monkeypatch):  # noqa
     r, client, _s = await _fire(monkeypatch, _ndx_pc(), sid="e-cushion")
     assert r["hold"]["case"] == "hold" and "cushion 25%" in r["hold"]["how"]
     assert float(client.placed[0]["price[0]"]) == pytest.approx(r["hold"]["limit"])
+
+
+# ── hold wait: ticker → global REFLEX_HOLD_SEC → 180 ────────────────────────
+def test_hold_sec_bounds():
+    from app import torque_config as tcfg
+    assert tcfg.hold_sec_ok("180") == 180 and tcfg.hold_sec_ok(10) == 10 and tcfg.hold_sec_ok("1800") == 1800
+    for bad in ("9", "1801", "x", None, "12.5"):
+        assert tcfg.hold_sec_ok(bad) is None
+
+
+async def test_hold_wait_precedence(monkeypatch):
+    async def _g():
+        return 240
+    monkeypatch.setattr(troute, "_global_reflex_hold_sec", _g)
+    monkeypatch.setattr(troute.tcfg, "_row", lambda t: {"reflex_hold_sec": 90} if t == "SMH" else {})
+    assert await troute.reflex_hold_wait("SMH") == 90           # the ticker's own wins
+    assert await troute.reflex_hold_wait("SPY") == 240          # else the global
+
+
+async def test_global_hold_wait_reads_app_config_with_fallbacks(monkeypatch):
+    real = _REAL_GLOBAL_HOLD_SEC
+    vals = {"v": "300"}
+    async def _cfg(key):
+        assert key == "torque_reflex_hold_sec"
+        if vals["v"] == "boom":
+            raise RuntimeError("db down")
+        return vals["v"]
+    monkeypatch.setattr(troute.supabase_admin, "get_app_config", _cfg)
+    troute._HOLD_SEC_CACHE.update(t=0.0, v=None)
+    assert await real() == 300
+    troute._HOLD_SEC_CACHE.update(t=0.0)
+    vals["v"] = "5"                                             # out of range → config value (180)
+    assert await real() == 180
+    troute._HOLD_SEC_CACHE.update(t=0.0)
+    vals["v"] = "boom"                                          # failed read → last value
+    assert await real() == 180
+    troute._HOLD_SEC_CACHE.update(t=0.0, v=None)

@@ -727,7 +727,9 @@ require a margin (e.g. ≥ 5%).
   restart during a hold leaves the cheap order resting (DAY) — never released to mid; it fills only if the price comes back. A CANCEL landing while the hold re-places is caught by a re-check after the re-place (as in the step-up).
 - **Settings:** `torque_tickers_setup.reflex_hold` (null = global `app_config.torque_reflex_hold`,
   `REFLEX_HOLD`, default off), `reflex_hold_mult` (5), `reflex_hold_sec` (180). `make torque-ticker
-  T=SMH SET="hold=on hold_mult=5 hold_sec=180"`.
+  T=SMH SET="hold=on hold_mult=5 hold_sec=180"`. Wait precedence (`reflex_hold_wait`): the ticker's
+  `reflex_hold_sec` → global `REFLEX_HOLD_SEC` (app_config `torque_reflex_hold_sec`, 10–1800, make db-push)
+  → 180 s.
 - **Log:** txn `reflex hold decision` (case, why, limits, target, running-again price), `reflex hold
   released` / `ended`; the webhook answer carries `hold`.
 

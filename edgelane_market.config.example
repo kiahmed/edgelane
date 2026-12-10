@@ -271,6 +271,10 @@ REFLEX_HOLD=off
 # miss by a few cents still fills (cheap 1.23, today's 2.28, 25% → limit 1.49).
 # 0 = the full discount. Whole number 0-90; default 25. Global; make db-push.
 REFLEX_HOLD_CUSHION_PCT=25
+# How long a held entry waits for its cheaper price before buying at today's
+# price, in seconds (10-1800; default 180). A ticker's own hold_sec
+# (make torque-ticker T=SPY SET="hold_sec=120") wins. Global; make db-push.
+REFLEX_HOLD_SEC=180
 REFLEX_STRONG_MIN_CONF=0.70
 TORQUE_REFLEX_ALERT=fanfare
 TORQUE_REFLEX_ALERT_VOLUME=0.8

@@ -2209,6 +2209,32 @@ async def _reflex_hold_cushion() -> float:
     return float(_CUSHION_CACHE["v"])
 
 
+_HOLD_SEC_CACHE: dict = {"t": 0.0, "v": None}
+
+
+async def _global_reflex_hold_sec() -> int:
+    """app_config torque_reflex_hold_sec (REFLEX_HOLD_SEC, make db-push), else
+    the config value (default 180). A failed read keeps the last value."""
+    now = time.time()
+    if _HOLD_SEC_CACHE["v"] is not None and now - _HOLD_SEC_CACHE["t"] <= _HOURS_TTL:
+        return int(_HOLD_SEC_CACHE["v"])
+    fallback = tcfg.hold_sec_ok(get_settings().reflex_hold_sec) or tcfg.DEFAULT_REFLEX_HOLD_SEC
+    try:
+        v = tcfg.hold_sec_ok(await supabase_admin.get_app_config("torque_reflex_hold_sec"))
+    except Exception as e:
+        log.warning("reflex hold: wait read failed: %s", e)
+        return int(_HOLD_SEC_CACHE["v"]) if _HOLD_SEC_CACHE["v"] is not None else fallback
+    _HOLD_SEC_CACHE.update(t=now, v=v if v is not None else fallback)
+    return int(_HOLD_SEC_CACHE["v"])
+
+
+async def reflex_hold_wait(symbol: str) -> int:
+    """How long a held entry waits: the ticker's reflex_hold_sec → the global
+    REFLEX_HOLD_SEC → 180 s."""
+    t = tcfg.reflex_hold_sec_setting(symbol)
+    return t if t is not None else await _global_reflex_hold_sec()
+
+
 async def _reflex_hold_limit(client, plan: dict, build: dict, limit_price: float, tick,
                              cushion_pct: float = 0.0) -> tuple[float | None, str]:
     """The held entry's limit: today's limit minus delta × the ETF move back to
@@ -2854,7 +2880,7 @@ async def _reflex_signal_after_claim(payload: ReflexSignalPayload, request: Requ
             hl, how = await _reflex_hold_limit(_client(request), hold_plan, build, limit_price, build["tick"],
                                                cushion_pct=await _reflex_hold_cushion())
             if hl:
-                hold_plan.update(limit=hl, normal_limit=limit_price, sec=tcfg.reflex_hold_sec(symbol), how=how)
+                hold_plan.update(limit=hl, normal_limit=limit_price, sec=await reflex_hold_wait(symbol), how=how)
             else:
                 hold_plan, hold_why = None, f"as today: {how}"
     hold_info = ({"case": "hold", "why": hold_why, "limit": hold_plan["limit"], "normal_limit": limit_price,
