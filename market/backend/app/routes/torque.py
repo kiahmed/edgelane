@@ -797,6 +797,24 @@ async def account_reflex_exits(account_key: str) -> tuple[float | None, float | 
     return vals
 
 
+_REFLEX_SL_LKG: dict[str, bool] = {}
+
+
+async def account_reflex_sl_on(account_key: str) -> bool:
+    """The guardian's read of the account's REFLEX SL switch. Fails SAFE: a
+    failed read reuses the last value read OK, else ON (stops enforced)."""
+    try:
+        row = await supabase_admin.get_account_settings(account_key)
+    except Exception as e:
+        log.warning("reflex sl switch: account settings read failed for %s: %s", account_key, e)
+        row = None
+    if row is None:
+        return _REFLEX_SL_LKG.get(account_key, True)
+    on = row.get("reflex_sl_enabled") is not False
+    _REFLEX_SL_LKG[account_key] = on
+    return on
+
+
 async def _independent_price(client, sym: str) -> tuple[float | None, str]:
     """A fresh price fetched NOW, independent of the build's cached spot: the
     fresh bid/ask mid, else the newest time & sales bar. Never Yahoo, last or
@@ -1477,6 +1495,12 @@ async def torque_place(req: PlaceRequest, request: Request,
                     req.close_target_pct = round(max(float(acct_tp), close_floor), 2)
                 txn("reflex exits from account", symbol=req.symbol, account=akey,
                     stop_loss_pct=stop_pct, close_target_pct=req.close_target_pct)
+            if arow.get("reflex_sl_enabled") is False:
+                # The account's REFLEX SL switch is off: no stop at all — the
+                # bracket goes out as entry + take-profit only (OTO), in the
+                # regular and the extended session alike.
+                stop_pct = req.stop_loss_pct = None
+                txn("reflex stop-loss off for account", symbol=req.symbol, account=akey)
             req.quantity, req._reflex_size = await _reflex_entry_size(arow, req.reflex_strength, req.quantity)
             txn("reflex entry sized", symbol=req.symbol, quantity=req.quantity, size=req._reflex_size)
             cap = await _reflex_trade_cap(akey, arow)
@@ -2159,9 +2183,38 @@ def reflex_hold_plan(pc, *, symbol: str, direction: str, mult: float) -> tuple[d
             f"moved far and slipping: chase {v['chase_bps']:g} >= {line:g} bps")
 
 
-async def _reflex_hold_limit(client, plan: dict, build: dict, limit_price: float, tick) -> tuple[float | None, str]:
+_CUSHION_CACHE: dict = {"t": 0.0, "v": None}
+
+
+def _cushion_ok(v) -> float | None:
+    f = _num(v) if not isinstance(v, str) else _num(v.strip().rstrip("%"))
+    return f if f is not None and 0 <= f <= 90 else None
+
+
+async def _reflex_hold_cushion() -> float:
+    """Share (%) of the hold's discount given back so a near miss still fills:
+    app_config torque_reflex_hold_cushion_pct (REFLEX_HOLD_CUSHION_PCT, make
+    db-push), else the config value (default 25). 0 = the full discount."""
+    now = time.time()
+    if _CUSHION_CACHE["v"] is not None and now - _CUSHION_CACHE["t"] <= _HOURS_TTL:
+        return float(_CUSHION_CACHE["v"])
+    fallback = _cushion_ok(get_settings().reflex_hold_cushion_pct)
+    fallback = 25.0 if fallback is None else fallback
+    try:
+        v = _cushion_ok(await supabase_admin.get_app_config("torque_reflex_hold_cushion_pct"))
+    except Exception as e:
+        log.warning("reflex hold: cushion read failed: %s", e)
+        return float(_CUSHION_CACHE["v"]) if _CUSHION_CACHE["v"] is not None else fallback
+    _CUSHION_CACHE.update(t=now, v=fallback if v is None else v)
+    return float(_CUSHION_CACHE["v"])
+
+
+async def _reflex_hold_limit(client, plan: dict, build: dict, limit_price: float, tick,
+                             cushion_pct: float = 0.0) -> tuple[float | None, str]:
     """The held entry's limit: today's limit minus delta × the ETF move back to
-    the target (the option's delta from a greeks quote, else 0.5)."""
+    the target (the option's delta from a greeks quote, else 0.5), less a
+    cushion — cushion_pct of that discount given back, so a near miss by a
+    few cents still fills. One plain limit order; never moved."""
     spot = _num(build.get("spot"))
     if not spot:
         return None, "no live price"
@@ -2176,10 +2229,12 @@ async def _reflex_hold_limit(client, plan: dict, build: dict, limit_price: float
             delta, src = abs(d), "quote"
     except Exception as e:
         log.warning("reflex hold: greeks quote failed: %s", e)
-    px = teng.round_to_tick(float(limit_price) - delta * gap, tick)
+    keep = 1.0 - max(0.0, min(float(cushion_pct), 90.0)) / 100.0
+    px = teng.round_to_tick(float(limit_price) - keep * delta * gap, tick)
     if not px or px < teng._tick_at(px, tick) or px >= float(limit_price):
         return None, f"no cheaper price ({px})"
-    return float(px), f"delta {delta:.2f} ({src}), ETF {spot:g} → {plan['target_etf']:.4f}"
+    return float(px), (f"delta {delta:.2f} ({src}), ETF {spot:g} → {plan['target_etf']:.4f}, "
+                       f"cushion {cushion_pct:g}%")
 
 
 async def _hold_etf_price(client, symbol: str) -> float | None:
@@ -2796,7 +2851,8 @@ async def _reflex_signal_after_claim(payload: ReflexSignalPayload, request: Requ
                                                direction=payload.direction or "",
                                                mult=tcfg.reflex_hold_mult(symbol))
         if hold_plan:
-            hl, how = await _reflex_hold_limit(_client(request), hold_plan, build, limit_price, build["tick"])
+            hl, how = await _reflex_hold_limit(_client(request), hold_plan, build, limit_price, build["tick"],
+                                               cushion_pct=await _reflex_hold_cushion())
             if hl:
                 hold_plan.update(limit=hl, normal_limit=limit_price, sec=tcfg.reflex_hold_sec(symbol), how=how)
             else:
@@ -3511,7 +3567,8 @@ async def _sl_account_key(request: Request, user: dict, account_id: str | None) 
 
 
 class AccountSettingsRequest(BaseModel):
-    reflex_enabled: bool
+    reflex_enabled: bool | None = None        # REFLEX EXEC switch
+    reflex_sl_enabled: bool | None = None     # REFLEX SL switch
     account_id: str | None = None
 
 
@@ -3526,22 +3583,35 @@ async def torque_account_settings_get(request: Request, account_id: str | None =
     if row is None:
         raise HTTPException(503, "couldn't read the account settings")
     return {"reflex_enabled": row.get("reflex_enabled") is not False,
+            "reflex_sl_enabled": row.get("reflex_sl_enabled") is not False,
             "reflex_max_trade_usd": row.get("reflex_max_trade_usd")}
 
 
 @router.post("/torque/account-settings", dependencies=_GATE)
 async def torque_account_settings_set(req: AccountSettingsRequest, request: Request,
                                       user: dict = Depends(get_current_user)):
+    if req.reflex_enabled is None and req.reflex_sl_enabled is None:
+        raise HTTPException(400, "nothing to change")
     key = await _sl_account_key(request, user, req.account_id)
-    ok = await supabase_admin.upsert_account_settings({
-        "account_key": key, "reflex_enabled": bool(req.reflex_enabled),
-        "updated_by": str(user.get("id") or ""),
-        "updated_at": datetime.now(timezone.utc).isoformat()})
+    row = {"account_key": key, "updated_by": str(user.get("id") or ""),
+           "updated_at": datetime.now(timezone.utc).isoformat()}
+    if req.reflex_enabled is not None:
+        row["reflex_enabled"] = bool(req.reflex_enabled)
+    if req.reflex_sl_enabled is not None:
+        row["reflex_sl_enabled"] = bool(req.reflex_sl_enabled)
+    ok = await supabase_admin.upsert_account_settings(row)
     if not ok:
         raise HTTPException(502, "could not save the setting")
     _ACCOUNT_ROW_LKG.pop(key, None)
-    txn("reflex execution switched", account=key, enabled=req.reflex_enabled, user=user.get("id"))
-    return {"reflex_enabled": bool(req.reflex_enabled)}
+    _REFLEX_SL_LKG.pop(key, None)
+    out: dict = {}
+    if req.reflex_enabled is not None:
+        txn("reflex execution switched", account=key, enabled=req.reflex_enabled, user=user.get("id"))
+        out["reflex_enabled"] = bool(req.reflex_enabled)
+    if req.reflex_sl_enabled is not None:
+        txn("reflex stop-loss switched", account=key, enabled=req.reflex_sl_enabled, user=user.get("id"))
+        out["reflex_sl_enabled"] = bool(req.reflex_sl_enabled)
+    return out
 
 
 _ALERT_STYLES = ("fanfare", "siren", "chime", "klaxon", "arcade", "off")

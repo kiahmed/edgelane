@@ -693,12 +693,15 @@ def decide(unit: dict, *, row: dict | None, source: str, settings: dict | None,
            watcher_syms: set[str], px: dict | None, has_stop: bool, now: float,
            akey: str, takeover_sec: float,
            ext_stop: float | None = None,
-           reflex_stop: float | None = None) -> tuple[str, str | None, float | None]:
+           reflex_stop: float | None = None,
+           reflex_sl_off: bool = False) -> tuple[str, str | None, float | None]:
     """(action, note, stop_pct) for one unit. Actions:
     'watcher_managed' | 'sl_off' | 'no_settings' | 'no_quote' | 'past_stop_alert'
     | 'watching' | 'broker_stop' | 'wide_book' | 'exit'.
 
-    Stop-loss by source: Reflex → always on at the ticker default; Torque →
+    Stop-loss by source: Reflex → on at the account's Reflex stop, else the
+    ticker default — off entirely when the account's REFLEX SL switch is off
+    (`reflex_sl_off`, either session); Torque →
     the page's saved per-ticker setting, on at the default when none is
     saved; outside (Tradier's site, tp CLI, …) → only when stop-loss has been
     switched ON for that ticker on the Torque page (no saved setting = off).
@@ -710,6 +713,9 @@ def decide(unit: dict, *, row: dict | None, source: str, settings: dict | None,
     if set(unit["symbols"]) & watcher_syms:
         return "watcher_managed", "managed by Torque's own watcher", None
     t = unit["ticker"]
+    if source == "reflex" and reflex_sl_off:
+        # The account's REFLEX SL switch is off — no stop, either session.
+        return "sl_off", "stop-loss off for this account's Reflex orders (REFLEX SL switch)", None
     if ext_stop is not None and source in ("reflex", "torque"):
         enabled, pct = True, float(ext_stop)
     elif source == "reflex":
@@ -741,6 +747,13 @@ def decide(unit: dict, *, row: dict | None, source: str, settings: dict | None,
                                    f"(entry {unit['entry']}, mark {px.get('abs_mid')}) — alert only, not closed"), pct
     if prior == "past_stop_alert" and breached:
         return "past_stop_alert", (row or {}).get("note"), pct
+    if source == "reflex" and prior == "sl_off" and breached:
+        # REFLEX SL switched back on with this position already past its stop:
+        # treated like a position first seen past its stop — alert only, never
+        # an instant sell; normal stop enforcement resumes once it recovers.
+        return "past_stop_alert", (f"already past its {pct:g}% stop when the Reflex stop-loss was switched "
+                                   f"back on (entry {unit['entry']}, mark {px.get('abs_mid')}) — alert only, "
+                                   f"not closed"), pct
     if not breached:
         _BREACH_SINCE.pop(ukey, None)
         _WIDE_TICKS.pop(ukey, None)
@@ -884,6 +897,7 @@ async def guard_account(acct: dict, *, settings_obj, watcher_syms: set[str], now
     from .routes import torque as troute
     tp_saved = _TP_CACHE.get(akey) or {}
     reflex_exits = await troute.account_reflex_exits(akey) if reflex else (None, None)
+    reflex_sl_on = await troute.account_reflex_sl_on(akey) if reflex else True
     for u in units:
         ukey = (akey, u["key"])
         if ukey in _ACTIVE_EXITS:
@@ -907,13 +921,14 @@ async def guard_account(acct: dict, *, settings_obj, watcher_syms: set[str], now
         action, note, pct = decide(u, row=row, source=source, settings=settings,
                                    watcher_syms=watcher_syms, px=px, has_stop=has_stop, now=now,
                                    akey=akey, takeover_sec=takeover, ext_stop=ext_stop,
-                                   reflex_stop=reflex_exits[0])
+                                   reflex_stop=reflex_exits[0], reflex_sl_off=not reflex_sl_on)
         # Extended-session take-profit: judged on the EXECUTABLE side (what the
         # position could actually be closed for), never the mid and never on a
         # wide book. A resting limit close is left to fill at its own price;
         # with none resting, a GTC limit is placed AT the target price — never
         # the stop ladder, which would cross the spread.
-        if session == "extended" and ext_vals and action in ("watching", "broker_stop"):
+        if session == "extended" and ext_vals and (action in ("watching", "broker_stop")
+                                                   or (action == "sl_off" and source == "reflex")):
             tp_on = source != "outside" or bool((tp_saved.get(u["ticker"]) or (False, None))[0])
             if tp_on and px and px.get("complete"):
                 tgt = exit_targets(u, *ext_vals)["limit"]["price"]

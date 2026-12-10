@@ -253,3 +253,30 @@ async def test_cancel_landing_during_release_unwinds_the_new_order(monkeypatch):
     await troute._hold_entry("u1", "1", plan={**PLAN, "sec": 0.0}, common=COMMON, **INFO)
     assert calls["place"] and c.cancelled == ["1", "2"]       # held one, then the re-placed one
     assert ("2", "canceled") in recorded and calls["chase"] == []
+
+
+# ── cushion: give back part of the discount so a near miss still fills ─────
+async def test_cushion_gives_back_part_of_the_discount():
+    # 14:40 SPY call replay: today's 2.28, discount 0.5 × 2.10 = 1.05 → cheap 1.23
+    plan = {"dir": 1, "target_etf": 719.505}
+    build = {"spot": 721.605, "legs": [{"symbol": "X"}]}
+    full, _ = await troute._reflex_hold_limit(_GreeksClient(None), plan, build, 2.28, 0.01)
+    cush, how = await troute._reflex_hold_limit(_GreeksClient(None), plan, build, 2.28, 0.01, cushion_pct=25)
+    assert full == pytest.approx(1.23)
+    assert cush == pytest.approx(1.49) and "cushion 25%" in how      # 2.28 − 0.75 × 1.05
+    none, _ = await troute._reflex_hold_limit(_GreeksClient(None), plan, build, 2.28, 0.01, cushion_pct=90)
+    assert full < cush < none < 2.28
+
+
+def test_cushion_setting_bounds():
+    assert troute._cushion_ok("25") == 25 and troute._cushion_ok("25%") == 25 and troute._cushion_ok(0) == 0
+    assert troute._cushion_ok("91") is None and troute._cushion_ok("-1") is None and troute._cushion_ok("x") is None
+
+
+async def test_webhook_applies_the_global_cushion(enabled, monkeypatch):  # noqa: F811
+    async def _c():
+        return 25.0
+    monkeypatch.setattr(troute, "_reflex_hold_cushion", _c)
+    r, client, _s = await _fire(monkeypatch, _ndx_pc(), sid="e-cushion")
+    assert r["hold"]["case"] == "hold" and "cushion 25%" in r["hold"]["how"]
+    assert float(client.placed[0]["price[0]"]) == pytest.approx(r["hold"]["limit"])

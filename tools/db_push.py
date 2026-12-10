@@ -57,6 +57,7 @@ APP_CONFIG_SYNC = {
     "REFLEX_SIGNAL_QUANTITY": ("torque_reflex_signal_quantity", r"^([1-9]|1\d|20)$"),
     "REFLEX_QTY_STRONG": ("torque_reflex_qty_strong", r"^([1-9]|1\d|20)$"),
     "REFLEX_HOLD": ("torque_reflex_hold", r"^(on|off|true|false)$"),
+    "REFLEX_HOLD_CUSHION_PCT": ("torque_reflex_hold_cushion_pct", r"^([0-9]|[1-8][0-9]|90)$"),
     "REFLEX_STRONG_MIN_CONF": ("torque_reflex_strong_min_conf", r"^(0(\.\d{1,3})?|1(\.0{1,3})?)$"),
 }
 MIGRATIONS_DIR = ROOT / "supabase" / "migrations"

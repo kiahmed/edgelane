@@ -267,6 +267,10 @@ TORQUE_REFLEX_MAX_TRADE_USD=500
 # off; per ticker: make torque-ticker T=SMH SET="hold=on hold_mult=5 hold_sec=180".
 # Pushed to app_config by make db-push (no restart).
 REFLEX_HOLD=off
+# Cushion on the held entry: give back this % of the computed discount so a near
+# miss by a few cents still fills (cheap 1.23, today's 2.28, 25% → limit 1.49).
+# 0 = the full discount. Whole number 0-90; default 25. Global; make db-push.
+REFLEX_HOLD_CUSHION_PCT=25
 REFLEX_STRONG_MIN_CONF=0.70
 TORQUE_REFLEX_ALERT=fanfare
 TORQUE_REFLEX_ALERT_VOLUME=0.8

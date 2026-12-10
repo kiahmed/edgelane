@@ -327,3 +327,12 @@ def _no_reflex_trade_cap_by_default(monkeypatch):
     async def _sizing():
         return {"qty_strong": None, "min_conf": 0.70}   # strong sizing off, never a real DB read
     monkeypatch.setattr(_troute, "_global_reflex_sizing", _sizing)
+
+
+@pytest.fixture(autouse=True)
+def _hold_cushion(monkeypatch):
+    """Never read the live app_config for the hold cushion in tests — the
+    global default (25%); tests that need another value patch it back."""
+    async def _c():
+        return 25.0
+    monkeypatch.setattr(troute, "_reflex_hold_cushion", _c)

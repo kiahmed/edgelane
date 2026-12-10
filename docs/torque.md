@@ -715,8 +715,11 @@ require a margin (e.g. ≥ 5%).
   `reflex_hold_mult` × `threshold_bps`, and (`since_news_bps` < 0 or `off_best_bps` ≤
   −`noise_bps`). Else as today. Target ETF = midpoint of `price_3m_before_news` and
   `price_at_confirm`; "running again" = beyond `price_best_since_news` by more than `noise_bps`.
-- **Hold limit** (`_reflex_hold_limit`): today's limit − |delta| × (ETF now − target), delta from a
-  greeks quote, else 0.5; skipped (as today) if the ETF is already back or no cheaper price.
+- **Hold limit** (`_reflex_hold_limit`): today's limit − (1 − cushion) × |delta| × (ETF now − target),
+  delta from a greeks quote, else 0.5; skipped (as today) if the ETF is already back or no cheaper price.
+  Cushion = `REFLEX_HOLD_CUSHION_PCT` (app_config `torque_reflex_hold_cushion_pct`, global, whole % 0–90,
+  default 25; 0 = full discount): the share of the discount given back so a near miss still fills. One
+  plain limit, never modified.
 - **Watcher** (`_hold_entry`, replaces the step-up for that entry): every 2 s — filled → done; order
   dead or cancel signal → stop; ETF beyond the running-again price or `reflex_hold_sec` elapsed →
   cancel, confirm, re-place at fresh mid and run the usual step-up (`_chase_entry_fill`). A fill during
@@ -727,6 +730,21 @@ require a margin (e.g. ≥ 5%).
   T=SMH SET="hold=on hold_mult=5 hold_sec=180"`.
 - **Log:** txn `reflex hold decision` (case, why, limits, target, running-again price), `reflex hold
   released` / `ended`; the webhook answer carries `hold`.
+
+### Per-account Reflex stop-loss switch (migration 0045)
+
+`torque_account_settings.reflex_sl_enabled` (default true) — the page's `REFLEX SL` switch (left of
+`REFLEX EXEC`, same `GET/POST /torque/account-settings`, each field optional so one switch never writes
+the other; polled every 5 s for cross-device sync; turning off asks to confirm).
+- **Off, placing:** `place()`'s Reflex block sets `stop_pct = req.stop_loss_pct = None` from the same
+  account row → OTO bracket (entry + take-profit), regular and extended session.
+- **Off, guardian:** `account_reflex_sl_on` (last-known-good; nothing known → ON, fail-safe) →
+  `decide(reflex_sl_off=True)` → `sl_off` for `source == "reflex"` before the extended stop; Torque-placed
+  and outside positions unaffected. The extended-session take-profit pass still runs for Reflex `sl_off`.
+- **Back on:** normal from the DB values. A Reflex unit whose prior state is `sl_off` and is already past
+  its stop → `past_stop_alert` (alert only), like a position first seen past its stop.
+- **Not handled:** a stop leg already resting at the broker from before the switch stays (Torque doesn't
+  cancel one OTOCO leg); the manual tells the user to cancel it by hand.
 
 ### Per-account Reflex stop / take-profit (migration 0043)
 

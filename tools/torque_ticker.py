@@ -336,7 +336,7 @@ def cmd_account(ctx, a) -> int:
     if not a.account:
         rows = sa.run_sql(*ctx, (
             "select k.account_key, s.reflex_max_trade_usd, s.reflex_qty_normal, s.reflex_qty_strong, "
-            "s.reflex_strong_min_conf, s.reflex_stop_loss_pct, s.reflex_close_target_pct from "
+            "s.reflex_strong_min_conf, s.reflex_stop_loss_pct, s.reflex_close_target_pct, s.reflex_sl_enabled from "
             "(select account_key from public.torque_sl_settings union select account_key from public.torque_account_settings) k "
             "left join public.torque_account_settings s using (account_key) order by 1;"))
         print(f"global max $ per Reflex contract: ${glob}")
@@ -346,7 +346,8 @@ def cmd_account(ctx, a) -> int:
                           "qty_normal": r.get("reflex_qty_normal") or "(global)",
                           "qty_strong": r.get("reflex_qty_strong") or "(global)",
                           "strong_min_conf": r.get("reflex_strong_min_conf") or "(global)",
-                          "reflex_sl": (f"{float(r['reflex_stop_loss_pct']):g}%" if r.get("reflex_stop_loss_pct") is not None
+                          "reflex_sl": ("OFF (page switch)" if r.get("reflex_sl_enabled") is False else
+                                        f"{float(r['reflex_stop_loss_pct']):g}%" if r.get("reflex_stop_loss_pct") is not None
                                         else "(ticker)"),
                           "reflex_tp": (f"{float(r['reflex_close_target_pct']):g}%" if r.get("reflex_close_target_pct") is not None
                                         else "(ticker)")}

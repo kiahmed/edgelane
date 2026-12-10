@@ -655,10 +655,25 @@ function App(){
   // device shows on the others within a few seconds.
   const [reflexExec,setReflexExec]=useState(null);   // null = not loaded
   const [reflexExecBusy,setReflexExecBusy]=useState(false);
+  // REFLEX SL: stop-loss on/off for this account's Reflex orders
+  // (torque_account_settings.reflex_sl_enabled), same polling/sync as REFLEX EXEC.
+  const [reflexSl,setReflexSl]=useState(null);       // null = not loaded
+  const [reflexSlBusy,setReflexSlBusy]=useState(false);
   useEffect(()=>{let live=true;
-    const run=()=>j('/torque/account-settings').then(r=>{if(live&&r&&!reflexExecBusy)setReflexExec(!!r.reflex_enabled);}).catch(()=>{});
+    const run=()=>j('/torque/account-settings').then(r=>{if(!live||!r)return;
+      if(!reflexExecBusy)setReflexExec(!!r.reflex_enabled);
+      if(!reflexSlBusy)setReflexSl(r.reflex_sl_enabled!==false);}).catch(()=>{});
     run();const t=setInterval(run,5000);return()=>{live=false;clearInterval(t)};
-  },[reflexExecBusy]);   // eslint-disable-line
+  },[reflexExecBusy,reflexSlBusy]);   // eslint-disable-line
+  const toggleReflexSl=()=>{if(reflexSl===null||reflexSlBusy)return;const n=!reflexSl;
+    if(!n&&!window.confirm('Turn OFF the stop-loss for Reflex orders on this account (all your devices)?\n\n'+
+      'New Reflex orders go out with a take-profit only, and the stop guardian will not stop out Reflex positions. '+
+      'A stop already resting at the broker on an open order stays there.'))return;
+    setReflexSlBusy(true);setReflexSl(n);
+    j('/torque/account-settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reflex_sl_enabled:n})})
+      .then(r=>setReflexSl(r.reflex_sl_enabled!==false))
+      .catch(e=>{setReflexSl(!n);setErr('Reflex stop-loss switch not saved: '+e.message);})
+      .finally(()=>setReflexSlBusy(false));};
   const toggleReflexExec=()=>{if(reflexExec===null||reflexExecBusy)return;const n=!reflexExec;
     setReflexExecBusy(true);setReflexExec(n);
     j('/torque/account-settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reflex_enabled:n})})
@@ -762,11 +777,19 @@ function App(){
         <div className="logo">TORQUE<small>·</small></div>
         <div className="byline">by Facades</div>
       </div>
-      <span className={"tag "+(cfg.env==='sandbox'||cfg.devmode?'sandbox':'production')}>
-        {cfg.devmode||cfg.env==='sandbox'?'SANDBOX':'PRODUCTION'} · {cfg.mode}</span>
-      {liveGate&&mktOpen&&extSession&&<span className="tag closed" title="Extended options session (Torque trading window outside 09:30-16:00) — this ticker trades now.">EXTENDED HOURS · LIVE</span>}
-      {!mktOpen&&<span className="tag closed" title="Polling pauses whenever this ticker can't trade — outside Torque's trading window (Tradier's calendar, so holidays and early closes are handled), or in the extended session for a ticker the broker doesn't trade in extended hours. Positioning/flow freeze; orders shown as of the pause (cancel/modify still work). Resumes automatically.">MARKET {mktLabel(mktClock)}{extSession&&!extTicker?' · '+ticker+' NO EXT-HOURS':''} · PAUSED</span>}
+      {/* One chip: environment + market state (was two: PRODUCTION · live and MARKET … · PAUSED). */}
+      <span className={"tag "+(cfg.env==='sandbox'||cfg.devmode?'sandbox':'production')} style={{cursor:'help'}}
+        title={(cfg.devmode||cfg.env==='sandbox'?'Sandbox':'Production')+' Tradier ('+cfg.mode+'). '+(!mktOpen
+          ?'Polling pauses whenever this ticker can\'t trade — outside Torque\'s trading window (Tradier\'s calendar, so holidays and early closes are handled), or in the extended session for a ticker the broker doesn\'t trade in extended hours. Positioning/flow freeze; orders shown as of the pause (cancel/modify still work). Resumes automatically.'
+          :(liveGate&&extSession?'Extended options session (Torque trading window outside 09:30-16:00) — this ticker trades now.':'Market open — polling live.'))}>
+        {cfg.devmode||cfg.env==='sandbox'?'SANDBOX':'PROD'} · {!mktOpen
+          ?'MARKET '+mktLabel(mktClock)+(extSession&&!extTicker?' · '+ticker+' NO EXT-HOURS':'')
+          :(liveGate&&extSession?'EXT HOURS':'LIVE')}</span>
       <div className="grow"></div>
+      <span className={"tag rx-switch "+(reflexSl?'sandbox':'closed')} role="switch" aria-checked={!!reflexSl}
+        style={{cursor:reflexSl===null?'default':'pointer',opacity:reflexSlBusy?0.6:1}} onClick={toggleReflexSl}
+        title={reflexSl===null?'Reflex stop-loss — loading…':'Stop-loss on Reflex orders for this account (all your devices). Click to turn '+(reflexSl?'OFF':'ON')+'. Off = new Reflex orders get a take-profit only and the stop guardian leaves Reflex positions alone. On = the account\'s Reflex stop % (else the ticker\'s, else 30%; the extended-hours stop after hours). A position already past its stop when switched back on is alerted, not sold.'}>
+        <span className={"rx-knob"+(reflexSl?' on':'')}></span> REFLEX SL {reflexSl===null?'…':reflexSl?'ON':'OFF'}</span>
       <span className={"tag rx-switch "+(reflexExec?'sandbox':'closed')} role="switch" aria-checked={!!reflexExec}
         style={{cursor:reflexExec===null?'default':'pointer',opacity:reflexExecBusy?0.6:1}} onClick={toggleReflexExec}
         title={reflexExec===null?'Reflex execution — loading…':'Reflex signal execution for this account (all your devices). Click to turn '+(reflexExec?'OFF':'ON')+'. Off = new Reflex signals are not traded; cancels of Reflex orders still go through.'}>
