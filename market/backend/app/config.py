@@ -384,6 +384,8 @@ class Settings(BaseModel):
     reflex_hold_cushion_pct: float = Field(default=25.0, ge=0.0, le=90.0)
     # Global hold wait (s); a ticker's own reflex_hold_sec wins.
     reflex_hold_sec: int = Field(default=180, ge=10, le=1800)
+    # Step-up entries may go at most this % above their first price (plus the $ max per contract).
+    reflex_max_chase_pct: float = Field(default=25.0, ge=1.0, le=100.0)
     torque_reflex_alert: str = Field(default="fanfare")
     torque_reflex_alert_volume: float = Field(default=0.8)
     torque_trading_hours: str = Field(default="07:30-16:15")
@@ -665,6 +667,13 @@ def _coerce(raw: dict[str, str]) -> dict[str, Any]:
         out["torque_tickers_refresh_sec"] = int(raw["TORQUE_TICKERS_REFRESH_SEC"])
     if raw.get("REFLEX_QTY_STRONG", "").strip():
         out["reflex_qty_strong"] = int(raw["REFLEX_QTY_STRONG"])
+    if raw.get("REFLEX_MAX_CHASE_PCT", "").strip():
+        try:
+            v = float(raw["REFLEX_MAX_CHASE_PCT"].strip().rstrip("%"))
+            if 1 <= v <= 100:
+                out["reflex_max_chase_pct"] = v
+        except ValueError:
+            pass                      # keep the default (25) rather than fail startup
     if raw.get("REFLEX_HOLD_SEC", "").strip():
         try:
             v = int(raw["REFLEX_HOLD_SEC"].strip())

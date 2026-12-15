@@ -53,7 +53,7 @@ _RANGES = {
 _SHOW_COLS = ("ticker", "enabled", "sort_order", "tick", "tick_above_3", "stop_loss_default",
               "close_target_default", "close_target_min", "max_spread_pct", "market_orders_allowed",
               "ext_stop_loss_pct", "ext_close_target_pct", "reflex_enabled",
-              "reflex_hold", "reflex_hold_mult", "reflex_hold_sec")
+              "reflex_hold", "reflex_hold_mult", "reflex_hold_sec", "reflex_fast_fill")
 
 
 def _ctx():
@@ -92,6 +92,7 @@ ALIASES = {"sl": "stop_loss_default", "tp": "close_target_default",
            "ext_sl": "ext_stop_loss_pct", "ext_tp": "ext_close_target_pct",
            "reflex": "reflex_enabled",
            "hold": "reflex_hold", "hold_mult": "reflex_hold_mult", "hold_sec": "reflex_hold_sec",
+           "fast_fill": "reflex_fast_fill",
            "reflex_sl": "stop_loss_default", "reflex_stop": "stop_loss_default",
            "reflex_tp": "close_target_default", "reflex_target": "close_target_default"}
 
@@ -259,6 +260,7 @@ def cmd_show(ctx, a) -> int:
         e = _effective(r, ext)
         out.append({"ticker": r["ticker"], "on": "yes" if r.get("enabled") else "no",
                     "reflex": "off" if r.get("reflex_enabled") is False else "on",
+                    "fill": "ask" if r.get("reflex_fast_fill") is True else "step",
                     "hold": ("global" if r.get("reflex_hold") is None else ("on" if r.get("reflex_hold") else "off"))
                             + f" {r.get('reflex_hold_mult') or 5:g}x/"
                             + (f"{r['reflex_hold_sec']}s" if r.get("reflex_hold_sec") is not None else "global s"),

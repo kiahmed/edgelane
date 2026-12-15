@@ -884,8 +884,8 @@ like any other order and are labelled <strong>Reflex signal</strong> in Past Ord
   each contract is under the max $ per contract.</li>
   <li><strong>Places the order.</strong> A long call (bullish) or long put (bearish) on the first
   out-of-the-money strike of the nearest expiry, at mid, with the profit target and stop attached.
-  Unfilled after ~5 s it steps up one tick, up to 5 times, never above the ask — unless the
-  <em>entry hold</em> below applies.</li>
+  On SPY and QQQ it goes in at the <em>live ask</em> instead of mid (see <em>Chasing a fill</em>). Unfilled
+  after ~5 s, it steps up toward the live ask — unless the <em>entry hold</em> below applies.</li>
   <li><strong>Manages it.</strong> The bracket (or Torque's watcher) takes profit or stops out; the stop
   guardian enforces the stop on Reflex positions — unless the account's <code>REFLEX SL</code> switch is
   off (below). A later <em>cancel</em> from Reflex unwinds it.</li>
@@ -915,9 +915,10 @@ The aim is a better price when one is available, not the perfect price.</p>
   If the ETF makes a new best by more than one normal hop, the move is running again — Torque cancels
   the cheap order and buys at the current price. If neither happens in time, it buys at the current price
   too. <strong>A signal is never skipped.</strong> While the cheaper order rests it counts as the open
-  trade, so a repeat signal on the same ticker and direction is refused (one trade per ticker per direction).</li>
-  <li><strong>Hold off</strong> = Torque enters right away as before: at mid, stepping up one tick every
-  ~5 s (up to 5 times, never above the ask). The first out-of-the-money strike applies either way.</li>
+  trade, so a repeat signal on the same ticker and direction is refused (one trade per ticker per direction).
+  Two signals arriving in the same instant are handled one after the other, so only one gets in.</li>
+  <li><strong>Hold off</strong> = Torque enters right away as before: at mid (the live ask on SPY/QQQ), then
+  chasing the live ask every ~5 s (see <em>Chasing a fill</em>). The first out-of-the-money strike applies either way.</li>
   <li><strong>Nothing to tune per ticker.</strong> Reflex sends fresh numbers with every signal, and Torque
   decides from those. One global switch is all you need; every ticker then uses the defaults (5× threshold,
   the global wait <code>REFLEX_HOLD_SEC</code>, 180 s). The per-ticker settings below are optional overrides.</li>
@@ -1064,10 +1065,27 @@ The sound style and volume are set in <code>edgelane_market.config</code>
   <li><strong>Unwound automatically.</strong> If later news invalidates the call, a cancel arrives
   and Torque closes it out on its own: a still-unfilled entry is simply cancelled; a filled one is
   closed at market for exactly the filled quantity, whatever its P/L.</li>
-  <li><strong>Chasing a fill.</strong> The entry starts at mid; if it hasn't filled after about
-  5 seconds, Torque raises it one price step and tries again — up to 5 steps, never above the ask.
-  Still no fill after that, the entry is cancelled. (Only automatic Reflex entries do this;
-  your own orders keep the price you set.)</li>
+  <li><strong>Chasing a fill.</strong> The point is to get a good signal into the book; a few cents
+  don't matter on liquid ETFs.
+  <ul>
+    <li><strong>SPY and QQQ (fast fill):</strong> the entry goes in at the <em>live ask</em>. If it
+    hasn't filled after ~5 s, Torque re-reads the quote and re-places at the new live ask.</li>
+    <li><strong>Every other ticker (IWM, SMH, XLE…):</strong> starts at mid; every ~5 s Torque re-reads the
+    quote and raises the order part of the way to the <em>live</em> ask, so the 5th step is at the ask.</li>
+    <li>After the last step it re-chases the live ask up to 2 more times, then gives up (cancelled).</li>
+    <li><strong>Ceiling:</strong> never above your <em>$ max per Reflex contract</em>; on step-up tickers also
+    never more than <strong>25%</strong> above the first price (<code>REFLEX_MAX_CHASE_PCT</code> in the config,
+    then <code>make db-push</code>). If the market runs past the ceiling, the order waits there and is cancelled
+    if it doesn't fill.</li>
+    <li>With fast fill, SPY/QQQ can follow the ask all the way up to your $ max per contract (no 25% limit),
+    so keep that $ max at a number you'd really pay.</li>
+    <li>Turn fast fill on or off for a ticker: <code>make torque-ticker T=IWM SET="fast_fill=on"</code>
+    (<code>off</code> to go back to the step-up). <code>make torque-ticker</code> shows it in the
+    <em>fill</em> column (<em>ask</em> / <em>step</em>).</li>
+    <li>Why: until 2026-12-15 the chase never went above the ask seen when the signal arrived. On 12-14 at
+    15:50 a QQQ put sat at that 0.53 while the put ran to 0.80 in a minute, and the trade was lost.</li>
+  </ul>
+  (Only automatic Reflex entries do this; your own orders keep the price you set.)</li>
   <li><strong>Same contract already in use.</strong> If an earlier signal's bracket already sits on
   the exact same contract, the broker refuses a second one; Torque then tries the next listed
   expiry once, and otherwise skips the signal.</li>

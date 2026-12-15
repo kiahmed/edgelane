@@ -344,3 +344,14 @@ def _hold_wait_global(monkeypatch):
     async def _w():
         return 180
     monkeypatch.setattr(troute, "_global_reflex_hold_sec", _w)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_entry_guard():
+    """The in-process duplicate guard (locks + just-placed entries) never
+    leaks between tests."""
+    troute._RECENT_ENTRIES.clear()
+    troute._ENTRY_LOCKS.clear()
+    yield
+    troute._RECENT_ENTRIES.clear()
+    troute._ENTRY_LOCKS.clear()

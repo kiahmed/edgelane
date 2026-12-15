@@ -17,6 +17,7 @@ unfilled entry never leaves a naked close order behind.
 from __future__ import annotations
 
 import asyncio
+import math
 import hashlib
 import hmac
 import logging
@@ -433,11 +434,55 @@ async def _session_stop_pct(client, symbol: str, base_pct: float) -> float:
     return base_pct
 
 
-async def _same_direction_block(client, account_id: str, symbol: str, strategy: str) -> str | None:
+_ENTRY_LOCKS: dict[tuple[str, str, str], asyncio.Lock] = {}
+
+
+def _entry_lock(account_id, symbol: str, strategy: str) -> asyncio.Lock | None:
+    """The lock serialising entries per account + ticker + direction (None for
+    non-directional strategies). Single process (one uvicorn worker)."""
+    d = (tcfg.STRATEGY_DEFS.get(strategy) or {}).get("dir")
+    if not d:
+        return None
+    key = (str(account_id), str(symbol or "").upper(), str(d))
+    lock = _ENTRY_LOCKS.get(key)
+    if lock is None:
+        lock = _ENTRY_LOCKS[key] = asyncio.Lock()
+    return lock
+
+
+# Entries submitted in the last few seconds, so a signal arriving before the
+# broker lists the new order is still refused: (account, ticker, dir) →
+# {t, order_id, signal_id}. Used only until the order shows in get_orders.
+_RECENT_ENTRIES: dict[tuple[str, str, str], dict] = {}
+_RECENT_ENTRY_SEC = 10.0
+
+
+def _note_entry(account_id, symbol: str, strategy: str, order_id, signal_id: str | None) -> None:
+    d = (tcfg.STRATEGY_DEFS.get(strategy) or {}).get("dir")
+    if d and order_id:
+        _RECENT_ENTRIES[(str(account_id), str(symbol or "").upper(), str(d))] = {
+            "t": time.monotonic(), "order_id": str(order_id), "signal_id": signal_id}
+
+
+def _order_ids(orders) -> set[str]:
+    ids = set()
+    for o in orders or []:
+        ids.add(str(o.get("id")))
+        legs = o.get("leg") or []
+        for lg in ([legs] if isinstance(legs, dict) else legs):
+            ids.add(str((lg or {}).get("id")))
+    return ids
+
+
+async def _same_direction_block(client, account_id: str, symbol: str, strategy: str,
+                                signal_id: str | None = None) -> str | None:
     """Refusal reason when the account already has an open position or a
     working entry on `symbol` in the same direction as `strategy`; None when
     clear. Neutral strategies (condor / iron fly) aren't directional. Fails
-    closed: positions/orders that can't be read refuse the order."""
+    closed: positions/orders that can't be read refuse the order. An entry
+    submitted in the last _RECENT_ENTRY_SEC that the broker doesn't list yet
+    counts as open too — except for the same signal (its own step-up / hold
+    re-places, which confirmed their cancel first)."""
     d = (tcfg.STRATEGY_DEFS.get(strategy) or {}).get("dir")
     if not d:
         return None
@@ -451,6 +496,13 @@ async def _same_direction_block(client, account_id: str, symbol: str, strategy: 
         word = "bullish" if d == "bull" else "bearish"
         return (f"already have an open {word} trade (or a working {word} entry) on "
                 f"{symbol.upper()} — one trade per ticker per direction")
+    rec = _RECENT_ENTRIES.get((str(account_id), str(symbol or "").upper(), str(d)))
+    if rec and time.monotonic() - rec["t"] < _RECENT_ENTRY_SEC \
+            and not (signal_id and rec["signal_id"] == signal_id) \
+            and rec["order_id"] not in _order_ids(orders):
+        word = "bullish" if d == "bull" else "bearish"
+        return (f"a {word} entry on {symbol.upper()} was just placed (order {rec['order_id']}) — "
+                f"one trade per ticker per direction")
     return None
 
 
@@ -1195,6 +1247,7 @@ class PlaceRequest(BaseModel):
     # Reflex only (tag_prefix torqueNews…): the signal's strength block. place()
     # sizes the entry from it and this account's settings, replacing quantity.
     reflex_strength: dict | None = None
+    _signal_id: str | None = PrivateAttr(default=None)     # the Reflex signal this entry belongs to
     _reflex_size: str | None = PrivateAttr(default=None)   # set by place(): "strong" / "normal" …
     auto_close: bool = False
     close_target_pct: float = Field(default=tcfg.DEFAULT_CLOSE_TARGET_PCT, ge=1, le=500)
@@ -1464,9 +1517,18 @@ async def torque_place(req: PlaceRequest, request: Request,
             if per_user:
                 await client.close()
 
+    entry_lock, entry_lock_held = None, False   # held only once OUR acquire() returned
     try:
         if req.confirm and not req.dry_run:
-            block = await _same_direction_block(client, account_id, req.symbol, req.strategy)
+            # One at a time per account + ticker + direction: the "already have
+            # a trade?" check and the entry are one step, so two signals a few
+            # ms apart can't both pass the check (2026-12-11 14:21:14 SPY: 19 ms).
+            entry_lock = _entry_lock(account_id, req.symbol, req.strategy)
+            if entry_lock is not None:
+                await entry_lock.acquire()
+                entry_lock_held = True
+            block = await _same_direction_block(client, account_id, req.symbol, req.strategy,
+                                                signal_id=req._signal_id)
             if block:
                 raise HTTPException(409, block)
         if req.confirm and not req.dry_run and str(req.tag_prefix or "").startswith("torqueNews"):
@@ -1617,6 +1679,8 @@ async def torque_place(req: PlaceRequest, request: Request,
                        "tag": re.sub(r"[^a-zA-Z0-9]", "", tag)[:30]}
                 entry = await _submit(client, account_id, oto)
                 rej, why = _is_rejected(entry)
+                if not rej:
+                    _note_entry(account_id, req.symbol, req.strategy, (entry or {}).get("id"), req._signal_id)
                 return {
                     "mode": "oto_bracket", "rejected": rej, "reason": why,
                     "entry": entry, "close_target_price": close_px,
@@ -1634,6 +1698,8 @@ async def torque_place(req: PlaceRequest, request: Request,
                          "tag": re.sub(r"[^a-zA-Z0-9]", "", tag)[:30]}
                 entry = await _submit(client, account_id, otoco)
                 rej, why = _is_rejected(entry)
+                if not rej:
+                    _note_entry(account_id, req.symbol, req.strategy, (entry or {}).get("id"), req._signal_id)
                 return {
                     "mode": "otoco_bracket", "rejected": rej, "reason": why,
                     "entry": entry, "close_target_price": close_px,
@@ -1659,6 +1725,8 @@ async def torque_place(req: PlaceRequest, request: Request,
         entry = await _submit(client, account_id, entry_payload)
         rej, why = _is_rejected(entry)
         order_id = entry.get("id")
+        if not rej:
+            _note_entry(account_id, req.symbol, req.strategy, order_id, req._signal_id)
         result = {
             "mode": "confirm_then_close", "entry": entry, "order_id": order_id,
             "rejected": rej, "reason": why, "account_id": account_id,
@@ -1722,6 +1790,8 @@ async def torque_place(req: PlaceRequest, request: Request,
         result["close_note"] = "auto-close will be placed when the entry fills (watching in background)"
         return result
     finally:
+        if entry_lock_held:           # never release a lock another entry holds
+            entry_lock.release()
         # Close the per-user client unless the watcher took ownership of it.
         if per_user and not handed_off:
             await client.close()
@@ -1891,6 +1961,7 @@ async def _place_reflex_signal_for_uid(uid, *, request, source_event_id, symbol,
         close_target_pct=(target_pct if target_pct is not None else _reflex_signal_exit_pcts(symbol)[1]),
         reflex_strength=strength,
     )
+    place_req._signal_id = str(source_event_id)
     try:
         result = await torque_place(place_req, request, user=user)
     except HTTPException as e:
@@ -2344,7 +2415,7 @@ async def _hold_entry(uid: str, entry_order_id: str, *, plan: dict, limit_price:
         if await _signal_cancelled(sid):
             return
         price = await _package_price(client, symbol, legs)
-        new_lim = teng.suggested_limit(price, tick) if price else None
+        new_lim = reflex_entry_limit(symbol, price, tick) if price else None
         new_ask = (price or {}).get("abs_ask")
         if not new_lim:
             new_lim, new_ask = float(plan.get("normal_limit") or limit_price), ask
@@ -2410,18 +2481,108 @@ async def _signal_cancelled(source_event_id: str) -> bool:
     return bool(rows)
 
 
+_FINAL_ASK_TRIES = 2                       # extra rounds at the live ask after the last step
+_CHASE_PCT_CACHE: dict = {"t": 0.0, "v": None}
+
+
+def _chase_pct_ok(v) -> float | None:
+    f = _num(v) if not isinstance(v, str) else _num(v.strip().rstrip("%"))
+    return f if f is not None and 1 <= f <= 100 else None
+
+
+async def _reflex_max_chase_pct() -> float:
+    """How far above its first price a step-up entry may go, in %:
+    app_config torque_reflex_max_chase_pct (REFLEX_MAX_CHASE_PCT, make
+    db-push), else the config value (default 25). Failed read → last value."""
+    now = time.time()
+    if _CHASE_PCT_CACHE["v"] is not None and now - _CHASE_PCT_CACHE["t"] <= _HOURS_TTL:
+        return float(_CHASE_PCT_CACHE["v"])
+    fallback = _chase_pct_ok(get_settings().reflex_max_chase_pct) or 25.0
+    try:
+        v = _chase_pct_ok(await supabase_admin.get_app_config("torque_reflex_max_chase_pct"))
+    except Exception as e:
+        log.warning("entry step-up: max chase read failed: %s", e)
+        return float(_CHASE_PCT_CACHE["v"]) if _CHASE_PCT_CACHE["v"] is not None else fallback
+    _CHASE_PCT_CACHE.update(t=now, v=v if v is not None else fallback)
+    return float(_CHASE_PCT_CACHE["v"])
+
+
+def _floor_tick(px: float, tick) -> float:
+    step = teng._tick_at(px, tick) if tick else 0.01
+    return round(math.floor(px / step + 1e-9) * step, 4)
+
+
+async def _chase_ceiling(client, account_id: str, first_px: float, tick, fast: bool) -> float | None:
+    """The most a Reflex entry may be repriced to: the account's $ max per
+    contract (÷ 100), and for step-up tickers also first price × (1 + max
+    chase %). None = the $ max can't be read (the caller doesn't reprice)."""
+    try:
+        akey = guardian.account_key(client, account_id)
+        cap = await _reflex_trade_cap(akey)
+    except Exception as e:
+        log.warning("entry step-up: cap read failed: %s", e)
+        cap = None
+    if cap is None:
+        return None
+    ceil = _floor_tick(float(cap) / 100.0, tick)
+    if not fast:
+        ceil = min(ceil, _floor_tick(first_px * (1 + await _reflex_max_chase_pct() / 100.0), tick))
+    return max(ceil, float(first_px))
+
+
+def chase_step_price(cur_px: float, live_ask: float | None, arrival_ask: float | None, ceiling: float,
+                     tick, *, fast: bool, steps_left: int) -> float:
+    """Next step-up price. With a live ask: fast-fill → the live ask; else an
+    even share of the way to it (≥ one tick), so the last step lands on it.
+    No live quote → one tick, capped at the arrival ask. Never above the
+    ceiling; never below the current price."""
+    one_tick = teng.round_to_tick(cur_px + teng._tick_at(cur_px, tick), tick)
+    if live_ask and live_ask > 0:
+        target = teng.round_to_tick(float(live_ask), tick)
+        if fast or steps_left <= 1:
+            new = target
+        else:
+            new = teng.round_to_tick(cur_px + max(teng._tick_at(cur_px, tick), (target - cur_px) / steps_left), tick)
+            new = min(new, target)
+    else:
+        new = one_tick
+        if arrival_ask:
+            new = min(new, teng.round_to_tick(float(arrival_ask), tick))
+    return float(max(min(new, ceiling), cur_px))
+
+
+def reflex_entry_limit(symbol: str, price: dict | None, tick) -> float | None:
+    """A Reflex entry's first price: the live ask on fast-fill tickers
+    (SPY/QQQ — penny-wide, where the ask IS the price), else mid."""
+    if not price:
+        return None
+    if tcfg.reflex_fast_fill(symbol):
+        a = teng._f(price.get("abs_ask"))
+        if a and a > 0:
+            return float(teng.round_to_tick(a, tick))
+    return teng.suggested_limit(price, tick) or None
+
+
 async def _chase_entry_fill(uid: str, entry_order_id: str, *, limit_price: float, ask: float | None,
                             tick, legs: list[dict], expiration, attempt: int, common: dict) -> None:
-    """Step a Reflex entry up from mid until it fills.
+    """Step a Reflex entry up until it fills — tracking the LIVE ask.
 
-    Every REFLEX_SIGNAL_ENTRY_STEP_SEC: if the entry is still unfilled, cancel
-    it, confirm the cancel took (a fill can land in between — never re-place
-    on top of one), then re-place the same bracket one price step higher,
-    never above the ask captured at build. After REFLEX_SIGNAL_ENTRY_STEPS steps
-    a still-unfilled entry is cancelled. Stops the moment the entry fills, the
-    order dies, or a cancel signal for this trade arrives (the cancel handler
-    then owns the order). Each re-placed order is its own torque_orders row;
-    each superseded one is recorded as canceled with the reason."""
+    Every REFLEX_SIGNAL_ENTRY_STEP_SEC: if the entry is still unfilled, re-read
+    the live quote, cancel, confirm the cancel took (a fill can land in between
+    — never re-place on top of one), then re-place the same bracket higher:
+    an even share of the way to the live ask (at least one tick), so the last
+    of REFLEX_SIGNAL_ENTRY_STEPS steps is AT the live ask; then up to
+    _FINAL_ASK_TRIES more rounds re-chase the live ask if it moved. Fast-fill
+    tickers (reflex_fast_fill, SPY/QQQ) go straight to the live ask each step.
+    Never above the ceiling: the $ max per contract, and for step-up tickers
+    also the first price + REFLEX_MAX_CHASE_PCT. (Before 2026-12-15 the cap was
+    the ask seen at arrival, which a fast 0DTE market leaves behind in seconds
+    — QQQ 2026-12-14 15:50 never filled for one cent.) No live quote → one
+    tick, capped at the arrival ask. Ceiling unknown → no repricing (the order
+    rests). Stops the moment the entry fills, the order dies, or a cancel
+    signal for this trade arrives (the cancel handler then owns the order).
+    Each re-placed order is its own torque_orders row; each superseded one is
+    recorded as canceled with the reason."""
     settings = get_settings()
     steps = max(0, int(settings.reflex_signal_entry_steps))
     wait = max(0.0, float(settings.reflex_signal_entry_step_sec))
@@ -2432,6 +2593,17 @@ async def _chase_entry_fill(uid: str, entry_order_id: str, *, limit_price: float
         return
     _broker, client, account_id = resolved
     cur_id, cur_px = str(entry_order_id), float(limit_price)
+    symbol = common["symbol"]
+    fast = tcfg.reflex_fast_fill(symbol)
+    ceiling = await _chase_ceiling(client, account_id, float(limit_price), tick, fast)
+    if ceiling is None:
+        log.warning("entry step-up: no ceiling readable for %s — leaving %s at %s", uid, entry_order_id, limit_price)
+        try:
+            await client.close()
+        except Exception:
+            pass
+        return
+    total = steps + (_FINAL_ASK_TRIES if steps > 0 else 0)
 
     async def _state(oid):
         try:
@@ -2471,7 +2643,7 @@ async def _chase_entry_fill(uid: str, entry_order_id: str, *, limit_price: float
         return "unknown"
 
     try:
-        for n in range(1, steps + 2):
+        for n in range(1, total + 2):
             await asyncio.sleep(wait)
             if await _signal_cancelled(sid):
                 return
@@ -2481,15 +2653,18 @@ async def _chase_entry_fill(uid: str, entry_order_id: str, *, limit_price: float
             status, filled, _open = st
             if filled > 0 or status not in _WORKING_STATES:
                 return                     # filled (bracket exits live) or already closed out
-            if n > steps:
-                if await _cancel_unfilled(cur_id, f"no fill after {steps} price steps (last {cur_px})") == "canceled":
-                    txn("reflex_signal entry gave up", id=sid, uid=uid, order_id=cur_id, last=cur_px)
+            if n > total:
+                if await _cancel_unfilled(cur_id, f"no fill after {steps} price steps + {total - steps} "
+                                                  f"at the ask (last {cur_px}, ceiling {ceiling})") == "canceled":
+                    txn("reflex_signal entry gave up", id=sid, uid=uid, order_id=cur_id, last=cur_px,
+                        ceiling=ceiling)
                 return
-            new_px = teng.round_to_tick(cur_px + teng._tick_at(cur_px, tick), tick)
-            if ask:
-                new_px = min(new_px, teng.round_to_tick(float(ask), tick))
+            live = await _package_price(client, symbol, legs)
+            live_ask = teng._f((live or {}).get("abs_ask"))
+            new_px = chase_step_price(cur_px, live_ask, ask, ceiling, tick, fast=fast,
+                                      steps_left=max(steps - n + 1, 1))
             if new_px <= cur_px:
-                continue                   # already at the ask — wait out the remaining steps
+                continue                   # at the live ask / the ceiling — wait out the remaining rounds
             if await _cancel_unfilled(cur_id, f"repriced: step {n} → {new_px}") != "canceled":
                 return
             if await _signal_cancelled(sid):
@@ -2502,7 +2677,8 @@ async def _chase_entry_fill(uid: str, entry_order_id: str, *, limit_price: float
                 log.warning("entry step-up: re-place at %s failed for %s: %s", new_px, uid, res.get("reason"))
                 return
             cur_id, cur_px = str(res["entry_order_id"]), new_px
-            txn("reflex_signal entry stepped", id=sid, uid=uid, step=n, price=new_px, order_id=cur_id)
+            txn("reflex_signal entry stepped", id=sid, uid=uid, step=n, price=new_px, order_id=cur_id,
+                live_ask=live_ask, ceiling=ceiling)
             if await _signal_cancelled(sid):
                 await _cancel_unfilled(cur_id, "cancel signal arrived during step-up")
                 return
@@ -2859,7 +3035,7 @@ async def _reflex_signal_after_claim(payload: ReflexSignalPayload, request: Requ
     if spread_pct is not None and spread_pct > tcfg.max_spread_pct(symbol):
         return {"ok": True, "accepted": False,
                 "reason": f"package spread too wide to trade blind ({spread_pct:.0f}% of mid)"}
-    limit_price = teng.suggested_limit(price, build["tick"])
+    limit_price = reflex_entry_limit(symbol, price, build["tick"])
     if not limit_price:
         return {"ok": True, "accepted": False, "reason": "no live quote available at execution time"}
 
@@ -2921,7 +3097,7 @@ async def _reflex_signal_after_claim(payload: ReflexSignalPayload, request: Requ
                 if nxt:
                     sp = teng.package_spread_pct(nxt["price"])
                     if sp is None or sp <= tcfg.max_spread_pct(symbol):
-                        lim = teng.suggested_limit(nxt["price"], nxt["tick"])
+                        lim = reflex_entry_limit(symbol, nxt["price"], nxt["tick"])
                 next_after[after_exp] = (nxt, lim)
             return next_after[after_exp]
 

@@ -368,6 +368,12 @@ def reflex_hold_mult(ticker: str) -> float:
         return DEFAULT_REFLEX_HOLD_MULT
 
 
+def reflex_fast_fill(ticker: str) -> bool:
+    """Reflex entries on this ticker go in at the live ask (reflex_fast_fill in
+    torque_tickers_setup; null = false = step up from mid)."""
+    return _row(ticker).get("reflex_fast_fill") is True
+
+
 def hold_sec_ok(v) -> int | None:
     """A valid hold wait (whole seconds 10-1800), else None."""
     try:

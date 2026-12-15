@@ -862,14 +862,36 @@ ticker off for Reflex.
 - **Quantity** is `REFLEX_SIGNAL_QUANTITY` (default 1) — raise it once the flow
   is proven.
 
+### Same-direction duplicate guard
+
+`place()` takes a per account + ticker + direction `asyncio.Lock` (`_entry_lock`) before
+`_same_direction_block` and holds it until the entry is submitted, so the "already have a
+trade?" check and the entry are one step. (2026-12-11 14:21:14 ET: two SPY put signals 19 ms
+apart both passed the check before either order existed — 4 contracts instead of 2.) Single
+process: the backend runs one uvicorn worker. Dry runs and non-directional strategies take no
+lock; it's released only by the entry that acquired it (a cancelled waiter never frees another
+entry's lock), on every exit path, refusals included. **Broker lag:** an accepted entry is also
+kept in memory (`_RECENT_ENTRIES`, 10 s) and counts as open until the broker lists its order id —
+except for its own signal, whose step-up / hold re-places already confirmed their cancel.
+
 ### Entry step-up (fill chasing)
 
-A Reflex entry goes in at **mid**. If it hasn't filled after
-`REFLEX_SIGNAL_ENTRY_STEP_SEC` (default 5s), it's re-placed **one price step
-higher** — up to `REFLEX_SIGNAL_ENTRY_STEPS` times (default 5), never above the
-ask captured at build — and if it still hasn't filled after the last step it's
-**cancelled** (no fill, no trade). Reflex signals only; manual orders keep the
-price you set. Each step cancels the resting bracket, confirms the cancel
+A Reflex entry goes in at **mid** — or at the **live ask** on fast-fill tickers
+(`torque_tickers_setup.reflex_fast_fill`, migration 0046; SPY and QQQ seeded on;
+`reflex_entry_limit`). If it hasn't filled after `REFLEX_SIGNAL_ENTRY_STEP_SEC`
+(default 5s), Torque **re-reads the live quote** and re-places it higher
+(`chase_step_price`): fast-fill → the live ask; otherwise an even share of the way
+to the live ask (at least one tick), so the last of `REFLEX_SIGNAL_ENTRY_STEPS`
+(default 5) steps is AT the live ask. Then up to 2 more rounds (`_FINAL_ASK_TRIES`)
+re-chase the live ask if it moved; still unfilled after that → **cancelled**.
+**Ceiling** (`_chase_ceiling`): the account's $ max per Reflex contract ÷ 100, and for
+step-up tickers also the first price × (1 + `REFLEX_MAX_CHASE_PCT`/100) (app_config
+`torque_reflex_max_chase_pct`, global, default 25, 1–100). The $ max can't be read →
+no repricing (the order rests). No live quote at a step → one tick, capped at the ask
+seen at arrival (the old rule). Why: until 2026-12-15 every step was capped at the
+arrival ask; on 2026-12-14 15:50 a QQQ put sat at that 0.53 ask while the put ran to
+0.80 within a minute, and the entry was given up. Reflex signals only; manual orders
+keep the price you set. Each step cancels the resting bracket, confirms the cancel
 took, then re-places a fresh bracket at the new price (its own `torque_orders`
 row; the superseded one is recorded `canceled` with `repriced: step N → price`).
 It stops the moment the entry fills, the order closes out, or a cancel signal

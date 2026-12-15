@@ -275,6 +275,12 @@ REFLEX_HOLD_CUSHION_PCT=25
 # price, in seconds (10-1800; default 180). A ticker's own hold_sec
 # (make torque-ticker T=SPY SET="hold_sec=120") wins. Global; make db-push.
 REFLEX_HOLD_SEC=180
+# Reflex entry step-up ceiling: a step-up entry may go at most this % above its
+# first price (whole number 1-100; default 25). Always also capped by the $ max
+# per contract. Fast-fill tickers (per ticker: make torque-ticker T=SPY
+# SET="fast_fill=on"; SPY and QQQ seeded on) go in at the live ask, capped by the
+# $ max only. Global; make db-push.
+REFLEX_MAX_CHASE_PCT=25
 REFLEX_STRONG_MIN_CONF=0.70
 TORQUE_REFLEX_ALERT=fanfare
 TORQUE_REFLEX_ALERT_VOLUME=0.8

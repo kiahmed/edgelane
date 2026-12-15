@@ -371,6 +371,7 @@ async def test_rate_cap_blocks_after_the_configured_limit(enabled, monkeypatch):
         async def _fake_resolve(request, user, _c=client):
             return "tradier", _c, "TEST123", True
         monkeypatch.setattr(troute, "resolve_broker", _fake_resolve)
+        troute._RECENT_ENTRIES.clear()         # this test is about the rate cap, not duplicates
         r = await reflex_signal(_payload(source_event_id=f"evt-rate-{i}"), FakeRequest(client))
         results.append(r["accepted"])
 

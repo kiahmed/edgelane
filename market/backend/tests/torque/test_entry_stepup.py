@@ -1,10 +1,13 @@
 """News-signal entry step-up + bracket-aware entry state.
 
-The entry goes in at mid; every REFLEX_SIGNAL_ENTRY_STEP_SEC an unfilled entry
-is cancelled (confirmed) and re-placed one price step higher, never above the
-ask, up to REFLEX_SIGNAL_ENTRY_STEPS times, then cancelled. Tradier reports a
-bracket's entry fill on its first leg — the parent can read "open" after the
-entry filled — so every decision reads the entry leg.
+The entry goes in at mid (fast-fill tickers: the live ask); every
+REFLEX_SIGNAL_ENTRY_STEP_SEC an unfilled entry is cancelled (confirmed) and
+re-placed higher — toward the LIVE ask, the last step at it, then up to 2 more
+rounds at the live ask — never above the ceiling ($ max per contract; step-up
+tickers also first price + REFLEX_MAX_CHASE_PCT), then cancelled. With no live
+quote it falls back to one tick a step, capped at the arrival ask. Tradier
+reports a bracket's entry fill on its first leg — the parent can read "open"
+after the entry filled — so every decision reads the entry leg.
 """
 from __future__ import annotations
 
@@ -82,6 +85,21 @@ def world(monkeypatch):
     async def _select(table, **kw):
         return [{"source_event_id": "x"}] if w.cancelled_db else []
     monkeypatch.setattr(troute.supabase_admin, "select_many", _select)
+
+    w.live_asks = []                              # per step; empty → no live quote
+    async def _px(client, symbol, legs):
+        if not w.live_asks:
+            return None
+        a = w.live_asks.pop(0) if len(w.live_asks) > 1 else w.live_asks[0]
+        return {"abs_ask": a, "abs_mid": a - 0.01, "complete": True}
+    monkeypatch.setattr(troute, "_package_price", _px)
+    w.cap = 1000.0                                # $ max per contract → 10.00
+    async def _cap(akey, row=None):
+        return w.cap
+    monkeypatch.setattr(troute, "_reflex_trade_cap", _cap)
+    async def _pct():
+        return 25.0
+    monkeypatch.setattr(troute, "_reflex_max_chase_pct", _pct)
     return w
 
 
@@ -89,15 +107,16 @@ async def _run(w, *, limit=0.48, ask=0.76, ticker="XLE"):
     await troute._chase_entry_fill(
         "u1", "100", limit_price=limit, ask=ask, tick=tcfg.structure_tick(ticker, single=True),
         legs=[{"symbol": "X"}], expiration="2030-01-04", attempt=1,
-        common={"source_event_id": "evt-1"})
+        common={"source_event_id": "evt-1", "symbol": ticker})
 
 
-async def test_unfilled_entry_steps_up_five_times_then_cancels(world):
+# ── no live quote: the old one-tick fallback, capped at the arrival ask ─────
+async def test_no_live_quote_steps_one_tick_then_cancels(world):
     await _run(world)
-    assert world.placed == [0.49, 0.50, 0.51, 0.52, 0.53]
-    for oid, px in zip(["100", "101", "102", "103", "104"], world.placed):
-        assert world.status[oid] == ("canceled", f"repriced: step {world.placed.index(px) + 1} → {px}")
-    assert world.status["105"][0] == "canceled" and "no fill after 5 price steps" in world.status["105"][1]
+    assert world.placed == [0.49, 0.50, 0.51, 0.52, 0.53, 0.54, 0.55]      # 5 steps + 2 final rounds
+    for i, (oid, px) in enumerate(zip(["100", "101", "102", "103", "104"], world.placed)):
+        assert world.status[oid] == ("canceled", f"repriced: step {i + 1} → {px}")
+    assert world.status["107"][0] == "canceled" and "no fill after 5 price steps" in world.status["107"][1]
 
 
 async def test_stops_as_soon_as_the_entry_fills(world):
@@ -107,15 +126,69 @@ async def test_stops_as_soon_as_the_entry_fills(world):
     assert "102" not in world.book.cancels and "102" not in world.status
 
 
-async def test_never_steps_above_the_ask(world):
+async def test_no_live_quote_never_steps_above_the_arrival_ask(world):
     await _run(world, limit=0.48, ask=0.50)
-    assert world.placed == [0.49, 0.50]         # then waits out the remaining steps at the ask
+    assert world.placed == [0.49, 0.50]         # then waits out the remaining rounds at the ask
     assert "no fill after 5 price steps" in world.status["102"][1]
 
 
 async def test_penny_pilot_steps_switch_to_nickels_at_three_dollars(world):
     await _run(world, limit=2.98, ask=9.0)
-    assert world.placed == [2.99, 3.00, 3.05, 3.10, 3.15]
+    assert world.placed[:5] == [2.99, 3.00, 3.05, 3.10, 3.15]
+
+
+# ── live ask (2026-12-14 QQQ 15:50: the arrival ask 0.53 left behind) ────────
+async def test_qqq_replay_fast_fill_chases_the_live_ask(world, monkeypatch):
+    monkeypatch.setattr(troute.tcfg, "reflex_fast_fill", lambda t: t == "QQQ")
+    world.live_asks = [0.66]                    # the put ran to ~0.66-0.72 that minute
+    world.book.fill_on_read["101"] = 1
+    await _run(world, limit=0.53, ask=0.53, ticker="QQQ")
+    assert world.placed == [0.66]               # straight to the live ask, then filled
+
+
+async def test_step_up_tracks_the_live_ask_and_lands_on_it(world):
+    world.live_asks = [0.60]
+    await _run(world, limit=0.50, ask=0.51)
+    assert world.placed[:5] == [0.52, 0.54, 0.56, 0.58, 0.60]   # even shares; the 5th step at the ask
+
+
+async def test_step_up_never_passes_first_price_plus_max_chase(world):
+    world.live_asks = [0.90]                    # ran 80% — beyond the 25% ceiling
+    await _run(world, limit=0.48, ask=0.50)
+    assert max(world.placed) == 0.60            # 0.48 × 1.25
+    assert "ceiling 0.6" in world.status[str(100 + len(world.placed))][1]
+
+
+async def test_fast_fill_is_capped_by_the_dollar_max_only(world, monkeypatch):
+    monkeypatch.setattr(troute.tcfg, "reflex_fast_fill", lambda t: True)
+    world.cap = 70.0                            # $70 per contract → 0.70
+    world.live_asks = [0.95]
+    await _run(world, limit=0.53, ask=0.53, ticker="QQQ")
+    assert world.placed and max(world.placed) == 0.70
+
+
+async def test_unreadable_dollar_max_leaves_the_order_resting(world):
+    world.cap = None
+    await _run(world)
+    assert world.placed == [] and world.book.cancels == []
+
+
+def test_chase_step_price_unit():
+    f = troute.chase_step_price
+    assert f(0.52, 0.70, 0.53, 0.65, 0.01, fast=False, steps_left=5) == 0.56   # .52 + .18/5 → .556 → .56
+    assert f(0.52, 0.70, 0.53, 0.65, 0.01, fast=False, steps_left=1) == 0.65   # last step: ask, capped
+    assert f(0.52, 0.70, 0.53, 9.99, 0.01, fast=True, steps_left=5) == 0.70    # fast: the live ask
+    assert f(0.52, 0.52, 0.53, 9.99, 0.01, fast=True, steps_left=5) == 0.52    # ask at/below: stay
+    assert f(0.52, None, 0.53, 9.99, 0.01, fast=False, steps_left=5) == 0.53   # no quote: one tick
+    assert f(0.53, None, 0.53, 9.99, 0.01, fast=False, steps_left=5) == 0.53   # …capped at arrival ask
+
+
+def test_first_price_is_the_ask_on_fast_fill_tickers(monkeypatch):
+    monkeypatch.setattr(troute.tcfg, "reflex_fast_fill", lambda t: t == "SPY")
+    px = {"abs_mid": 0.52, "abs_ask": 0.53}
+    assert troute.reflex_entry_limit("SPY", px, 0.01) == 0.53
+    assert troute.reflex_entry_limit("XLE", px, 0.01) == 0.52
+    assert troute.reflex_entry_limit("SPY", {"abs_mid": 0.52}, 0.01) == 0.52   # no ask → mid
 
 
 async def test_a_cancel_signal_stops_the_step_up(world):
