@@ -2642,6 +2642,21 @@ async def overnight_loop(provider, tz_name: str) -> None:
             today = now.date().isoformat()
             if readings_day != today:        # new session → reset the per-day reading flags
                 readings_done = set(); readings_day = today
+            # Restart-safe freeze: if the market is already OPEN and today's snapshot rows
+            # exist, the pre-open import window has passed — freeze the roster (set the
+            # flag so neither _should_import nor the pre-market refresh re-runs run_import,
+            # and prune never fires against RQ's now-live API). A genuine late start with
+            # NO rows yet falls through and still imports once to seed the snapshot.
+            if imported_date != today and now.weekday() < 5:
+                _open_now, _ = _is_market_open(tz_name)
+                if _open_now:
+                    try:
+                        if await supabase_admin.list_simmer_overnight(today):
+                            imported_date = today
+                            log.info("overnight restart-freeze: today's roster exists and "
+                                     "market is open — holding the snapshot, no re-import/prune")
+                    except Exception:
+                        log.exception("overnight restart-freeze probe failed")
             # 07:00 import. fetch_movers already retries until it has the COMPLETE
             # RelativeQs board, so a short board is never silently accepted. Mark the
             # session done only when every mover's baseline has landed (rows >=
@@ -2682,8 +2697,13 @@ async def overnight_loop(provider, tz_name: str) -> None:
                     # full board gates only the import retry.
                     if res.get("rows", 0) > 0:
                         captured_date = today
-                    # Done when the FULL board's baselines have landed.
-                    if movers > 0 and res.get("rows", 0) >= movers:
+                    # Snapshot complete once every mover has a ROW — captured OR pending.
+                    # A pending row (empty pre-open weekly chain) used to NOT count, so the
+                    # flag never set and _should_import kept firing past 9:30, re-pruning
+                    # the roster against RQ's live API (which sheds the pre-market names its
+                    # dashboard still shows). Counting pending freezes the roster at the open;
+                    # the pending→captured upgrade then runs in refresh_analysis post-open.
+                    if movers > 0 and res.get("placed", 0) >= movers:
                         imported_date = today
                         premarket_refresh_at = time.monotonic() + 300.0   # first refresh in 5 min
                 except Exception:
@@ -2738,7 +2758,12 @@ async def overnight_loop(provider, tz_name: str) -> None:
             open_, _ = _is_market_open(tz_name)
             if open_:
                 try:
-                    n = await overnight.refresh_analysis(provider)
+                    # Capture a still-PENDING baseline only in the early-open window
+                    # (~09:35–10:30 ET): skip the widest opening prints, and never take
+                    # a mid-session baseline that would misrepresent an overnight play.
+                    cap_pending = (now.weekday() < 5
+                                   and (9, 35) <= (now.hour, now.minute) < (10, 30))
+                    n = await overnight.refresh_analysis(provider, capture_pending=cap_pending)
                     if n:
                         log.info("overnight refresh updated %d row(s)", n)
                 except Exception:

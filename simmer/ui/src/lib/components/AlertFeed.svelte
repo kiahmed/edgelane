@@ -27,25 +27,37 @@
 	} catch {
 		/* private mode */
 	}
-	function beep() {
+	// Two distinct cues so you can tell an opportunity from a warning without looking:
+	//   · ENTRY (a new ready/overnight alert, or a name that turned back INTO an entry)
+	//     — a short, sharp, bright rising chirp.
+	//   · EXIT (an existing pick dropped to wait/skip/non-tradable) — deliberately
+	//     LOUDER, LONGER and a descending TWO-STEP, so it reads as "handle this".
+	function tone(steps: [number, number][], gain: number, dur: number, type: OscillatorType) {
 		if (muted) return;
 		try {
-			const Ctx = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+			const Ctx =
+				window.AudioContext ??
+				(window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
 			const ac = new Ctx();
 			const o = ac.createOscillator();
 			const g = ac.createGain();
-			o.type = 'sine';
-			o.frequency.value = 880;
-			g.gain.value = 0.05;
+			o.type = type;
+			g.gain.value = gain;
 			o.connect(g).connect(ac.destination);
 			o.start();
-			o.frequency.setValueAtTime(1320, ac.currentTime + 0.09);
-			g.gain.setValueAtTime(0.0001, ac.currentTime + 0.18);
-			o.stop(ac.currentTime + 0.2);
+			for (const [freq, at] of steps) o.frequency.setValueAtTime(freq, ac.currentTime + at);
+			g.gain.setValueAtTime(0.0001, ac.currentTime + dur - 0.02);
+			o.stop(ac.currentTime + dur);
 		} catch {
 			/* autoplay/codec blocked — silent */
 		}
 	}
+	// Louder than the old 0.05 sine, and sharper (triangle), as requested.
+	const beepEntry = () => tone(
+		[[880, 0], [1320, 0.08]], 0.09, 0.22, 'triangle');
+	// Louder still, longer, two descending steps — the "a position turned" warning.
+	const beepExit = () => tone(
+		[[660, 0], [494, 0.2], [370, 0.4]], 0.12, 0.62, 'square');
 	function toggleMute() {
 		muted = !muted;
 		try {
@@ -63,10 +75,16 @@
 			);
 			alerts = r.alerts ?? [];
 			error = null;
-			// Beep on any id we haven't seen before (skip the very first load).
-			const fresh = alerts.some((a) => !seenIds.has(a.id));
+			// Two cues on genuinely new rows (skip the very first load): an EXIT alert
+			// (a pick that turned) sounds the warning; any other new alert (ready /
+			// overnight / a name that re-entered) sounds the entry chirp. A poll that
+			// brings both plays both.
+			const fresh = alerts.filter((a) => !seenIds.has(a.id));
 			for (const a of alerts) seenIds.add(a.id);
-			if (primed && fresh) beep();
+			if (primed && fresh.length) {
+				if (fresh.some((a) => a.state === 'exit')) beepExit();
+				if (fresh.some((a) => a.state !== 'exit')) beepEntry();
+			}
 			primed = true;
 		} catch (e) {
 			error = e instanceof Error ? e.message : String(e);

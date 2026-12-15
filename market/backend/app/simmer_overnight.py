@@ -267,6 +267,7 @@ async def run_import(provider, *, summarize=None) -> dict:
     imported = 0
     analyzed = 0
     rows = 0
+    placed = 0
     for m in movers:
         exp = await _next_expiry(provider, m["symbol"])
         if not exp:
@@ -276,6 +277,7 @@ async def run_import(provider, *, summarize=None) -> dict:
         # quotes go live — the import is NEVER blocked on the option feed.
         captured, created = await _ensure_overnight_row(provider, m, exp, session,
                                                         summarize=summarize)
+        placed += 1                            # a row now exists (captured OR pending)
         if captured:
             rows += 1
         if created:
@@ -302,10 +304,15 @@ async def run_import(provider, *, summarize=None) -> dict:
     # then block a re-import when it crosses back. Safe because the `if not movers`
     # early-return above guarantees we never prune on a transient empty/failed fetch.
     pruned = await prune_dropped_movers({str(m.get("symbol") or "").upper() for m in board})
-    log.info("[overnight] import: %d movers, %d rows, %d imported, %d analyzed (intersection), "
-             "pruned %s", len(movers), rows, imported, analyzed, pruned)
-    return {"movers": len(movers), "rows": rows, "imported": imported, "analyzed": analyzed,
-            "import_users": len(import_users), "analyze_users": len(analyze_users), **pruned}
+    log.info("[overnight] import: %d movers, %d placed (%d captured), %d imported, %d analyzed "
+             "(intersection), pruned %s", len(movers), placed, rows, imported, analyzed, pruned)
+    # `placed` = movers that now have a row (captured OR pending). The loop uses it to
+    # mark the snapshot complete and FREEZE the roster at the open — a pending row that
+    # can't capture pre-open (empty weekly chain) no longer holds the import window open
+    # past 9:30, which is what let the post-open re-prune drop names RQ's live API sheds.
+    return {"movers": len(movers), "rows": rows, "placed": placed, "imported": imported,
+            "analyzed": analyzed, "import_users": len(import_users),
+            "analyze_users": len(analyze_users), **pruned}
 
 
 async def _refresh_overnight_mover(provider, mover: dict, expiration: str, session: str,
@@ -449,9 +456,17 @@ def _news_bad(mover_dir: str, sentiment: Optional[dict]) -> Optional[bool]:
         return None
 
 
-async def refresh_analysis(provider, *, sentiment_by_symbol: Optional[dict] = None) -> int:
+async def refresh_analysis(provider, *, sentiment_by_symbol: Optional[dict] = None,
+                           capture_pending: bool = True) -> int:
     """Each post-open sweep: re-read the same strikes for today's overnight rows
-    and recompute the one verdict. Returns the number of rows updated."""
+    and recompute the one verdict. Returns the number of rows updated.
+
+    `capture_pending` gates the pending→captured upgrade (below). The caller passes
+    True only inside a short post-open window (~09:35–10:30 ET): an "overnight"
+    baseline taken at, say, 14:00 would measure premium drift / the verdict / the
+    paid LLM read from the wrong starting point (the gap already happened), so past
+    that window a name with no pre-open quotes is LEFT pending rather than captured
+    against a mid-session baseline."""
     session = session_date()
     rows = await supabase_admin.list_simmer_overnight(session)
     if not rows:
@@ -459,6 +474,31 @@ async def refresh_analysis(provider, *, sentiment_by_symbol: Optional[dict] = No
     updated = 0
     for row in rows:
         if not row.get("baseline") or not row.get("strikes"):
+            # PENDING row: its baseline couldn't be captured pre-open (empty weekly
+            # chain). The roster is frozen at the open, so we DON'T re-import or prune
+            # here — we just capture the baseline now that quotes are live, upgrading the
+            # name in place so it becomes tradable. Bounded to the early-open window
+            # (capture_pending): outside it, leave it pending (a mid-day baseline would
+            # misrepresent an overnight play). One-time per name; still no quotes → skip.
+            if not capture_pending:
+                continue
+            snap = await capture_baseline(provider, row["symbol"], row["expiration"], row["dir"])
+            if snap:
+                verdict = pt.analyze(
+                    direction=row["dir"], crowd=row.get("crowd"),
+                    gap=float(row.get("gap") or 0.0), baseline=snap["baseline"],
+                    latest=None, spot_baseline=snap["spot_baseline"])
+                await supabase_admin.upsert_simmer_overnight({
+                    "symbol": row["symbol"], "expiration": row["expiration"],
+                    "session_date": session, "dir": row["dir"],
+                    "gap": float(row.get("gap") or 0.0), "crowd": row.get("crowd"),
+                    "strikes": snap["strikes"], "side": snap["side"],
+                    "baseline": snap["baseline"], "spot_baseline": snap["spot_baseline"],
+                    "latest": {}, "verdict": verdict,
+                    "opp": {"side": snap.get("opp_side"), "strikes": snap.get("opp_strikes") or [],
+                            "baseline": snap.get("opp_baseline") or {}, "latest": {}},
+                })
+                updated += 1
             continue
         opp = row.get("opp") or {}
         live = await refresh_live(provider, row["symbol"], row["expiration"],

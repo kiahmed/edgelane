@@ -217,6 +217,47 @@ describe('product entitlement carried through auth calls', () => {
 	});
 });
 
+describe('watchlist refresh resilience (empty-pane bug)', () => {
+	const rowsBody = (rows: WatchlistRow[], supabase: boolean) =>
+		res(200, { watchlist: rows, supabase, write_model: 'api', last_sweep_at: null });
+	const aRow = { id: '1', symbol: 'NVDA', expiration: null, active: true } as unknown as WatchlistRow;
+
+	it('keeps the last good roster when the backend read fails (supabase:false)', async () => {
+		// First poll succeeds with a row.
+		mockFetch((url, init) =>
+			(init?.method ?? 'GET') === 'GET' && url.startsWith(`${BASE}/simmer/watchlist`)
+				? rowsBody([aRow], true)
+				: res(200, { alive: true }));
+		await watchlist.refresh();
+		expect(watchlist.rows.map((r) => r.symbol)).toEqual(['NVDA']);
+
+		// Next poll: Supabase read failed → 200 with an empty list + supabase:false.
+		// The pane must NOT blank; the last roster stays and the backend reads down.
+		mockFetch((url, init) =>
+			(init?.method ?? 'GET') === 'GET' && url.startsWith(`${BASE}/simmer/watchlist`)
+				? rowsBody([], false)
+				: res(200, { alive: true }));
+		await watchlist.refresh();
+		expect(watchlist.rows.map((r) => r.symbol)).toEqual(['NVDA']); // unchanged
+		expect(watchlist.backendUp).toBe(false);
+	});
+
+	it('clears rows on a genuine empty watchlist (supabase:true)', async () => {
+		mockFetch((url, init) =>
+			(init?.method ?? 'GET') === 'GET' && url.startsWith(`${BASE}/simmer/watchlist`)
+				? rowsBody([aRow], true)
+				: res(200, { alive: true }));
+		await watchlist.refresh();
+		mockFetch((url, init) =>
+			(init?.method ?? 'GET') === 'GET' && url.startsWith(`${BASE}/simmer/watchlist`)
+				? rowsBody([], true)
+				: res(200, { alive: true }));
+		await watchlist.refresh();
+		expect(watchlist.rows).toEqual([]); // authoritative empty → cleared
+		expect(watchlist.backendUp).toBe(true);
+	});
+});
+
 describe('JWT payload decode (display only)', () => {
 	it('decodes base64url payloads', () => {
 		const payload = { sub: 'u-1', email: 'a@b.co' };

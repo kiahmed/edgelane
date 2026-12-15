@@ -329,6 +329,46 @@ async def test_refresh_analysis_updates_verdict_from_live(mock_supabase, monkeyp
     assert v["call"] == "sell_bear_call" and v["premium_trend"] == "holding"
 
 
+async def test_refresh_analysis_captures_a_pending_row_post_open(mock_supabase, monkeypatch):
+    """A PENDING row (baseline couldn't capture pre-open) is upgraded in place by the
+    post-open refresh once quotes go live — the roster is frozen, so this is how a
+    frozen name becomes tradable WITHOUT any re-import or prune."""
+    session = ov.session_date()
+    mock_supabase["overnight"][("NVDA", "2026-11-20", session)] = {
+        "symbol": "NVDA", "expiration": "2026-11-20", "session_date": session,
+        "dir": "down", "gap": -0.06, "crowd": "sector_wide",   # pending: no baseline/strikes
+    }
+
+    async def list_simmer_overnight(session_date):
+        return list(mock_supabase["overnight"].values())
+    monkeypatch.setattr(ov.supabase_admin, "list_simmer_overnight", list_simmer_overnight)
+
+    n = await ov.refresh_analysis(_FakeProvider(100.0))   # quotes now live (in-window default)
+    assert n == 1
+    row = mock_supabase["overnight"][("NVDA", "2026-11-20", session)]
+    assert row.get("baseline") and row.get("strikes") and row["side"] == "put"
+    assert row["verdict"]["call"]                         # a real verdict now exists
+
+
+async def test_refresh_analysis_leaves_pending_outside_capture_window(mock_supabase, monkeypatch):
+    """Past the early-open window (capture_pending=False) a still-pending name is NOT
+    captured — a mid-session baseline would misrepresent an overnight play, so it stays
+    pending rather than getting a bogus 14:00 'overnight' reference."""
+    session = ov.session_date()
+    mock_supabase["overnight"][("NVDA", "2026-11-20", session)] = {
+        "symbol": "NVDA", "expiration": "2026-11-20", "session_date": session,
+        "dir": "down", "gap": -0.06, "crowd": "sector_wide",   # pending
+    }
+
+    async def list_simmer_overnight(session_date):
+        return list(mock_supabase["overnight"].values())
+    monkeypatch.setattr(ov.supabase_admin, "list_simmer_overnight", list_simmer_overnight)
+
+    n = await ov.refresh_analysis(_FakeProvider(100.0), capture_pending=False)
+    assert n == 0
+    assert not mock_supabase["overnight"][("NVDA", "2026-11-20", session)].get("baseline")
+
+
 # ── toggle-2 opt-in resolver (default ON, fail-closed) ──────────────────────
 async def test_analyze_all_default_on_excludes_optouts_and_fails_closed(monkeypatch):
     """Default ON = watchlist universe minus explicit opt-outs; a failed opt-out
@@ -825,6 +865,9 @@ async def test_run_import_imports_name_as_pending_without_baseline(mock_supabase
 
     res = await ov.run_import(_NoChain(100.0))
     assert res["imported"] == 2 and res["rows"] == 0     # imported for both users; nothing captured
+    # `placed` counts the pending row too, so the loop can mark the snapshot complete
+    # and FREEZE the roster at the open even though no baseline captured pre-open.
+    assert res["placed"] == 1
     # a PENDING overnight row exists: dir/gap/crowd/thesis, but NO baseline
     row = mock_supabase["overnight"][("NVDA", _PIN, ov.session_date())]
     assert row["dir"] == "down" and row["thesis"] and not row.get("baseline")

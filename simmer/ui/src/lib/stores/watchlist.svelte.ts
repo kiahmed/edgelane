@@ -33,11 +33,22 @@ class WatchlistStore {
 				getJSON<WatchlistResponse>('/simmer/watchlist'),
 				getJSON<SimmerStatus>('/simmer/status')
 			]);
-			this.rows = wl.watchlist ?? [];
-			this.lastSweepAt = wl.last_sweep_at ?? null;
 			this.status = st;
-			this.backendUp = true;
-			this.error = null;
+			// `supabase: false` means the backend's read FAILED — it returns a 200 with
+			// an empty list, which is NOT an authoritative "you have no rows". Blanking
+			// the pane on that (then waiting a poll, or forcing a hard refresh) is the
+			// empty-pane bug. Keep the last good roster on screen and mark the backend
+			// down; the next poll repopulates when the read recovers. A genuine empty
+			// watchlist comes back with supabase:true and correctly clears the rows.
+			if (wl.supabase === false) {
+				this.backendUp = false;
+				this.error = 'watchlist temporarily unavailable — showing the last known list';
+			} else {
+				this.rows = wl.watchlist ?? [];
+				this.lastSweepAt = wl.last_sweep_at ?? null;
+				this.backendUp = true;
+				this.error = null;
+			}
 		} catch (e) {
 			this.backendUp = false;
 			this.error = errorMessage(e);
