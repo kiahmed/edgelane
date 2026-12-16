@@ -1,0 +1,574 @@
+"""Path B's running decision (docs/simmer.md → "Overnight: one owner, one memory").
+
+An RQ ticker is owned by the overnight loop alone for the day. Every check is judged
+against the LAST confirmed call, can end in wait or the other side, and every confirmed
+change reaches the user — acknowledged or not."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from app import simmer_config, supabase_admin
+from app import simmer_overnight as ov
+from app import simmer_overnight_combiner as cb
+from app import simmer_premium_tracker as pt
+from app import simmer_watcher as sw
+
+ET = ZoneInfo("America/New_York")
+T0 = datetime(2026, 12, 16, 9, 33, tzinfo=ET)
+PUTS, CALLS = {"97": 3.0, "95": 2.0}, {"103": 2.0, "105": 1.0}
+
+
+class Tape:
+    """Drives the REAL tracker + `advance`, one 3-minute check at a time."""
+
+    def __init__(self, *, gap: float, crowd="lone", scored=None):
+        self.gap, self.crowd, self.scored = gap, crowd, scored
+        self.dir = "down" if gap < 0 else "up"
+        self.state, self.now, self.log = None, T0, []
+
+    def tick(self, spot, put_x, call_x, n=1, step_min=3):
+        for _ in range(n):
+            puts = {k: v * put_x for k, v in PUTS.items()}
+            calls = {k: v * call_x for k, v in CALLS.items()}
+            toward, opp = ((PUTS, puts), (CALLS, calls)) if self.dir == "down" \
+                else ((CALLS, calls), (PUTS, puts))
+            v = pt.analyze(direction=self.dir, crowd=self.crowd, gap=self.gap,
+                           baseline=toward[0], latest=toward[1], spot_baseline=100.0,
+                           spot_now=spot, opp_baseline=opp[0], opp_latest=opp[1])
+            self.state = cb.advance(self.state, {**v, "dir": self.dir, "gap": self.gap,
+                                                 "spot_baseline": 100.0},
+                                    self.scored, now=self.now)
+            if not self.log or self.log[-1] != self.state["call"]:
+                self.log.append(self.state["call"])
+            self.now += timedelta(minutes=step_min)
+        return self.state["call"]
+
+
+# ── the reported case: gapped down, called bull put, keeps diving ───────────
+@pytest.mark.parametrize("crowd", ["lone", "sector_wide"])
+def test_gap_down_bull_put_that_keeps_diving_goes_wait_then_bear_call(crowd):
+    t = Tape(gap=-0.05, crowd=crowd)
+    assert t.tick(100.0, 0.85, 0.95, n=4) == "sell_bull_put"     # fear premium crushing, holding
+    t.tick(97.5, 1.15, 0.8)                                     # starts diving
+    assert t.state["call"] == "sell_bull_put"                    # one check is not a confirmation
+    t.tick(96.5, 1.3, 0.7)
+    assert t.state["call"] == "wait"                             # ~3 min → off the bull put
+    t.tick(95.0, 1.5, 0.6, n=40)                                # two more hours down there
+    assert t.state["call"] == "sell_bear_call"                   # held → the other side
+    assert t.log == ["sell_bull_put", "wait", "sell_bear_call"]
+    assert t.state["prev"]["call"] == "wait"
+
+
+def test_gap_up_bull_put_that_gives_it_all_back_can_reach_bear_call():
+    """The tracker alone can never say bear-call here (retracing → wait/skip only)."""
+    t = Tape(gap=0.04)
+    assert t.tick(100.5, 0.95, 1.1, n=3) == "sell_bull_put"
+    t.tick(95.5, 1.6, 0.5, n=40)
+    assert t.log == ["sell_bull_put", "wait", "sell_bear_call"]
+    t.tick(99.5, 1.0, 1.0, n=3)                                 # bounces back → off again
+    assert t.state["call"] != "sell_bear_call"
+
+
+def test_slow_slide_without_option_confirmation_stands_down_but_does_not_flip():
+    t = Tape(gap=-0.05)
+    t.tick(100.0, 0.85, 0.95, n=2)
+    t.tick(98.0, 0.9, 0.9, n=6)                                 # price against, options neutral
+    assert t.log == ["sell_bull_put", "wait"]
+
+
+def test_mirror_bear_call_squeezed_up_gets_off_and_can_turn():
+    t = Tape(gap=-0.05, crowd="sector_wide")
+    assert t.tick(99.5, 1.2, 0.9, n=2) == "sell_bear_call"
+    t.tick(104.5, 0.5, 1.6, n=40)
+    assert t.log == ["sell_bear_call", "wait", "sell_bull_put"]
+
+
+def test_one_noisy_check_changes_nothing():
+    t = Tape(gap=-0.05)
+    t.tick(100.0, 0.85, 0.95, n=2)
+    t.tick(97.0, 1.2, 0.8)
+    t.tick(100.0, 0.85, 0.95)
+    t.tick(97.0, 1.2, 0.8)
+    t.tick(100.0, 0.85, 0.95)
+    assert t.log == ["sell_bull_put"] and t.state["pending"] is None
+
+
+def test_data_gap_is_not_confirmation():
+    t = Tape(gap=-0.05)
+    t.tick(100.0, 0.85, 0.95, n=2)
+    t.tick(97.0, 1.2, 0.8)
+    t.now += timedelta(minutes=40)                              # feed was out
+    t.tick(97.0, 1.2, 0.8)
+    assert t.state["call"] == "sell_bull_put"                    # clock restarted
+    t.tick(97.0, 1.2, 0.8)
+    assert t.state["call"] == "wait"
+
+
+def test_memory_survives_a_json_round_trip():
+    import json
+    t = Tape(gap=-0.05)
+    t.tick(100.0, 0.85, 0.95, n=2)
+    t.tick(97.0, 1.2, 0.8)
+    t.state = json.loads(json.dumps(t.state))                    # restart
+    t.tick(97.0, 1.2, 0.8)
+    assert t.state["call"] == "wait"
+
+
+def test_graded_reactive_call_is_unchanged_without_direction():
+    """The forward-test columns pass no `dir`, so their rule stays exactly the old one:
+    a still-falling gap-down name does not flip a scored bull-put."""
+    live = {"call": "sell_bear_call", "confidence": 80, "mean_ratio": 1.4,
+            "underlying_trend": "extending"}
+    scored = {"call": "sell_bull_put", "confidence": 80}
+    assert cb.reactive_call(scored, live)["call"] == "wait"
+    assert cb.reactive_call(scored, {**live, "dir": "down"})["call"] == "sell_bear_call"
+
+
+def test_card_shows_the_running_decision():
+    v = {"call": "sell_bull_put", "confidence": 80, "dir": "down", "gap": -0.05,
+         "live": {"call": "wait", "confidence": 30, "source": "against_last_call",
+                  "reasons": ["stock has moved 3.0% against the Sell bull-put"],
+                  "at": "2026-12-16T10:12:00-05:00", "prev": {"call": "sell_bull_put"}}}
+    r = cb.reconcile(v, None, {"final": {"call": "sell_bull_put", "confidence": 80}})
+    assert r["call"] == "wait"
+    assert "was Sell bull-put until 10:12 ET" in r["steps"][-1]["detail"]
+
+
+# ── refresh_analysis persists the memory ────────────────────────────────────
+async def test_refresh_advances_and_persists_the_decision(monkeypatch):
+    row = {"symbol": "MU", "expiration": "2026-12-18", "session_date": "x", "dir": "down",
+           "gap": -0.05, "crowd": "lone", "strikes": [97, 95], "side": "put",
+           "baseline": PUTS, "spot_baseline": 100.0, "verdict": {},
+           "opp": {"side": "call", "strikes": [103, 105], "baseline": CALLS}}
+    feed = {"live": {"latest": {"97": 2.5, "95": 1.7}, "volume": {}, "spot_now": 100.0,
+                     "opp_latest": {"103": 1.9, "105": 0.95}}}
+
+    async def _rows(session): return [row]
+    async def _an(session): return []
+    async def _up(r): row.update(r); return True
+    async def _live(*a, **k): return feed["live"]
+    monkeypatch.setattr(supabase_admin, "list_simmer_overnight", _rows)
+    monkeypatch.setattr(supabase_admin, "list_simmer_overnight_analysis", _an)
+    monkeypatch.setattr(supabase_admin, "upsert_simmer_overnight", _up)
+    monkeypatch.setattr(ov, "refresh_live", _live)
+
+    await ov.refresh_analysis(object())
+    first = row["verdict"]["live"]
+    assert first["call"] == "sell_bull_put" and first["side"]["spot"] == 100.0
+    feed["live"] = {**feed["live"], "latest": {}, "spot_now": None}      # no usable quotes
+    await ov.refresh_analysis(object())
+    assert row["verdict"]["live"] == first                               # carried, not advanced
+
+
+# ── ownership: RQ rows never reach the regular sweep ────────────────────────
+_OVL = {"overnight": {"gap": -0.05}}
+
+
+def _serves(mp, *symbols):
+    """The overnight engine can currently read exactly these names."""
+    async def _check(rows):
+        return lambda r: supabase_admin.has_rq_overlay(r) and r["symbol"] in symbols
+    mp.setattr(ov, "owner_check", _check)
+
+
+async def test_union_skips_rq_rows_per_user(monkeypatch):
+    async def _sm(*a, **k):
+        return [{"symbol": "ARM", "expiration": None, "overrides": _OVL},
+                {"symbol": "MU", "expiration": None, "overrides": _OVL},      # RQ user
+                {"symbol": "MU", "expiration": None, "overrides": {}},        # opted-out user
+                {"symbol": "TSLA", "expiration": None, "overrides": None}]
+    monkeypatch.setattr(supabase_admin, "select_many", _sm)
+    _serves(monkeypatch, "ARM", "MU")
+    assert await sw.watchlist_union() == [("MU", None), ("TSLA", None)]
+    _serves(monkeypatch)                         # overnight can't read them → never ownerless
+    assert await sw.watchlist_union() == [("ARM", None), ("MU", None), ("TSLA", None)]
+
+
+def _roster_row(**over):
+    read = datetime(2026, 12, 16, 11, 0, tzinfo=ET)
+    return {"symbol": "ARM", "session_date": "2026-12-16", "baseline": PUTS,
+            "verdict": {"live": {"call": "wait", "read_at": read.isoformat()}}, **over}
+
+
+@pytest.mark.parametrize("row,hm,open_,owned", [
+    (_roster_row(), (11, 5), True, True),
+    (_roster_row(), (11, 30), True, False),                      # feed dead for 30 min
+    (_roster_row(), (17, 0), False, True),                       # after the close: last call stands
+    (_roster_row(baseline=None, verdict={}), (9, 40), True, True),    # about to be captured
+    (_roster_row(baseline=None, verdict={}), (9, 45), True, False),   # still no quotes
+    (_roster_row(baseline=None, verdict={}), (17, 0), False, False),
+    (_roster_row(verdict={}), (11, 0), True, False)])
+def test_rq_owns_a_name_only_while_it_can_read_it(row, hm, open_, owned):
+    assert ov.can_serve(row, datetime(2026, 12, 16, *hm, tzinfo=ET), open_) is owned
+
+
+async def test_owner_check_falls_back_to_the_tag_when_the_roster_is_unreadable(monkeypatch):
+    async def _none(s): return None
+    monkeypatch.setattr(supabase_admin, "list_simmer_overnight", _none)
+    tagged = {"symbol": "ARM", "overrides": _OVL}
+    owns = await ov.owner_check([tagged])
+    assert owns({"symbol": "ARM", "overrides": _OVL}) and not owns({"symbol": "ARM", "overrides": {}})
+
+    async def _empty(s): return []
+    monkeypatch.setattr(supabase_admin, "list_simmer_overnight", _empty)
+    assert not (await ov.owner_check([tagged]))({"symbol": "ARM", "overrides": _OVL})
+
+
+@pytest.mark.parametrize("enabled,expected", [(True, {"TSLA"}), (False, set())])
+async def test_sweep_never_evaluates_rq_names(monkeypatch, enabled, expected):
+    seen, researched = set(), set()
+
+    async def _sm(*a, **k):
+        return [{"symbol": "ARM", "expiration": None, "overrides": _OVL},
+                {"symbol": "TSLA", "expiration": None, "overrides": {}}]
+
+    async def _analyze(provider, db, sym, exp, **k):
+        seen.add(sym); raise RuntimeError("stop here")
+
+    async def _research(db, sym, provider=None, force=False):
+        researched.add(sym); return {"symbol": sym}
+
+    async def _noop(*a, **k): return None
+    monkeypatch.setattr(supabase_admin, "select_many", _sm)
+    _serves(monkeypatch, "ARM")
+    monkeypatch.setattr(simmer_config, "sweep_enabled", lambda: enabled)
+    monkeypatch.setattr(sw, "analyze_symbol", _analyze)
+    monkeypatch.setattr(sw, "load_research", _research)
+    for name in ("roll_expired_watchlist", "compute_regime", "process_alerts",
+                 "process_off_hours_catalyst_events", "record_iv_history"):
+        monkeypatch.setattr(sw, name, _noop)
+    monkeypatch.setattr(sw, "apply_dispersion", lambda *a: None)
+    monkeypatch.setattr(sw, "as_provider", lambda p: p)
+    monkeypatch.setattr(sw.state, "market_open", True)
+    await sw.sweep(object(), None)
+    assert seen == expected
+    assert "ARM" in researched                     # its news page stays fresh
+
+
+# ── alerts ──────────────────────────────────────────────────────────────────
+CFG = {"min_conf": 70, "rise": 5, "flip_confirm_sec": 540, "exit_confirm_sec": 180, "cap": 3}
+
+
+def _act(call, conf, held, shown=None, capped=False):
+    return sw._overnight_alert_action(call, conf, held, shown, capped, CFG)
+
+
+def _shown(call="sell_bull_put", state="overnight", ack=False, score=80, was=None):
+    return {"call": call, "state": state, "acknowledged": ack, "score": score, "was": was}
+
+
+@pytest.mark.parametrize("ack", [False, True])
+def test_every_confirmed_change_gets_through_acknowledged_or_not(ack):
+    s = _shown(ack=ack)
+    assert _act("wait", 30, 60, s) is None                       # not confirmed yet
+    assert _act("wait", 30, 180, s) == "exit"
+    assert _act("skip", 30, 180, s) == "exit"
+    assert _act("sell_bear_call", 85, 540, s) == "enter"         # the other side
+    assert _act("sell_bear_call", 60, 540, s) == "exit"          # other side, weak → still warned
+    assert _act("sell_bear_call", 85, 540, s, capped=True) == "exit"   # cap never mutes a warning
+
+
+def test_unchanged_call_never_repops():
+    assert _act("sell_bull_put", 95, 9999, _shown(ack=True)) is None
+    assert _act("sell_bull_put", 82, 9999, _shown()) is None
+    assert _act("sell_bull_put", 90, 9999, _shown()) == "update"
+    assert _act("sell_bull_put", 55, 9999, _shown()) == "update"  # weaker: number follows, no sound
+    assert _act("wait", 30, 9999, _shown("wait", "exit")) is None  # exit said once
+
+
+def test_first_alert_and_reentry_need_conviction_and_the_hold():
+    for shown in (None, _shown("wait", "exit")):
+        assert _act("sell_bear_call", 80, 100, shown) is None
+        assert _act("sell_bear_call", 60, 900, shown) is None
+        assert _act("sell_bear_call", 80, 540, shown) == "enter"
+        assert _act("sell_bear_call", 80, 540, shown, capped=True) is None
+
+
+def test_turning_to_the_other_side_is_told_even_below_min_conf():
+    """A lone -3% gap scores 69: without this the card would say bear call, silently."""
+    off = _shown("wait", "exit", was="sell_bull_put")
+    assert _act("sell_bear_call", 69, 300, off) is None
+    assert _act("sell_bear_call", 69, 540, off) == "enter"
+    assert _act("sell_bull_put", 69, 540, off) is None            # back to the same side: needs 70
+    told = _shown("sell_bear_call", "exit", was="sell_bull_put")  # the exit already said it
+    assert _act("sell_bear_call", 69, 9999, told) is None
+    assert _act("sell_bear_call", 69, 540, off, capped=True) is None
+
+
+class FakeDB:
+    """simmer_* tables, just enough PostgREST to run the real fan-out."""
+
+    def __init__(self, live, *, overlay=True):
+        self.alerts, self.settings, self.fail = [], [], set()
+        self.watch = [{"user_id": "u1", "symbol": "ARM", "overrides": _OVL if overlay else {}}]
+        self.row = {"symbol": "ARM", "expiration": "2026-12-18", "dir": "down", "gap": -0.05,
+                    "verdict": {"live": live}}
+
+    def install(self, mp):
+        for n in ("select_many", "insert_row", "delete_rows", "update_rows"):
+            mp.setattr(supabase_admin, n, getattr(self, n))
+
+        async def _rows(s): return [self.row]
+        async def _an(s): return self.analyses
+        self.analyses = []
+        mp.setattr(supabase_admin, "list_simmer_overnight", _rows)
+        mp.setattr(supabase_admin, "list_simmer_overnight_analysis", _an)
+        sw._overnight_alert_count.clear()
+        return self
+
+    def set_live(self, call, conf, held_sec, read_ago=0, side="sell_bull_put"):
+        now = datetime.now(timezone.utc)
+        self.row["verdict"]["live"] = {
+            "call": call, "confidence": conf, "reasons": ["stock has moved 3.0% against it"],
+            "side": {"call": side} if side else {},
+            "since": (now - timedelta(seconds=held_sec)).isoformat(),
+            "read_at": (now - timedelta(seconds=read_ago)).isoformat()}
+
+    async def select_many(self, table, select="*", filters=None, **kw):
+        if table in self.fail:
+            return None
+        if table == "simmer_watchlist":
+            return self.watch
+        if table == "simmer_settings":
+            return self.settings
+        want = filters["state"].replace("in.(", "").replace("eq.", "").rstrip(")").split(",")
+        return [{**a, "path": (a.get("payload") or {}).get("path"),
+                 "was": ((a.get("payload") or {}).get("exit") or {}).get("from_structure")}
+                for a in reversed(self.alerts) if a["state"] in want]
+
+    async def insert_row(self, table, row):
+        if "insert" in self.fail:
+            return False
+        self.alerts.append({"id": f"a{len(self.alerts)}{row['state']}", "acknowledged": False, **row})
+        return True
+
+    async def delete_rows(self, table, filters):
+        ids = filters["id"].replace("in.(", "").replace("eq.", "").rstrip(")").split(",")
+        self.alerts = [a for a in self.alerts if a["id"] not in ids]
+        return True
+
+    async def update_rows(self, table, filters, values):
+        for a in self.alerts:
+            if f"eq.{a['id']}" == filters["id"]:
+                a.update(values)
+        return True
+
+
+async def test_full_alert_story_bull_put_to_wait_to_bear_call(monkeypatch):
+    db = FakeDB(None).install(monkeypatch)
+    db.set_live("sell_bull_put", 80, 600)
+    assert await sw.overnight_alert_fanout("2026-12-16") == 1
+    assert await sw.overnight_alert_fanout("2026-12-16") == 0             # no repeat
+    db.alerts[0]["acknowledged"] = True                                  # user dismissed it
+
+    db.set_live("wait", 30, 200)
+    assert await sw.overnight_alert_fanout("2026-12-16") == 1
+    assert [(a["state"], a["structure"], a["acknowledged"]) for a in db.alerts] \
+        == [("exit", "wait", False)]                                     # replaced, not appended
+    assert db.alerts[0]["payload"]["exit"]["reason"].startswith("Was bull put, now wait: stock has moved")
+    assert await sw.overnight_alert_fanout("2026-12-16") == 0
+
+    db.set_live("sell_bear_call", 82, 600)
+    assert await sw.overnight_alert_fanout("2026-12-16") == 1
+    assert [(a["state"], a["structure"]) for a in db.alerts] == [("overnight", "sell_bear_call")]
+    assert db.alerts[0]["payload"]["changed"]["reason"].startswith("Was wait, now bear call")
+
+
+def _ready(id="r1", structure="bull_put", exp="2026-12-18"):
+    return {"id": id, "user_id": "u1", "symbol": "ARM", "state": "ready", "structure": structure,
+            "score": 78, "acknowledged": True, "expiration": exp,
+            "payload": {"credit_mid": 1.1, "strikes": {"short": 95, "long": 90}}}
+
+
+async def test_leftover_regular_ready_alert_is_corrected(monkeypatch):
+    """The ARM/AMD/KLAC/SNDK case: a regular bull-put alert on a name RQ took over."""
+    db = FakeDB(None).install(monkeypatch)
+    db.alerts = [_ready()]
+    db.set_live("sell_bull_put", 60, 900)
+    assert await sw.overnight_alert_fanout("2026-12-16") == 0             # RQ agrees → leave it
+    db.set_live("wait", 30, 200)
+    assert await sw.overnight_alert_fanout("2026-12-16") == 0             # not held long enough
+    db.set_live("wait", 30, 600)
+    assert await sw.overnight_alert_fanout("2026-12-16") == 1
+    (x,) = db.alerts
+    assert x["state"] == "exit" and x["payload"]["exit"]["from_structure"] == "bull_put"
+    assert x["payload"]["strikes"] == {"short": 95, "long": 90}           # the legs you hold
+    assert await sw.overnight_alert_fanout("2026-12-16") == 0
+
+
+async def test_undecided_open_does_not_exit_regular_alerts(monkeypatch):
+    db = FakeDB(None).install(monkeypatch)
+    db.alerts = [_ready()]
+    db.set_live("wait", 30, 900, side=None)                               # never had an opinion
+    assert await sw.overnight_alert_fanout("2026-12-16") == 0
+    db.analyses = [{"symbol": "ARM", "combiner": {"final": {"call": "sell_bear_call"}}}]
+    assert await sw.overnight_alert_fanout("2026-12-16") == 1             # a scored read exists
+
+
+async def test_each_expiry_gets_its_own_exit_and_survives_the_next_call(monkeypatch):
+    db = FakeDB(None).install(monkeypatch)
+    db.alerts = [_ready("r1", exp="2026-12-18"), _ready("r2", exp="2027-01-15")]
+    db.set_live("sell_bear_call", 82, 600)
+    assert await sw.overnight_alert_fanout("2026-12-16") == 3             # 2 exits + the new call
+    exits = [a for a in db.alerts if a["state"] == "exit"]
+    assert sorted(a["expiration"] for a in exits) == ["2026-12-18", "2027-01-15"]
+    db.set_live("wait", 30, 200)
+    assert await sw.overnight_alert_fanout("2026-12-16") == 1
+    assert len([a for a in db.alerts if a["state"] == "exit"]) == 3       # none swallowed
+
+
+async def test_iron_condor_is_not_reversed_by_a_sell_call(monkeypatch):
+    db = FakeDB(None).install(monkeypatch)
+    db.alerts = [_ready(structure="iron_condor")]
+    db.set_live("sell_bull_put", 60, 900)
+    assert await sw.overnight_alert_fanout("2026-12-16") == 0
+    db.set_live("wait", 30, 900)
+    assert await sw.overnight_alert_fanout("2026-12-16") == 1
+
+
+async def test_overnight_opt_out_still_gets_the_exit_of_a_regular_pick(monkeypatch):
+    db = FakeDB(None).install(monkeypatch)
+    db.settings = [{"user_id": "u1", "notify_overnight": False}]
+    db.alerts = [_ready()]
+    db.set_live("sell_bear_call", 85, 900)
+    assert await sw.overnight_alert_fanout("2026-12-16") == 1
+    assert [a["state"] for a in db.alerts] == ["exit"]                    # exit yes, new pick no
+
+
+async def test_alerts_run_with_the_llm_analyzer_off(monkeypatch):
+    """The overnight engine owns these names either way."""
+    import asyncio
+    ran = []
+
+    async def _fan(session): ran.append(session)
+    async def _one(*a, **k): return 1
+    async def _rows(*a): return [{"symbol": "ARM"}]
+    async def _stop(*a): raise asyncio.CancelledError
+    monkeypatch.setattr(sw, "overnight_alert_fanout", _fan)
+    monkeypatch.setattr(sw, "_is_market_open", lambda tz: (True, "open"))
+    monkeypatch.setattr(sw, "_should_import", lambda *a: False)
+    monkeypatch.setattr(sw, "_should_catalyst", lambda *a: False)
+    monkeypatch.setattr(simmer_config, "setup_loaded", lambda: True)
+    monkeypatch.setattr(simmer_config, "overnight_llm", lambda: {"enabled": False})
+    monkeypatch.setattr(supabase_admin, "list_simmer_overnight", _rows)
+    monkeypatch.setattr(ov, "refresh_analysis", _one)
+    monkeypatch.setattr(ov, "run_import", _one)
+    monkeypatch.setattr(sw.asyncio, "sleep", _stop)
+    with pytest.raises(asyncio.CancelledError):
+        await sw.overnight_loop(object(), "America/New_York")
+    assert len(ran) == 1
+
+
+def test_llm_recall_is_reachable_after_a_confirmed_flip():
+    from app.simmer_overnight_catalyst import _recall_target
+    for crowd in ("lone", "sector_wide"):
+        t = Tape(gap=-0.05, crowd=crowd, scored={"call": "sell_bull_put", "confidence": 80})
+        t.tick(100.0, 0.85, 0.95, n=2)
+        t.tick(95.0, 1.5, 0.6, n=6)
+        assert _recall_target({"llm": {"call": "sell_bull_put"}}, t.state) == "sell_bear_call"
+
+
+@pytest.mark.parametrize("prefs,expect", [
+    ({"overnight_analyze_all": False}, {"MINE": {"note": 1}}),            # off → own row released
+    ({"overnight_analyze_all": True}, {})])
+async def test_turning_rq_off_midday_returns_own_rows_to_the_sweep(monkeypatch, prefs, expect):
+    wrote, attached = {}, []
+
+    async def _sm(table, *a, **k):
+        return [prefs] if table == "simmer_settings" else [
+            {"symbol": "MINE", "source": "user", "overrides": {"note": 1, **_OVL}},
+            {"symbol": "RQADD", "source": "rq", "overrides": _OVL},
+            {"symbol": "PLAIN", "source": "user", "overrides": {}}]
+    async def _up(table, row, on_conflict): wrote[row["symbol"]] = row["overrides"]; return True
+    async def _att(uid, sym): attached.append(sym)
+    monkeypatch.setattr(supabase_admin, "select_many", _sm)
+    monkeypatch.setattr(supabase_admin, "upsert_row", _up)
+    monkeypatch.setattr(ov, "attach_if_on_roster", _att)
+    await ov.sync_user_overlay("u1")
+    assert wrote == expect and attached == ([] if expect else ["PLAIN"])
+
+
+async def test_fanout_guards(monkeypatch):
+    db = FakeDB(None).install(monkeypatch)
+    db.set_live("sell_bull_put", 80, 600, read_ago=3600)                  # stale read
+    assert await sw.overnight_alert_fanout("2026-12-16") == 0
+    db.set_live("sell_bull_put", 80, 600)
+    db.settings = [{"user_id": "u1", "notify_overnight": False}]
+    assert await sw.overnight_alert_fanout("2026-12-16") == 0
+    db.settings = []
+    for table in ("simmer_alerts", "simmer_watchlist", "simmer_settings"):
+        db.fail = {table}                                                # blind → do nothing
+        assert await sw.overnight_alert_fanout("2026-12-16") == 0
+    db.fail = set()
+    db.watch[0]["overrides"] = {}                                        # opted out of RQ
+    assert await sw.overnight_alert_fanout("2026-12-16") == 0
+    assert db.alerts == []
+
+
+async def test_failed_replacement_keeps_the_old_alert(monkeypatch):
+    db = FakeDB(None).install(monkeypatch)
+    db.set_live("sell_bull_put", 80, 600)
+    await sw.overnight_alert_fanout("2026-12-16")
+    db.set_live("wait", 30, 200)
+    db.fail = {"insert"}
+    assert await sw.overnight_alert_fanout("2026-12-16") == 0
+    assert [a["state"] for a in db.alerts] == ["overnight"]               # retried next tick
+    db.fail = set()
+    assert await sw.overnight_alert_fanout("2026-12-16") == 1
+
+
+# ── added mid-day / weekend display ─────────────────────────────────────────
+@pytest.mark.parametrize("prefs,attached", [
+    ([], True), ([{"overnight_analyze_all": False}], False),
+    ([{"overnight_analyze_all": False, "import_rq_overnight": True}], True), (None, False)])
+async def test_midday_add_of_an_rq_name_gets_the_overlay(monkeypatch, prefs, attached):
+    calls = []
+
+    async def _row(sym, session): return {"symbol": sym, "gap": -0.04, "dir": "down", "expiration": "e"}
+    async def _sm(*a, **k): return prefs
+    async def _up(uid, mover, exp): calls.append((uid, mover["symbol"]))
+    monkeypatch.setattr(supabase_admin, "get_simmer_overnight_by_symbol", _row)
+    monkeypatch.setattr(supabase_admin, "select_many", _sm)
+    monkeypatch.setattr(ov, "_upsert_watchlist_rq", _up)
+    assert await ov.attach_if_on_roster("u1", "MRVL") is attached
+    assert calls == ([("u1", "MRVL")] if attached else [])
+
+
+@pytest.mark.parametrize("when,session", [
+    ((2026, 12, 16, 11, 0), "2026-12-16"), ((2026, 12, 16, 23, 0), "2026-12-16"),
+    ((2026, 12, 17, 6, 30), "2026-12-16"), ((2026, 12, 17, 7, 0), "2026-12-17"),
+    ((2026, 12, 19, 12, 0), "2026-12-18"), ((2026, 12, 21, 6, 0), "2026-12-18")])
+def test_display_session_holds_the_last_roster_until_the_next_import(when, session):
+    assert ov.display_session(datetime(*when, tzinfo=ET)) == session
+
+
+def test_watchlist_route_shows_one_opinion_for_an_rq_row(monkeypatch):
+    from .test_overnight import _route_client
+    bull = {"symbol": "ARM", "expiration": "2026-12-18", "decision": "ready", "structure": "bull_put"}
+    monkeypatch.setitem(sw.state.latest_by_key, "ARM|2026-12-18", bull)
+    now = datetime.now(timezone.utc).isoformat()
+
+    async def _sm(*a, **k):
+        base = {"symbol": "ARM", "expiration": "2026-12-18", "active": True}
+        return [{**base, "id": "1", "overrides": _OVL}, {**base, "id": "2", "overrides": {}}]
+
+    async def _rows(s):
+        return [{"symbol": "ARM", "dir": "down", "gap": -0.05, "baseline": PUTS, "verdict": {
+            "call": "wait", "live": {"call": "wait", "confidence": 30, "since": now,
+                                     "source": "against_last_call", "reasons": ["x"]}}}]
+
+    async def _an(s): return []
+    monkeypatch.setattr(supabase_admin, "select_many", _sm)
+    monkeypatch.setattr(supabase_admin, "list_simmer_overnight", _rows)
+    monkeypatch.setattr(supabase_admin, "list_simmer_overnight_analysis", _an)
+    _serves(monkeypatch, "ARM")
+    rq, plain = _route_client()[0].get("/simmer/watchlist").json()["watchlist"]
+    assert rq["rq_owned"] and not plain["rq_owned"]
+    assert rq["readiness"] is None and rq["overnight_call"] == "wait" and rq["overnight_conf"] == 30
+    assert plain["readiness"]["structure"] == "bull_put" and plain["overnight_conf"] is None
+    _serves(monkeypatch)                          # overnight can't read it → regular card back
+    rq, _ = _route_client()[0].get("/simmer/watchlist").json()["watchlist"]
+    assert rq["readiness"]["structure"] == "bull_put" and not rq["rq_owned"]

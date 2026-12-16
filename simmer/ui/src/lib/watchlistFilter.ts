@@ -27,3 +27,14 @@ export function passesMinConf(r: WatchlistRow, minConf: number): boolean {
 	if (isRQRow(r) && r.overnight_pending) return true;
 	return cardConf(r) >= minConf;
 }
+
+/** The one status a row has, whichever engine owns it. RQ-owned rows are judged by the overnight
+ *  call (a sell call at or above the ready band = ready, weaker = watch, wait = watch,
+ *  skip = avoid); every other row by its readiness. null = nothing evaluated yet. */
+export function rowStatus(r: WatchlistRow, readyBand = 70): string | null {
+	if (!r.rq_owned) return r.readiness?.decision ?? null;
+	if (r.overnight_pending || !r.overnight_call) return null;
+	if (r.overnight_call === 'skip') return 'avoid';
+	if (r.overnight_call === 'wait') return 'watch';
+	return (r.overnight_conf ?? 0) >= readyBand ? 'ready' : 'watch';
+}

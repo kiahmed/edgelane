@@ -39,12 +39,13 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-from ..auth import get_current_user
+from ..auth import get_current_user, require_admin
 from ..config import get_settings
 from ..earnings_engine import build_earnings_analyzer
 from ..entitlements import ensure_tool
 from .. import simmer_config
 from .. import simmer_news
+from .. import simmer_overnight as overnight
 from .. import simmer_overnight_combiner as combiner
 from .. import simmer_watcher
 from .. import supabase_admin
@@ -114,9 +115,7 @@ async def _overnight_block(sym: str) -> dict:
     expiry (near-dated 0DTE for mega-caps, chain gaps, etc.). Matching on
     expiration left the tab dark for exactly those names despite a live row, so
     the tab now follows the name, not the expiry."""
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-    session = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+    session = overnight.display_session()
     row = await supabase_admin.get_simmer_overnight_by_symbol(sym, session)
     if not row:
         return {"active": False}
@@ -125,7 +124,7 @@ async def _overnight_block(sym: str) -> dict:
         # captured yet (pre-open the front-weekly chain has no quotes). Surface the
         # name + why-it-moved; the verdict fills in once the baseline lands at the open.
         return {
-            "active": True, "pending": True,
+            "active": True, "pending": True, "expiration": row.get("expiration"),
             "thesis": row.get("thesis"),
             "dir": row.get("dir"), "gap": float(row.get("gap") or 0.0),
             "crowd": row.get("crowd"), "as_of": row.get("updated_at"),
@@ -152,6 +151,7 @@ async def _overnight_block(sym: str) -> dict:
 
     out = {
         "active": True,
+        "expiration": row.get("expiration"),
         "thesis": row.get("thesis"),
         "verdict": {"call": decision["call"], "confidence": decision["confidence"],
                     "steps": decision["steps"], "source": decision["source"]},
@@ -294,12 +294,12 @@ async def simmer_state_block(symbol: str, request: Request,
     if block not in _SIMMER_STATE_BLOCKS:
         raise HTTPException(422, f"invalid block {block!r}; allowed: "
                             f"{', '.join(_SIMMER_STATE_BLOCKS)}")
+    if block == "overnight":       # RQ names have no readiness envelope while RQ owns them
+        return {"symbol": sym, "block": block,
+                "data": await _overnight_block(sym)}
     env = _readiness_for(sym, None)
     if env is None:
         raise HTTPException(404, f"no readiness for {sym}")
-    if block == "overnight":
-        return {"symbol": sym, "block": block,
-                "data": await _overnight_block(sym)}
     return {"symbol": sym, "block": block, "data": _state_block(env, block, _db(request))}
 
 
@@ -312,6 +312,18 @@ async def simmer_overnight_block(symbol: str):
     if not _SIMMER_SYM_RE.match(sym):
         raise HTTPException(422, f"invalid symbol {symbol!r}")
     return {"symbol": sym, "data": await _overnight_block(sym)}
+
+
+@router.post("/simmer/overnight/resync", dependencies=[Depends(require_admin)])
+async def simmer_overnight_resync():
+    """Admin one-shot RECOVERY: rebuild today's RQ watchlist rows from the preserved
+    `simmer_overnight` snapshot — for use after the roster was wrongly trimmed (the old
+    post-open prune). Re-fetches nothing from RelativeQs (respects the freeze: only
+    today's snapshot). Gated by the ADMIN path (admin token / admin user), NOT the
+    read-only integration token — this WRITES to every import user's watchlist. A manual
+    action only — it can re-add a name a user deleted today, so it is never on a loop."""
+    res = await overnight.resync_rq_roster()
+    return {"ok": True, **res}
 
 
 @router.get("/simmer/snap/{symbol}", dependencies=_API_TOKEN_GATE,
@@ -421,6 +433,7 @@ async def get_watchlist(request: Request,
     # frozen combiner still reads ~82%, and the filter must match the card. ONE batch
     # read; best-effort; absent → the row just has no overnight_conf.
     ovn_conf: dict[str, Any] = {}
+    ovn_call: dict[str, str] = {}
     # Names imported from RQ whose premium baseline hasn't been captured yet (pre-open
     # the front-weekly chain has no quotes) — PENDING rows with no verdict/confidence.
     # The min-conf filter must not hide these (they have nothing to judge), but a
@@ -428,9 +441,9 @@ async def get_watchlist(request: Request,
     # so the frontend ties its bypass to THIS flag, not to a null confidence.
     pending_syms: set[str] = set()
     try:
-        from zoneinfo import ZoneInfo
-        session = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
-        analyses = await supabase_admin.list_simmer_overnight_analysis(session) or []
+        session = overnight.display_session()
+        an_by = {str(a.get("symbol") or "").upper(): a
+                 for a in await supabase_admin.list_simmer_overnight_analysis(session) or []}
         prem_by = {}
         for ro in (await supabase_admin.list_simmer_overnight(session) or []):
             sym_o = str(ro.get("symbol") or "").upper()
@@ -440,25 +453,35 @@ async def get_watchlist(request: Request,
             v.update(dir=ro.get("dir"), gap=float(ro.get("gap") or 0.0), crowd=ro.get("crowd"))
             prem_by[sym_o] = v
         drift_cfg = simmer_config.overnight_drift()
-        for a in analyses:
-            sym = str(a.get("symbol") or "").upper()
+        for sym in (set(prem_by) | set(an_by)) - pending_syms:
+            a = an_by.get(sym) or {}
             decision = combiner.reconcile(prem_by.get(sym) or {}, a.get("llm") or {},
                                           a.get("combiner") or {}, drift_cfg=drift_cfg)
+            ovn_call[sym] = decision["call"]
             if decision.get("confidence") is not None:
                 ovn_conf[sym] = decision["confidence"]
     except Exception:
-        ovn_conf = {}
+        log.exception("watchlist: overnight read failed")
+        ovn_conf, ovn_call = {}, {}
+    rq_owns = await overnight.owner_check(rows or [])
     out = []
     for r in rows or []:
         sym = str(r.get("symbol") or "").upper()
+        if rq_owns(r):
+            # One opinion on screen, the overnight one. The regular readiness card comes
+            # back by itself when the overnight engine stops owning the row.
+            out.append({**r, "rq_owned": True, "readiness": None, "overnight_conf": ovn_conf.get(sym),
+                        "overnight_call": ovn_call.get(sym),
+                        "overnight_pending": sym in pending_syms})
+            continue
         exp = str(r.get("expiration"))[:10] if r.get("expiration") else None
         env = _readiness_for(sym, exp)
         if env is None and exp:
             db = _db(request)
             if db is not None:
                 env = await asyncio.to_thread(db.latest_simmer_readiness, sym, exp)
-        out.append({**r, "readiness": env, "overnight_conf": ovn_conf.get(sym),
-                    "overnight_pending": sym in pending_syms})
+        out.append({**r, "rq_owned": False, "readiness": env, "overnight_conf": None,
+                    "overnight_call": None, "overnight_pending": False})
     return {"watchlist": out, "supabase": supabase_ok,
             "write_model": "api",   # ALL data writes via this API; Supabase in the browser is sign-in only
             "last_sweep_at": simmer_state.last_sweep_at}
@@ -528,6 +551,11 @@ async def post_watchlist(body: WatchlistAdd, request: Request,
     if not ok:
         raise HTTPException(502, "watchlist write failed (Supabase unreachable "
                                  "or unconfigured)")
+    try:
+        # Added mid-day but already on today's RQ roster → RQ owns it right away.
+        await overnight.attach_if_on_roster(uid, validated["symbol"])
+    except Exception:
+        log.exception("RQ overlay attach failed for %s", validated["symbol"])
     return {**validated, "written": True}
 
 
@@ -1026,6 +1054,11 @@ async def post_settings(payload: dict, user: dict = Depends(require_simmer_acces
     persisted = await supabase_admin.upsert_row(
         "simmer_settings", {"user_id": user["id"], **sanitized},
         on_conflict="user_id")
+    if persisted and {"import_rq_overnight", "overnight_analyze_all"} & set(sanitized):
+        try:
+            await overnight.sync_user_overlay(str(user["id"]))
+        except Exception:
+            log.exception("RQ overlay sync failed after a settings change")
     return {"settings": sanitized, "persisted": persisted}
 
 

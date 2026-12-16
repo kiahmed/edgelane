@@ -138,7 +138,12 @@ export const decisionBadgeClass = (decision: string | null | undefined): string 
 export const STRUCTURE_NAMES: Record<string, string> = {
 	bull_put: 'Bull Put',
 	bear_call: 'Bear Call',
-	iron_condor: 'Iron Condor'
+	iron_condor: 'Iron Condor',
+	// overnight (RQ) calls
+	sell_bull_put: 'Bull Put',
+	sell_bear_call: 'Bear Call',
+	wait: 'Wait',
+	skip: 'Skip'
 };
 
 export const structureName = (s: string | null | undefined): string =>

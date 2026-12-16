@@ -229,16 +229,22 @@ async def watchlist_union() -> list[tuple[str, str | None]]:
     None when the user left it to the engine (auto-pick). When Supabase is not
     configured (dev) the union falls back to `simmer_config.tickers()` so the
     watcher still runs end-to-end without credentials.
+
+    Rows the overnight engine owns today are left out: it alone evaluates and alerts
+    on those. The moment it can't serve one, or the overlay is stripped, the row is back.
     """
     rows = await supabase_admin.select_many(
-        "simmer_watchlist", "symbol,expiration,active", {"active": "eq.true"})
+        "simmer_watchlist", "symbol,expiration,active,overrides", {"active": "eq.true"})
     if rows is None:
         state.watchlist_source = "config_fallback"
         return [(t.upper(), None) for t in simmer_config.tickers()]
     state.watchlist_source = "supabase"
     seen: set[tuple[str, str | None]] = set()
     out: list[tuple[str, str | None]] = []
+    rq_owns = await overnight.owner_check(rows)
     for r in rows:
+        if rq_owns(r):
+            continue
         sym = str(r.get("symbol") or "").strip().upper()
         # Same format rule as the validate route. The watchlist write model is
         # client-RLS (the backend never writes rows), so a hostile client CAN
@@ -1376,7 +1382,7 @@ async def fanout_alert(env: dict, regime: dict | None) -> int:
     symbol = str(env.get("symbol") or "").upper()
     expiration = _iso_date(env.get("expiration"))
     rows = await supabase_admin.select_many(
-        "simmer_watchlist", "user_id,expiration",
+        "simmer_watchlist", "user_id,symbol,expiration,overrides",
         {"symbol": f"eq.{symbol}", "active": "eq.true"})
     if rows is None:
         log.info("alert (supabase unconfigured, not fanned out): %s@%s score=%.1f %s",
@@ -1385,7 +1391,10 @@ async def fanout_alert(env: dict, regime: dict | None) -> int:
         return 0
     written = 0
     payload = _json_safe(env)
+    rq_owns = await overnight.owner_check(rows)
     for r in rows:
+        if rq_owns(r):
+            continue     # the overnight engine owns it for this user today
         wexp = _iso_date(r.get("expiration"))
         if wexp and wexp != expiration:
             continue     # user pinned a different expiry for this name
@@ -1508,8 +1517,20 @@ async def fanout_exit_alert(env: dict, exit_band: float) -> int:
         {"symbol": f"eq.{symbol}", "expiration": f"eq.{expiration}", "state": "eq.ready"})
     if not rows:
         return 0
+    watch = await supabase_admin.select_many(
+        "simmer_watchlist", "user_id,symbol,overrides",
+        {"symbol": f"eq.{symbol}", "active": "eq.true"})
+    if watch is None:
+        # Can't tell whose name this is. Nothing is lost by waiting: the `ready` row stays
+        # put, so the next sweep retries the exit.
+        log.warning("[exit] watchlist read failed for %s — retrying next sweep", symbol)
+        return 0
+    rq_owns = await overnight.owner_check(watch)
+    rq_users = {w.get("user_id") for w in watch if rq_owns(w)}
     written = 0
     for row in rows:
+        if row.get("user_id") in rq_users:
+            continue     # overnight_alert_fanout corrects this alert for them
         prev_structure = row.get("structure")
         # A still-ready flip is an EXIT only on a DIRECTIONAL reversal (your spread
         # is now wrong-way). A same-side re-pick (bull_put→iron_condor) is not — the
@@ -1625,186 +1646,221 @@ async def update_erosion_chips(results: dict[str, dict]) -> None:
 # ── Overnight catalyst alerts (docs/simmer_overnight_llm_spec.md) ────────────
 OVERNIGHT_ALERT_MIN = 70        # fallback; live value from simmer_config.overnight_alert()
 
-# In-memory per-session guards (reset on restart; the fanout runs in one process).
-# Keyed (session, user, symbol). _flip_seen records WHEN the current reconciled call
-# first appeared (consecutively), so a flip only re-alerts once it has HELD for
-# flip_confirm_sec — an oscillating name can't beep. _alert_count caps NEW alerts/day.
-_overnight_flip_seen: dict[tuple, tuple[str, float]] = {}
+# NEW-entry alerts placed per (session, user, symbol), capped per day. In memory: a
+# restart resets it. The confirm timers are NOT here — they live on the persisted
+# decision (verdict.live), so a restart can neither lose nor repeat a change.
 _overnight_alert_count: dict[tuple, int] = {}
 
+_SELL_CALLS = ("sell_bear_call", "sell_bull_put")
+_STRUCT_CALL = {"bull_put": "sell_bull_put", "bear_call": "sell_bear_call"}
+_CALL_NAME = {"sell_bull_put": "bull put", "sell_bear_call": "bear call",
+              "iron_condor": "iron condor", "wait": "wait", "skip": "skip"}
 
-def _overnight_alert_action(user_id: str, symbol: str, call: str, conf: float,
-                            qualifies: bool, last: dict | None, session: str,
-                            cfg: dict) -> tuple[str | None, str | None]:
-    """Decide what to do with the overnight alert for one user+name this tick, as
-    (action, alert_id):
 
-      * ("insert", None)      — place a new alert (beeps). First qualifying alert of the
-                                day, once the call has HELD flip_confirm_sec.
-      * ("update", id)        — refresh an OPEN (unacked) alert of the SAME call in place
-                                on a conviction rise (no new beep).
-      * ("delete", id)        — the OPEN (unacked) alert no longer matches the tape (the
-                                direction changed, or it's no longer a qualifying setup):
-                                remove it so the user never sees a stale call.
-      * ("delete_insert", id) — the OPEN (unacked) alert's direction changed to a DIFFERENT
-                                qualifying call that has held: drop the stale + place a fresh
-                                one (beeps).
-      * (None, None)          — nothing: an ACKNOWLEDGED alert (dismissed for the day — it
-                                never re-pops), an unchanged open alert, or a not-yet-held
-                                qualifying call with no alert to clean up.
+def _overnight_alert_action(call: str, conf: float, held_sec: float, shown: dict | None,
+                            capped: bool, cfg: dict) -> str | None:
+    """What to do with one user's overnight alert for one name this tick. Pure.
 
-    `qualifies` = the reconciled call is a sell side AND conf ≥ min_conf. `last` is the
-    user's latest overnight alert for this name today (any ack state), or None — the caller
-    fetches it in one batch. Pure except for the in-memory flip-hold timer."""
-    # When did the current reconciled call first appear (consecutively)? Reset whenever it
-    # changes, so a flip is timed from when the NEW call started and oscillation can't
-    # accumulate a hold.
-    key = (str(session)[:10], user_id, symbol)
-    now = time.time()
-    seen = _overnight_flip_seen.get(key)
-    first_seen = seen[1] if (seen and seen[0] == call) else now
-    _overnight_flip_seen[key] = (call, first_seen)
-    stable = (now - first_seen) >= float(cfg.get("flip_confirm_sec", 540))
+    `call`/`conf`/`held_sec` = Path B's current confirmed decision and how long it has
+    stood. `shown` = the last overnight alert this user got today ({call, state,
+    acknowledged, score, was}), or None; `was` = the call an exit warned about.
 
-    if not last:
-        # No alert today. A brand-new qualifying call beeps once it's held (debounce).
-        return ("insert", None) if (qualifies and stable) else (None, None)
-    if bool(last.get("acknowledged")):
-        return (None, None)              # dismissed for the day — never re-pop
-    aid = str(last.get("id"))
-    if str(last.get("structure") or "") == str(call) and qualifies:
-        # same open call → refresh only on a real conviction rise (no new beep)
-        if float(conf) >= float(last.get("score") or 0) + float(cfg.get("rise", 5)):
-            return ("update", aid)
-        return (None, None)
-    # The open (unacked) alert no longer matches the tape (direction changed, or the name
-    # is no longer a qualifying setup). Drop the stale one immediately; replace it only
-    # once a DIFFERENT qualifying call has held (else just remove the stale).
-    if qualifies and stable:
-        return ("delete_insert", aid)
-    return ("delete", aid)
+      "enter"  — tell them about a (new) sell call; replaces whatever was shown.
+      "exit"   — the sell call they were shown is off; replaces it with a warning.
+      "update" — same call, conviction moved: refresh the number in place, no sound.
+      None     — nothing changed, or the change has not held long enough yet.
+
+    Acknowledging means "seen", not "stop watching": a confirmed CHANGE of call always
+    gets through. An unchanged call never re-pops."""
+    tradable = call in _SELL_CALLS and conf >= float(cfg.get("min_conf", OVERNIGHT_ALERT_MIN))
+    can_enter = tradable and not capped and held_sec >= float(cfg.get("flip_confirm_sec", 540))
+    if shown is None:
+        return "enter" if can_enter else None
+    if shown["state"] == "exit":                  # last told "it's off"
+        # Turning into the OTHER side is a confirmed change they must hear about even
+        # below min_conf (the alert shows the number) — unless the exit already said so.
+        turned = (call in _SELL_CALLS and shown.get("was") in _SELL_CALLS
+                  and call != shown["was"] and call != shown["call"]
+                  and not capped and held_sec >= float(cfg.get("flip_confirm_sec", 540)))
+        return "enter" if (can_enter or turned) else None
+    if shown["call"] == call:
+        moved = abs(conf - float(shown.get("score") or 0)) >= float(cfg.get("rise", 5))
+        return "update" if (moved and shown["state"] == "overnight"
+                            and not shown.get("acknowledged")) else None
+    if can_enter:
+        return "enter"
+    return "exit" if held_sec >= float(cfg.get("exit_confirm_sec", 180)) else None
+
+
+def _contradicts(structure: str, call: str) -> bool:
+    """Does the overnight call take back a regular pick? The other side does, and so does
+    wait/skip. An iron condor already holds both sides, so a sell call never reverses it
+    (same rule as fanout_exit_alert)."""
+    if call not in _SELL_CALLS:
+        return True
+    return structure in _STRUCT_CALL and _STRUCT_CALL[structure] != call
+
+
+def _plain_calls(text: str) -> str:
+    for token, word in (("sell_bull_put", "bull put"), ("sell_bear_call", "bear call")):
+        text = text.replace(token, word)
+    return text
 
 
 async def overnight_alert_fanout(session: str) -> int:
-    """One in-app alert per watching user for each overnight play scored ≥70,
-    re-triggered on a call flip or a confidence rise. Per-user gated by
-    notify_overnight (default ON; column absent pre-migration → treated as ON).
-    The analysis row is user-agnostic; alerts are per user. Best-effort."""
-    analyses = await supabase_admin.list_simmer_overnight_analysis(session) or []
-    # simmer_alerts.expiration is NOT NULL. The analysis row is user-agnostic and
-    # carries no expiry, so pin each alert to the overnight play's own expiry
-    # (from the simmer_overnight import row), falling back to the session date so
-    # the insert can never violate the constraint.
+    """Turn Path B's running decision into in-app alerts, per user.
+
+    Every RQ name with a live decision is checked. A user is told when a sell call first
+    qualifies, and again on EVERY confirmed change after that — acknowledged or not — by
+    replacing the old alert: `state=exit` when the call is off, a fresh `overnight` one
+    when it turned into the other side. It reads the same decision the card shows.
+
+    Who: users whose watchlist row carries the RQ overlay (the others stay with the
+    regular sweep), plus anyone already holding an overnight alert. Opt-out via
+    notify_overnight.
+
+    Open regular `ready` alerts on these names are this engine's job too, since the sweep
+    has let go of the name. Each is judged on its own and turned into an exit that keeps
+    its own expiry and legs — for notify_overnight opt-outs as well: they declined
+    overnight picks, not warnings on a regular one. The bar is higher than for its own
+    calls: the overnight engine must have an actual opinion (not just an undecided open)
+    and hold it for the full flip_confirm_sec.
+
+    Any failed read skips the tick rather than acting blind. Returns alerts placed."""
     ov_rows = await supabase_admin.list_simmer_overnight(session) or []
-    exp_by_symbol = {
-        str(r.get("symbol") or "").upper(): r.get("expiration")
-        for r in ov_rows if r.get("expiration")
-    }
-    # The live premium verdict per symbol — so the alert fires on the SAME reconciled
-    # call the card shows, not the frozen combiner.final (otherwise an alert could say
-    # "sell bear-call" while the card, reacting to intraday drift, now says "wait").
-    prem_by = {}
+    now = datetime.now(timezone.utc)
+    alert_cfg = {**simmer_config.overnight_alert(),
+                 "exit_confirm_sec": simmer_config.overnight_drift().get("exit_confirm_sec", 180)}
+    max_gap = float(simmer_config.overnight_drift().get("max_gap_sec", 900))
+    live_rows: dict[str, dict] = {}
     for r in ov_rows:
-        sym = str(r.get("symbol") or "").upper()
-        v = dict(r.get("verdict") or {})
-        v.update(dir=r.get("dir"), gap=float(r.get("gap") or 0.0), crowd=r.get("crowd"))
-        prem_by[sym] = v
-    drift_cfg = simmer_config.overnight_drift()
-    alert_cfg = simmer_config.overnight_alert()
-    min_conf = float(alert_cfg.get("min_conf", OVERNIGHT_ALERT_MIN))
-    cap = int(alert_cfg.get("cap", 3))
-    session_day = str(session)[:10]
-
-    # Batch-read today's overnight alerts ONCE → the latest per (user, symbol) and the
-    # users holding one per symbol — so we also process names that fell back to 'wait'
-    # and must have their now-stale alert cleared.
-    open_alerts = await supabase_admin.select_many(
-        "simmer_alerts", "id,user_id,symbol,score,structure,acknowledged",
-        {"state": "eq.overnight", "created_at": f"gte.{session_day}"},
-        order="created_at.desc")
-    if open_alerts is None:
-        log.warning("[overnight] alert read failed — skipping fan-out this tick")
+        live = (r.get("verdict") or {}).get("live") or {}
+        # No decision yet, or the read behind it went stale → nothing to say.
+        if live.get("call") and combiner.seconds_since(live.get("read_at"), now) <= max_gap:
+            live_rows[str(r.get("symbol") or "").upper()] = r
+    if not live_rows:
         return 0
-    latest_by: dict[tuple[str, str], dict] = {}
-    alert_uids_by_sym: dict[str, set] = {}
-    for al in open_alerts:
-        uid, sym = str(al.get("user_id") or ""), str(al.get("symbol") or "").upper()
-        if not uid or not sym:
+    session_day = str(session)[:10]
+    in_syms = f"in.({','.join(sorted(live_rows))})"
+
+    watch = await supabase_admin.select_many(
+        "simmer_watchlist", "user_id,symbol,overrides", {"symbol": in_syms, "active": "eq.true"})
+    todays = await supabase_admin.select_many(
+        "simmer_alerts", "id,user_id,symbol,score,state,structure,acknowledged,"
+        "path:payload->>path,was:payload->exit->>from_structure",
+        {"state": "in.(overnight,exit)", "symbol": in_syms, "created_at": f"gte.{session_day}"},
+        order="created_at.desc")
+    ready = await supabase_admin.select_many(
+        "simmer_alerts", "id,user_id,symbol,expiration,structure,payload",
+        {"state": "eq.ready", "symbol": in_syms, "expiration": f"gte.{session_day}"})
+    if watch is None or todays is None or ready is None:
+        log.warning("[overnight] watchlist/alert read failed — skipping fan-out this tick")
+        return 0
+
+    Key = tuple[str, str]
+    owners: set[Key] = {(str(w["user_id"]), str(w.get("symbol") or "").upper())
+                        for w in watch if w.get("user_id") and supabase_admin.has_rq_overlay(w)}
+    held: dict[Key, list[dict]] = {}            # today's overnight alerts, newest first
+    for al in [a for a in todays if a.get("state") == "overnight" or a.get("path") == "overnight"]:
+        held.setdefault((str(al.get("user_id") or ""), str(al.get("symbol") or "").upper()), []).append(al)
+    people = {k for k in owners | set(held) if k[0]}
+    if not people:
+        return 0
+
+    srows = await supabase_admin.select_many(
+        "simmer_settings", "user_id,notify_overnight",
+        {"user_id": f"in.({','.join(sorted({u for u, _ in people}))})"})
+    if srows is None:
+        log.warning("[overnight] notify_overnight read failed — skipping fan-out this tick")
+        return 0
+    opted_out = {str(r["user_id"]) for r in srows
+                 if r.get("user_id") and r.get("notify_overnight") is False}
+    an_by = {str(a.get("symbol") or "").upper(): a
+             for a in await supabase_admin.list_simmer_overnight_analysis(session) or []}
+
+    entered = exited = 0
+    for al in ready:
+        uid, symbol = str(al.get("user_id") or ""), str(al.get("symbol") or "").upper()
+        if (uid, symbol) not in owners:
             continue
-        latest_by.setdefault((uid, sym), al)      # desc order → first seen is the latest
-        alert_uids_by_sym.setdefault(sym, set()).add(uid)
-
-    written = 0
-    for a in analyses:
-        symbol = str(a.get("symbol") or "").upper()
-        # Reconcile exactly as the card does → one call + confidence.
-        decision = combiner.reconcile(prem_by.get(symbol) or {}, a.get("llm") or {},
-                                      a.get("combiner") or {}, drift_cfg=drift_cfg)
-        call, conf = decision.get("call"), decision.get("confidence")
-        qualifies = (call in ("sell_bear_call", "sell_bull_put")
-                     and conf is not None and float(conf) >= min_conf)
-
-        # Who to process: active watchers (to place a new alert) when it qualifies, PLUS
-        # anyone already holding an alert for this name (to refresh or clear it).
-        uids: set[str] = set(alert_uids_by_sym.get(symbol, set()))
-        if qualifies:
-            watchers = await supabase_admin.select_many(
-                "simmer_watchlist", "user_id", {"symbol": f"eq.{symbol}", "active": "eq.true"})
-            uids |= {str(w["user_id"]) for w in (watchers or []) if w.get("user_id")}
-        if not uids:
+        live = live_rows[symbol]["verdict"]["live"]
+        call, was = str(live["call"]), str(al.get("structure") or "")
+        has_view = bool((live.get("side") or {}).get("call")
+                        or (((an_by.get(symbol) or {}).get("combiner") or {}).get("final") or {}).get("call"))
+        if not (has_view and _contradicts(was, call) and combiner.seconds_since(
+                live.get("since"), now) >= float(alert_cfg.get("flip_confirm_sec", 540))):
             continue
+        conf = round(float(live.get("confidence") or 0), 2)
+        why = _plain_calls(str((live.get("reasons") or [""])[0]))
+        reason = (f"Was {_CALL_NAME.get(was, was)}, the overnight engine now says "
+                  f"{_CALL_NAME.get(call, call)}" + (f": {why}" if why else ""))
+        # No `path`: this is the exit of a regular pick, so it lives by the regular rules
+        # (kept past today, cleared by a re-entry) and the overnight alert never replaces it.
+        if await supabase_admin.insert_row("simmer_alerts", {
+                "user_id": uid, "symbol": symbol, "expiration": al.get("expiration"),
+                "score": conf, "state": "exit", "structure": call,
+                "payload": _json_safe({**(al.get("payload") or {}), "exit": {
+                    "from_structure": was, "to_structure": call, "to_decision": call,
+                    "reason": reason, "score": conf}})}):
+            await supabase_admin.delete_rows("simmer_alerts", {"id": f"eq.{al['id']}"})
+            exited += 1
 
-        # Per-user opt-out, ONE read. None → fail closed (skip this name this tick).
-        srows = await supabase_admin.select_many(
-            "simmer_settings", "user_id,notify_overnight",
-            {"user_id": f"in.({','.join(uids)})"})
-        if srows is None:
-            log.warning("[overnight] notify_overnight read failed for %s — skipping", symbol)
+    for uid, symbol in sorted(people):
+        if uid in opted_out:
             continue
-        opted_out = {str(r["user_id"]) for r in srows
-                     if r.get("user_id") and r.get("notify_overnight") is False}
-
-        llm = a.get("llm") or {}
-        payload = _json_safe({
+        row = live_rows[symbol]
+        live = row["verdict"]["live"]
+        call, conf = str(live["call"]), float(live.get("confidence") or 0)
+        mine = held.get((uid, symbol)) or []
+        shown = None
+        if mine:
+            shown = {**mine[0], "call": str(mine[0].get("structure") or "")}
+        ckey = (session_day, uid, symbol)
+        action = _overnight_alert_action(
+            call, conf, combiner.seconds_since(live.get("since"), now), shown,
+            _overnight_alert_count.get(ckey, 0) >= int(alert_cfg.get("cap", 3)), alert_cfg)
+        if action is None:
+            continue
+        llm = (an_by.get(symbol) or {}).get("llm") or {}
+        payload: dict[str, Any] = {
+            "path": "overnight",
             "why_moved": llm.get("why_moved"), "one_liner": llm.get("one_liner"),
             "catalyst_type": llm.get("catalyst_type"), "deserved": llm.get("deserved"),
             "sentiment": llm.get("web_social_sentiment"), "sustain": llm.get("sustain"),
-            "call": call, "confidence": round(float(conf or 0), 2),
-            "source": decision.get("source"), "dir": a.get("dir"), "gap": a.get("gap"),
-        }) if qualifies else None
-
-        for uid in uids:
-            if uid in opted_out:
-                continue
-            ckey = (session_day, uid, symbol)
-            action, alert_id = _overnight_alert_action(
-                uid, symbol, str(call), float(conf or 0), qualifies,
-                latest_by.get((uid, symbol)), session_day, alert_cfg)
-            if action in ("insert", "delete_insert"):
-                if action == "delete_insert" and alert_id:
-                    await supabase_admin.delete_rows("simmer_alerts", {"id": f"eq.{alert_id}"})
-                if _overnight_alert_count.get(ckey, 0) >= cap:
-                    continue                # NEW-alert cap reached (any stale was removed)
-                ok = await supabase_admin.insert_row("simmer_alerts", {
-                    "user_id": uid, "symbol": symbol,
-                    "expiration": exp_by_symbol.get(symbol) or session_day,
-                    "score": round(float(conf), 2), "state": "overnight", "structure": call,
-                    "payload": payload,
-                })
-                if ok:
-                    written += 1
-                    _overnight_alert_count[ckey] = _overnight_alert_count.get(ckey, 0) + 1
-            elif action == "update" and alert_id:
-                await supabase_admin.update_rows(
-                    "simmer_alerts", {"id": f"eq.{alert_id}"},
-                    {"score": round(float(conf), 2), "payload": payload})
-            elif action == "delete" and alert_id:
-                # Stale open alert — the direction changed / no longer qualifies. Remove it
-                # so the user never sees a call the tape has abandoned.
-                await supabase_admin.delete_rows("simmer_alerts", {"id": f"eq.{alert_id}"})
-    if written:
-        log.info("[overnight] placed %d NEW overnight alert(s) (conf>=%g)", written, min_conf)
-    return written
+            "call": call, "confidence": round(conf, 2), "source": live.get("source"),
+            "dir": row.get("dir"), "gap": row.get("gap"),
+        }
+        if action == "update":
+            await supabase_admin.update_rows(
+                "simmer_alerts", {"id": f"eq.{mine[0]['id']}"},
+                {"score": round(conf, 2), "payload": _json_safe(payload)})
+            continue
+        if shown and shown["call"] != call:
+            was, is_ = _CALL_NAME.get(shown["call"], shown["call"]), _CALL_NAME.get(call, call)
+            why = _plain_calls(str((live.get("reasons") or [""])[0]))
+            payload["exit" if action == "exit" else "changed"] = {
+                "from_structure": shown["call"], "to_structure": call, "to_decision": call,
+                "reason": f"Was {was}, now {is_}" + (f": {why}" if why else ""),
+                "score": round(conf, 2)}
+        # Place the replacement FIRST: if that write fails the old alert must survive, or
+        # the change would be silent.
+        if not await supabase_admin.insert_row("simmer_alerts", {
+                "user_id": uid, "symbol": symbol,
+                "expiration": row.get("expiration") or session_day,   # NOT NULL column
+                "score": round(conf, 2), "state": "exit" if action == "exit" else "overnight",
+                "structure": call, "payload": _json_safe(payload)}):
+            continue
+        if mine:
+            await supabase_admin.delete_rows(
+                "simmer_alerts", {"id": f"in.({','.join(str(al['id']) for al in mine)})"})
+        if action == "exit":
+            exited += 1
+        else:
+            entered += 1
+            _overnight_alert_count[ckey] = _overnight_alert_count.get(ckey, 0) + 1
+    if entered or exited:
+        log.info("[overnight] alerts: %d new call(s), %d exit(s)", entered, exited)
+    return entered + exited
 
 
 async def process_alerts(results: dict[str, dict], regime: dict | None,
@@ -2289,12 +2345,10 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
             return False
     pairs = [(s, e) for s, e in pairs if not _still_expired(e)]
     # Engine-level pause (DB-held `sweep.enabled`): freeze the regular sweep for
-    # everyone, but KEEP overnight/RQ-intersected tickers running (carve-out).
+    # everyone. RQ tickers are not in `pairs` at all — overnight_loop owns them.
     if not simmer_config.sweep_enabled():
-        rq = await supabase_admin.rq_symbols_active()
-        kept = [(s, e) for s, e in pairs if s in rq]
-        log.info("sweep paused (engine switch off) — %d RQ pair(s) kept of %d", len(kept), len(pairs))
-        pairs = kept
+        log.info("sweep paused (engine switch off) — %d pair(s) skipped", len(pairs))
+        pairs = []
     symbols = sorted({s for s, _ in pairs})
     state.watched_count = len(symbols)
 
@@ -2302,8 +2356,9 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
     state.regime = regime
 
     # Tier-1 pass, once per SYMBOL (both expirations of a ticker share it).
+    # RQ tickers get this pass too (it is what feeds their news page), but nothing below.
     research_by_sym: dict[str, dict] = {}
-    for sym in symbols:
+    for sym in sorted(set(symbols) | await supabase_admin.rq_symbols_active()):
         try:
             research_by_sym[sym] = await load_research(db, sym, provider)
         except asyncio.CancelledError:
@@ -2680,9 +2735,11 @@ async def overnight_loop(provider, tz_name: str) -> None:
                             # created_at < today bound is defence-in-depth: today's gate
                             # already guarantees no rows yet, but this makes it impossible
                             # to ever delete a live alert created today.
-                            await supabase_admin.delete_rows(
-                                "simmer_alerts",
-                                {"state": "eq.overnight", "created_at": f"lt.{today}"})
+                            # Overnight exits go too; a regular sweep exit stays.
+                            for old in ({"state": "eq.overnight"},
+                                        {"state": "eq.exit", "payload->>path": "eq.overnight"}):
+                                await supabase_admin.delete_rows(
+                                    "simmer_alerts", {**old, "created_at": f"lt.{today}"})
                         elif today_rows is None:
                             log.warning("overnight new-day reset: today-row read failed, skipping")
                         if mark_done:
@@ -2775,14 +2832,18 @@ async def overnight_loop(provider, tz_name: str) -> None:
                     if simmer_config.overnight_llm().get("enabled"):
                         await catalyst.refresh_combiner(today, lock=_combiner_lock(now),
                                                         reactive_lock=_reactive_lock(now))
-                        # Fire in-app alerts for plays that reached ≥70 (re-trigger
-                        # on a call flip or a conviction rise; per-user opt-out).
-                        await overnight_alert_fanout(today)
                         # Phase B: re-call the LLM on a genuine intraday reversal against
                         # the 09:25 read (no-op unless overnight_llm.recall_enabled).
                         await catalyst.run_recall(today)
                 except Exception:
-                    log.exception("overnight combiner refresh / alerts failed")
+                    log.exception("overnight combiner refresh / recall failed")
+                # Alert on a new ≥70 call and on every confirmed change after it. On its own,
+                # NOT behind the LLM switch: the overnight engine owns these names either
+                # way, so switching the analyzer off must not leave them without warnings.
+                try:
+                    await overnight_alert_fanout(today)
+                except Exception:
+                    log.exception("overnight alerts failed")
             # Forward-test readings (read-only), gated on the analyzer being enabled so
             # nothing is written / no quote reads on days it's off. Which labels are due
             # is pure timing (see _captures_due); capture_reading is idempotent per label.

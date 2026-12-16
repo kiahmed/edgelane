@@ -57,6 +57,33 @@ def test_state_401_without_token(token_on):
     assert _client().get("/simmer/state/NVDA").status_code == 401
 
 
+# ── admin-only resync (WRITE) must reject the read-only integration token ─────
+def test_resync_requires_admin_not_integration_token(monkeypatch):
+    """POST /simmer/overnight/resync WRITES to every import user's watchlist, so it
+    sits behind the admin gate — the read-only integration token must NOT reach it."""
+    monkeypatch.setattr(config, "_cached",
+                        Settings(simmer_api_token=TOKEN, admin_api_token="adm-secret",
+                                 auth_enabled=True))
+    called = {"n": 0}
+
+    async def fake_resync():
+        called["n"] += 1
+        return {"snapshot": 1, "import_rows": 1, "analyze_overlays": 0}
+
+    import app.simmer_overnight as ov_mod
+    monkeypatch.setattr(ov_mod, "resync_rq_roster", fake_resync)
+
+    c = _client()
+    # read-only integration token → denied, resync never runs
+    denied = c.post("/simmer/overnight/resync", headers=_auth())
+    assert denied.status_code in (401, 403)
+    assert called["n"] == 0
+    # admin token → 200, resync runs once
+    ok = c.post("/simmer/overnight/resync", headers={"X-Admin-Token": "adm-secret"})
+    assert ok.status_code == 200 and ok.json()["ok"] is True
+    assert called["n"] == 1
+
+
 # ── /simmer/ready ───────────────────────────────────────────────────────────
 def test_ready_returns_only_ready_names(token_on):
     _seed(readiness_env(symbol="NVDA", score=85))                 # ready

@@ -1,9 +1,7 @@
 <script lang="ts">
-	// An RQ overnight mover that has NO readiness envelope yet (the regular sweep is
-	// paused, or it's a freshly-added RQ-only name). The full ReadinessCard needs an
-	// envelope, so without this such a row would show only "first sweep still running"
-	// and hide its overnight read + the news link. This renders the Overnight read and
-	// the news link directly off the symbol.
+	// The card for an RQ ticker. The overnight engine alone owns these for the day, so
+	// this is the only opinion shown. It keeps re-reading: the engine re-checks every few
+	// minutes and a card that loaded once would sit on the morning's call all day.
 	import OvernightPanel from './OvernightPanel.svelte';
 	import { getJSON } from '$lib/api';
 	import { resolve } from '$app/paths';
@@ -13,14 +11,28 @@
 	let { symbol, expiration = null }: { symbol: string; expiration?: string | null } = $props();
 
 	let data = $state<OvernightData | null>(null);
-	let loaded = $state(false);
+	const REFRESH_MS = 60_000;
 	$effect(() => {
-		if (loaded) return;
-		loaded = true;
-		getJSON<{ data: OvernightData }>(`/simmer/overnight/${encodeURIComponent(symbol)}`)
-			.then((r) => (data = r?.data ?? null))
-			.catch(() => (data = null));
+		const url = `/simmer/overnight/${encodeURIComponent(symbol)}`;
+		let live = true;
+		const load = () =>
+			getJSON<{ data: OvernightData }>(url)
+				.then((r) => {
+					if (live) data = r?.data ?? null;
+				})
+				.catch(() => {
+					/* keep the last good read; its "as of" time shows the age */
+				});
+		void load();
+		const id = setInterval(() => {
+			if (!document.hidden) void load();
+		}, REFRESH_MS);
+		return () => {
+			live = false;
+			clearInterval(id);
+		};
 	});
+	const shownExp = $derived(data?.expiration ?? expiration);
 	const preMarket = $derived(isPreMarketET());
 </script>
 
@@ -29,8 +41,8 @@
 		<span class="font-bold text-slate-200">{symbol}</span>
 		<span class="badge-thin">RQ</span>
 		{#if preMarket}<span class="badge-premarket" title="US pre-market — updates at the open">pre-market</span>{/if}
-		{#if expiration}<span class="text-xs text-slate-500">{expiration}</span>{/if}
-		<span class="ml-auto text-[0.68rem] text-slate-500">overnight mover · not yet swept</span>
+		{#if shownExp}<span class="text-xs text-slate-500">{shownExp}</span>{/if}
+		<span class="ml-auto text-[0.68rem] text-slate-500">overnight mover · re-checked through the day</span>
 	</div>
 
 	{#if data?.pending}

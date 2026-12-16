@@ -96,16 +96,15 @@ _RECALL_SIDES = ("sell_bear_call", "sell_bull_put")
 def _recall_target(analysis: dict, reconciled: dict) -> Optional[str]:
     """Phase B trigger (pure). Return the call to RE-VALIDATE with a fresh LLM read,
     or None. A recall is worth a paid call only when the intraday tape has MATERIALLY
-    reversed against the 09:25 catalyst read — i.e. premium drove the reconciled call
-    to the OPPOSITE committed side (`premium_override`) of what the LLM originally said.
+    reversed against the 09:25 catalyst read — i.e. the confirmed call is now the OPPOSITE
+    side of what the LLM originally said. Judged on the two calls, not on how the reversal
+    was reached: a confirmed flip passes through `wait` first, so its `source` varies.
     De-duped: never recall twice for the same reversed call (an `llm_recall.for_call`
     marker), so an override that persists doesn't re-spend."""
-    r_call, r_src = reconciled.get("call"), reconciled.get("source")
-    if r_src != "premium_override" or r_call not in _RECALL_SIDES:
-        return None
+    r_call = reconciled.get("call")
     orig = (analysis.get("llm") or {}).get("call")
-    if r_call == orig:                      # the tape agrees with the 09:25 read — nothing to re-check
-        return None
+    if not (r_call in _RECALL_SIDES and orig in _RECALL_SIDES and r_call != orig):
+        return None                          # standing down, or the tape agrees with the 09:25 read
     if (analysis.get("llm_recall") or {}).get("for_call") == r_call:
         return None                          # already re-validated this reversal
     return r_call
@@ -406,6 +405,9 @@ async def refresh_combiner(session: str, *, lock: bool = False, reactive_lock: b
         v = prem_by.get(a["symbol"]) or {}
         # Carry the LEADING signals (skew_shift, gap_retraced) through to the reactive
         # override, not just the toward-side magnitude.
+        # ⚠ GRADING: this dict feeds the forward-test columns. Do NOT add `dir` or `live`:
+        # `dir` switches reactive_call to its direction-aware rules and `live` is the
+        # user-facing running decision — either would change what is being graded.
         premium = {"call": v.get("call"), "premium_trend": v.get("premium_trend"),
                    "underlying_trend": v.get("underlying_trend"),
                    "confidence": v.get("confidence"), "mean_ratio": v.get("mean_ratio"),

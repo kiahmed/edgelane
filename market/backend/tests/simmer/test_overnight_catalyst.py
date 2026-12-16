@@ -410,8 +410,12 @@ def test_recall_target_only_on_reversal_against_the_09_25_read():
     assert _recall_target(a, {"call": "sell_bull_put", "source": "premium_override"}) == "sell_bull_put"
     # override but SAME side as the 09:25 read → nothing to re-check
     assert _recall_target(a, {"call": "sell_bear_call", "source": "premium_override"}) is None
-    # not an override (holding / standing down) → no recall
-    assert _recall_target(a, {"call": "sell_bull_put", "source": "frozen_hold"}) is None
+    # a confirmed flip counts however it was reached (it passes through `wait` first)
+    for src in ("premium_live", "turned_against"):
+        assert _recall_target(a, {"call": "sell_bull_put", "source": src}) == "sell_bull_put"
+    # the LLM never named a side → there is nothing to have reversed against
+    assert _recall_target({"llm": {"call": "wait"}}, {"call": "sell_bull_put", "source": "premium_live"}) is None
+    # standing down → no recall
     assert _recall_target(a, {"call": "wait", "source": "premium_drift_standdown"}) is None
     # already recalled for this reversed call → don't re-spend
     a2 = {"llm": {"call": "sell_bear_call"}, "llm_recall": {"for_call": "sell_bull_put"}}

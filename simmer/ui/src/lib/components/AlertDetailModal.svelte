@@ -25,7 +25,7 @@
 	// Feature A: the from→to carried on an `exit` alert. Feature B: the live
 	// erosion read stamped on any open alert. Both are optional.
 	const exitInfo = $derived(
-		p.exit as
+		(p.exit ?? p.changed) as
 			| { reason?: string; from_structure?: string; to_structure?: string; to_decision?: string }
 			| undefined
 	);
@@ -67,16 +67,20 @@
 						? ` as a ${structureName(alert.structure).toLowerCase()}`
 						: ''}.
 				{:else if alert.state === 'exit'}
-					<strong class="text-rose-300">{alert.symbol}</strong> is no longer the ready setup it
-					was for <strong>{alert.expiration}</strong>. If you took it, this is your cue to manage
+					<strong class="text-rose-300">{alert.symbol}</strong> is no longer the setup it was for
+					<strong>{alert.expiration}</strong>. If you took it, this is your cue to manage
 					or close.
+				{:else if alert.state === 'overnight'}
+					The overnight engine's call on <strong class="text-emerald-300">{alert.symbol}</strong>
+					for <strong>{alert.expiration}</strong> is
+					<strong>{structureName(alert.structure).toLowerCase()}</strong>.
 				{:else}
 					<strong>{alert.symbol}</strong> moved to <strong>{alert.state}</strong> for
 					{alert.expiration}.
 				{/if}
 			</p>
 
-			{#if alert.state === 'exit' && exitInfo?.reason}
+			{#if exitInfo?.reason}
 				<div class="alert-exit">
 					<strong>What changed:</strong>
 					{exitInfo.reason}

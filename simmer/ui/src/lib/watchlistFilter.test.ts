@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { cardConf, passesMinConf } from './watchlistFilter';
+import { cardConf, passesMinConf, rowStatus } from './watchlistFilter';
 import type { WatchlistRow } from './types';
 
 // Minimal row builder — only the fields the filter reads matter.
@@ -59,5 +59,27 @@ describe('passesMinConf at min 80 — the reported bug', () => {
 			readiness: { confidence: 0.4 } as never
 		});
 		expect(passesMinConf(noConf, 80)).toBe(false);
+	});
+});
+
+describe('rowStatus — one status whichever engine owns the row', () => {
+	const rq = (o: Partial<WatchlistRow>) => row({ overrides: { overnight: { gap: -0.05 } }, rq_owned: true, ...o });
+	it('judges an RQ row the overnight engine cannot read on its readiness', () => {
+		const r = rq({ rq_owned: false, readiness: { decision: 'vetoed' } as never });
+		expect(rowStatus(r)).toBe('vetoed');
+	});
+	it('judges an RQ row on the overnight call, never on a leftover readiness', () => {
+		const stale = { decision: 'ready' } as never;
+		expect(rowStatus(rq({ overnight_call: 'wait', overnight_conf: 30, readiness: stale }))).toBe('watch');
+		expect(rowStatus(rq({ overnight_call: 'skip', overnight_conf: 30 }))).toBe('avoid');
+		expect(rowStatus(rq({ overnight_call: 'sell_bear_call', overnight_conf: 82 }))).toBe('ready');
+		expect(rowStatus(rq({ overnight_call: 'sell_bear_call', overnight_conf: 55 }))).toBe('watch');
+	});
+	it('has no status while the RQ baseline is pending', () => {
+		expect(rowStatus(rq({ overnight_pending: true }))).toBe(null);
+	});
+	it('uses readiness for a regular row', () => {
+		expect(rowStatus(row({ readiness: { decision: 'vetoed' } as never }))).toBe('vetoed');
+		expect(rowStatus(row({}))).toBe(null);
 	});
 });

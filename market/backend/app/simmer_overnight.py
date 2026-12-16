@@ -11,7 +11,7 @@ Two entry points, both best-effort (never raise, never block the sweep):
     Simmer-eligible ones, snapshot each name's FROZEN baseline + a one-line
     thesis, and upsert them into every opted-in user's watchlist (override, not
     skip, on a duplicate).
-  * `refresh_analysis(provider)` — fired each sweep after the open: re-read the
+  * `refresh_analysis(provider)` — fired each overnight tick after the open: re-read the
     same strikes live and recompute the one verdict per name.
 
 The baseline (last-night close, captured once at 9:25) is NEVER recaptured once
@@ -20,11 +20,12 @@ set — table 1 is immutable; only `latest`/`verdict` move.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo
 
 from . import simmer_config, simmer_premium_tracker as pt, simmer_relativeqs, supabase_admin
+from . import simmer_overnight_combiner as combiner
 
 log = logging.getLogger("edgelane.simmer.overnight")
 
@@ -35,6 +36,20 @@ MIN_GAP = 0.02                       # ignore anything that moved < 2% overnight
 def session_date() -> str:
     """Today's ET trading date (the key that scopes a day's overnight analysis)."""
     return datetime.now(_ET).date().isoformat()
+
+
+def display_session(now: Optional[datetime] = None) -> str:
+    """The session whose RQ roster is on the watchlist right now. The roster is cleared
+    by the next weekday's 07:00 ET import, so overnight and over a weekend the cards keep
+    showing the last session's final call rather than going blank."""
+    now = now or datetime.now(_ET)
+    day = now.date()
+    if now.weekday() < 5 and now.hour >= 7:
+        return day.isoformat()
+    day -= timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day.isoformat()
 
 
 def eligible_movers(movers: list[dict], min_gap: float = MIN_GAP) -> list[dict]:
@@ -230,20 +245,105 @@ async def _upsert_watchlist_rq(user_id: str, mover: dict, expiration: str) -> No
         overrides = dict(existing.get("overrides") or {})
         overrides["overnight"] = overnight
         # Only `overrides` in the payload → on-conflict updates ONLY that column;
-        # active / source are left exactly as the user had them. EXCEPTION: if the
-        # row has NO expiration pinned (it would sit "pending" forever with no
-        # chain to evaluate), auto-assign the overnight's next-available expiry so
-        # it gets a readiness card — without clobbering a user's deliberate pin.
-        payload = {"user_id": user_id, "symbol": sym, "overrides": overrides}
-        if not existing.get("expiration"):
-            payload["expiration"] = expiration
-        await supabase_admin.upsert_row("simmer_watchlist", payload,
-                                        on_conflict="user_id,symbol")
+        # expiration / active / source are left exactly as the user had them, so when the
+        # overlay is stripped the row is back in its previous state. (The overnight card
+        # takes its expiry from the analysis row, so an unpinned row needs no pin.)
+        await supabase_admin.upsert_row("simmer_watchlist", {
+            "user_id": user_id, "symbol": sym, "overrides": overrides,
+        }, on_conflict="user_id,symbol")
     else:
         await supabase_admin.upsert_row("simmer_watchlist", {
             "user_id": user_id, "symbol": sym, "expiration": expiration,
             "active": True, "source": "rq", "overrides": {"overnight": overnight},
         }, on_conflict="user_id,symbol")
+
+
+# From here on a name the overnight engine still can't read goes back to the regular sweep.
+# Pending baselines are captured from 09:35 on 1-minute ticks, so 09:45 is several tries.
+_OWNERSHIP_GRACE_UNTIL = (9, 45)
+
+
+def can_serve(row: dict, now: datetime, open_: bool) -> bool:
+    """Can the overnight engine actually judge this roster name right now? Before the
+    grace time: yes, it is about to. After it: only with a running decision that is being
+    kept fresh while the market is open (after the close the last one stands)."""
+    if (str(row.get("session_date"))[:10] == now.date().isoformat()
+            and (now.hour, now.minute) < _OWNERSHIP_GRACE_UNTIL):
+        return True
+    live = (row.get("verdict") or {}).get("live") or {}
+    if not row.get("baseline") or not live.get("call"):
+        return False
+    max_gap = float(simmer_config.overnight_drift().get("max_gap_sec", 900))
+    return not open_ or combiner.seconds_since(live.get("read_at"), now) <= max_gap
+
+
+async def owner_check(rows: list[dict]) -> Callable[[dict], bool]:
+    """A test for these watchlist rows: does the overnight engine own this one now? Owned =
+    tagged RQ AND servable. Exactly one engine owns a row at any time, so an RQ name the
+    overnight engine cannot read (no baseline, dead feed) falls back to the regular sweep
+    instead of being watched by nobody. If the roster can't be read, the tag alone decides
+    for this pass: better one tick unwatched than two engines contradicting each other."""
+    if not any(supabase_admin.has_rq_overlay(r) for r in rows):
+        return lambda r: False                 # nothing tagged → no roster read needed
+    from .poller import _is_market_open
+    now = datetime.now(_ET)
+    roster = await supabase_admin.list_simmer_overnight(display_session(now))
+    if roster is None:
+        return supabase_admin.has_rq_overlay
+    open_, _ = _is_market_open(str(_ET))
+    served = {str(r.get("symbol") or "").upper() for r in roster if can_serve(r, now, open_)}
+    return lambda r: (supabase_admin.has_rq_overlay(r)
+                      and str(r.get("symbol") or "").strip().upper() in served)
+
+
+def _rq_on(prefs: dict) -> bool:
+    return bool(prefs.get("import_rq_overnight")) or prefs.get("overnight_analyze_all") is not False
+
+
+async def sync_user_overlay(user_id: str) -> None:
+    """The user just changed an RQ toggle: make it true for today, not from tomorrow's
+    import. Off → their own rows lose the tag and return to the regular sweep. On → names
+    they already hold that are on today's roster get it. Rows RQ itself added are left for
+    the morning reset (they have no earlier state to return to), and nothing is added."""
+    prefs = await supabase_admin.select_many(
+        "simmer_settings", "import_rq_overnight,overnight_analyze_all",
+        {"user_id": f"eq.{user_id}"})
+    rows = await supabase_admin.select_many(
+        "simmer_watchlist", "symbol,source,overrides", {"user_id": f"eq.{user_id}"})
+    if prefs is None or rows is None:
+        return
+    on = _rq_on(prefs[0] if prefs else {})
+    for r in rows:
+        tagged = supabase_admin.has_rq_overlay(r)
+        if on and not tagged:
+            await attach_if_on_roster(user_id, r["symbol"])
+        elif not on and tagged and r.get("source") != "rq":
+            await supabase_admin.upsert_row("simmer_watchlist", {
+                "user_id": user_id, "symbol": r["symbol"],
+                "overrides": {k: v for k, v in r["overrides"].items() if k != "overnight"},
+            }, on_conflict="user_id,symbol")
+
+
+async def attach_if_on_roster(user_id: str, symbol: str) -> bool:
+    """A user just added `symbol`. If it is on today's frozen RQ roster and they have RQ
+    on, attach the overlay now — RQ owns the name for the day even when it is added
+    after the import. Adds nothing to the roster itself."""
+    row = await supabase_admin.get_simmer_overnight_by_symbol(symbol, session_date())
+    if not row:
+        return False
+    srows = await supabase_admin.select_many(
+        "simmer_settings", "import_rq_overnight,overnight_analyze_all",
+        {"user_id": f"eq.{user_id}"})
+    if srows is None:
+        return False                           # can't read the opt-out → don't override it
+    if not _rq_on(srows[0] if srows else {}):
+        return False
+    gap = float(row.get("gap") or 0.0)
+    await _upsert_watchlist_rq(user_id, {
+        "symbol": str(symbol).upper(), "gap": gap,
+        "dir": row.get("dir") or ("up" if gap > 0 else "down"), "crowd": row.get("crowd"),
+    }, row.get("expiration"))
+    return True
 
 
 async def run_import(provider, *, summarize=None) -> dict:
@@ -443,6 +543,50 @@ async def reset_rq_end_of_day() -> dict:
     return {"deleted": deleted, "stripped": stripped}
 
 
+async def resync_rq_roster() -> dict:
+    """One-shot RECOVERY: rebuild today's RQ watchlist rows from the PRESERVED
+    `simmer_overnight` snapshot. Use when the roster was wrongly trimmed (e.g. the old
+    post-open prune that followed RQ's live API past the open) — the analysis rows are
+    kept as history, so every name still in today's snapshot can be re-materialised onto
+    the watchlist WITHOUT re-fetching RelativeQs (it respects the freeze: only today's
+    snapshot, nothing new). For import users the source='rq' row is re-created; for
+    analyze users the overlay is re-attached only onto a row they still have. Each row's
+    OWN stored expiration is reused (no provider needed). Non-destructive — reuses
+    `_upsert_watchlist_rq`.
+
+    Deliberately a MANUAL one-shot, never a loop step: a user-delete and a prune are
+    indistinguishable by watchlist state, so this CAN re-add a name a user deleted today.
+    That's an acceptable trade for a recovery the admin invokes on purpose; it must not
+    run automatically or it would defeat delete-stickiness."""
+    session = session_date()
+    rows = await supabase_admin.list_simmer_overnight(session) or []
+    if not rows:
+        return {"snapshot": 0, "import_rows": 0, "analyze_overlays": 0}
+    import_users = await supabase_admin.users_with_overnight_import() or []
+    analyze_users = [u for u in (await supabase_admin.users_with_overnight_analyze_all() or [])
+                     if u not in set(import_users)]
+    import_rows = analyze_overlays = 0
+    for row in rows:
+        sym = str(row.get("symbol") or "").upper()
+        exp = row.get("expiration")
+        if not sym or not exp:
+            continue
+        gap = float(row.get("gap") or 0.0)
+        mover = {"symbol": sym, "gap": gap,
+                 "dir": row.get("dir") or ("up" if gap > 0 else "down"),
+                 "crowd": row.get("crowd")}
+        for uid in import_users:                        # re-create the rq row (or merge)
+            await _upsert_watchlist_rq(uid, mover, exp)
+            import_rows += 1
+        for uid in analyze_users:                       # re-attach overlay only if they kept the name
+            if await supabase_admin.get_watchlist_row(uid, sym):
+                await _upsert_watchlist_rq(uid, mover, exp)
+                analyze_overlays += 1
+    log.info("[overnight] RQ roster resync: %d snapshot rows → %d import rows, %d analyze overlays",
+             len(rows), import_rows, analyze_overlays)
+    return {"snapshot": len(rows), "import_rows": import_rows, "analyze_overlays": analyze_overlays}
+
+
 def _news_bad(mover_dir: str, sentiment: Optional[dict]) -> Optional[bool]:
     """Fold the already-graded news sentiment into a decisive-bad hint, if present."""
     if not sentiment:
@@ -471,6 +615,10 @@ async def refresh_analysis(provider, *, sentiment_by_symbol: Optional[dict] = No
     rows = await supabase_admin.list_simmer_overnight(session)
     if not rows:
         return 0
+    scored_by = {str(a.get("symbol") or "").upper(): (a.get("combiner") or {}).get("final")
+                 for a in await supabase_admin.list_simmer_overnight_analysis(session) or []}
+    memory_cfg = {**simmer_config.overnight_drift(),
+                  "enter_confirm_sec": simmer_config.overnight_alert().get("flip_confirm_sec", 540)}
     updated = 0
     for row in rows:
         if not row.get("baseline") or not row.get("strikes"):
@@ -513,6 +661,17 @@ async def refresh_analysis(provider, *, sentiment_by_symbol: Optional[dict] = No
             spot_baseline=float(row.get("spot_baseline") or 0.0),
             spot_now=live.get("spot_now"), news_bad=news_bad,
             opp_baseline=opp.get("baseline"), opp_latest=live.get("opp_latest"))
+        # Build on the last decision instead of starting over: `live` is the running,
+        # confirmed call the card and the alerts read. Advanced only on a fresh read, so
+        # a data gap can never confirm a change. Grading columns are not touched.
+        memory = (row.get("verdict") or {}).get("live")
+        if live["latest"] and live.get("spot_now"):
+            memory = combiner.advance(
+                memory, {**verdict, "dir": row["dir"], "gap": float(row.get("gap") or 0.0),
+                         "spot_baseline": row.get("spot_baseline")},
+                scored_by.get(str(row["symbol"]).upper()), now=datetime.now(_ET), cfg=memory_cfg)
+        if memory:
+            verdict["live"] = memory
         # NOTE: this is an INSERT-on-conflict (PostgREST upsert), so the payload
         # must satisfy the table's NOT NULL columns (dir, gap) even though the row
         # already exists — carry them from the row being refreshed. On conflict,

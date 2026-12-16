@@ -32,7 +32,15 @@
 	//     — a short, sharp, bright rising chirp.
 	//   · EXIT (an existing pick dropped to wait/skip/non-tradable) — deliberately
 	//     LOUDER, LONGER and a descending TWO-STEP, so it reads as "handle this".
-	function tone(steps: [number, number][], gain: number, dur: number, type: OscillatorType) {
+	// `freqSteps` set the pitch over time; `gainSteps` drive the loudness envelope,
+	// so a cue can be re-articulated into SEPARATE blips (gain → ~0 between notes),
+	// not just a single glide. That's what makes entry vs exit instantly tellable.
+	function tone(
+		freqSteps: [number, number][],
+		gainSteps: [number, number][],
+		dur: number,
+		type: OscillatorType
+	) {
 		if (muted) return;
 		try {
 			const Ctx =
@@ -42,22 +50,33 @@
 			const o = ac.createOscillator();
 			const g = ac.createGain();
 			o.type = type;
-			g.gain.value = gain;
+			g.gain.value = 0.0001;
 			o.connect(g).connect(ac.destination);
+			for (const [freq, at] of freqSteps) o.frequency.setValueAtTime(freq, ac.currentTime + at);
+			for (const [val, at] of gainSteps) g.gain.setValueAtTime(val, ac.currentTime + at);
 			o.start();
-			for (const [freq, at] of steps) o.frequency.setValueAtTime(freq, ac.currentTime + at);
-			g.gain.setValueAtTime(0.0001, ac.currentTime + dur - 0.02);
 			o.stop(ac.currentTime + dur);
 		} catch {
 			/* autoplay/codec blocked — silent */
 		}
 	}
-	// Louder than the old 0.05 sine, and sharper (triangle), as requested.
-	const beepEntry = () => tone(
-		[[880, 0], [1320, 0.08]], 0.09, 0.22, 'triangle');
-	// Louder still, longer, two descending steps — the "a position turned" warning.
-	const beepExit = () => tone(
-		[[660, 0], [494, 0.2], [370, 0.4]], 0.12, 0.62, 'square');
+	// ENTRY — two bright ascending blips ("di-dit"), louder and sharper than the old
+	// single chirp, so a new/returning opportunity is unmistakable.
+	const beepEntry = () =>
+		tone(
+			[[988, 0], [1319, 0.12]],
+			[[0.11, 0], [0.0001, 0.09], [0.11, 0.12], [0.0001, 0.22]],
+			0.24,
+			'triangle'
+		);
+	// EXIT — louder, longer, a descending three-step warning: a held pick has turned.
+	const beepExit = () =>
+		tone(
+			[[660, 0], [494, 0.2], [370, 0.4]],
+			[[0.13, 0], [0.13, 0.56], [0.0001, 0.6]],
+			0.62,
+			'square'
+		);
 	function toggleMute() {
 		muted = !muted;
 		try {
@@ -82,8 +101,8 @@
 			const fresh = alerts.filter((a) => !seenIds.has(a.id));
 			for (const a of alerts) seenIds.add(a.id);
 			if (primed && fresh.length) {
-				if (fresh.some((a) => a.state === 'exit')) beepExit();
-				if (fresh.some((a) => a.state !== 'exit')) beepEntry();
+				if (fresh.some(isWarning)) beepExit();
+				if (fresh.some((a) => !isWarning(a))) beepEntry();
 			}
 			primed = true;
 		} catch (e) {
@@ -110,6 +129,20 @@
 			toast(`ack failed: ${e instanceof Error ? e.message : e}`);
 		}
 	}
+
+	// Something you may be holding has turned: an exit, or an overnight call that went
+	// straight from one sell side to the other.
+	const isWarning = (a: SimmerAlert) =>
+		a.state === 'exit' ||
+		!!(a.payload?.changed as { from_structure?: string } | undefined)?.from_structure?.startsWith('sell_');
+
+	/** The call on the row. An exit reads "Bull Put → Wait", so the change is visible unclicked. */
+	const callLabel = (a: SimmerAlert): string => {
+		const x = a.payload?.exit as { from_structure?: string; to_structure?: string } | undefined;
+		return a.state === 'exit' && x?.from_structure && x?.to_structure && x.from_structure !== x.to_structure
+			? `${structureName(x.from_structure)} → ${structureName(x.to_structure)}`
+			: structureName(a.structure);
+	};
 
 	const stateClass = (s: string) =>
 		s === 'ready'
@@ -157,7 +190,7 @@
 		<p class="text-sm text-rose-300">{error}</p>
 	{:else if !alerts.length}
 		<p class="text-sm text-slate-500">
-			Nothing yet. Alerts fire once per readiness transition — silence is the normal state.
+			Nothing yet. Alerts fire when a call appears or changes — silence is the normal state.
 		</p>
 	{:else}
 		<div class="space-y-1.5">
@@ -172,7 +205,7 @@
 					<span class="font-bold">{a.symbol}</span>
 					<span class="text-[0.7rem] text-slate-300">{a.expiration}</span>
 					{#if a.structure}
-						<span class="text-[0.7rem] text-slate-300">{structureName(a.structure)}</span>
+						<span class="text-[0.7rem] text-slate-300">{callLabel(a)}</span>
 					{/if}
 					{#if erosion(a)}
 						{@const e = erosion(a)!}

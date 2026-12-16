@@ -138,6 +138,7 @@ async def test_fanout_regime_strictness_no_longer_filters(supabase_stub):
 
 async def test_fanout_respects_pinned_expiration(monkeypatch):
     inserts: list[dict] = []
+    watch = monkeypatch.exit_watch = {"overrides": {}}
 
     async def fake_select_many(table, select="*", filters=None, **kw):
         if table == "simmer_alerts":
@@ -250,8 +251,11 @@ def exit_stub(monkeypatch):
     """One user holds a READY bull_put alert on NVDA. Collects deletes + inserts."""
     deletes: list[dict] = []
     inserts: list[dict] = []
+    watch = monkeypatch.exit_watch = {"overrides": {}}
 
     async def fake_select_many(table, select="*", filters=None, **kw):
+        if table == "simmer_watchlist":
+            return [{"user_id": "u1", "overrides": watch["overrides"]}]
         assert table == "simmer_alerts"
         assert (filters or {}).get("state") == "eq.ready"
         return [{"id": "r1", "user_id": "u1", "structure": "bull_put"}]
@@ -264,6 +268,10 @@ def exit_stub(monkeypatch):
         inserts.append(row)
         return True
 
+    async def fake_owner_check(rows):
+        return lambda r: supabase_admin.has_rq_overlay(r) and watch.get("served", True)
+
+    monkeypatch.setattr(sw.overnight, "owner_check", fake_owner_check)
     monkeypatch.setattr(supabase_admin, "select_many", fake_select_many)
     monkeypatch.setattr(supabase_admin, "delete_rows", fake_delete)
     monkeypatch.setattr(supabase_admin, "insert_row", fake_insert)
@@ -278,6 +286,28 @@ async def test_exit_fires_on_score_drop_and_replaces(exit_stub):
     assert deletes == [{"id": "eq.r1"}]                      # stale ready removed
     assert inserts[0]["state"] == "exit" and inserts[0]["user_id"] == "u1"
     assert "Dropped from ready" in inserts[0]["payload"]["exit"]["reason"]
+
+
+async def test_exit_left_to_rq_when_the_user_has_the_overlay(exit_stub, monkeypatch):
+    deletes, inserts = exit_stub
+    monkeypatch.exit_watch["overrides"] = {"overnight": {"gap": -0.05}}
+    env = readiness_env(score=60.0, structure="bull_put")
+    assert await sw.fanout_exit_alert(env, EXIT_BAND) == 0
+    assert deletes == [] and inserts == []
+    # tagged RQ, but the overnight engine can't read it → the regular exit must fire
+    monkeypatch.exit_watch["served"] = False
+    assert await sw.fanout_exit_alert(env, EXIT_BAND) == 1
+
+
+async def test_exit_waits_a_sweep_when_the_watchlist_read_fails(exit_stub, monkeypatch):
+    deletes, inserts = exit_stub
+    real = supabase_admin.select_many
+
+    async def flaky(table, *a, **k):
+        return None if table == "simmer_watchlist" else await real(table, *a, **k)
+    monkeypatch.setattr(supabase_admin, "select_many", flaky)
+    env = readiness_env(score=60.0, structure="bull_put")
+    assert await sw.fanout_exit_alert(env, EXIT_BAND) == 0 and deletes == []
 
 
 async def test_exit_fires_on_direction_reversal_even_while_ready(exit_stub):

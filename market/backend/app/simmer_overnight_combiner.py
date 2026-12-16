@@ -23,6 +23,7 @@ Pure function of its inputs → fully unit-testable. No network, no DB.
 """
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Optional
 
 _SIDES = ("sell_bear_call", "sell_bull_put")
@@ -86,6 +87,37 @@ DRIFT_DEFAULTS = {"enabled": True, "flip_ratio": 0.12, "require_underlying": Tru
                   "min_premium_conf": 45, "reclaim_frac": 0.6, "skew_flip": 0.10}
 
 
+def _with_gap(call: str, dir_: Any) -> Optional[bool]:
+    """Does this call want the overnight gap to HOLD? bear-call on a gap down and
+    bull-put on a gap up do; the two fade calls (bull-put on a gap down, bear-call on
+    a gap up) want it to stop. None when the direction is unknown."""
+    d = str(dir_ or "").lower()
+    if d not in ("up", "down") or call not in _SIDES:
+        return None
+    return (call == "sell_bear_call") == (d == "down")
+
+
+def _leading_against(call: str, live_premium: dict, cfg: dict) -> bool:
+    """Is price / two-sided skew already turning AGAINST `call`, ahead of the premium
+    verdict? For a with-gap call that is the gap being reclaimed or the reversal side
+    being bid. For a fade call it is the mirror image: the gap side being bid again."""
+    retraced, skew = live_premium.get("gap_retraced"), live_premium.get("skew_shift")
+    if _with_gap(call, live_premium.get("dir")) is False:
+        return skew is not None and float(skew) <= -float(cfg["skew_flip"])
+    return ((retraced is not None and float(retraced) >= float(cfg["reclaim_frac"]))
+            or (skew is not None and float(skew) >= float(cfg["skew_flip"])))
+
+
+def _tape_allows(call: str, live_premium: dict) -> bool:
+    """The `require_underlying` check: the stock must not be moving against the side we
+    would flip TO. Direction-aware: a gap-down name still falling ("extending") supports
+    a bear-call, so it must not block a bull-put → bear-call flip."""
+    utrend = live_premium.get("underlying_trend")
+    if _with_gap(call, live_premium.get("dir")) is True:
+        return utrend in ("extending", "holding")
+    return utrend in ("retracing", "holding")
+
+
 def reactive_call(frozen: dict, live_premium: dict, *, drift_cfg: dict | None = None) -> dict[str, Any]:
     """Premium-is-master override. The scored call (`combiner.final`) freezes at
     10:00 so the bake-off isn't contaminated by late-session premiums — but that
@@ -122,11 +154,10 @@ def reactive_call(frozen: dict, live_premium: dict, *, drift_cfg: dict | None = 
         return {"call": lcall, "confidence": lconf, "source": "premium_live",
                 "reasons": ["no committed scored call to protect — tracking live premium"]}
 
-    # Leading reversal: price has reclaimed a big chunk of the gap, OR the two-sided
-    # option skew has tipped to the reversal side — EITHER fires before the toward-side
-    # premium has fully deflated (the fast-news-reversal case the magnitude bar misses).
-    leading = ((retraced is not None and float(retraced) >= float(cfg["reclaim_frac"]))
-               or (skew is not None and float(skew) >= float(cfg["skew_flip"])))
+    # Leading reversal: price or the two-sided option skew is already turning against the
+    # call — fires before the toward-side premium has fully deflated (the
+    # fast-news-reversal case the magnitude bar misses).
+    leading = _leading_against(fcall, live_premium, cfg)
 
     # The live premium still names the SAME side. Hold — UNLESS price/skew are already
     # reversing ahead of the verdict, in which case stand down early (don't wait for
@@ -147,7 +178,7 @@ def reactive_call(frozen: dict, live_premium: dict, *, drift_cfg: dict | None = 
             and (toward_material or leading)       # magnitude OR a leading signal
             and lconf >= int(cfg["min_premium_conf"]))
     if cfg.get("require_underlying"):
-        flip = flip and utrend in ("retracing", "holding")
+        flip = flip and _tape_allows(lcall, live_premium)
 
     if flip:
         # Premium / tape materially committed to the OTHER side → it cancels the stale
@@ -161,6 +192,146 @@ def reactive_call(frozen: dict, live_premium: dict, *, drift_cfg: dict | None = 
     return {"call": "wait", "confidence": 30, "source": "premium_drift_standdown",
             "reasons": [f"premium no longer backs the scored {fcall} "
                         f"(now {lcall}, drift {drift:.0%}) — stand down, not yet a flip"]}
+
+
+# ── Path B's decision memory: judge each check against the LAST decision ────────
+# `reactive_call` compares the tape with the scored call that locks around 10:00. On its
+# own that forgets what the user was last told. `advance` keeps the last CONFIRMED call
+# (and the price it was made at) and asks, every check: does it still hold, should we
+# stand down, or has it turned into the other side? Persisted on the overnight row
+# (verdict.live), so it survives a restart. Thresholds are DB-held (`overnight_drift`;
+# `enter_confirm_sec` comes from `overnight_alert.flip_confirm_sec`); they are starting
+# points to grade from outcomes, not proven values.
+MEMORY_DEFAULTS = {"against_min": 0.01, "against_frac": 0.33,
+                   "exit_confirm_sec": 180, "enter_confirm_sec": 540, "max_gap_sec": 900}
+_STAND_DOWN_CONF = 30
+
+
+def seconds_since(iso: Any, now: datetime) -> float:
+    try:
+        return (now - datetime.fromisoformat(str(iso))).total_seconds()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _wait(source: str, reason: str) -> dict:
+    return {"call": "wait", "confidence": _STAND_DOWN_CONF, "source": source, "reasons": [reason]}
+
+
+def _options_confirm(call: str, premium: dict, cfg: dict) -> bool:
+    """Do price and option demand both back flipping TO `call`? The stock must sit beyond
+    its opening baseline on that side, and the side it is moving into must be the one
+    being bid (puts over calls for a bear-call, calls over puts for a bull-put)."""
+    skew, spot, base = (premium.get(k) for k in ("skew_shift", "spot_now", "spot_baseline"))
+    d = str(premium.get("dir") or "").lower()
+    if skew is None or not spot or not base or d not in ("up", "down"):
+        return False
+    puts_over_calls = float(skew) if d == "up" else -float(skew)
+    if call == "sell_bear_call":
+        return float(spot) < float(base) and puts_over_calls >= float(cfg["skew_flip"])
+    return float(spot) > float(base) and -puts_over_calls >= float(cfg["skew_flip"])
+
+
+def _judge(state: dict, premium: dict, scored: dict, cfg: dict) -> dict:
+    """What the tape says NOW, given the last decision. No timing here."""
+    last = str(state["call"])
+    lcall, lconf = str(premium.get("call") or "wait"), int(premium.get("confidence") or 0)
+    out = reactive_call({"call": last, "confidence": state.get("confidence")}, premium,
+                        drift_cfg=cfg)
+    if out["call"] in _SIDES and last not in _SIDES \
+            and _leading_against(out["call"], premium, cfg):
+        out = _wait("premium_leading_standdown",
+                    f"premium leans {_CALL_WORDS[out['call']]}, but price/skew is turning against it")
+    if out["call"] in _SIDES and lcall == out["call"]:
+        # A live-backed side carries today's live conviction, or the scored read's own
+        # when it is the same side.
+        out["confidence"] = (int(scored.get("confidence") or 0)
+                             if scored.get("call") == out["call"] else lconf)
+
+    side = state.get("side") or {}
+    if (last in _SIDES and side.get("via") == "turned_against" and out["call"] not in _SIDES
+            and _options_confirm(last, premium, cfg)):
+        # We turned to this side on price + options, against what the gap-based premium
+        # verdict can express (it only knows "skip" once a gap is fully reversed). The
+        # same evidence has to be what ends it, or the call would drop minutes later.
+        out = {"call": last, "confidence": lconf, "source": "turned_against",
+               "reasons": [f"price and options still back the {_CALL_WORDS[last]}"]}
+
+    # Price against the last side we called, measured from where we called it.
+    spot, ref = premium.get("spot_now"), side.get("spot")
+    if not (side.get("call") in _SIDES and spot and ref):
+        return out
+    move = (float(spot) - float(ref)) / float(ref)
+    against = -move if side["call"] == "sell_bull_put" else move
+    limit = max(float(cfg["against_min"]), float(cfg["against_frac"]) * abs(float(premium.get("gap") or 0)))
+    other, word = _SIDE_OPPOSITE[side["call"]], _CALL_WORDS[side["call"]]
+    if out["call"] == other or against < limit / 2:
+        return out
+    if against >= 2 * limit and _options_confirm(other, premium, cfg):
+        return {"call": other, "confidence": lconf, "source": "turned_against",
+                "reasons": [f"stock moved {against:.1%} against the {word} and options confirm it"]}
+    if out["call"] == side["call"] and (against >= limit or last != side["call"]):
+        return _wait("against_last_call", f"stock has moved {against:.1%} against the {word}")
+    return out
+
+
+def advance(state: Optional[dict], premium: dict, scored: Optional[dict], *,
+            now: datetime, cfg: dict | None = None) -> dict[str, Any]:
+    """One Path B check: last decision + live tape → the decision now. Pure fn.
+
+    Leaving a sell call needs `exit_confirm_sec` of consecutive disagreement; entering
+    one needs `enter_confirm_sec`. So a dive steps bull-put → wait quickly, then to
+    bear-call only if it holds. A hole in the data longer than `max_gap_sec` restarts the
+    clocks: silence is not confirmation."""
+    cfg = {**DRIFT_DEFAULTS, **MEMORY_DEFAULTS, **(cfg or {})}
+    scored = scored if (scored or {}).get("call") else {
+        "call": premium.get("call"), "confidence": premium.get("confidence")}
+    stamp, spot = now.isoformat(), premium.get("spot_now")
+    st = dict(state or {})
+
+    def decide(new: dict, since: str) -> dict:
+        changed = bool(st.get("call")) and st["call"] != new["call"]
+        out = {**st, **new, "since": since, "at": stamp, "read_at": stamp}
+        if changed:
+            out["prev"] = {"call": st["call"], "confidence": st.get("confidence"), "at": st.get("at")}
+        if new["call"] in _SIDES:
+            out["side"] = {"call": new["call"], "spot": spot, "at": stamp, "via": new["source"]}
+        return out
+
+    if not st.get("call"):
+        return decide(reactive_call(scored, premium, drift_cfg=cfg), stamp)
+    if not cfg.get("enabled"):
+        new = reactive_call(scored, premium, drift_cfg=cfg)
+        since = (st.get("since") if new["call"] == st["call"] else None) or stamp
+        return {**decide(new, since), "pending": None, "off_since": None}
+
+    now_says = _judge(st, premium, scored, cfg)
+    if seconds_since(st.get("read_at"), now) > float(cfg["max_gap_sec"]):
+        st.update(pending=None, off_since=None)
+    if now_says["call"] == st["call"]:
+        st.update(now_says, pending=None, off_since=None, read_at=stamp)
+        if st["call"] in _SIDES and spot and not (st.get("side") or {}).get("spot"):
+            st["side"] = {**(st.get("side") or {}), "call": st["call"], "spot": spot, "at": stamp}
+        return st
+
+    pending = st.get("pending") or {}
+    if pending.get("call") != now_says["call"]:
+        pending = {"call": now_says["call"], "since": stamp}
+    off_since = st.get("off_since") or stamp
+    st.update(pending=pending, off_since=off_since)
+    entering = now_says["call"] in _SIDES
+    if entering and seconds_since(pending["since"], now) >= float(cfg["enter_confirm_sec"]):
+        return {**decide(now_says, pending["since"]), "pending": None, "off_since": None}
+    if st["call"] not in _SIDES:
+        if entering:
+            return {**st, "read_at": stamp}
+        return {**decide(now_says, stamp), "pending": None, "off_since": None}   # wait ↔ skip
+    if seconds_since(off_since, now) < float(cfg["exit_confirm_sec"]):
+        return {**st, "read_at": stamp}
+    if entering:         # off the old call now; the new side keeps confirming
+        return {**decide(_wait(now_says["source"], now_says["reasons"][0]), off_since),
+                "off_since": None}
+    return {**decide(now_says, off_since), "pending": None, "off_since": None}
 
 
 # ── Single user-facing verdict: every factor folded in sequence, ONE call out ──
@@ -183,7 +354,10 @@ def reconcile(premium: dict, llm: Optional[dict], combiner: Optional[dict], *,
     premium = premium or {}
     base = (combiner or {}).get("final") or {
         "call": premium.get("call"), "confidence": premium.get("confidence")}
-    final = reactive_call(base, premium, drift_cfg=drift_cfg)
+    # Once Path B is running its own decision memory, THAT is the call: the card, the
+    # filter and the alert all read the same one.
+    live = premium.get("live") or {}
+    final = live if live.get("call") else reactive_call(base, premium, drift_cfg=drift_cfg)
 
     steps: list[dict] = []
     # 1) setup
@@ -205,8 +379,14 @@ def reconcile(premium: dict, llm: Optional[dict], combiner: Optional[dict], *,
                       "detail": (llm.get("why_moved") or llm.get("one_liner") or "")
                                 + ((" · " + ", ".join(bits)) if bits else "")})
     # 4) intraday drift → the override that decides the final call
+    detail = (final.get("reasons") or ["premium backs the call — holding"])[0]
+    prev, pending = live.get("prev") or {}, live.get("pending") or {}
+    if prev.get("call"):
+        detail += f" · was {_CALL_WORDS.get(prev['call'], prev['call'])} until {str(live.get('at'))[11:16]} ET"
+    if pending.get("call"):
+        detail += f" · now leaning {_CALL_WORDS.get(pending['call'], pending['call'])}, confirming"
     steps.append({"step": "intraday", "label": "Intraday drift",
-                  "detail": (final.get("reasons") or ["premium backs the call — holding"])[0]})
+                  "detail": detail})
 
     return {"call": final["call"], "confidence": final["confidence"],
             "source": final["source"], "steps": steps}

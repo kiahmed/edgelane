@@ -401,6 +401,22 @@
     position you already hold. If the name genuinely becomes ready again later, a fresh <code>READY</code>
     supersedes the exit.</p>
 
+    <h3 id="alerts-rq">RQ tickers — one engine, one running opinion</h3>
+    <p>A ticker tagged <strong>RQ</strong> is handled by the overnight engine alone for the day, even if it is
+    also on your watchlist. Its card and alerts come only from there. Next morning, if RelativeQs doesn't list it
+    again, the tag goes and the ticker is back to its normal watchlist state. If the overnight engine can't read a
+    ticker (no option quotes by 9:45, or its data feed stalls), the regular sweep takes it back, so it is never left
+    unwatched.</p>
+    <p>The engine re-checks every few minutes and <strong>remembers its last call</strong>. Each check asks: is
+    that call still right? If the stock turns against it, the call drops to <code>Wait</code> after about
+    3&nbsp;minutes, and turns to the other side only if the move holds for about 9&nbsp;minutes. A bull put on a
+    stock that keeps diving becomes <code>Wait</code>, then possibly a bear call.</p>
+    <p><strong>Every confirmed change alerts you</strong>, even if you acknowledged the earlier one. The new alert
+    replaces the old one: a red <code>EXIT</code> reading “Bull Put → Wait”, or a fresh alert for the new call.
+    If nothing changed, an acknowledged alert stays gone.</p>
+    <p class="small muted">These timings and distances are sensible starting points, not yet proven on results.
+    They are tunable in the <code>overnight_drift</code> and <code>overnight_alert</code> settings sections.</p>
+
     <h3 id="alerts-erosion">The erosion chip — "the ask is getting higher"</h3>
     <p>On a credit spread, the first sign you're losing is the <strong>cost to buy it back creeping up</strong> —
     often before the score formally turns. Simmer watches this on <em>your</em> exact legs and shows it as a
@@ -720,8 +736,8 @@
     <h3 id="sweep-switch">Sweep master switch — pause / resume all regular sweeps</h3>
     <p>A single engine-level switch pauses the <strong>regular readiness sweep for every user</strong> without
     touching anyone's watchlist. It lives in the <code>sweep</code> section of <code>simmer_engine_settings</code>
-    (read via <code>simmer_config.sweep_enabled()</code>). <strong>Overnight / RQ-intersected tickers are carved
-    out and keep running</strong> — only the regular sweep stops.</p>
+    (read via <code>simmer_config.sweep_enabled()</code>). <strong>RQ tickers are not part of this sweep at
+    all</strong>: the overnight engine handles them, whether this switch is on or off.</p>
     <ul class="small">
       <li><strong>Default is ON.</strong> The code default is <code>{"enabled": true}</code> and there is
       <em>no DB row until you create one</em> — so the <code>sweep</code> section won't appear in the settings
@@ -732,7 +748,7 @@
     <pre><code># PAUSE the regular sweep (upsert — the row may not exist yet, so a bare `update` would no-op)
 python3 tools/supabase_admin.py sql \
   "insert into simmer_engine_settings (section, settings, notes)
-   values ('sweep', '{\"enabled\": false}'::jsonb, 'pause regular sweep; overnight/RQ still run')
+   values ('sweep', '{\"enabled\": false}'::jsonb, 'pause regular sweep; RQ tickers are separate')
    on conflict (section) do update set settings = excluded.settings, updated_at = now()"
 
 # RESUME the regular sweep

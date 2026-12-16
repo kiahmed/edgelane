@@ -9,7 +9,7 @@
 	import { watchlist } from '$lib/stores/watchlist.svelte';
 	import { settingsStore } from '$lib/stores/settings.svelte';
 	import type { WatchlistRow } from '$lib/types';
-	import { cardConf, passesMinConf } from '$lib/watchlistFilter';
+	import { cardConf, passesMinConf, rowStatus } from '$lib/watchlistFilter';
 	import { readSnap, snapOgImage, snapHref } from '$lib/snap';
 	import { page } from '$app/state';
 
@@ -38,8 +38,10 @@
 		}
 	});
 
-	const withEnv = $derived(watchlist.rows.filter((r) => r.readiness));
-	const readyCount = $derived(withEnv.filter((r) => r.readiness!.decision === 'ready').length);
+	const statusOf = (r: WatchlistRow) => rowStatus(r, settingsStore.config?.decision.ready ?? 70);
+	// Rows some engine has evaluated — the regular sweep, or the overnight one for RQ names.
+	const evaluated = $derived(watchlist.rows.filter((r) => statusOf(r) !== null));
+	const readyCount = $derived(evaluated.filter((r) => statusOf(r) === 'ready').length);
 
 	// Filter/sort bar — revealed in the full-list view (after "show all"); a
 	// focused single card is never filtered. Overnight gap comes from the row's
@@ -65,8 +67,7 @@
 			const q = search.trim().toUpperCase();
 			list = list.filter((r) => {
 				if (q && !r.symbol.toUpperCase().includes(q)) return false;
-				const env = r.readiness;
-				if (statusFilter !== 'all' && env?.decision !== statusFilter) return false;
+				if (statusFilter !== 'all' && statusOf(r) !== statusFilter) return false;
 				// Min confidence (percent), judged on the number the card SHOWS — a name
 				// flipped to 'wait' at ~30% is dropped at min 80 even if its frozen
 				// combiner was 82. See $lib/watchlistFilter.
@@ -78,8 +79,8 @@
 		return list.sort((a, b) => {
 			if (!selected && sortBy === 'gap') return ovnGap(b) - ovnGap(a);
 			if (!selected && sortBy === 'confidence') return confVal(b) - confVal(a);
-			const ax = a.readiness?.expiration ?? null;
-			const bx = b.readiness?.expiration ?? null;
+			const ax = a.readiness?.expiration ?? a.expiration ?? null;
+			const bx = b.readiness?.expiration ?? b.expiration ?? null;
 			if (ax && bx) return ax < bx ? -1 : ax > bx ? 1 : 0;
 			if (ax) return -1;
 			if (bx) return 1;
@@ -137,16 +138,16 @@
 	<div class="space-y-2">
 		{#if watchlist.rows.length}
 			<div class="flex items-baseline gap-2 px-1 text-sm">
-				{#if withEnv.length === 0}
-					<span class="text-slate-500">Waiting for the first sweep…</span>
+				{#if evaluated.length === 0}
+					<span class="text-slate-500">Waiting for the first read…</span>
 				{:else if readyCount === 0}
 					<span class="font-bold text-slate-300">
-						{withEnv.length - readyCount} of {withEnv.length} vetoed or below band
+						{evaluated.length} of {evaluated.length} vetoed or below band
 					</span>
 					<span class="text-slate-500">— the engine's default answer is no. Each card says why.</span>
 				{:else}
 					<span class="font-bold text-emerald-300">{readyCount} ready</span>
-					<span class="text-slate-500">· {withEnv.length - readyCount} held back</span>
+					<span class="text-slate-500">· {evaluated.length - readyCount} held back</span>
 				{/if}
 				{#if selected}
 					<button
@@ -157,7 +158,7 @@
 				{/if}
 			</div>
 
-			{#if !selected && withEnv.length}
+			{#if !selected}
 				<div
 					class="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-slate-700/40 bg-slate-800/30 px-3 py-2 text-xs">
 					<input
@@ -207,7 +208,11 @@
 		{/if}
 
 		{#each shown as row (row.id)}
-			{#if row.readiness}
+			{#if row.rq_owned || (row.overrides?.overnight && !row.readiness)}
+				<!-- RQ ticker the overnight engine owns: its card is the only one. (An RQ ticker it
+				     can't read falls through to the regular card.) -->
+				<OvernightMoverCard symbol={row.symbol} expiration={row.expiration} />
+			{:else if row.readiness}
 				<ReadinessCard
 					env={row.readiness}
 					readyBand={bands.ready}
@@ -217,10 +222,6 @@
 					startExpanded={row.symbol === deepSymbol || row.symbol === selected}
 					isRQ={!!row.overrides?.overnight}
 				/>
-			{:else if row.overrides?.overnight}
-				<!-- RQ overnight mover with no readiness envelope (sweep paused / fresh RQ-only
-				     name): show its overnight read + news link instead of the "first sweep" note. -->
-				<OvernightMoverCard symbol={row.symbol} expiration={row.expiration} />
 			{:else}
 				<div class="card p-4 text-sm text-slate-500">
 					{row.symbol}: <span class="text-amber-300/90">no analysis yet</span> — first sweep is

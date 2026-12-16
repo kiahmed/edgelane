@@ -238,9 +238,9 @@ async def test_run_import_is_nondestructive_on_an_existing_user_row(mock_supabas
     assert u2["source"] == "rq" and u2["expiration"] == _PIN
 
 
-async def test_run_import_pins_expiry_on_a_pending_row_without_one(mock_supabase, monkeypatch):
-    """A row already on the list but with NO expiration would sit 'pending' forever;
-    the import auto-assigns the overnight next-expiry (without clobbering a real pin)."""
+async def test_run_import_leaves_an_unpinned_row_unpinned(mock_supabase, monkeypatch):
+    """The overlay is for today only: the user's own row keeps auto-expiry, so when the
+    overlay is stripped the row is back exactly as it was."""
     mock_supabase["watchlist"].append({
         "user_id": "user-1", "symbol": "NVDA", "expiration": None,
         "active": True, "source": "user", "overrides": {}})
@@ -251,7 +251,7 @@ async def test_run_import_pins_expiry_on_a_pending_row_without_one(mock_supabase
 
     await ov.run_import(_FakeProvider(100.0))
     u1 = next(r for r in mock_supabase["watchlist"] if r["user_id"] == "user-1" and r["symbol"] == "NVDA")
-    assert u1["expiration"] == _PIN               # auto-pinned (was None)
+    assert u1["expiration"] is None
     assert u1["source"] == "user"                # still not flipped to rq
     assert u1["overrides"]["overnight"]["gap"] == -0.06
 
@@ -367,6 +367,40 @@ async def test_refresh_analysis_leaves_pending_outside_capture_window(mock_supab
     n = await ov.refresh_analysis(_FakeProvider(100.0), capture_pending=False)
     assert n == 0
     assert not mock_supabase["overnight"][("NVDA", "2026-11-20", session)].get("baseline")
+
+
+async def test_resync_rq_roster_rebuilds_from_snapshot(mock_supabase, monkeypatch):
+    """One-shot recovery: today's preserved overnight snapshot is re-materialised onto
+    the watchlist. Import users get the rq row re-created; an analyze-only user gets the
+    overlay only on a name they still hold (never a fresh row). No RelativeQs fetch."""
+    session = ov.session_date()
+    for sym in ("MRVL", "NBIS"):
+        mock_supabase["overnight"][(sym, "2026-11-20", session)] = {
+            "symbol": sym, "expiration": "2026-11-20", "session_date": session,
+            "dir": "up", "gap": 0.041, "crowd": "sector_wide",
+            "baseline": {"x": 1}, "strikes": {"k": 1},        # captured history, preserved
+        }
+    mock_supabase["import_users"] = ["user-1"]
+    mock_supabase["analyze_users"] = ["user-1", "user-2"]     # user-2 is analyze-only
+    # user-2 still holds MRVL (their own row) but not NBIS.
+    mock_supabase["watchlist"].append({"user_id": "user-2", "symbol": "MRVL",
+                                       "source": "user", "expiration": "2026-12-19",
+                                       "overrides": {}})
+
+    async def list_simmer_overnight(sd):
+        return [r for (s, e, d), r in mock_supabase["overnight"].items() if d == sd]
+    monkeypatch.setattr(ov.supabase_admin, "list_simmer_overnight", list_simmer_overnight)
+
+    res = await ov.resync_rq_roster()
+
+    assert res["snapshot"] == 2
+    assert res["import_rows"] == 2            # user-1 gets both names re-created
+    assert res["analyze_overlays"] == 1       # user-2 only MRVL (the name they kept)
+    u1 = {r["symbol"]: r for r in mock_supabase["watchlist"] if r["user_id"] == "user-1"}
+    assert set(u1) == {"MRVL", "NBIS"} and all(r["source"] == "rq" for r in u1.values())
+    u2 = {r["symbol"]: r for r in mock_supabase["watchlist"] if r["user_id"] == "user-2"}
+    assert set(u2) == {"MRVL"} and u2["MRVL"]["source"] == "user"   # NBIS NOT added
+    assert u2["MRVL"]["overrides"]["overnight"]["gap"] == 0.041     # overlay re-attached
 
 
 # ── toggle-2 opt-in resolver (default ON, fail-closed) ──────────────────────
@@ -513,232 +547,7 @@ async def test_refresh_mover_same_dir_updates_gap_only(mock_supabase):
     assert row["side"] == "put" and row["strikes"] == [98.0, 96.0, 94.0]    # baseline untouched
 
 
-# ── overnight alert lifecycle (place / refresh / delete stale / don't re-pop) ──
-_UNACK = {"id": "a1", "score": 80, "structure": "sell_bear_call", "acknowledged": False}
-_ACK = {"id": "a1", "score": 80, "structure": "sell_bear_call", "acknowledged": True}
-
-
-def _act(sw, call, conf, qualifies, last, cfg):
-    return sw._overnight_alert_action("u1", "MU", call, conf, qualifies, last, "2026-10-13", cfg)
-
-
-def test_overnight_alert_action_covers_the_lifecycle():
-    from app import simmer_watcher as sw
-    sw._overnight_flip_seen.clear()
-    cfg = {"min_conf": 70, "rise": 5, "flip_confirm_sec": 0, "cap": 3}
-    # no alert + a qualifying sell → place one (beeps)
-    assert _act(sw, "sell_bear_call", 80, True, None, cfg) == ("insert", None)
-    # open same call, conviction rose → refresh in place (no beep)
-    assert _act(sw, "sell_bear_call", 90, True, _UNACK, cfg) == ("update", "a1")
-    assert _act(sw, "sell_bear_call", 82, True, _UNACK, cfg) == (None, None)   # no real rise
-    # ACKNOWLEDGED + same verdict → never re-pop (the reported bug)
-    assert _act(sw, "sell_bear_call", 99, True, _ACK, cfg) == (None, None)
-    # ACKNOWLEDGED + verdict change → still dismissed for the day (don't pop)
-    assert _act(sw, "sell_bull_put", 88, True, _ACK, cfg) == (None, None)
-    # UNACKED + direction change to a different qualifying call → drop stale + place fresh
-    assert _act(sw, "sell_bull_put", 88, True, _UNACK, cfg) == ("delete_insert", "a1")
-    # UNACKED + now NON-qualifying (flipped to 'wait' at 30%) → just remove the stale
-    assert _act(sw, "wait", 30, False, _UNACK, cfg) == ("delete", "a1")
-
-
-def test_overnight_alert_action_flip_must_hold():
-    from app import simmer_watcher as sw
-    sw._overnight_flip_seen.clear()
-    cfg = {"min_conf": 70, "rise": 5, "flip_confirm_sec": 540, "cap": 3}
-    k = ("2026-10-13", "u1", "MU")
-    # flip just appeared → the stale alert is removed NOW, but the replacement waits for the hold
-    assert _act(sw, "sell_bull_put", 85, True, _UNACK, cfg) == ("delete", "a1")
-    call, first = sw._overnight_flip_seen[k]
-    sw._overnight_flip_seen[k] = (call, first - 600)           # pretend it has now held
-    assert _act(sw, "sell_bull_put", 85, True, _UNACK, cfg) == ("delete_insert", "a1")
-
-
-def test_overnight_alert_action_first_alert_needs_the_hold():
-    from app import simmer_watcher as sw
-    sw._overnight_flip_seen.clear()
-    cfg = {"min_conf": 70, "rise": 5, "flip_confirm_sec": 540, "cap": 3}
-    # a brand-new qualifying call must hold before it beeps (debounce)
-    assert _act(sw, "sell_bear_call", 80, True, None, cfg) == (None, None)
-    k = ("2026-10-13", "u1", "MU")
-    call, first = sw._overnight_flip_seen[k]
-    sw._overnight_flip_seen[k] = (call, first - 600)
-    assert _act(sw, "sell_bear_call", 80, True, None, cfg) == ("insert", None)
-
-
-def _alert_cfg(**over):
-    base = {"min_conf": 70, "rise": 5, "flip_confirm_sec": 0, "cap": 3}
-    base.update(over)
-    return base
-
-
-async def test_overnight_alert_fanout_inserts_opts_out_and_fires_reconciled(monkeypatch):
-    """End to end: fires one NEW alert on the reconciled call (payload summary-only),
-    respects per-user opt-out, and fails closed on a settings read error."""
-    from app import simmer_watcher as sw
-    sw._overnight_flip_seen.clear(); sw._overnight_alert_count.clear()
-    monkeypatch.setattr(sw.simmer_config, "overnight_alert", lambda: _alert_cfg())
-    inserted = []
-    settings_mode = {"v": "on"}
-
-    async def _list_an(session):
-        return [{"symbol": "MU", "dir": "down", "gap": -0.05,
-                 "llm": {"call": "sell_bear_call", "why_moved": "CXMT", "provider": "openai",
-                         "model": "gpt-6-luna", "tokens": {"in": 30000}, "queries": ["mu"]},
-                 "combiner": {"final": {"call": "sell_bear_call", "confidence": 88}}}]
-
-    async def _list_ov(session):
-        return [{"symbol": "MU", "expiration": "2026-10-16", "dir": "down", "gap": -0.05,
-                 "crowd": "sector_wide",
-                 "verdict": {"call": "sell_bear_call", "confidence": 88, "premium_trend": "building",
-                             "underlying_trend": "holding", "mean_ratio": 1.1}}]
-
-    async def _sm(table, select="*", filters=None, **kw):
-        if table == "simmer_watchlist":
-            return [{"user_id": "u1"}]
-        if table == "simmer_settings":
-            if settings_mode["v"] == "off":
-                return [{"user_id": "u1", "notify_overnight": False}]
-            if settings_mode["v"] == "error":
-                return None
-            return []
-        if table == "simmer_alerts":
-            return []                        # no alert today → insert
-        return []
-
-    async def _ins(table, row):
-        inserted.append(row); return True
-    monkeypatch.setattr(sw.supabase_admin, "list_simmer_overnight_analysis", _list_an)
-    monkeypatch.setattr(sw.supabase_admin, "list_simmer_overnight", _list_ov)
-    monkeypatch.setattr(sw.supabase_admin, "select_many", _sm)
-    monkeypatch.setattr(sw.supabase_admin, "insert_row", _ins)
-
-    assert await sw.overnight_alert_fanout("2026-10-13") == 1
-    row = inserted[0]
-    assert row["structure"] == "sell_bear_call" and row["score"] == 88
-    assert row["expiration"] == "2026-10-16"
-    pay = row["payload"]
-    assert pay["why_moved"] == "CXMT" and pay["call"] == "sell_bear_call"
-    assert "provider" not in pay and "tokens" not in pay and "queries" not in pay
-    # opted out → no fire
-    settings_mode["v"] = "off"; sw._overnight_flip_seen.clear()
-    assert await sw.overnight_alert_fanout("2026-10-13") == 0
-    # settings read error → fail closed
-    settings_mode["v"] = "error"
-    assert await sw.overnight_alert_fanout("2026-10-13") == 0
-
-
-async def test_overnight_alert_fanout_fires_on_reconciled_call_not_stale_combiner(monkeypatch):
-    """The alert matches the card. combiner.final sell_bear_call(80) whose tape has
-    reversed intraday reconciles to sell_bull_put — the alert fires that, never the
-    stale frozen call."""
-    from app import simmer_watcher as sw
-    sw._overnight_flip_seen.clear(); sw._overnight_alert_count.clear()
-    monkeypatch.setattr(sw.simmer_config, "overnight_alert", lambda: _alert_cfg())
-    inserted = []
-
-    async def _list_an(session):
-        return [{"symbol": "MU", "dir": "down", "gap": -0.05,
-                 "llm": {"call": "sell_bear_call", "why_moved": "x"},
-                 "combiner": {"final": {"call": "sell_bear_call", "confidence": 80}}}]
-
-    async def _list_ov(session):
-        return [{"symbol": "MU", "expiration": "2026-10-16", "dir": "down", "gap": -0.05,
-                 "crowd": "sector_wide",
-                 "verdict": {"call": "sell_bull_put", "premium_trend": "fading",
-                             "underlying_trend": "retracing", "confidence": 76, "mean_ratio": 0.82}}]
-
-    async def _sm(table, select="*", filters=None, **kw):
-        if table == "simmer_watchlist":
-            return [{"user_id": "u1"}]
-        if table == "simmer_settings":
-            return []
-        if table == "simmer_alerts":
-            return []
-        return []
-
-    async def _ins(table, row):
-        inserted.append(row); return True
-    monkeypatch.setattr(sw.supabase_admin, "list_simmer_overnight_analysis", _list_an)
-    monkeypatch.setattr(sw.supabase_admin, "list_simmer_overnight", _list_ov)
-    monkeypatch.setattr(sw.supabase_admin, "select_many", _sm)
-    monkeypatch.setattr(sw.supabase_admin, "insert_row", _ins)
-
-    assert await sw.overnight_alert_fanout("2026-10-13") == 1
-    assert inserted[0]["structure"] == "sell_bull_put"       # reconciled call, not bear_call
-    assert inserted[0]["payload"]["source"] == "premium_override"
-
-
-async def test_overnight_alert_fanout_deletes_stale_on_flip_to_wait(monkeypatch):
-    """A name that reconciles to 'wait' (premium pulled it off the sell) must have its
-    stale unacked alert DELETED — not left showing a call the tape has abandoned."""
-    from app import simmer_watcher as sw
-    sw._overnight_flip_seen.clear(); sw._overnight_alert_count.clear()
-    monkeypatch.setattr(sw.simmer_config, "overnight_alert", lambda: _alert_cfg())
-    deleted, inserted = [], []
-
-    async def _list_an(session):
-        return [{"symbol": "MU", "dir": "up", "gap": 0.03, "llm": {"call": "sell_bull_put"},
-                 "combiner": {"final": {"call": "sell_bull_put", "confidence": 82}}}]
-
-    async def _list_ov(session):
-        return [{"symbol": "MU", "expiration": "2026-10-16", "dir": "up", "gap": 0.03,
-                 "verdict": {"call": "wait", "premium_trend": "holding",
-                             "underlying_trend": "retracing", "confidence": 30, "mean_ratio": 1.0}}]
-
-    async def _sm(table, select="*", filters=None, **kw):
-        if table == "simmer_alerts":   # a stale UNACKED bull_put alert exists for u1
-            return [{"id": "A1", "user_id": "u1", "symbol": "MU", "score": 82,
-                     "structure": "sell_bull_put", "acknowledged": False}]
-        if table == "simmer_settings":
-            return []
-        if table == "simmer_watchlist":
-            return [{"user_id": "u1"}]
-        return []
-
-    async def _del(table, filters):
-        deleted.append(filters); return True
-
-    async def _ins(table, row):
-        inserted.append(row); return True
-    monkeypatch.setattr(sw.supabase_admin, "list_simmer_overnight_analysis", _list_an)
-    monkeypatch.setattr(sw.supabase_admin, "list_simmer_overnight", _list_ov)
-    monkeypatch.setattr(sw.supabase_admin, "select_many", _sm)
-    monkeypatch.setattr(sw.supabase_admin, "delete_rows", _del)
-    monkeypatch.setattr(sw.supabase_admin, "insert_row", _ins)
-
-    assert await sw.overnight_alert_fanout("2026-10-13") == 0   # no NEW alert (it's 'wait')
-    assert deleted == [{"id": "eq.A1"}] and inserted == []       # stale one removed
-
-
-async def test_overnight_alert_fanout_fails_closed_on_alert_read_error(monkeypatch):
-    """A None read of the alerts table skips the whole fan-out — never insert/delete blind."""
-    from app import simmer_watcher as sw
-    touched = []
-
-    async def _list_an(session):
-        return [{"symbol": "MU", "dir": "down", "gap": -0.05, "llm": {"call": "sell_bear_call"},
-                 "combiner": {"final": {"call": "sell_bear_call", "confidence": 88}}}]
-
-    async def _list_ov(session):
-        return [{"symbol": "MU", "expiration": "2026-10-16", "dir": "down", "gap": -0.05,
-                 "verdict": {"call": "sell_bear_call", "confidence": 88, "premium_trend": "building",
-                             "underlying_trend": "holding", "mean_ratio": 1.1}}]
-
-    async def _sm(table, select="*", filters=None, **kw):
-        if table == "simmer_alerts":
-            return None                 # read error
-        return []
-
-    async def _touch(*a, **k):
-        touched.append(a); return True
-    monkeypatch.setattr(sw.supabase_admin, "list_simmer_overnight_analysis", _list_an)
-    monkeypatch.setattr(sw.supabase_admin, "list_simmer_overnight", _list_ov)
-    monkeypatch.setattr(sw.supabase_admin, "select_many", _sm)
-    monkeypatch.setattr(sw.supabase_admin, "insert_row", _touch)
-    monkeypatch.setattr(sw.supabase_admin, "delete_rows", _touch)
-
-    assert await sw.overnight_alert_fanout("2026-10-13") == 0
-    assert touched == []                # nothing written
+# (the overnight alert lifecycle is covered in test_overnight_memory.py)
 
 
 # ── /simmer/overnight route ─────────────────────────────────────────────────

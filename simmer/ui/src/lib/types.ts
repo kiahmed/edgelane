@@ -147,7 +147,12 @@ export interface WatchlistRow {
 	created_at?: string;
 	updated_at?: string;
 	readiness: ReadinessEnvelope | null;
-	/** latest overnight catalyst confidence (0–100) for this name today, if any */
+	/** The overnight engine owns this row right now: no `readiness`, judged on the two
+	 *  fields below. An RQ-tagged row it can't read (no quotes) is false and shows the
+	 *  regular card. */
+	rq_owned?: boolean;
+	/** rq_owned rows only: the overnight engine's current call and confidence (0–100). */
+	overnight_call?: string | null;
 	overnight_conf?: number | null;
 	/** imported from RQ but the premium baseline isn't captured yet (pre-open) — a
 	 *  PENDING mover with no verdict; shown pre-market regardless of the min-conf filter */
@@ -346,6 +351,8 @@ export interface OvernightData {
 	 *  (pre-open the front-weekly chain has no quotes). Show the name + why-it-moved;
 	 *  the verdict fills in once the baseline lands at the open. */
 	pending?: boolean;
+	/** The expiry the overnight read tracks. */
+	expiration?: string | null;
 	thesis?: string | null;
 	verdict?: OvernightVerdict;
 	dir?: 'up' | 'down';

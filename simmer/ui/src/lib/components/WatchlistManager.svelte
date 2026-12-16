@@ -7,7 +7,8 @@
 	import ExpiryPicker from './ExpiryPicker.svelte';
 	import { watchlist } from '$lib/stores/watchlist.svelte';
 	import { toast } from '$lib/stores/toast.svelte';
-	import { decisionBadgeClass, DECISION_LABEL, money, scoreClass } from '$lib/fmt';
+	import { decisionBadgeClass, DECISION_LABEL, money, scoreClass, structureName } from '$lib/fmt';
+	import { rowStatus } from '$lib/watchlistFilter';
 	import type { WatchlistRow } from '$lib/types';
 
 	let {
@@ -119,6 +120,11 @@
 					{#if env}
 						<span class="pill {decisionBadgeClass(env.decision)}">{DECISION_LABEL[env.decision] ?? env.decision}</span>
 						<span class="font-mono text-xs {scoreClass(env.score)}">{money(env.score, 0)}</span>
+					{:else if row.overnight_call && !row.overnight_pending}
+						<span
+							class="pill {decisionBadgeClass(rowStatus(row) ?? 'watch')}"
+							title="Overnight engine's current call">{structureName(row.overnight_call)}</span>
+						<span class="font-mono text-xs {scoreClass(row.overnight_conf ?? null)}">{money(row.overnight_conf ?? null, 0)}</span>
 					{:else}
 						<span class="pill bg-slate-700 text-slate-400" title="No sweep result yet for this symbol">pending</span>
 					{/if}

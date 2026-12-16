@@ -254,19 +254,25 @@ OVERNIGHT_DRIFT: dict[str, Any] = {
     # premium has fully deflated, so a fast news-driven reversal isn't caught late:
     "reclaim_frac":      0.6,    # ≥60% of the overnight gap given back intraday = reversal
     "skew_flip":         0.10,   # opposite side building ≥10% more than the toward side (skew_shift)
+    # Decision memory (combiner.advance): each check is judged against the LAST confirmed
+    # call and the price it was made at. Provisional values — calibrate from outcomes.
+    "against_min":       0.01,   # stock ≥1% against the last call = stand down…
+    "against_frac":      0.33,   # …or ≥1/3 of the overnight gap, whichever is larger (2× + options = flip)
+    "exit_confirm_sec":  180,    # a call must stay broken this long (~3 min) before it is dropped
+    "max_gap_sec":       900,    # no fresh read for longer than this restarts the confirm clocks
 }
 
 # ── Overnight ≥min in-app alert (DB-held, no restart) ───────────────────────
 # The in-app alert on an overnight play. ONE row per user per symbol per session,
 # kept current: a flip must HOLD before it re-alerts (so an oscillating name can't
-# beep every tick), an acknowledged alert never re-pops unless the verdict changes,
-# and an unacknowledged alert is overwritten in place. Thresholds here so "how long
-# to watch a direction change" is tunable from the DB.
+# beep every tick). A CONFIRMED change of call always replaces the old alert, whether
+# or not it was acknowledged: with an `exit` when the trade is off, or with the new call.
+# Thresholds here so "how long to watch a direction change" is tunable from the DB.
 OVERNIGHT_ALERT: dict[str, Any] = {
     "min_conf":         70,     # fire when the reconciled confidence reaches this
-    "rise":             5,      # refresh an open alert only when conviction rises ≥ this
+    "rise":             5,      # refresh an open alert's number when conviction moves ≥ this
     "flip_confirm_sec": 540,    # a flipped call must hold this long (≈9 min) before re-alerting
-    "cap":              3,      # max NEW alerts per user per symbol per session
+    "cap":              3,      # max NEW-ENTRY alerts per user per symbol per session (exits are never capped)
 }
 
 # ── Regular readiness: exit alert (A) + erosion chip (B) ────────────────────
@@ -293,9 +299,9 @@ READINESS_DRIFT: dict[str, Any] = {
 
 # ── Regular sweep master switch (engine-level, all users) ───────────────────
 # DB-held in the `sweep` section of simmer_engine_settings (no restart). False =
-# PAUSE the regular readiness sweep for everyone; overnight/RQ-intersected
-# tickers KEEP running (they're handled by the overnight path, carved out of the
-# pause). Use to freeze the engine without touching per-user watchlists.
+# PAUSE the regular readiness sweep for everyone. Overnight/RQ tickers are
+# unaffected: the overnight loop alone handles them, sweep on or off. Use to
+# freeze the engine without touching per-user watchlists.
 SWEEP: dict[str, Any] = {
     "enabled": True,
 }
@@ -717,8 +723,8 @@ def readiness_drift() -> dict[str, Any]:
 
 def sweep_enabled() -> bool:
     """Engine-level master switch for the regular readiness sweep (DB-held in the
-    `sweep` section). False pauses the sweep for all users; overnight/RQ tickers
-    are carved out and keep running. Defaults ON."""
+    `sweep` section). False pauses the sweep for all users. Overnight/RQ tickers
+    are never part of this sweep: overnight_loop owns them. Defaults ON."""
     return bool(_section("sweep", SWEEP).get("enabled", True))
 
 

@@ -526,15 +526,22 @@ async def users_with_overnight_analyze_all() -> Optional[list[str]]:
     return sorted(universe - opted_out)
 
 
+def has_rq_overlay(row: dict) -> bool:
+    """Does this watchlist row carry the overnight (RQ) overlay? Per ROW, not per symbol:
+    a user who opted out of RQ has none. Tagged is not the same as owned — whether the
+    overnight engine can actually serve the name is `simmer_overnight.owner_check`."""
+    ov = (row or {}).get("overrides")
+    return isinstance(ov, dict) and bool(ov.get("overnight"))
+
+
 async def rq_symbols_active() -> set[str]:
     """Symbols whose ACTIVE watchlist row carries the overnight (RQ) overlay today.
-    Used to carve RQ tickers out of a paused sweep and to find EOD-reset targets."""
+    Used to keep their news/daily research fresh; the sweep does not evaluate them."""
     rows = await select_many("simmer_watchlist", "symbol,overrides,active",
                              {"active": "eq.true"})
     out: set[str] = set()
     for r in rows or []:
-        ov = r.get("overrides") or {}
-        if isinstance(ov, dict) and ov.get("overnight"):
+        if has_rq_overlay(r):
             sym = str(r.get("symbol") or "").strip().upper()
             if sym:
                 out.add(sym)
