@@ -179,7 +179,23 @@ def mock_supabase(monkeypatch):
             state["watchlist"].append(dict(row))
         return True
 
+    async def select_many(table, select="*", filters=None, **kw):
+        if table != "simmer_watchlist":
+            return None                        # as with no database configured
+        want, uid = (filters or {}).get("symbol"), (filters or {}).get("user_id")
+        syms = want.replace("eq.", "").replace("in.(", "").rstrip(")").split(",") if want else None
+        return [dict(r) for r in state["watchlist"] if (syms is None or r["symbol"] in syms)
+                and uid in (None, f"eq.{r['user_id']}")]
+
+    async def delete_rows(table, filters):
+        assert table == "simmer_watchlist" and filters["source"] == "eq.rq"
+        drop = filters["symbol"][4:-1].split(",")
+        state["watchlist"][:] = [r for r in state["watchlist"]
+                                 if not (r["source"] == "rq" and r["symbol"] in drop)]
+        return True
+
     for name, fn in [("get_app_config", get_app_config),
+                     ("select_many", select_many), ("delete_rows", delete_rows),
                      ("users_with_overnight_import", users_with_overnight_import),
                      ("users_with_overnight_analyze_all", users_with_overnight_analyze_all),
                      ("get_simmer_overnight", get_simmer_overnight),
@@ -256,9 +272,118 @@ async def test_run_import_leaves_an_unpinned_row_unpinned(mock_supabase, monkeyp
     assert u1["overrides"]["overnight"]["gap"] == -0.06
 
 
-async def test_run_import_second_pass_does_not_reimport(mock_supabase, monkeypatch):
-    """A retry pass re-captures nothing new → writes NO watchlist rows, so a name a
-    user deleted at 10:00 is never re-inserted (and overlays aren't re-applied)."""
+async def test_rq_list_matches_relativeqs_on_every_pull_of_the_morning(mock_supabase, monkeypatch):
+    """2026-12-17: RQ sends only its top 8, so names slip out and come back. Simmer removed
+    them and never took them back: 8 became 3 by the open. After EVERY pull both lists must
+    be the same, for names the user already had and for new ones."""
+    mock_supabase["import_users"] = ["u1", "u2"]
+    for s in ("NVDA", "MRNA", "TER"):                                  # u1's own names
+        mock_supabase["watchlist"].append({
+            "user_id": "u1", "symbol": s, "expiration": None, "active": True,
+            "source": "user", "overrides": {"note": "mine"}})
+    pulls = [
+        "MRNA ARM MSTR LRCX ALAB TER NBIS CRWV",
+        "MRNA ARM MSTR LRCX ALAB NVDA LITE CRWV",                      # TER, NBIS slip out
+        "MRNA ARM MSTR LRCX NVDA LITE SNDK TER",                       # ALAB, CRWV out; TER back
+        "MRNA ARM LRCX NBIS SNDK MSTR STX TER",                        # NVDA out; NBIS back
+        "MRNA NBIS ARM CRWV STX ALAB NVDA LRCX",                       # the final list
+    ]
+    board: list[str] = []
+
+    async def _fetch(base, token=None, **kw):
+        return [{"symbol": s, "gap": 0.09, "dir": "up", "crowd": "lone"} for s in board]
+    monkeypatch.setattr(ov.simmer_relativeqs, "fetch_movers", _fetch)
+
+    def rq_list(uid):
+        return sorted(r["symbol"] for r in mock_supabase["watchlist"]
+                      if r["user_id"] == uid and supabase_admin.has_rq_overlay(r))
+    for pull in pulls:
+        board[:] = pull.split()
+        await ov.run_import(_FakeProvider(100.0))
+        assert rq_list("u1") == rq_list("u2") == sorted(board)
+    # the user's own rows survive it all, with nothing of theirs changed
+    own = {r["symbol"]: r for r in mock_supabase["watchlist"]
+           if r["user_id"] == "u1" and r["source"] == "user"}
+    assert set(own) == {"NVDA", "MRNA", "TER"}
+    assert all(r["expiration"] is None and r["overrides"]["note"] == "mine" for r in own.values())
+
+
+async def test_removing_an_rq_name_before_the_open_does_not_take_it_off_the_rq_list(
+        mock_supabase, monkeypatch):
+    """Watchlist edits are Path A; the RQ list is Path B and follows RQ alone."""
+    async def _fetch(base, token=None, **kw):
+        return rq.normalize_movers(_BOARD)
+    monkeypatch.setattr(ov.simmer_relativeqs, "fetch_movers", _fetch)
+    await ov.run_import(_FakeProvider(100.0))
+    mock_supabase["watchlist"][:] = [r for r in mock_supabase["watchlist"] if r["symbol"] != "AMD"]
+    await ov.run_import(_FakeProvider(100.0))
+    assert len([r for r in mock_supabase["watchlist"] if r["symbol"] == "AMD"]) == 2
+
+
+async def test_failed_read_never_overwrites_a_users_own_row(mock_supabase, monkeypatch):
+    own = {"user_id": "user-1", "symbol": "NVDA", "source": "user", "active": False,
+           "expiration": "2027-01-15", "overrides": {"note": "mine"}}
+    mock_supabase["watchlist"].append(dict(own))
+    good = supabase_admin.select_many
+
+    async def _flaky(table, select="*", filters=None, **kw):
+        return None if "user_id" in (filters or {}) else await good(table, select, filters, **kw)
+
+    async def _fetch(base, token=None, **kw):
+        return rq.normalize_movers(_BOARD)
+    monkeypatch.setattr(ov.simmer_relativeqs, "fetch_movers", _fetch)
+    monkeypatch.setattr(supabase_admin, "select_many", _flaky)
+    res = await ov.run_import(_FakeProvider(100.0))
+    assert res["imported"] == 0 and mock_supabase["watchlist"] == [own]
+    monkeypatch.setattr(supabase_admin, "select_many", good)
+    await ov.run_import(_FakeProvider(100.0))                      # the next ask repairs it
+    (nvda,) = [r for r in mock_supabase["watchlist"] if r["symbol"] == "NVDA" and r["user_id"] == "user-1"]
+    assert supabase_admin.has_rq_overlay(nvda)
+    assert {**nvda, "overrides": {"note": nvda["overrides"]["note"]}} == own
+
+
+async def test_one_broken_chain_does_not_cost_any_name(mock_supabase, monkeypatch):
+    real = ov.pt.pick_strikes
+
+    def _pick(spot, chain, direction):
+        if direction == "down":                                    # NVDA; AMD gapped up
+            raise ValueError("odd chain")
+        return real(spot, chain, direction)
+
+    async def _fetch(base, token=None, **kw):
+        return rq.normalize_movers(_BOARD)
+    monkeypatch.setattr(ov.simmer_relativeqs, "fetch_movers", _fetch)
+    monkeypatch.setattr(ov.pt, "pick_strikes", _pick)
+    res = await ov.run_import(_FakeProvider(100.0))
+    assert res["placed"] == 2 and res["rows"] == 1                 # NVDA waits for its baseline
+    assert {r["symbol"] for r in mock_supabase["watchlist"]} == {"NVDA", "AMD"}
+
+
+async def test_unreadable_user_settings_do_not_half_update_the_list(mock_supabase, monkeypatch):
+    async def _fetch(base, token=None, **kw):
+        return rq.normalize_movers(_BOARD)
+
+    async def _down(): return None
+    monkeypatch.setattr(ov.simmer_relativeqs, "fetch_movers", _fetch)
+    monkeypatch.setattr(supabase_admin, "users_with_overnight_import", _down)
+    with pytest.raises(RuntimeError):
+        await ov.run_import(_FakeProvider(100.0))
+    assert not mock_supabase["overnight"]
+
+
+async def test_import_asks_again_when_the_watchlist_cannot_be_read(mock_supabase, monkeypatch):
+    async def _fetch(base, token=None, **kw):
+        return rq.normalize_movers(_BOARD)
+
+    async def _down(*a, **k): return None
+    monkeypatch.setattr(ov.simmer_relativeqs, "fetch_movers", _fetch)
+    monkeypatch.setattr(supabase_admin, "select_many", _down)
+    with pytest.raises(RuntimeError):                    # the loop logs it and retries
+        await ov.run_import(_FakeProvider(100.0))
+    assert not mock_supabase["watchlist"] and not mock_supabase["overnight"]
+
+
+async def test_run_import_second_pass_writes_nothing_when_the_board_is_unchanged(mock_supabase, monkeypatch):
     async def _fetch(base, token=None, **kw):
         return rq.normalize_movers(_BOARD)
     monkeypatch.setattr(ov.simmer_relativeqs, "fetch_movers", _fetch)
@@ -269,7 +394,7 @@ async def test_run_import_second_pass_does_not_reimport(mock_supabase, monkeypat
 
     r2 = await ov.run_import(_FakeProvider(100.0))
     assert r2["rows"] == 2                                    # baselines still present
-    assert r2["imported"] == 0 and r2["analyzed"] == 0       # nothing newly created → no writes
+    assert r2["imported"] == 0 and r2["analyzed"] == 0       # everyone already tagged → no writes
     assert len(mock_supabase["watchlist"]) == wl_count       # no watchlist rows re-inserted
 
 
@@ -686,8 +811,7 @@ async def test_run_import_imports_name_as_pending_without_baseline(mock_supabase
 
 async def test_run_import_pending_upgrades_to_captured_without_reimport(mock_supabase, monkeypatch):
     """First pass (no quotes) imports the name as PENDING, once. A later pass WITH quotes
-    captures the baseline and upgrades the row — WITHOUT re-importing (so a name a user
-    deleted in between is never re-inserted)."""
+    captures the baseline and upgrades the row, with no second watchlist write."""
     async def _fetch(base, token=None, **kw):
         return [{"symbol": "NVDA", "gap": -0.06, "dir": "down", "crowd": "sector_wide"}]
     monkeypatch.setattr(ov.simmer_relativeqs, "fetch_movers", _fetch)
@@ -765,22 +889,8 @@ async def test_prune_dropped_movers_never_wipes_when_nothing_dropped(monkeypatch
 
 async def test_run_import_keeps_name_that_dips_under_2pct_but_stays_on_rq_board(mock_supabase, monkeypatch):
     """A name whose pre-open gap merely DIPS under 2% on one pass is NOT pruned while it's
-    still on RQ's RAW board — prune compares against the raw board, not the ≥2% subset. If
-    it were pruned, its kept overnight row would block the re-import when it crosses back."""
-    async def _select_many(table, select="*", filters=None, **kw):
-        return list(mock_supabase["watchlist"])
-
-    async def _delete_rows(table, filters):
-        syms = filters.get("symbol", "")
-        inside = syms[syms.find("(") + 1:syms.find(")")] if "in.(" in syms else ""
-        drop = {s for s in inside.split(",") if s}
-        mock_supabase["watchlist"][:] = [
-            r for r in mock_supabase["watchlist"]
-            if not (r.get("source") == "rq" and r["symbol"] in drop)]
-        return True
-    monkeypatch.setattr(ov.supabase_admin, "select_many", _select_many)
-    monkeypatch.setattr(ov.supabase_admin, "delete_rows", _delete_rows)
-
+    still on RQ's RAW board — prune compares against the raw board, not the ≥2% subset, so
+    it doesn't flicker off the list."""
     board = {"NVDA": -0.025, "AMD": 0.030}            # both ≥2% on pass 1
 
     async def _fetch(base, token=None, **kw):
@@ -801,20 +911,6 @@ async def test_run_import_keeps_name_that_dips_under_2pct_but_stays_on_rq_board(
 async def test_run_import_prunes_a_name_that_fully_left_the_rq_board(mock_supabase, monkeypatch):
     """A name RQ ITSELF dropped (gone from the raw board entirely) IS pruned, so the
     roster mirrors RQ."""
-    async def _select_many(table, select="*", filters=None, **kw):
-        return list(mock_supabase["watchlist"])
-
-    async def _delete_rows(table, filters):
-        syms = filters.get("symbol", "")
-        inside = syms[syms.find("(") + 1:syms.find(")")] if "in.(" in syms else ""
-        drop = {s for s in inside.split(",") if s}
-        mock_supabase["watchlist"][:] = [
-            r for r in mock_supabase["watchlist"]
-            if not (r.get("source") == "rq" and r["symbol"] in drop)]
-        return True
-    monkeypatch.setattr(ov.supabase_admin, "select_many", _select_many)
-    monkeypatch.setattr(ov.supabase_admin, "delete_rows", _delete_rows)
-
     board = {"NVDA": -0.025, "AMD": 0.030}
 
     async def _fetch(base, token=None, **kw):

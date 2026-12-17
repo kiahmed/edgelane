@@ -120,23 +120,27 @@ async def capture_baseline(provider, symbol: str, expiration: str, direction: st
         pass
     if not spot:
         return {}
-    side = pt.toward_move_side(direction)
-    strikes = pt.pick_strikes(float(spot), chain, direction)
-    if not strikes:
+    try:
+        side = pt.toward_move_side(direction)
+        strikes = pt.pick_strikes(float(spot), chain, direction)
+        if not strikes:
+            return {}
+        # Opposite (reversal) side — picked + snapshotted from the SAME chain (zero extra
+        # calls) so the two-sided skew is available all session.
+        opp_side = pt.opposite_move_side(direction)
+        opp_strikes = pt.pick_strikes_opposite(float(spot), chain, direction)
+        return {
+            "side": side,
+            "strikes": strikes,
+            "baseline": pt.premium_map(chain, strikes, side),
+            "spot_baseline": float(spot),
+            "opp_side": opp_side,
+            "opp_strikes": opp_strikes,
+            "opp_baseline": pt.premium_map(chain, opp_strikes, opp_side) if opp_strikes else {},
+        }
+    except Exception:                        # noqa: BLE001 — one odd chain must not cost the others
+        log.exception("[overnight] baseline capture failed for %s", symbol)
         return {}
-    # Opposite (reversal) side — picked + snapshotted from the SAME chain (zero extra
-    # calls) so the two-sided skew is available all session.
-    opp_side = pt.opposite_move_side(direction)
-    opp_strikes = pt.pick_strikes_opposite(float(spot), chain, direction)
-    return {
-        "side": side,
-        "strikes": strikes,
-        "baseline": pt.premium_map(chain, strikes, side),
-        "spot_baseline": float(spot),
-        "opp_side": opp_side,
-        "opp_strikes": opp_strikes,
-        "opp_baseline": pt.premium_map(chain, opp_strikes, opp_side) if opp_strikes else {},
-    }
 
 
 async def refresh_live(provider, symbol: str, expiration: str,
@@ -183,9 +187,9 @@ async def _ensure_overnight_row(provider, mover: dict, expiration: str, session:
     """Create/advance the user-agnostic analysis row. Returns (captured, created):
       * `captured` — a usable FROZEN baseline now exists (freshly snapshotted this
         pass or already present). Drives the "full board landed" gate.
-      * `created`  — a NEW row (PENDING or captured) was first written THIS pass.
-        The caller imports the name into watchlists exactly once, on this signal,
-        so a per-minute retry never re-inserts a name a user has since deleted.
+      * `created`  — a NEW row (PENDING or captured) was first written THIS pass, so
+        there is nothing to refresh. It does NOT decide who is on the roster: the row
+        outlives a prune, so a name that returns to the board is not "created" again.
 
     The roster must follow RelativeQs, NOT the option feed: pre-open the front-weekly
     chain often has no quotes yet, so the premium baseline can't be captured. We do
@@ -221,12 +225,10 @@ async def _ensure_overnight_row(provider, mover: dict, expiration: str, session:
         "opp": {"side": snap.get("opp_side"), "strikes": snap.get("opp_strikes") or [],
                 "baseline": snap.get("opp_baseline") or {}, "latest": {}},
     })
-    # `created` only when THIS pass first wrote the row (no pending row existed before),
-    # so a pending→captured upgrade doesn't re-fire the one-time watchlist import.
     return True, existing is None
 
 
-async def _upsert_watchlist_rq(user_id: str, mover: dict, expiration: str) -> None:
+async def _upsert_watchlist_rq(user_id: str, mover: dict, expiration: str) -> bool:
     """Attach the overnight overlay to the user's watchlist for this name.
 
     NON-DESTRUCTIVE on a row the user already owns: if the name is already on
@@ -234,28 +236,33 @@ async def _upsert_watchlist_rq(user_id: str, mover: dict, expiration: str) -> No
     expiration, their active flag, or flip source 'user'→'rq' (that would lose
     their pinned expiry, re-activate a name they switched off, and make a later
     'remove rq rows' cleanup delete their own row). A brand-new name is inserted
-    as source='rq', pinned to the next expiry."""
+    as source='rq', pinned to the next expiry. A FAILED read writes nothing: it must
+    never pass for "no row", or the insert would overwrite the user's own. Returns
+    whether the overlay was written."""
     sym = mover["symbol"]
-    existing = await supabase_admin.get_watchlist_row(user_id, sym)
+    rows = await supabase_admin.select_many(
+        "simmer_watchlist", "overrides", {"user_id": f"eq.{user_id}", "symbol": f"eq.{sym}"})
+    if rows is None:
+        log.warning("[overnight] watchlist read failed for %s — RQ tag not written", sym)
+        return False
     overnight = {
         "gap": float(mover["gap"]), "dir": mover["dir"], "crowd": mover.get("crowd"),
         "imported_at": datetime.now(timezone.utc).isoformat(),
     }
-    if existing:
-        overrides = dict(existing.get("overrides") or {})
+    if rows:
+        overrides = dict(rows[0].get("overrides") or {})
         overrides["overnight"] = overnight
         # Only `overrides` in the payload → on-conflict updates ONLY that column;
         # expiration / active / source are left exactly as the user had them, so when the
         # overlay is stripped the row is back in its previous state. (The overnight card
         # takes its expiry from the analysis row, so an unpinned row needs no pin.)
-        await supabase_admin.upsert_row("simmer_watchlist", {
+        return await supabase_admin.upsert_row("simmer_watchlist", {
             "user_id": user_id, "symbol": sym, "overrides": overrides,
         }, on_conflict="user_id,symbol")
-    else:
-        await supabase_admin.upsert_row("simmer_watchlist", {
-            "user_id": user_id, "symbol": sym, "expiration": expiration,
-            "active": True, "source": "rq", "overrides": {"overnight": overnight},
-        }, on_conflict="user_id,symbol")
+    return await supabase_admin.upsert_row("simmer_watchlist", {
+        "user_id": user_id, "symbol": sym, "expiration": expiration,
+        "active": True, "source": "rq", "overrides": {"overnight": overnight},
+    }, on_conflict="user_id,symbol")
 
 
 # From here on a name the overnight engine still can't read goes back to the regular sweep.
@@ -357,12 +364,21 @@ async def run_import(provider, *, summarize=None) -> dict:
     if not movers:
         return {"movers": 0, "imported": 0, "analyzed": 0}
     # Toggle 1: import EVERY mover into these users' watchlists (adds new names).
-    import_users = await supabase_admin.users_with_overnight_import() or []
+    import_users = await supabase_admin.users_with_overnight_import()
     # Toggle 2 (default ON): for these users, analyze ONLY movers they ALREADY
     # watch — the intersection of their watchlist and today's RQ board. Never
     # imports a new name; only attaches the overnight overlay to an existing row.
-    analyze_users = [u for u in (await supabase_admin.users_with_overnight_analyze_all() or [])
-                     if u not in set(import_users)]
+    holders = await supabase_admin.users_with_overnight_analyze_all()
+    # Who already has which of these names, and is it tagged RQ? Any of these reads
+    # failing raises: the loop logs it and asks again, instead of half-updating the list.
+    watch = await supabase_admin.select_many(
+        "simmer_watchlist", "user_id,symbol,overrides",
+        {"symbol": f"in.({','.join(sorted(m['symbol'] for m in movers))})"})
+    if import_users is None or holders is None or watch is None:
+        raise RuntimeError("user/watchlist read failed — RQ import skipped, retrying")
+    analyze_users = [u for u in holders if u not in set(import_users)]
+    tagged = {(r["user_id"], str(r["symbol"]).upper()): supabase_admin.has_rq_overlay(r)
+              for r in watch}
     session = session_date()
     imported = 0
     analyzed = 0
@@ -380,28 +396,25 @@ async def run_import(provider, *, summarize=None) -> dict:
         placed += 1                            # a row now exists (captured OR pending)
         if captured:
             rows += 1
-        if created:
-            # First time this name is seen today → add to the roster exactly once.
-            for uid in import_users:                   # toggle 1 — import the name
-                await _upsert_watchlist_rq(uid, m, exp)
-                imported += 1
-            for uid in analyze_users:                  # toggle 2 — intersection only
-                if await supabase_admin.get_watchlist_row(uid, m["symbol"]):
-                    # Non-destructive: _upsert_watchlist_rq only merges overrides.overnight
-                    # on an existing row — never adds a name, never touches gate scoring.
-                    await _upsert_watchlist_rq(uid, m, exp)
-                    analyzed += 1
-        else:
-            # Already on the roster today → refresh the moving fields (gap/dir/crowd, with
-            # dir-flip side-safety for a captured row; a plain field update for a still-
-            # pending one). The pending→captured upgrade itself is handled in
-            # _ensure_overnight_row. Never re-import.
+        # The roster IS the latest board, on every pass. RQ sends only its top 8, so names
+        # drop out and come back all morning; whoever lacks the tag gets it (back). What a
+        # user did to their own watchlist has no say here: this is the system-wide RQ list.
+        for uid in import_users:                       # toggle 1 — import the name
+            if not tagged.get((uid, m["symbol"])):
+                imported += bool(await _upsert_watchlist_rq(uid, m, exp))
+        for uid in analyze_users:                      # toggle 2 — only names they hold
+            if tagged.get((uid, m["symbol"])) is False:
+                # Non-destructive: only merges overrides.overnight on the existing row.
+                analyzed += bool(await _upsert_watchlist_rq(uid, m, exp))
+        if not created:
+            # Refresh the moving fields (gap/dir/crowd, with dir-flip side-safety for a
+            # captured row; a plain field update for a still-pending one). The pending→
+            # captured upgrade itself is handled in _ensure_overnight_row.
             await _refresh_overnight_mover(provider, m, exp, session, summarize=summarize)
     # Roster follows RelativeQs: a name that has FALLEN OFF today's board is pruned so
     # the list tracks RQ between pulls. Prune against the RAW board (every symbol RQ
     # still surfaces), NOT the ≥2% eligible subset — else a name whose pre-open gap
-    # merely dips under 2% on one pass would be pruned, and its kept overnight row would
-    # then block a re-import when it crosses back. Safe because the `if not movers`
+    # merely dips under 2% on one pass would flicker off the list. Safe because the `if not movers`
     # early-return above guarantees we never prune on a transient empty/failed fetch.
     pruned = await prune_dropped_movers({str(m.get("symbol") or "").upper() for m in board})
     log.info("[overnight] import: %d movers, %d placed (%d captured), %d imported, %d analyzed "
@@ -487,7 +500,9 @@ async def prune_dropped_movers(board_symbols: set[str]) -> dict:
     (run_import's early return guards that), or an empty set would prune every RQ
     name on the list."""
     rows = await supabase_admin.select_many(
-        "simmer_watchlist", "user_id,symbol,source,overrides", {}) or []
+        "simmer_watchlist", "user_id,symbol,source,overrides", {})
+    if rows is None:
+        raise RuntimeError("watchlist read failed — names RQ dropped were not removed, retrying")
     dropped_rq = sorted({str(r.get("symbol")).upper() for r in rows
                          if r.get("source") == "rq"
                          and str(r.get("symbol")).upper() not in board_symbols})
@@ -554,10 +569,9 @@ async def resync_rq_roster() -> dict:
     OWN stored expiration is reused (no provider needed). Non-destructive — reuses
     `_upsert_watchlist_rq`.
 
-    Deliberately a MANUAL one-shot, never a loop step: a user-delete and a prune are
-    indistinguishable by watchlist state, so this CAN re-add a name a user deleted today.
-    That's an acceptable trade for a recovery the admin invokes on purpose; it must not
-    run automatically or it would defeat delete-stickiness."""
+    Deliberately a MANUAL one-shot, never a loop step: the snapshot holds every name RQ
+    listed at any point today, so this also brings back names that had left RQ's final
+    pre-open list, and names a user removed after the open."""
     session = session_date()
     rows = await supabase_admin.list_simmer_overnight(session) or []
     if not rows:

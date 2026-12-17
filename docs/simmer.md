@@ -2655,7 +2655,13 @@ gate is a deliberately deferred exploration, not part of this.)
 - RelativeQs's universe is Nasdaq-100; movers outside Simmer's eligible set are
   dropped at import.
 
-### 9. Roster lifecycle: freeze-at-open + recovery
+### 9. Roster lifecycle: mirror until the open, then freeze
+
+**Before the open the roster is RelativeQs's latest board, on every pull** (07:00, then
+about every 5 min until 09:30). RelativeQs returns only its **top 8** movers by gap size,
+so names leave and return all morning: a name that left is removed, and a name that comes
+back is tagged again on the next pull. A user's own watchlist edits have no say before the
+open, because the RQ list is system-wide (Path B).
 
 The RQ roster is **frozen at the open**. The 2%-gap eligibility filter and the
 "follow RelativeQs's live board" prune are **pre-market only** (the import window,
@@ -2675,10 +2681,10 @@ rebuilds today's RQ watchlist rows from the **preserved `simmer_overnight`
 snapshot** (analysis rows survive a prune as history). For import users the
 `source='rq'` row is re-created; for analyze users the overlay is re-attached only
 onto a name they still hold. It re-fetches **nothing** from RelativeQs (respects
-the freeze — today's snapshot only). It is a **manual one-shot**: because a
-user-delete and a prune look identical on the watchlist, it can re-add a name a
-user deleted today — and it does so for **every import user**, not just the
-operator — so it must never run on a loop.
+the freeze — today's snapshot only). It is a **manual one-shot**: the snapshot
+holds every name RQ listed at any point that morning, so it also brings back names that
+had left RQ's final pre-open list, and it does so for **every import user**, not just
+the operator.
 
 ### 10. One owner, one memory
 

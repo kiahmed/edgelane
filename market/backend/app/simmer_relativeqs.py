@@ -75,9 +75,10 @@ async def fetch_movers(base_url: str | None, token: str | None = None,
                        timeout: float = _TIMEOUT, attempts: int = 5) -> list[dict]:
     """GET {base}/api/premarket and normalize it into the full board.
 
-    RelativeQs serves the WHOLE board (it tracks movers from ~04:00) in one
-    response, so a short board here means our read was disrupted, not that the
-    board is small. We therefore retry SYNCHRONOUSLY until we get a CONFIRMED
+    RelativeQs returns only its TOP 8 movers by size (`top_n` in its
+    core/premarket.py), in one response. A name missing from it may just have slipped
+    to 9th and can be back on the next read. A body without a movers list means our
+    read was disrupted, so we retry SYNCHRONOUSLY until we get a CONFIRMED
     complete payload — HTTP 200 with a well-formed body whose `movers` is a list —
     rather than silently accepting a truncated/timed-out read. A transient failure
     (timeout, 5xx, connection drop, malformed/partial JSON) is retried with
