@@ -82,7 +82,7 @@ def wired(monkeypatch):
 
     monkeypatch.setattr(supabase_admin, "select_many", fake_select_many)
     monkeypatch.setattr(supabase_admin, "_select_one", fake_select_one)
-    monkeypatch.setattr(supabase_admin, "insert_row", fake_insert)
+    monkeypatch.setattr(supabase_admin, "insert_unique", fake_insert)
     monkeypatch.setattr(supabase_admin, "get_user_email", fake_email)
     monkeypatch.setattr(emailer, "send_email", fake_send)
     return {"sent": sent, "inserts": inserts, "cfg": cfg, "open_alert": open_alert}

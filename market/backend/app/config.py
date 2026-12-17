@@ -203,14 +203,14 @@ class Settings(BaseModel):
     # Brevo v3 HTTP API key (xkeysib-…) — the same key and sending domain as
     # facades-portal, so both products send as the one Facades sender.
     brevo_api_key: str = Field(default="")
-    # Product-specific sender for Simmer readiness-alert emails. MUST be on the
+    # The sender of every Simmer email (user alerts and admin error notices). MUST be on the
     # Brevo-authenticated sending domain (facades.trade), same as
     # contact_from_email. The old default sent from a SECOND domain that was
     # never authenticated in Brevo, so Brevo rejected every readiness alert while
     # contact email kept working. The failure is silent from the app's side:
     # send_email just returns False.
     simmer_alert_from_email: str = Field(
-        default="Facades Simmer <noreply@facades.trade>")
+        default="Facades - Simmer <noreply@facades.trade>")
     # Matrix's own sender (its daily summary email) — same authenticated domain,
     # Matrix-branded so it's never mistaken for another product's mail.
     matrix_from_email: str = Field(default="Facades Matrix <noreply@facades.trade>")

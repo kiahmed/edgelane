@@ -1335,6 +1335,61 @@ def _json_safe(obj: Any) -> Any:
     return json.loads(json.dumps(obj, default=str))
 
 
+# Writes that failed and are finished on the next check. In memory: after a restart the
+# persisted `replaces` link still keeps a replaced alert out of the feed.
+_unmarked_alerts: set[str] = set()                  # replaced alerts not yet marked so
+_unsent_ready: dict[str, set[str]] = {}             # unfinished fan-out: key -> users already handled
+
+
+async def _place_alert(row: dict, replacing: Sequence[str] = ()) -> bool | None:
+    """Every alert gets its own id. Placing one that takes over from earlier alerts records
+    the id it replaces and marks those as replaced; nothing is deleted. Returns True when a
+    NEW alert was created, False when it was already there (or this one row was refused),
+    None when the database is unavailable.
+
+    One alert can be replaced exactly once (unique `replaces`), so if a write fails half
+    way the next check finds the replacement already there and only finishes the marking."""
+    ids = [str(i) for i in replacing]
+    supabase_admin.last_write_error = ""            # the notice must carry THIS failure
+    refused = False
+    try:
+        created = await supabase_admin.insert_unique(
+            "simmer_alerts", {**row, "replaces": ids[0]} if ids else row)
+    except supabase_admin.RowRefused:
+        created, refused = False, True
+    marked = not refused
+    if created is not None and ids and not refused:
+        marked = await _mark_replaced({"id": f"in.({','.join(ids)})"})
+        if not marked:
+            _unmarked_alerts.update(ids)
+    if (created is None or not marked) and supabase_admin.last_write_error:
+        await emailer.notify_admin(
+            f"Simmer alert write failed ({row.get('symbol')})",
+            f"{supabase_admin.last_write_error}\n"
+            + ("The database refused this one alert; the other users are not affected."
+               if refused else "Retried on the next check."),
+            from_email=get_settings().simmer_alert_from_email)
+    return created
+
+
+def _db_configured() -> bool:
+    cfg = get_settings()
+    return bool(cfg.supabase_url and cfg.supabase_service_key)
+
+
+async def _finish_marking() -> None:
+    """Mark the replaced alerts whose marking failed on an earlier check."""
+    ids = sorted(_unmarked_alerts)
+    if ids and await _mark_replaced({"id": f"in.({','.join(ids)})"}):
+        _unmarked_alerts.difference_update(ids)
+
+
+async def _mark_replaced(filters: dict) -> bool:
+    return await supabase_admin.update_rows(
+        "simmer_alerts", {**filters, "replaced_at": "is.null"},
+        {"replaced_at": datetime.now(timezone.utc).isoformat()})
+
+
 async def _has_open_alert(user_id: str, symbol: str, expiration: str | None,
                           alert_state: str = "ready") -> bool:
     """True if this user already has an UNACKNOWLEDGED alert of `alert_state` for
@@ -1345,7 +1400,8 @@ async def _has_open_alert(user_id: str, symbol: str, expiration: str | None,
     read error returns False (fail-open: better a rare duplicate than a silently
     dropped alert)."""
     filters = {"user_id": f"eq.{user_id}", "symbol": f"eq.{symbol}",
-               "acknowledged": "eq.false", "state": f"eq.{alert_state}"}
+               "acknowledged": "eq.false", "state": f"eq.{alert_state}",
+               "replaced_at": "is.null"}
     if expiration:
         filters["expiration"] = f"eq.{expiration}"
     rows = await supabase_admin.select_many("simmer_alerts", "id", filters, limit=1)
@@ -1373,17 +1429,26 @@ async def _email_readiness_alert(user_id: str, env: dict) -> bool:
         return False
 
 
-async def fanout_alert(env: dict, regime: dict | None) -> int:
+async def fanout_alert(env: dict, regime: dict | None,
+                       done: set[str] | None = None) -> int | None:
     """Write `simmer_alerts` rows via the service-role key (deliberately no RLS
     insert policy for users — only the backend writes alerts), one row per user
     watching this symbol whose own settings pass. Payload = the full engine
     envelope, so the UI can show WHY without recomputing and calibration can
-    later ask which components predicted outcomes."""
+    later ask which components predicted outcomes.
+
+    Stops when the watchlist, the user's current alert or a write fails, and returns None:
+    call it again with the same `done` set, which holds the users already handled, to resume with the rest. Otherwise
+    returns the number of alerts written."""
+    done = set() if done is None else done
     symbol = str(env.get("symbol") or "").upper()
     expiration = _iso_date(env.get("expiration"))
     rows = await supabase_admin.select_many(
         "simmer_watchlist", "user_id,symbol,expiration,overrides",
         {"symbol": f"eq.{symbol}", "active": "eq.true"})
+    if rows is None and _db_configured():
+        log.warning("alert: watchlist read failed for %s@%s — retrying next sweep", symbol, expiration)
+        return None
     if rows is None:
         log.info("alert (supabase unconfigured, not fanned out): %s@%s score=%.1f %s",
                  symbol, expiration, float(env.get("score") or 0.0), env.get("structure"))
@@ -1399,7 +1464,7 @@ async def fanout_alert(env: dict, regime: dict | None) -> int:
         if wexp and wexp != expiration:
             continue     # user pinned a different expiry for this name
         uid = r.get("user_id")
-        if not uid:
+        if not uid or str(uid) in done:
             continue
         settings_row = await supabase_admin._select_one(
             "simmer_settings", "user_id", str(uid),
@@ -1412,14 +1477,17 @@ async def fanout_alert(env: dict, regime: dict | None) -> int:
         # UNACKNOWLEDGED alert for this symbol+expiry — no duplicate row, no repeat
         # email, until they acknowledge (which re-arms the next genuine transition).
         if await _has_open_alert(str(uid), symbol, expiration):
+            done.add(str(uid))
             continue
-        # A genuine re-entry supersedes a prior downgrade: clear any open `exit`
-        # alert for this user+symbol+expiry so the feed shows the fresh ready, not
-        # a stale "it flipped" sitting next to it.
-        await supabase_admin.delete_rows("simmer_alerts", {
-            "user_id": f"eq.{uid}", "symbol": f"eq.{symbol}",
-            "expiration": f"eq.{expiration}", "state": "eq.exit"})
-        ok = await supabase_admin.insert_row("simmer_alerts", {
+        # A genuine re-entry takes over from whatever is current for this pick (an `exit`,
+        # or an acknowledged `ready`), so the feed never shows two states side by side.
+        current = await supabase_admin.select_many(
+            "simmer_alerts", "id",
+            {"user_id": f"eq.{uid}", "symbol": f"eq.{symbol}", "expiration": f"eq.{expiration}",
+             "state": "in.(ready,exit)", "replaced_at": "is.null"}, order="created_at.desc")
+        if current is None:
+            return None
+        ok = await _place_alert({
             "user_id": uid,
             "symbol": symbol,
             "expiration": expiration,
@@ -1427,8 +1495,11 @@ async def fanout_alert(env: dict, regime: dict | None) -> int:
             "state": "ready",
             "structure": env.get("structure"),
             "payload": payload,
-        })
+        }, [a["id"] for a in current])
+        if ok is None:
+            return None
         written += 1 if ok else 0
+        done.add(str(uid))
         # Opt-in per user (notify_email), best-effort — never let it break fanout.
         # Dedup is inherited from the open-alert guard above: exactly one email per
         # outstanding alert, even if the user never acknowledges.
@@ -1495,17 +1566,20 @@ def _short_strike_breached(structure: str | None, strikes: dict | None,
     return False
 
 
-async def fanout_exit_alert(env: dict, exit_band: float) -> int:
+async def fanout_exit_alert(env: dict, exit_band: float) -> int | None:
     """Feature A — when a fired readiness pick LOSES ready, replace its alert.
 
     A pick is 'lost' when the engine no longer offers the SAME structure as a
     ready call: it flips structure, drops clearly below the band (score <
     exit_band, with ready-hysteresis built into exit_band so a dip inside the band
     does NOT fire), or is vetoed. For every user holding a `ready` alert on this
-    symbol+expiry — acknowledged or not — the stale alert is deleted and a new
+    symbol+expiry — acknowledged or not — the stale alert is marked replaced and a new
     `exit`-state alert takes its place, carrying the from→to in its payload so the
     card and modal can say "manage it". No min-score gate: an exit is about a
-    position the user already took, not a fresh entry."""
+    position the user already took, not a fresh entry.
+
+    Stops at the first failed read or write and returns None; the `ready` rows not handled
+    yet are still there, so the next sweep resumes with them."""
     symbol = str(env.get("symbol") or "").upper()
     expiration = _iso_date(env.get("expiration"))
     score = float(env.get("score") or 0.0)
@@ -1514,7 +1588,10 @@ async def fanout_exit_alert(env: dict, exit_band: float) -> int:
     vetoed = bool(env.get("veto_reasons"))
     rows = await supabase_admin.select_many(
         "simmer_alerts", "id,user_id,structure",
-        {"symbol": f"eq.{symbol}", "expiration": f"eq.{expiration}", "state": "eq.ready"})
+        {"symbol": f"eq.{symbol}", "expiration": f"eq.{expiration}", "state": "eq.ready",
+         "replaced_at": "is.null"})
+    if rows is None and _db_configured():
+        return None
     if not rows:
         return 0
     watch = await supabase_admin.select_many(
@@ -1524,7 +1601,7 @@ async def fanout_exit_alert(env: dict, exit_band: float) -> int:
         # Can't tell whose name this is. Nothing is lost by waiting: the `ready` row stays
         # put, so the next sweep retries the exit.
         log.warning("[exit] watchlist read failed for %s — retrying next sweep", symbol)
-        return 0
+        return None
     rq_owns = await overnight.owner_check(watch)
     rq_users = {w.get("user_id") for w in watch if rq_owns(w)}
     written = 0
@@ -1551,11 +1628,12 @@ async def fanout_exit_alert(env: dict, exit_band: float) -> int:
         payload = _json_safe({**env, "exit": {
             "from_structure": prev_structure, "to_structure": cur_structure,
             "to_decision": cur_decision, "reason": reason, "score": round(score, 2)}})
-        await supabase_admin.delete_rows("simmer_alerts", {"id": f"eq.{row.get('id')}"})
-        ok = await supabase_admin.insert_row("simmer_alerts", {
+        ok = await _place_alert({
             "user_id": row.get("user_id"), "symbol": symbol, "expiration": expiration,
             "score": round(score, 2), "state": "exit",
-            "structure": cur_structure or prev_structure, "payload": payload})
+            "structure": cur_structure or prev_structure, "payload": payload}, [row["id"]])
+        if ok is None:
+            return None
         written += 1 if ok else 0
     if written:
         log.info("[exit] replaced %d ready alert(s) for %s@%s (now %s)",
@@ -1593,7 +1671,7 @@ async def update_erosion_chips(results: dict[str, dict]) -> None:
         rows = await supabase_admin.select_many(
             "simmer_alerts", "id,payload",
             {"symbol": f"eq.{symbol}", "expiration": f"eq.{expiration}",
-             "state": "in.(ready,exit)"})
+             "state": "in.(ready,exit)", "replaced_at": "is.null"})
         for row in rows or []:
             payload = dict(row.get("payload") or {})
             structure = payload.get("structure")
@@ -1646,50 +1724,38 @@ async def update_erosion_chips(results: dict[str, dict]) -> None:
 # ── Overnight catalyst alerts (docs/simmer_overnight_llm_spec.md) ────────────
 OVERNIGHT_ALERT_MIN = 70        # fallback; live value from simmer_config.overnight_alert()
 
-# NEW-entry alerts placed per (session, user, symbol), capped per day. In memory: a
-# restart resets it. The confirm timers are NOT here — they live on the persisted
-# decision (verdict.live), so a restart can neither lose nor repeat a change.
-_overnight_alert_count: dict[tuple, int] = {}
-
 _SELL_CALLS = ("sell_bear_call", "sell_bull_put")
 _STRUCT_CALL = {"bull_put": "sell_bull_put", "bear_call": "sell_bear_call"}
 _CALL_NAME = {"sell_bull_put": "bull put", "sell_bear_call": "bear call",
               "iron_condor": "iron condor", "wait": "wait", "skip": "skip"}
 
 
-def _overnight_alert_action(call: str, conf: float, held_sec: float, shown: dict | None,
-                            capped: bool, cfg: dict) -> str | None:
+def _overnight_alert_action(call: str, conf: float, shown: dict | None, cfg: dict) -> str | None:
     """What to do with one user's overnight alert for one name this tick. Pure.
 
-    `call`/`conf`/`held_sec` = Path B's current confirmed decision and how long it has
-    stood. `shown` = the last overnight alert this user got today ({call, state,
-    acknowledged, score, was}), or None; `was` = the call an exit warned about.
+    The alert only reports. WHEN a call changes is decided, and confirmed, by the engine
+    (combiner.advance); there is no second wait and no daily limit here.
+
+    `call`/`conf` = the engine's current decision. `shown` = the last overnight alert this
+    user got today ({call, state, acknowledged, score}), or None.
 
       "enter"  — tell them about a (new) sell call; replaces whatever was shown.
       "exit"   — the sell call they were shown is off; replaces it with a warning.
       "update" — same call, conviction moved: refresh the number in place, no sound.
-      None     — nothing changed, or the change has not held long enough yet.
+      None     — nothing changed.
 
-    Acknowledging means "seen", not "stop watching": a confirmed CHANGE of call always
-    gets through. An unchanged call never re-pops."""
-    tradable = call in _SELL_CALLS and conf >= float(cfg.get("min_conf", OVERNIGHT_ALERT_MIN))
-    can_enter = tradable and not capped and held_sec >= float(cfg.get("flip_confirm_sec", 540))
+    `min_conf` gates the FIRST alert on a name. After that every change gets through,
+    acknowledged or not; an unchanged call never re-pops."""
+    sell = call in _SELL_CALLS
+    strong = sell and conf >= float(cfg.get("min_conf", OVERNIGHT_ALERT_MIN))
     if shown is None:
-        return "enter" if can_enter else None
+        return "enter" if strong else None
     if shown["state"] == "exit":                  # last told "it's off"
-        # Turning into the OTHER side is a confirmed change they must hear about even
-        # below min_conf (the alert shows the number) — unless the exit already said so.
-        turned = (call in _SELL_CALLS and shown.get("was") in _SELL_CALLS
-                  and call != shown["was"] and call != shown["call"]
-                  and not capped and held_sec >= float(cfg.get("flip_confirm_sec", 540)))
-        return "enter" if (can_enter or turned) else None
+        return "enter" if strong or (sell and call != shown["call"]) else None
     if shown["call"] == call:
         moved = abs(conf - float(shown.get("score") or 0)) >= float(cfg.get("rise", 5))
-        return "update" if (moved and shown["state"] == "overnight"
-                            and not shown.get("acknowledged")) else None
-    if can_enter:
-        return "enter"
-    return "exit" if held_sec >= float(cfg.get("exit_confirm_sec", 180)) else None
+        return "update" if moved and not shown.get("acknowledged") else None
+    return "enter" if strong else "exit"
 
 
 def _contradicts(structure: str, call: str) -> bool:
@@ -1722,15 +1788,15 @@ async def overnight_alert_fanout(session: str) -> int:
     Open regular `ready` alerts on these names are this engine's job too, since the sweep
     has let go of the name. Each is judged on its own and turned into an exit that keeps
     its own expiry and legs — for notify_overnight opt-outs as well: they declined
-    overnight picks, not warnings on a regular one. The bar is higher than for its own
-    calls: the overnight engine must have an actual opinion (not just an undecided open)
-    and hold it for the full flip_confirm_sec.
+    overnight picks, not warnings on a regular one. The overnight engine must have an
+    actual opinion, not just an undecided open, and have confirmed it (`live.confirmed`).
 
-    Any failed read skips the tick rather than acting blind. Returns alerts placed."""
+    Any failed read skips the tick rather than acting blind. A failed write stops it there:
+    the next tick compares with the stored alerts, so it resumes with the users not served
+    yet. Returns alerts placed."""
     ov_rows = await supabase_admin.list_simmer_overnight(session) or []
     now = datetime.now(timezone.utc)
-    alert_cfg = {**simmer_config.overnight_alert(),
-                 "exit_confirm_sec": simmer_config.overnight_drift().get("exit_confirm_sec", 180)}
+    alert_cfg = simmer_config.overnight_alert()
     max_gap = float(simmer_config.overnight_drift().get("max_gap_sec", 900))
     live_rows: dict[str, dict] = {}
     for r in ov_rows:
@@ -1742,20 +1808,31 @@ async def overnight_alert_fanout(session: str) -> int:
         return 0
     session_day = str(session)[:10]
     in_syms = f"in.({','.join(sorted(live_rows))})"
+    await _finish_marking()
 
     watch = await supabase_admin.select_many(
         "simmer_watchlist", "user_id,symbol,overrides", {"symbol": in_syms, "active": "eq.true"})
     todays = await supabase_admin.select_many(
-        "simmer_alerts", "id,user_id,symbol,score,state,structure,acknowledged,"
-        "path:payload->>path,was:payload->exit->>from_structure",
-        {"state": "in.(overnight,exit)", "symbol": in_syms, "created_at": f"gte.{session_day}"},
+        "simmer_alerts", "id,user_id,symbol,score,state,structure,acknowledged,replaces,"
+        "path:payload->>path",
+        {"state": "in.(overnight,exit)", "symbol": in_syms, "created_at": f"gte.{session_day}",
+         "replaced_at": "is.null"},
         order="created_at.desc")
     ready = await supabase_admin.select_many(
         "simmer_alerts", "id,user_id,symbol,expiration,structure,payload",
-        {"state": "eq.ready", "symbol": in_syms, "expiration": f"gte.{session_day}"})
+        {"state": "eq.ready", "symbol": in_syms, "expiration": f"gte.{session_day}",
+         "replaced_at": "is.null"})
     if watch is None or todays is None or ready is None:
         log.warning("[overnight] watchlist/alert read failed — skipping fan-out this tick")
         return 0
+
+    # An alert whose replacement is already there is history, even if marking it failed
+    # last time: finish the marking and don't look at it again.
+    done = {str(a["replaces"]) for a in todays if a.get("replaces")}
+    unmarked = [str(a["id"]) for a in [*todays, *ready] if str(a["id"]) in done]
+    if unmarked:
+        await _mark_replaced({"id": f"in.({','.join(unmarked)})"})
+        todays, ready = ([a for a in rows if str(a["id"]) not in done] for rows in (todays, ready))
 
     Key = tuple[str, str]
     owners: set[Key] = {(str(w["user_id"]), str(w.get("symbol") or "").upper())
@@ -1787,8 +1864,7 @@ async def overnight_alert_fanout(session: str) -> int:
         call, was = str(live["call"]), str(al.get("structure") or "")
         has_view = bool((live.get("side") or {}).get("call")
                         or (((an_by.get(symbol) or {}).get("combiner") or {}).get("final") or {}).get("call"))
-        if not (has_view and _contradicts(was, call) and combiner.seconds_since(
-                live.get("since"), now) >= float(alert_cfg.get("flip_confirm_sec", 540))):
+        if not (has_view and live.get("confirmed", True) and _contradicts(was, call)):
             continue
         conf = round(float(live.get("confidence") or 0), 2)
         why = _plain_calls(str((live.get("reasons") or [""])[0]))
@@ -1796,14 +1872,15 @@ async def overnight_alert_fanout(session: str) -> int:
                   f"{_CALL_NAME.get(call, call)}" + (f": {why}" if why else ""))
         # No `path`: this is the exit of a regular pick, so it lives by the regular rules
         # (kept past today, cleared by a re-entry) and the overnight alert never replaces it.
-        if await supabase_admin.insert_row("simmer_alerts", {
+        placed = await _place_alert({
                 "user_id": uid, "symbol": symbol, "expiration": al.get("expiration"),
                 "score": conf, "state": "exit", "structure": call,
                 "payload": _json_safe({**(al.get("payload") or {}), "exit": {
                     "from_structure": was, "to_structure": call, "to_decision": call,
-                    "reason": reason, "score": conf}})}):
-            await supabase_admin.delete_rows("simmer_alerts", {"id": f"eq.{al['id']}"})
-            exited += 1
+                    "reason": reason, "score": conf}})}, [al["id"]])
+        if placed is None:
+            return entered + exited
+        exited += 1 if placed else 0
 
     for uid, symbol in sorted(people):
         if uid in opted_out:
@@ -1815,10 +1892,7 @@ async def overnight_alert_fanout(session: str) -> int:
         shown = None
         if mine:
             shown = {**mine[0], "call": str(mine[0].get("structure") or "")}
-        ckey = (session_day, uid, symbol)
-        action = _overnight_alert_action(
-            call, conf, combiner.seconds_since(live.get("since"), now), shown,
-            _overnight_alert_count.get(ckey, 0) >= int(alert_cfg.get("cap", 3)), alert_cfg)
+        action = _overnight_alert_action(call, conf, shown, alert_cfg)
         if action is None:
             continue
         llm = (an_by.get(symbol) or {}).get("llm") or {}
@@ -1842,25 +1916,40 @@ async def overnight_alert_fanout(session: str) -> int:
                 "from_structure": shown["call"], "to_structure": call, "to_decision": call,
                 "reason": f"Was {was}, now {is_}" + (f": {why}" if why else ""),
                 "score": round(conf, 2)}
-        # Place the replacement FIRST: if that write fails the old alert must survive, or
-        # the change would be silent.
-        if not await supabase_admin.insert_row("simmer_alerts", {
+        placed = await _place_alert({
                 "user_id": uid, "symbol": symbol,
                 "expiration": row.get("expiration") or session_day,   # NOT NULL column
                 "score": round(conf, 2), "state": "exit" if action == "exit" else "overnight",
-                "structure": call, "payload": _json_safe(payload)}):
+                "structure": call, "payload": _json_safe(payload)}, [al["id"] for al in mine])
+        if placed is None:
+            break
+        if not placed:
             continue
-        if mine:
-            await supabase_admin.delete_rows(
-                "simmer_alerts", {"id": f"in.({','.join(str(al['id']) for al in mine)})"})
         if action == "exit":
             exited += 1
         else:
             entered += 1
-            _overnight_alert_count[ckey] = _overnight_alert_count.get(ckey, 0) + 1
     if entered or exited:
         log.info("[overnight] alerts: %d new call(s), %d exit(s)", entered, exited)
     return entered + exited
+
+
+async def _fire_ready(key: str, env: dict, regime: dict | None, threshold: float,
+                      db_down: bool = False) -> bool:
+    """Alert on the transition into `ready`. It fires once, so a fan-out that could not
+    finish stays pending and resumes on the next check while the pick is still ready.
+    Returns False when the database failed (or already had, `db_down`)."""
+    if update_alert_state(key, env, threshold):
+        _unsent_ready[key] = set()
+    st = (state.alert_states.get(key) or {}).get("state")
+    if st in ("cold", "vetoed"):
+        _unsent_ready.pop(key, None)                # the next transition alerts everyone
+    if key not in _unsent_ready or st == "cooling" or float(env.get("score") or 0.0) < threshold:
+        return not db_down
+    if db_down or await fanout_alert(env, regime, _unsent_ready[key]) is None:
+        return False
+    _unsent_ready.pop(key, None)
+    return True
 
 
 async def process_alerts(results: dict[str, dict], regime: dict | None,
@@ -1870,13 +1959,15 @@ async def process_alerts(results: dict[str, dict], regime: dict | None,
     watch_threshold = float(bands.get("watch", 50.0))
     drift = simmer_config.readiness_drift()
     exit_band = threshold - float(drift.get("exit_margin", HYSTERESIS_MARGIN))
+    await _finish_marking()
+    db_down = False          # first failure stops alert writes for this sweep; the next resumes
     for key, env in results.items():
         try:
             # Feature A: a fired pick that LOST ready → replace its alert with an
             # `exit` so the user is told to manage it (acked or not). Runs before
             # the ready path so a same-sweep flip can't both exit and re-fire.
-            if drift.get("exit_enabled", True):
-                await fanout_exit_alert(env, exit_band)
+            if drift.get("exit_enabled", True) and not db_down:
+                db_down = await fanout_exit_alert(env, exit_band) is None
             # Fire on a genuine transition into "ready". Earnings-window names
             # ARE alerted (per product decision): an earnings "ready" is only ever
             # a consider+go run-up play — a no-go / cold-cache read is capped below
@@ -1884,8 +1975,7 @@ async def process_alerts(results: dict[str, dict], regime: dict | None,
             # The alert + email carry the "close before the print" label so a
             # run-up play is never mistaken for a hold-through (see the earnings
             # banner in simmer_email and the earnings block in the payload).
-            if update_alert_state(key, env, threshold):
-                await fanout_alert(env, regime)
+            db_down = not await _fire_ready(key, env, regime, threshold, db_down)
             # Upstream posting pipeline: publish watch_entered / ready transitions
             # (best-effort, dark until provisioned; same market-hours gating as
             # alerts since process_alerts only runs when open).
@@ -1909,6 +1999,9 @@ async def process_alerts(results: dict[str, dict], regime: dict | None,
             raise
         except Exception:
             log.exception("alert processing failed for %s", key)
+    if db_down:
+        log.warning("alerts: database unavailable — stopped, resuming on the next sweep")
+        return
     # Feature B: refresh the inline erosion chip on every open alert (not an alert).
     try:
         await update_erosion_chips(results)
@@ -2444,7 +2537,7 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
     # re-added pair restarts from cold — the conservative behavior anyway.
     watched_syms = set(symbols)
     watched_keys = {_key(s, e) for s, e in pairs} | set(results.keys())
-    for m in (state.latest_by_key, state.alert_states):
+    for m in (state.latest_by_key, state.alert_states, _unsent_ready):
         for k in [k for k in m
                   if "|" in k and k not in watched_keys
                   and k.split("|", 1)[0] not in watched_syms]:

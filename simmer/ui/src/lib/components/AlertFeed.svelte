@@ -92,6 +92,11 @@
 			const r = await getJSON<AlertsResponse>(
 				`/simmer/alerts?limit=50${unackedOnly ? '&unacknowledged_only=true' : ''}`
 			);
+			if (!r.supabase) {
+				// Keep what is on screen: an empty list would read as "no alerts".
+				error = "Can't reach the database. New alerts will appear here once it's back.";
+				return;
+			}
 			alerts = r.alerts ?? [];
 			error = null;
 			// Two cues on genuinely new rows (skip the very first load): an EXIT alert
@@ -187,12 +192,13 @@
 	</div>
 
 	{#if error}
-		<p class="text-sm text-rose-300">{error}</p>
+		<p class="mb-2 text-sm text-rose-300">{error}</p>
 	{:else if !alerts.length}
 		<p class="text-sm text-slate-500">
 			Nothing yet. Alerts fire when a call appears or changes — silence is the normal state.
 		</p>
-	{:else}
+	{/if}
+	{#if alerts.length}
 		<div class="space-y-1.5">
 			{#each alerts as a (a.id)}
 				<button

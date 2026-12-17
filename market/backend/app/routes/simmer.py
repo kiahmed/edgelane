@@ -808,13 +808,16 @@ async def get_alerts(user: dict = Depends(require_simmer_access),
                      limit: int = Query(default=50, ge=1, le=200),
                      offset: int = Query(default=0, ge=0),
                      unacknowledged_only: bool = Query(default=False)):
-    filters = {"user_id": f"eq.{user['id']}"}
+    filters = {"user_id": f"eq.{user['id']}", "replaced_at": "is.null"}   # history stays in the table
     if unacknowledged_only:
         filters["acknowledged"] = "eq.false"
     rows = await supabase_admin.select_many(
         "simmer_alerts",
-        "id,symbol,expiration,score,state,structure,payload,acknowledged,created_at",
+        "id,symbol,expiration,score,state,structure,payload,acknowledged,created_at,replaces",
         filters, order="created_at.desc", limit=limit, offset=offset)
+    taken_over = {r["replaces"] for r in rows or [] if r.get("replaces")}
+    if taken_over:      # its replacement is on screen, the marking just hasn't landed yet
+        rows = [r for r in rows if r["id"] not in taken_over]
     return {"alerts": rows or [], "limit": limit, "offset": offset,
             "supabase": rows is not None}
 

@@ -263,16 +263,14 @@ OVERNIGHT_DRIFT: dict[str, Any] = {
 }
 
 # ── Overnight ≥min in-app alert (DB-held, no restart) ───────────────────────
-# The in-app alert on an overnight play. ONE row per user per symbol per session,
-# kept current: a flip must HOLD before it re-alerts (so an oscillating name can't
-# beep every tick). A CONFIRMED change of call always replaces the old alert, whether
+# The in-app alert on an overnight play. ONE current row per user per symbol per session.
+# The alert only reports: the engine alone decides when a call changes. Every change of call always replaces the old alert, whether
 # or not it was acknowledged: with an `exit` when the trade is off, or with the new call.
 # Thresholds here so "how long to watch a direction change" is tunable from the DB.
 OVERNIGHT_ALERT: dict[str, Any] = {
     "min_conf":         70,     # fire when the reconciled confidence reaches this
     "rise":             5,      # refresh an open alert's number when conviction moves ≥ this
-    "flip_confirm_sec": 540,    # a flipped call must hold this long (≈9 min) before re-alerting
-    "cap":              3,      # max NEW-ENTRY alerts per user per symbol per session (exits are never capped)
+    "flip_confirm_sec": 540,    # ENGINE setting: a new direction must hold this long (≈9 min) before the call flips
 }
 
 # ── Regular readiness: exit alert (A) + erosion chip (B) ────────────────────
@@ -709,7 +707,7 @@ def overnight_drift() -> dict[str, Any]:
 
 
 def overnight_alert() -> dict[str, Any]:
-    """Overnight in-app alert thresholds (min_conf / rise / flip_confirm_sec / cap).
+    """Overnight in-app alert thresholds (min_conf / rise / flip_confirm_sec).
     Overridable in the `overnight_alert` section of simmer_engine_settings; see
     OVERNIGHT_ALERT for the shape."""
     return _section("overnight_alert", OVERNIGHT_ALERT)

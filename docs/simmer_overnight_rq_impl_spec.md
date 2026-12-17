@@ -214,8 +214,8 @@ Once the open has produced a running decision (`verdict.live`), that IS the reco
 call, and the **in-app alert** reads the same one. See `docs/simmer.md` → "One owner, one
 memory" for the decision memory and the alert rules. In short: an unchanged call never
 re-pops after you acknowledge it; a **confirmed change always does**, replacing the old
-alert. The confirm timers are stored with the decision; only the per-session new-call
-count (`cap`) is in memory. Failed reads touch nothing. Per-user opt-out
+alert. The confirm timers belong to the engine and are stored with the decision; the alert
+has no timer or daily limit of its own. Failed reads touch nothing. Per-user opt-out
 (`notify_overnight`) is unchanged.
 
 ## 5c. Daily lifecycle (import / analysis / reset)

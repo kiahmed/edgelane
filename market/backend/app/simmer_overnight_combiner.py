@@ -282,7 +282,12 @@ def advance(state: Optional[dict], premium: dict, scored: Optional[dict], *,
     Leaving a sell call needs `exit_confirm_sec` of consecutive disagreement; entering
     one needs `enter_confirm_sec`. So a dive steps bull-put → wait quickly, then to
     bear-call only if it holds. A hole in the data longer than `max_gap_sec` restarts the
-    clocks: silence is not confirmation."""
+    clocks: silence is not confirmation.
+
+    The day's first call has nothing to leave, so it stands at once but `confirmed` stays
+    False until it has stood for `exit_confirm_sec` without another call taking over
+    (elapsed time, not consecutive agreement): one opening read must not cancel an older
+    position's alert."""
     cfg = {**DRIFT_DEFAULTS, **MEMORY_DEFAULTS, **(cfg or {})}
     scored = scored if (scored or {}).get("call") else {
         "call": premium.get("call"), "confidence": premium.get("confidence")}
@@ -299,17 +304,21 @@ def advance(state: Optional[dict], premium: dict, scored: Optional[dict], *,
         return out
 
     if not st.get("call"):
-        return decide(reactive_call(scored, premium, drift_cfg=cfg), stamp)
+        return {**decide(reactive_call(scored, premium, drift_cfg=cfg), stamp), "confirmed": False}
     if not cfg.get("enabled"):
         new = reactive_call(scored, premium, drift_cfg=cfg)
         since = (st.get("since") if new["call"] == st["call"] else None) or stamp
-        return {**decide(new, since), "pending": None, "off_since": None}
+        return {**decide(new, since), "pending": None, "off_since": None, "confirmed": True}
 
     now_says = _judge(st, premium, scored, cfg)
     if seconds_since(st.get("read_at"), now) > float(cfg["max_gap_sec"]):
         st.update(pending=None, off_since=None)
+        if not st.get("confirmed", True):
+            st["since"] = stamp
     if now_says["call"] == st["call"]:
         st.update(now_says, pending=None, off_since=None, read_at=stamp)
+        if seconds_since(st.get("since"), now) >= float(cfg["exit_confirm_sec"]):
+            st["confirmed"] = True
         if st["call"] in _SIDES and spot and not (st.get("side") or {}).get("spot"):
             st["side"] = {**(st.get("side") or {}), "call": st["call"], "spot": spot, "at": stamp}
         return st
@@ -321,7 +330,8 @@ def advance(state: Optional[dict], premium: dict, scored: Optional[dict], *,
     st.update(pending=pending, off_since=off_since)
     entering = now_says["call"] in _SIDES
     if entering and seconds_since(pending["since"], now) >= float(cfg["enter_confirm_sec"]):
-        return {**decide(now_says, pending["since"]), "pending": None, "off_since": None}
+        return {**decide(now_says, pending["since"]), "pending": None, "off_since": None,
+                "confirmed": True}
     if st["call"] not in _SIDES:
         if entering:
             return {**st, "read_at": stamp}
@@ -330,8 +340,8 @@ def advance(state: Optional[dict], premium: dict, scored: Optional[dict], *,
         return {**st, "read_at": stamp}
     if entering:         # off the old call now; the new side keeps confirming
         return {**decide(_wait(now_says["source"], now_says["reasons"][0]), off_since),
-                "off_since": None}
-    return {**decide(now_says, off_since), "pending": None, "off_since": None}
+                "off_since": None, "confirmed": True}
+    return {**decide(now_says, off_since), "pending": None, "off_since": None, "confirmed": True}
 
 
 # ── Single user-facing verdict: every factor folded in sequence, ONE call out ──

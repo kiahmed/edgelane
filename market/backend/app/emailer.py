@@ -20,8 +20,10 @@ import asyncio
 import base64
 import logging
 import smtplib
+import time
 from email.message import EmailMessage
 from email.utils import parseaddr
+from html import escape as html_escape
 from typing import Optional
 
 import httpx
@@ -151,4 +153,26 @@ async def _send_brevo(settings, to_email, subject, html, reply_to, attachment, s
         return True
     except Exception as exc:
         log.error("[email] Brevo send error for %s: %s", to_email, exc)
+        return False
+
+
+_ADMIN_EMAIL_EVERY_SEC = 3600.0          # one per hour: an outage must not flood the inbox
+_admin_email_at: float = 0.0
+
+
+async def notify_admin(subject: str, detail: str, *, from_email: str) -> bool:
+    """Best-effort error notice to the operator inbox (SUPPORT_EMAIL), sent as the product
+    it comes from. Never raises."""
+    global _admin_email_at
+    settings = get_settings()
+    now = time.monotonic()
+    if not settings.support_email or (_admin_email_at and now - _admin_email_at < _ADMIN_EMAIL_EVERY_SEC):
+        return False
+    _admin_email_at = now
+    try:
+        return await send_email(settings.support_email, f"[admin] {subject}",
+                                f"<pre>{html_escape(detail)}</pre>",
+                                from_email=from_email)
+    except Exception:
+        log.exception("[email] admin notice failed")
         return False

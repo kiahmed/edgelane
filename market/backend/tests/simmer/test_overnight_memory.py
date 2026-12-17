@@ -107,6 +107,50 @@ def test_data_gap_is_not_confirmation():
     assert t.state["call"] == "wait"
 
 
+def test_first_call_is_confirmed_only_after_it_has_held():
+    t = Tape(gap=-0.05)
+    t.tick(100.0, 0.85, 0.95)
+    assert t.state["call"] == "sell_bull_put" and t.state["confirmed"] is False
+    t.now += timedelta(minutes=40)                              # feed was out: not a hold
+    t.tick(100.0, 0.85, 0.95)
+    assert t.state["confirmed"] is False
+    t.tick(100.0, 0.85, 0.95)
+    assert t.state["confirmed"] is True
+    t.tick(97.0, 1.2, 0.8, n=2)
+    assert t.state["call"] == "wait" and t.state["confirmed"] is True
+
+
+async def test_one_mixed_opening_read_does_not_cancel_an_older_trade(monkeypatch):
+    """Held bull put, scored call agrees, the first read is mixed and the rest back it."""
+    t = Tape(gap=-0.05, scored={"call": "sell_bull_put", "confidence": 75})
+    db = FakeDB(None).install(monkeypatch)
+    db.alerts = [_ready(exp="2027-01-15")]
+    db.analyses = [{"symbol": "ARM", "combiner": {"final": {"call": "sell_bull_put"}}}]
+
+    async def check(*tape):
+        t.now = datetime.now(timezone.utc) if t.state is None else t.now
+        t.tick(*tape)
+        db.row["verdict"]["live"] = {**t.state, "read_at": datetime.now(timezone.utc).isoformat()}
+        await sw.overnight_alert_fanout("2026-12-16")
+    await check(97.0, 1.2, 0.8)
+    assert t.state["call"] == "wait"                             # the opening read disagrees
+    for _ in range(10):
+        await check(100.0, 0.85, 0.95)
+    assert t.state["call"] == "sell_bull_put"
+    assert [a["id"] for a in db.alerts if a["state"] == "ready"] == ["r1"]
+    assert not [a for a in db.rows if a["state"] == "exit"]
+
+
+async def test_opening_call_that_holds_still_exits_the_older_trade(monkeypatch):
+    db = FakeDB(None).install(monkeypatch)
+    db.alerts = [_ready()]
+    db.set_live("wait", 30, 0)
+    db.row["verdict"]["live"]["confirmed"] = False
+    assert await sw.overnight_alert_fanout("2026-12-16") == 0
+    db.row["verdict"]["live"]["confirmed"] = True
+    assert await sw.overnight_alert_fanout("2026-12-16") == 1
+
+
 def test_memory_survives_a_json_round_trip():
     import json
     t = Tape(gap=-0.05)
@@ -249,66 +293,61 @@ async def test_sweep_never_evaluates_rq_names(monkeypatch, enabled, expected):
 
 
 # ── alerts ──────────────────────────────────────────────────────────────────
-CFG = {"min_conf": 70, "rise": 5, "flip_confirm_sec": 540, "exit_confirm_sec": 180, "cap": 3}
+CFG = {"min_conf": 70, "rise": 5}
 
 
-def _act(call, conf, held, shown=None, capped=False):
-    return sw._overnight_alert_action(call, conf, held, shown, capped, CFG)
+def _act(call, conf, shown=None):
+    return sw._overnight_alert_action(call, conf, shown, CFG)
 
 
-def _shown(call="sell_bull_put", state="overnight", ack=False, score=80, was=None):
-    return {"call": call, "state": state, "acknowledged": ack, "score": score, "was": was}
+def _shown(call="sell_bull_put", state="overnight", ack=False, score=80):
+    return {"call": call, "state": state, "acknowledged": ack, "score": score}
 
 
 @pytest.mark.parametrize("ack", [False, True])
-def test_every_confirmed_change_gets_through_acknowledged_or_not(ack):
+def test_every_change_of_call_gets_through_acknowledged_or_not(ack):
     s = _shown(ack=ack)
-    assert _act("wait", 30, 60, s) is None                       # not confirmed yet
-    assert _act("wait", 30, 180, s) == "exit"
-    assert _act("skip", 30, 180, s) == "exit"
-    assert _act("sell_bear_call", 85, 540, s) == "enter"         # the other side
-    assert _act("sell_bear_call", 60, 540, s) == "exit"          # other side, weak → still warned
-    assert _act("sell_bear_call", 85, 540, s, capped=True) == "exit"   # cap never mutes a warning
+    assert _act("wait", 30, s) == "exit"
+    assert _act("skip", 30, s) == "exit"
+    assert _act("sell_bear_call", 85, s) == "enter"         # the other side
+    assert _act("sell_bear_call", 60, s) == "exit"          # other side, weak → still warned
 
 
 def test_unchanged_call_never_repops():
-    assert _act("sell_bull_put", 95, 9999, _shown(ack=True)) is None
-    assert _act("sell_bull_put", 82, 9999, _shown()) is None
-    assert _act("sell_bull_put", 90, 9999, _shown()) == "update"
-    assert _act("sell_bull_put", 55, 9999, _shown()) == "update"  # weaker: number follows, no sound
-    assert _act("wait", 30, 9999, _shown("wait", "exit")) is None  # exit said once
+    assert _act("sell_bull_put", 95, _shown(ack=True)) is None
+    assert _act("sell_bull_put", 82, _shown()) is None
+    assert _act("sell_bull_put", 90, _shown()) == "update"
+    assert _act("sell_bull_put", 55, _shown()) == "update"  # weaker: number follows, no sound
+    assert _act("wait", 30, _shown("wait", "exit")) is None  # exit said once
 
 
-def test_first_alert_and_reentry_need_conviction_and_the_hold():
-    for shown in (None, _shown("wait", "exit")):
-        assert _act("sell_bear_call", 80, 100, shown) is None
-        assert _act("sell_bear_call", 60, 900, shown) is None
-        assert _act("sell_bear_call", 80, 540, shown) == "enter"
-        assert _act("sell_bear_call", 80, 540, shown, capped=True) is None
+def test_first_alert_needs_conviction():
+    assert _act("sell_bear_call", 60) is None
+    assert _act("sell_bear_call", 80) == "enter"
+    assert _act("wait", 90) is None
 
 
-def test_turning_to_the_other_side_is_told_even_below_min_conf():
-    """A lone -3% gap scores 69: without this the card would say bear call, silently."""
-    off = _shown("wait", "exit", was="sell_bull_put")
-    assert _act("sell_bear_call", 69, 300, off) is None
-    assert _act("sell_bear_call", 69, 540, off) == "enter"
-    assert _act("sell_bull_put", 69, 540, off) is None            # back to the same side: needs 70
-    told = _shown("sell_bear_call", "exit", was="sell_bull_put")  # the exit already said it
-    assert _act("sell_bear_call", 69, 9999, told) is None
-    assert _act("sell_bear_call", 69, 540, off, capped=True) is None
+def test_coming_back_from_wait_to_either_side_always_alerts():
+    """Even below min_conf: after "it's off", the card must not change sides silently."""
+    for call in ("sell_bear_call", "sell_bull_put"):
+        assert _act(call, 55, _shown("wait", "exit")) == "enter"
+    told = _shown("sell_bear_call", "exit")                 # the exit already said it
+    assert _act("sell_bear_call", 69, told) is None
+    assert _act("sell_bear_call", 80, told) == "enter"
+
 
 
 class FakeDB:
     """simmer_* tables, just enough PostgREST to run the real fan-out."""
 
     def __init__(self, live, *, overlay=True):
-        self.alerts, self.settings, self.fail = [], [], set()
+        self.rows, self.settings, self.fail = [], [], set()
         self.watch = [{"user_id": "u1", "symbol": "ARM", "overrides": _OVL if overlay else {}}]
         self.row = {"symbol": "ARM", "expiration": "2026-12-18", "dir": "down", "gap": -0.05,
                     "verdict": {"live": live}}
 
     def install(self, mp):
-        for n in ("select_many", "insert_row", "delete_rows", "update_rows"):
+        for n in ("select_many", "insert_unique", "update_rows"):
             mp.setattr(supabase_admin, n, getattr(self, n))
 
         async def _rows(s): return [self.row]
@@ -316,7 +355,6 @@ class FakeDB:
         self.analyses = []
         mp.setattr(supabase_admin, "list_simmer_overnight", _rows)
         mp.setattr(supabase_admin, "list_simmer_overnight_analysis", _an)
-        sw._overnight_alert_count.clear()
         return self
 
     def set_live(self, call, conf, held_sec, read_ago=0, side="sell_bull_put"):
@@ -335,26 +373,34 @@ class FakeDB:
         if table == "simmer_settings":
             return self.settings
         want = filters["state"].replace("in.(", "").replace("eq.", "").rstrip(")").split(",")
-        return [{**a, "path": (a.get("payload") or {}).get("path"),
-                 "was": ((a.get("payload") or {}).get("exit") or {}).get("from_structure")}
+        return [{**a, "path": (a.get("payload") or {}).get("path")}
                 for a in reversed(self.alerts) if a["state"] in want]
 
-    async def insert_row(self, table, row):
+    async def insert_unique(self, table, row):
         if "insert" in self.fail:
-            return False
-        self.alerts.append({"id": f"a{len(self.alerts)}{row['state']}", "acknowledged": False, **row})
-        return True
-
-    async def delete_rows(self, table, filters):
-        ids = filters["id"].replace("in.(", "").replace("eq.", "").rstrip(")").split(",")
-        self.alerts = [a for a in self.alerts if a["id"] not in ids]
+            return None
+        if row.get("replaces") and row["replaces"] in {r.get("replaces") for r in self.rows}:
+            return False                                          # the unique index
+        self.rows.append({"id": f"a{len(self.rows)}", "acknowledged": False, **row})
         return True
 
     async def update_rows(self, table, filters, values):
-        for a in self.alerts:
-            if f"eq.{a['id']}" == filters["id"]:
-                a.update(values)
+        if "update" in self.fail:
+            return False
+        ids = filters["id"].replace("in.(", "").replace("eq.", "").rstrip(")").split(",")
+        for r in self.rows:
+            if r["id"] in ids and not (filters.get("replaced_at") and r.get("replaced_at")):
+                r.update(values)
         return True
+
+    @property
+    def alerts(self):
+        """What the feed shows; `rows` is the whole table."""
+        return [r for r in self.rows if not r.get("replaced_at")]
+
+    @alerts.setter
+    def alerts(self, rows):
+        self.rows = rows
 
 
 async def test_full_alert_story_bull_put_to_wait_to_bear_call(monkeypatch):
@@ -389,8 +435,6 @@ async def test_leftover_regular_ready_alert_is_corrected(monkeypatch):
     db.alerts = [_ready()]
     db.set_live("sell_bull_put", 60, 900)
     assert await sw.overnight_alert_fanout("2026-12-16") == 0             # RQ agrees → leave it
-    db.set_live("wait", 30, 200)
-    assert await sw.overnight_alert_fanout("2026-12-16") == 0             # not held long enough
     db.set_live("wait", 30, 600)
     assert await sw.overnight_alert_fanout("2026-12-16") == 1
     (x,) = db.alerts
@@ -506,6 +550,119 @@ async def test_fanout_guards(monkeypatch):
     db.watch[0]["overrides"] = {}                                        # opted out of RQ
     assert await sw.overnight_alert_fanout("2026-12-16") == 0
     assert db.alerts == []
+
+
+async def test_every_alert_keeps_its_own_id_and_history(monkeypatch):
+    db = FakeDB(None).install(monkeypatch)
+    for call, conf, held in (("sell_bull_put", 80, 600), ("wait", 30, 200), ("sell_bear_call", 82, 600)):
+        db.set_live(call, conf, held)
+        await sw.overnight_alert_fanout("2026-12-16")
+    assert [(r["id"], r["structure"], r.get("replaces")) for r in db.rows] == [
+        ("a0", "sell_bull_put", None), ("a1", "wait", "a0"), ("a2", "sell_bear_call", "a1")]
+    assert [bool(r.get("replaced_at")) for r in db.rows] == [True, True, False]
+
+
+@pytest.mark.parametrize("regular", [True, False])
+async def test_half_failed_replacement_never_repeats(monkeypatch, regular):
+    """The new alert landed but the old one could not be marked: later checks find it by
+    id, finish the marking, and place nothing again."""
+    db = FakeDB(None).install(monkeypatch)
+    if regular:
+        db.alerts = [_ready()]
+    else:
+        db.set_live("sell_bull_put", 80, 600)
+        await sw.overnight_alert_fanout("2026-12-16")
+    db.set_live("wait", 30, 600)
+    db.fail = {"update"}
+    assert await sw.overnight_alert_fanout("2026-12-16") == 1
+    for _ in range(3):
+        assert await sw.overnight_alert_fanout("2026-12-16") == 0
+    assert len(db.rows) == 2
+    db.fail = set()
+    assert await sw.overnight_alert_fanout("2026-12-16") == 0
+    assert [a["state"] for a in db.alerts] == ["exit"]
+
+
+async def test_every_old_alert_gets_marked_after_a_failed_marking(monkeypatch):
+    db = FakeDB(None).install(monkeypatch)
+    db.rows = [{"id": i, "user_id": "u1", "symbol": "ARM", "state": "overnight", "score": 80,
+                "structure": "sell_bull_put", "acknowledged": False, "payload": {"path": "overnight"}}
+               for i in ("o1", "o2")]
+    db.set_live("wait", 30, 600)
+    db.fail = {"update"}
+    assert await sw.overnight_alert_fanout("2026-12-16") == 1
+    db.fail = set()
+    assert await sw.overnight_alert_fanout("2026-12-16") == 0
+    assert [a["state"] for a in db.alerts] == ["exit"] and len(db.rows) == 3
+    assert not sw._unmarked_alerts
+
+
+async def test_placing_the_same_replacement_twice_is_refused_by_id(monkeypatch):
+    db = FakeDB(None).install(monkeypatch)
+    db.rows = [{"id": "old"}]
+    assert await sw._place_alert({"state": "exit"}, ["old"]) is True
+    assert await sw._place_alert({"state": "exit"}, ["old"]) is False
+    assert len(db.rows) == 2
+
+
+async def test_alert_write_failure_emails_the_admin_once_an_hour(monkeypatch):
+    from app import config, emailer
+    from app.config import Settings
+    sent = []
+
+    async def _send(to, subject, html, **kw): sent.append((to, subject, html, kw["from_email"])); return True
+    monkeypatch.setattr(config, "_cached", Settings(support_email="ops@example.com"))
+    monkeypatch.setattr(emailer, "send_email", _send)
+    monkeypatch.setattr(emailer, "_admin_email_at", 0.0)
+    monkeypatch.setattr(supabase_admin, "last_write_error", "update other_table failed: stale")
+
+    async def _insert(table, row):
+        supabase_admin.last_write_error = "insert simmer_alerts failed (500): <boom>"
+    monkeypatch.setattr(supabase_admin, "insert_unique", _insert)
+    for _ in range(3):
+        assert await sw._place_alert({"symbol": "TSLA", "state": "exit"}) is None
+    (to, subject, html, sender), = sent
+    assert to == "ops@example.com" and "TSLA" in subject and "&lt;boom&gt;" in html
+    assert sender == "Facades - Simmer <noreply@facades.trade>"
+
+
+def test_feed_hides_replaced_alerts(monkeypatch):
+    from .test_overnight import _route_client
+    asked = {}
+
+    async def _sm(table, select="*", filters=None, **k):
+        asked.update(filters)
+        return [{"id": "new", "replaces": "old"}, {"id": "old", "replaces": None}, {"id": "other"}]
+    monkeypatch.setattr(supabase_admin, "select_many", _sm)
+    got = _route_client()[0].get("/simmer/alerts").json()["alerts"]
+    assert asked["replaced_at"] == "is.null"
+    assert [a["id"] for a in got] == ["new", "other"]             # marking still pending → hidden
+
+
+async def test_outage_stops_the_overnight_fanout_and_the_next_check_resumes(monkeypatch):
+    db = FakeDB(None).install(monkeypatch)
+    db.watch = [{"user_id": f"u{i}", "symbol": "ARM", "overrides": _OVL} for i in range(5)]
+    db.set_live("sell_bull_put", 80, 0)
+    good, tried = db.insert_unique, []
+
+    async def _drops(table, row):
+        tried.append(row["user_id"])
+        return await good(table, row) if len(tried) <= 2 else None
+    monkeypatch.setattr(supabase_admin, "insert_unique", _drops)
+    assert await sw.overnight_alert_fanout("2026-12-16") == 2
+    assert len(tried) == 3                                                # stopped at once
+    monkeypatch.setattr(supabase_admin, "insert_unique", good)
+    assert await sw.overnight_alert_fanout("2026-12-16") == 3             # only the rest
+    assert sorted(r["user_id"] for r in db.rows) == ["u0", "u1", "u2", "u3", "u4"]
+
+
+async def test_no_second_wait_and_no_daily_limit(monkeypatch):
+    db = FakeDB(None).install(monkeypatch)
+    for _ in range(5):
+        for call, conf in (("sell_bull_put", 80), ("wait", 30)):
+            db.set_live(call, conf, 0)                       # the engine just switched
+            assert await sw.overnight_alert_fanout("2026-12-16") == 1
+    assert len(db.rows) == 10 and len(db.alerts) == 1
 
 
 async def test_failed_replacement_keeps_the_old_alert(monkeypatch):

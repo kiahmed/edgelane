@@ -319,6 +319,7 @@ async def update_rows(table: str, filters: dict, values: dict) -> bool:
     """PATCH rows matching `filters` (PostgREST operator syntax) via the
     service_role key. Refuses to run without at least one filter — an
     unfiltered PATCH would rewrite the whole table."""
+    global last_write_error
     settings = get_settings()
     if not (settings.supabase_url and settings.supabase_service_key):
         log.warning("[supabase] URL/service key not configured; cannot update %s", table)
@@ -332,12 +333,52 @@ async def update_rows(table: str, filters: dict, values: dict) -> bool:
         async with httpx.AsyncClient(timeout=15) as c:
             r = await c.patch(f"{base}/{table}", headers=headers, params=filters, json=values)
             if r.status_code >= 300:
-                log.error("[supabase] update %s failed (%s): %s", table, r.status_code, r.text[:200])
+                last_write_error = f"update {table} failed ({r.status_code}): {r.text[:200]}"
+                log.error("[supabase] %s", last_write_error)
                 return False
             return True
     except Exception as exc:
-        log.error("[supabase] update %s error: %s", table, exc)
+        last_write_error = f"update {table} error: {type(exc).__name__}: {exc}"
+        log.error("[supabase] %s", last_write_error)
         return False
+
+
+# The last write error of insert_unique / update_rows, for the admin error email.
+last_write_error: str = ""
+
+
+class RowRefused(Exception):
+    """The database is up but rejected this one row: retrying it, or stopping, won't help."""
+
+
+async def insert_unique(table: str, row: dict) -> Optional[bool]:
+    """Insert a row that carries a unique key. True = created, False = that key is already
+    there (expected on a retry, not an error), None = the database is unavailable (logged).
+    Raises RowRefused when only this row is at fault."""
+    global last_write_error
+    settings = get_settings()
+    if not (settings.supabase_url and settings.supabase_service_key):
+        log.warning("[supabase] URL/service key not configured; cannot insert into %s", table)
+        return None
+    base, headers = _rest(settings)
+    headers = {**headers, "Content-Type": "application/json", "Prefer": "return=minimal"}
+    try:
+        async with httpx.AsyncClient(timeout=15) as c:
+            r = await c.post(f"{base}/{table}", headers=headers, json=row)
+        if r.status_code < 300:
+            return True
+        if r.status_code == 409 and "23505" in r.text:      # unique_violation (not an FK error)
+            return False
+        last_write_error = f"insert {table} failed ({r.status_code}): {r.text[:200]}"
+        if r.status_code in (400, 409, 413, 422):
+            log.error("[supabase] %s", last_write_error)
+            raise RowRefused(last_write_error)
+    except RowRefused:
+        raise
+    except Exception as exc:
+        last_write_error = f"insert {table} error: {type(exc).__name__}: {exc}"
+    log.error("[supabase] %s", last_write_error)
+    return None
 
 
 async def delete_rows(table: str, filters: dict) -> bool:

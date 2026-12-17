@@ -355,7 +355,9 @@ create table if not exists public.simmer_alerts (
     structure    text,                      -- 'bull_put' | 'bear_call' | 'iron_condor'
     payload      jsonb not null default '{}'::jsonb,  -- full envelope; may carry payload.exit (A) / payload.erosion (B)
     acknowledged boolean not null default false,
-    created_at   timestamptz not null default now()
+    created_at   timestamptz not null default now(),
+    replaces     uuid unique references public.simmer_alerts(id) on delete set null,  -- 0047
+    replaced_at  timestamptz                -- 0047: null = current, else history
 );
 
 create index if not exists simmer_alerts_user_created_idx
@@ -2008,7 +2010,7 @@ cold ──score ≥ user.min_score AND no veto──▶ ready ──score < min
 A `ready` alert is a snapshot at fire time; the position it named can deteriorate
 while the alert sits in the feed. So a fired pick that **loses ready is replaced
 by an `exit` alert** (`fanout_exit_alert` in `simmer_watcher.py`), for every user
-holding the `ready` row — **acknowledged or not** — deleting the stale one and
+holding the `ready` row — **acknowledged or not** — marking the stale one replaced and
 inserting a red `exit` carrying a from→to `payload.exit.reason`. It fires when:
 
 - the decision drops and the score falls below `ready − exit_margin` (the same
@@ -2019,7 +2021,7 @@ inserting a red `exit` carrying a from→to `payload.exit.reason`. It fires when
   neutral) is **not** an exit — nagging a close there is a false positive.
 
 No `min_score` gate (an exit is about a position already held, not a new entry). A
-genuine re-entry later supersedes the exit: `fanout_alert` deletes any open `exit`
+genuine re-entry later supersedes the exit: `fanout_alert` replaces any open `exit`
 before inserting a fresh `ready`, and `_has_open_alert` is scoped to `state=ready`
 so an open exit never blocks the re-entry.
 
@@ -2726,17 +2728,31 @@ on outcomes. The graded forward-test columns (`combiner.final`, `premium_reactiv
 computed exactly as before and never read `live`.
 
 **Alerts** (`overnight_alert_fanout`) read the same decision the card shows. A sell call
-alerts once it reaches `min_conf` and has held. After that **every confirmed change
+alerts once it reaches `min_conf`. After that **every confirmed change
 replaces the old alert, acknowledged or not**: `state="exit"` with `payload.exit` when
 the call is off, or a new `overnight` alert (`payload.changed`) when it turned. An
-unchanged call never re-pops. `cap` limits new-call alerts only, never exits. After an exit,
-a confirmed turn to the *other* side alerts even below `min_conf` (the number is shown).
+unchanged call never re-pops. The alert has no timer and no daily limit of its own: the
+engine alone decides when a call changes. After an exit, a confirmed return to *either* side alerts even below `min_conf` (the number is shown).
+
+**Alert ids and history** (migration 0047; applies to the regular alerts too). Every alert
+has its own id. One that takes over from another stores that id in `replaces`, and the old
+row gets `replaced_at`: it leaves the feed but is not deleted at that point. `replaces` is unique, so an
+alert can be replaced exactly once. If a write half-fails, the next check finds the
+replacement by id and only finishes the marking (`_place_alert`). There is no retry loop:
+the next check is the retry. A new `ready` fires only once, so a fan-out that hit a failed
+read or write stays pending (`_unsent_ready`, in memory) and resumes on the next sweep, for
+the users not handled yet, while the pick is still ready. On the first failed read or write
+the fan-outs stop instead of trying every remaining user; the feed keeps the alerts already
+on screen and shows an error (`supabase: false` from `/simmer/alerts`). A failed alert write emails `SUPPORT_EMAIL` with the error, at
+most once an hour (`emailer.notify_admin`). The 07:00 reset deletes
+prior-day overnight alerts, replaced ones included.
 
 **Open regular `ready` alerts** on an owned name are corrected here too, one by one: each
 becomes a regular exit with its own expiry and legs, also for `notify_overnight` opt-outs.
-The bar is higher: the overnight engine must have an actual opinion (it has held a side, or
-a scored read exists) and contradict the pick for the full `flip_confirm_sec`. An iron
-condor is only taken back by wait/skip.
+The overnight engine must have an actual opinion (it has held a side, or a scored read
+exists) that contradicts the pick, and have confirmed it: the day's first call counts only
+after holding `exit_confirm_sec` (`verdict.live.confirmed`), so one opening read cannot
+cancel an older position's alert. An iron condor is only taken back by wait/skip.
 
 ---
 

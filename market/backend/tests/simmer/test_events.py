@@ -143,7 +143,7 @@ async def test_process_alerts_hands_both_transitions_to_the_ledger(monkeypatch):
         handed.append((str(symbol).upper(), state, expiry))
         return state
 
-    async def _no_fanout(env, regime):     # isolate the event path from Supabase
+    async def _no_fanout(env, regime, done=None):     # isolate the event path from Supabase
         return 0
 
     monkeypatch.setattr(sw.simmer_ledger, "fire", _fire)

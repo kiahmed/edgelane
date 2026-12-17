@@ -109,7 +109,7 @@ def supabase_stub(monkeypatch):
 
     monkeypatch.setattr(supabase_admin, "select_many", fake_select_many)
     monkeypatch.setattr(supabase_admin, "_select_one", fake_select_one)
-    monkeypatch.setattr(supabase_admin, "insert_row", fake_insert)
+    monkeypatch.setattr(supabase_admin, "insert_unique", fake_insert)
     return inserts
 
 
@@ -138,7 +138,6 @@ async def test_fanout_regime_strictness_no_longer_filters(supabase_stub):
 
 async def test_fanout_respects_pinned_expiration(monkeypatch):
     inserts: list[dict] = []
-    watch = monkeypatch.exit_watch = {"overrides": {}}
 
     async def fake_select_many(table, select="*", filters=None, **kw):
         if table == "simmer_alerts":
@@ -155,7 +154,7 @@ async def test_fanout_respects_pinned_expiration(monkeypatch):
 
     monkeypatch.setattr(supabase_admin, "select_many", fake_select_many)
     monkeypatch.setattr(supabase_admin, "_select_one", fake_select_one)
-    monkeypatch.setattr(supabase_admin, "insert_row", fake_insert)
+    monkeypatch.setattr(supabase_admin, "insert_unique", fake_insert)
     await sw.fanout_alert(readiness_env(score=80.0), {"calm": True, "state": "contango"})
     assert [r["user_id"] for r in inserts] == ["u2"]
 
@@ -225,7 +224,7 @@ async def test_earnings_window_ready_names_do_alert(monkeypatch):
     # it below the ready band), so update_alert_state gates the safety.
     fired = {"n": 0}
 
-    async def _fake_fanout(env, regime):
+    async def _fake_fanout(env, regime, done=None):
         fired["n"] += 1
         return 1
 
@@ -240,6 +239,132 @@ async def test_earnings_window_ready_names_do_alert(monkeypatch):
     no_window = {"MU|X": {"symbol": "MU", "decision": "ready", "score": 85.0}}
     await sw.process_alerts(no_window, {"state": "contango"})
     assert fired["n"] == 2                      # non-earnings name alerts too
+
+
+async def test_outage_mid_fanout_stops_and_resumes_without_repeats(supabase_stub, monkeypatch):
+    """The connection drops after the first user: stop there, then serve only the rest."""
+    tried, sent, up = [], [], {"n": 1}
+
+    async def _insert(table, row):
+        tried.append(row["user_id"])
+        if up["n"] <= 0:
+            return None
+        up["n"] -= 1
+        sent.append(row["user_id"])
+        return True
+    monkeypatch.setattr(supabase_admin, "insert_unique", _insert)
+    ready = {KEY: readiness_env(score=80.0, structure="bull_put")}
+    await sw.process_alerts(ready, {})
+    assert len(sent) == 1 and len(tried) == 2                                 # stopped at once
+    await sw.process_alerts({KEY: readiness_env(score=68.0)}, {})             # not ready now
+    assert len(tried) == 2
+    up["n"] = 99
+    for _ in range(3):
+        await sw.process_alerts(ready, {})
+    assert sorted(sent) == ["u-calls-only", "u-low", "u-strict"] and not sw._unsent_ready
+
+
+async def test_one_refused_row_does_not_block_the_other_users(supabase_stub, monkeypatch):
+    sent = []
+
+    async def _insert(table, row):
+        if row["user_id"] == "u-low":
+            raise supabase_admin.RowRefused("bad row")
+        sent.append(row["user_id"])
+        return True
+    monkeypatch.setattr(supabase_admin, "insert_unique", _insert)
+    await sw.process_alerts({KEY: readiness_env(score=80.0, structure="bull_put")}, {})
+    assert sorted(sent) == ["u-calls-only", "u-strict"] and not sw._unsent_ready
+
+
+async def test_refused_row_email_does_not_promise_a_retry(monkeypatch):
+    from app import emailer
+    sent = []
+
+    async def _refuse(table, row):
+        supabase_admin.last_write_error = "insert simmer_alerts failed (409)"
+        raise supabase_admin.RowRefused("bad row")
+
+    async def _notify(subject, detail, **kw): sent.append(detail)
+    monkeypatch.setattr(supabase_admin, "insert_unique", _refuse)
+    monkeypatch.setattr(emailer, "notify_admin", _notify)
+    assert await sw._place_alert({"symbol": "NVDA"}) is False
+    assert "refused this one alert" in sent[0] and "Retried" not in sent[0]
+
+
+async def test_outage_stops_the_whole_sweep_and_every_pick_still_alerts(supabase_stub, monkeypatch):
+    monkeypatch.setattr(config, "_cached", Settings(supabase_url="https://x", supabase_service_key="k"))
+    good, reads = supabase_admin.select_many, []
+
+    async def _down(table, *a, **k): reads.append(table)
+    results = {f"{s}|{EXP}": readiness_env(symbol=s, score=80.0) for s in ("AAA", "BBB", "CCC")}
+    monkeypatch.setattr(supabase_admin, "select_many", _down)
+    await sw.process_alerts(results, {})
+    assert len(reads) == 1
+    monkeypatch.setattr(supabase_admin, "select_many", good)
+    await sw.process_alerts(results, {})
+    assert len(supabase_stub) == 9 and not sw._unsent_ready                   # 3 picks x 3 users
+
+
+@pytest.mark.parametrize("status,body,want", [
+    (201, "", True), (409, '{"code":"23505"}', False), (503, "down", None), (401, "", None),
+    (409, '{"code":"23503"}', "refused"), (400, "bad", "refused")])
+async def test_insert_unique_tells_an_outage_from_a_bad_row(monkeypatch, status, body, want):
+    import httpx
+    monkeypatch.setattr(supabase_admin, "get_settings",
+                        lambda: Settings(supabase_url="https://x.test", supabase_service_key="k"))
+    real = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda req: httpx.Response(status, text=body))
+    monkeypatch.setattr(supabase_admin.httpx, "AsyncClient", lambda **k: real(transport=transport))
+    if want == "refused":
+        with pytest.raises(supabase_admin.RowRefused):
+            await supabase_admin.insert_unique("simmer_alerts", {})
+    else:
+        assert await supabase_admin.insert_unique("simmer_alerts", {}) is want
+
+
+@pytest.mark.parametrize("how", ["read", "raise"])
+@pytest.mark.parametrize("insert_fails_first", [True, False])
+async def test_new_alert_survives_a_failed_watchlist_read(supabase_stub, monkeypatch, how,
+                                                         insert_fails_first):
+    """A short database outage, whichever call it hits, only delays the alert."""
+    monkeypatch.setattr(config, "_cached", Settings(supabase_url="https://x", supabase_service_key="k"))
+    good_read, good_insert = supabase_admin.select_many, supabase_admin.insert_unique
+
+    async def _bad_read(table, *a, **k):
+        if how == "raise":
+            raise RuntimeError("down")
+
+    async def _bad_insert(table, row): return None
+    ready = {KEY: readiness_env(score=80.0, structure="bull_put")}
+    if insert_fails_first:
+        monkeypatch.setattr(supabase_admin, "insert_unique", _bad_insert)
+        await sw.process_alerts(ready, {})
+        monkeypatch.setattr(supabase_admin, "insert_unique", good_insert)
+    monkeypatch.setattr(supabase_admin, "select_many", _bad_read)
+    await sw.process_alerts(ready, {})
+    monkeypatch.setattr(supabase_admin, "select_many", good_read)
+    for _ in range(3):
+        await sw.process_alerts(ready, {})
+    assert sorted(r["user_id"] for r in supabase_stub) == ["u-calls-only", "u-low", "u-strict"]
+
+
+async def test_no_endless_retry_without_a_database(supabase_stub, monkeypatch):
+    monkeypatch.setattr(config, "_cached", Settings(supabase_url="", supabase_service_key=""))
+
+    async def _none(*a, **k): return None
+    monkeypatch.setattr(supabase_admin, "select_many", _none)
+    await sw.process_alerts({KEY: readiness_env(score=80.0)}, {})
+    assert not sw._unsent_ready
+
+
+async def test_failed_new_alert_is_dropped_once_the_pick_is_gone(supabase_stub, monkeypatch):
+    async def _insert(table, row): return None
+    monkeypatch.setattr(supabase_admin, "insert_unique", _insert)
+    await sw.process_alerts({KEY: readiness_env(score=80.0)}, {})
+    assert sw._unsent_ready
+    await sw.process_alerts({KEY: readiness_env(score=80.0, vetoed=True)}, {})
+    assert not sw._unsent_ready
 
 
 # ── Feature A: exit alert (downgrade + replace) ─────────────────────────────
@@ -260,8 +385,9 @@ def exit_stub(monkeypatch):
         assert (filters or {}).get("state") == "eq.ready"
         return [{"id": "r1", "user_id": "u1", "structure": "bull_put"}]
 
-    async def fake_delete(table, filters):
-        deletes.append(filters)
+    async def fake_update(table, filters, values):      # marked replaced, never deleted
+        assert values.keys() == {"replaced_at"}
+        deletes.append(filters["id"])
         return True
 
     async def fake_insert(table, row):
@@ -273,8 +399,8 @@ def exit_stub(monkeypatch):
 
     monkeypatch.setattr(sw.overnight, "owner_check", fake_owner_check)
     monkeypatch.setattr(supabase_admin, "select_many", fake_select_many)
-    monkeypatch.setattr(supabase_admin, "delete_rows", fake_delete)
-    monkeypatch.setattr(supabase_admin, "insert_row", fake_insert)
+    monkeypatch.setattr(supabase_admin, "update_rows", fake_update)
+    monkeypatch.setattr(supabase_admin, "insert_unique", fake_insert)
     return deletes, inserts
 
 
@@ -283,7 +409,7 @@ async def test_exit_fires_on_score_drop_and_replaces(exit_stub):
     env = readiness_env(score=60.0, structure="bull_put")   # decision=watch, below exit band
     n = await sw.fanout_exit_alert(env, EXIT_BAND)
     assert n == 1
-    assert deletes == [{"id": "eq.r1"}]                      # stale ready removed
+    assert deletes == ["in.(r1)"] and inserts[0]["replaces"] == "r1"
     assert inserts[0]["state"] == "exit" and inserts[0]["user_id"] == "u1"
     assert "Dropped from ready" in inserts[0]["payload"]["exit"]["reason"]
 
@@ -307,7 +433,7 @@ async def test_exit_waits_a_sweep_when_the_watchlist_read_fails(exit_stub, monke
         return None if table == "simmer_watchlist" else await real(table, *a, **k)
     monkeypatch.setattr(supabase_admin, "select_many", flaky)
     env = readiness_env(score=60.0, structure="bull_put")
-    assert await sw.fanout_exit_alert(env, EXIT_BAND) == 0 and deletes == []
+    assert await sw.fanout_exit_alert(env, EXIT_BAND) is None and deletes == []
 
 
 async def test_exit_fires_on_direction_reversal_even_while_ready(exit_stub):

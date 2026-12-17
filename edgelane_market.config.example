@@ -140,7 +140,7 @@ BREVO_API_KEY=
 # different domain. Uncommenting with the placeholder still in it sets a REAL
 # override to an unroutable sender, Brevo rejects every alert, and the app logs
 # nothing useful. (That is not hypothetical: it happened.)
-# SIMMER_ALERT_FROM_EMAIL=Facades Simmer <noreply@your-authenticated-domain>
+# SIMMER_ALERT_FROM_EMAIL=Facades - Simmer <noreply@your-authenticated-domain>
 # Base URL used for the "open in Simmer" link inside alert emails.
 # SIMMER_APP_URL=https://simmer.your-domain
 
