@@ -92,6 +92,9 @@
 
 	<nav class="flex items-center border-b border-slate-700/50">
 		<a class="tab-btn" class:active={path === resolve('/')} href={resolve('/')}>Dashboard</a>
+		<a class="tab-btn" class:active={path.startsWith(resolve('/performance'))} href={resolve('/performance')}>
+			Performance
+		</a>
 		<a class="tab-btn" class:active={path.startsWith(resolve('/settings'))} href={resolve('/settings')}>
 			Settings
 		</a>

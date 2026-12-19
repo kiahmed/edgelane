@@ -47,6 +47,7 @@ from .. import simmer_config
 from .. import simmer_news
 from .. import simmer_overnight as overnight
 from .. import simmer_overnight_combiner as combiner
+from .. import simmer_paper
 from .. import simmer_watcher
 from .. import supabase_admin
 from ..simmer_engine import STRUCTURES
@@ -1082,3 +1083,60 @@ async def get_settings_endpoint(user: dict = Depends(require_simmer_access)):
         "import_rq_overnight": False,
         "overnight_analyze_all": True,
     }}
+
+
+# ── Paper account (Performance tab) ─────────────────────────────────────────
+# Every Simmer user has a $10,000 paper account that trades each Path B signal
+# (app/simmer_paper.py). The page gets the account and every trade; the math
+# (balance, week view, win rate) is done in the browser.
+
+_BROKERS = ("webull", "tradier", "snaptrade")
+
+
+def _paper_uid(user: dict) -> str:
+    """A real account id. The admin-token / dev-bypass logins have none to trade on."""
+    uid = str(user["id"])
+    if uid in ("admin", "dev-local"):
+        raise HTTPException(422, "the paper account needs a signed-in user account")
+    return uid
+
+
+@router.get("/simmer/paper")
+async def get_paper(user: dict = Depends(require_simmer_access)):
+    uid = _paper_uid(user)
+    account = await simmer_paper.ensure_account(uid)
+    trades = await simmer_paper.select_all(        # every trade: the balance is the sum of all
+        "simmer_paper_trades",
+        "id,symbol,session_date,structure,expiration,short_strike,long_strike,qty,"
+        "entry_credit,entry_at,entry_conf,entry_spot,exit_debit,exit_at,exit_spot,"
+        "exit_reason,exit_call,pnl,status,source",
+        {"user_id": f"eq.{uid}"}, "entry_at.desc,id.desc")
+    if account is None or trades is None:
+        raise HTTPException(503, "paper account unavailable — try again shortly")
+    return {"account": {k: account.get(k) for k in
+                        ("starting_balance", "paper_enabled", "broker", "created_at")},
+            "trades": trades}
+
+
+class PaperAccountPatch(BaseModel):
+    paper_enabled: bool | None = None
+    broker: str | None = None
+
+
+@router.post("/simmer/paper/account")
+async def set_paper_account(body: PaperAccountPatch,
+                            user: dict = Depends(require_simmer_access)):
+    uid = _paper_uid(user)
+    if await simmer_paper.ensure_account(uid) is None:
+        raise HTTPException(503, "paper account unavailable — try again shortly")
+    values: dict = {}
+    if body.paper_enabled is not None:
+        values["paper_enabled"] = body.paper_enabled
+    if "broker" in body.model_fields_set:
+        if body.broker is not None and body.broker not in _BROKERS:
+            raise HTTPException(422, f"broker must be one of {', '.join(_BROKERS)}")
+        values["broker"] = body.broker
+    if values and not await supabase_admin.update_rows(
+            "simmer_paper_accounts", {"user_id": f"eq.{uid}"}, values):
+        raise HTTPException(503, "could not save — try again shortly")
+    return {"saved": values}

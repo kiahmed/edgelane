@@ -1,0 +1,135 @@
+// Paper account math for the Performance tab. The backend only records trades
+// (app/simmer_paper.py); balance, the week view and the win rate are worked out here.
+
+export interface PaperTrade {
+	id: string;
+	symbol: string;
+	session_date: string; // YYYY-MM-DD, the trading day it was opened
+	structure: 'sell_bull_put' | 'sell_bear_call';
+	expiration: string;
+	short_strike: number;
+	long_strike: number;
+	qty: number;
+	entry_credit: number;
+	entry_at: string;
+	entry_conf: number | null;
+	entry_spot: number | null;
+	exit_debit: number | null;
+	exit_at: string | null;
+	exit_spot: number | null;
+	exit_reason: 'exit' | 'flip' | 'close' | null;
+	exit_call: string | null;
+	pnl: number | null;
+	status: 'open' | 'closed';
+	source: 'live' | 'backtest';
+}
+
+export interface PaperAccount {
+	starting_balance: number;
+	paper_enabled: boolean;
+	broker: 'webull' | 'tradier' | 'snaptrade' | null;
+	created_at: string;
+}
+
+const DAY = 86_400_000;
+const iso = (d: Date): string => d.toISOString().slice(0, 10);
+const utc = (s: string): Date => new Date(s.slice(0, 10) + 'T00:00:00Z');
+
+/** The Monday of the week holding `day` (YYYY-MM-DD in, YYYY-MM-DD out). */
+export function mondayOf(day: string): string {
+	const d = utc(day);
+	return iso(new Date(d.getTime() - ((d.getUTCDay() + 6) % 7) * DAY));
+}
+
+export const addWeeks = (monday: string, n: number): string =>
+	iso(new Date(utc(monday).getTime() + n * 7 * DAY));
+
+/** Today in New York, YYYY-MM-DD. */
+export const todayET = (now: Date = new Date()): string =>
+	now.toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+
+/** 'Dec 14 – Dec 18, 2026' for the Monday–Friday week. */
+export function weekLabel(monday: string): string {
+	const f = (d: Date) =>
+		d.toLocaleDateString('en-US', {
+			month: 'short',
+			day: 'numeric',
+			timeZone: 'UTC',
+		});
+	const fri = new Date(utc(monday).getTime() + 4 * DAY);
+	return `${f(utc(monday))} – ${f(fri)}, ${fri.getUTCFullYear()}`;
+}
+
+/** Trades opened in the Monday–Sunday week starting `monday`, oldest first. */
+export function weekTrades(trades: PaperTrade[], monday: string): PaperTrade[] {
+	const end = addWeeks(monday, 1);
+	return trades
+		.filter((t) => t.session_date >= monday && t.session_date < end)
+		.sort((a, b) => a.entry_at.localeCompare(b.entry_at));
+}
+
+/** Dollars at risk if the spread goes fully against it: (width − credit) × 100 × qty. */
+export const maxLoss = (t: PaperTrade): number =>
+	Math.round(
+		(Math.abs(t.short_strike - t.long_strike) - t.entry_credit) *
+			100 *
+			(t.qty || 1) *
+			100,
+	) / 100;
+
+export interface PaperSummary {
+	balance: number;
+	realized: number;
+	closed: number;
+	wins: number;
+	winRate: number | null;
+	open: number;
+	atRisk: number;
+	/** the part of `realized` that came from backtest rows (replayed, not traded live) */
+	backtest: number;
+}
+
+export function summarize(
+	trades: PaperTrade[],
+	starting: number,
+): PaperSummary {
+	const closed = trades.filter((t) => t.status === 'closed' && t.pnl != null);
+	const open = trades.filter((t) => t.status === 'open');
+	const realized =
+		Math.round(closed.reduce((s, t) => s + Number(t.pnl), 0) * 100) / 100;
+	const wins = closed.filter((t) => Number(t.pnl) > 0).length;
+	const backtest = closed
+		.filter((t) => t.source === 'backtest')
+		.reduce((s, t) => s + Number(t.pnl), 0);
+	return {
+		balance: Math.round((Number(starting) + realized) * 100) / 100,
+		realized,
+		closed: closed.length,
+		wins,
+		winRate: closed.length ? wins / closed.length : null,
+		open: open.length,
+		atRisk: Math.round(open.reduce((s, t) => s + maxLoss(t), 0) * 100) / 100,
+		backtest: Math.round(backtest * 100) / 100
+	};
+}
+
+export const usd = (v: number | null | undefined, sign = false): string => {
+	if (v == null || Number.isNaN(Number(v))) return '—';
+	const n = Number(v);
+	const s = Math.abs(n).toLocaleString('en-US', {
+		style: 'currency',
+		currency: 'USD',
+	});
+	return n < 0 ? `−${s}` : sign && n > 0 ? `+${s}` : s;
+};
+
+export const STRUCTURE_LABEL: Record<string, string> = {
+	sell_bull_put: 'Bull put',
+	sell_bear_call: 'Bear call',
+};
+
+export const EXIT_LABEL: Record<string, string> = {
+	exit: 'Exit alert',
+	flip: 'Call flipped',
+	close: 'End of day'
+};

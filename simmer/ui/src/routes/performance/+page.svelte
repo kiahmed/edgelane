@@ -1,0 +1,76 @@
+<script lang="ts">
+	// Performance tab: the paper account that trades every Path B signal, and the
+	// choice between that and a real brokerage (connection comes in phase 2).
+	import PaperAccountView from '$lib/components/PaperAccountView.svelte';
+	import BrokerageSettings from '$lib/components/BrokerageSettings.svelte';
+	import { getJSON, errorMessage } from '$lib/api';
+	import type { PaperAccount, PaperTrade } from '$lib/paper';
+
+	let tab = $state<'paper' | 'brokerage'>('paper');
+	let account = $state<PaperAccount | null>(null);
+	let trades = $state<PaperTrade[]>([]);
+	let error = $state<string | null>(null);
+	let loading = $state(true);
+
+	async function load() {
+		try {
+			const res = await getJSON<{ account: PaperAccount; trades: PaperTrade[] }>('/simmer/paper');
+			account = res.account;
+			trades = res.trades ?? [];
+			error = null;
+		} catch (e) {
+			error = errorMessage(e);
+		} finally {
+			loading = false;
+		}
+	}
+
+	$effect(() => {
+		void load();
+		const id = setInterval(load, 60_000); // positions open and close during the day
+		return () => clearInterval(id);
+	});
+</script>
+
+<div class="mb-4 flex gap-1">
+	<button type="button" class="sub-tab" class:active={tab === 'paper'} onclick={() => (tab = 'paper')}>
+		Paper account
+	</button>
+	<button
+		type="button"
+		class="sub-tab"
+		class:active={tab === 'brokerage'}
+		onclick={() => (tab = 'brokerage')}>Brokerage</button
+	>
+</div>
+
+{#if loading && !account}
+	<p class="text-sm text-slate-500">Loading your account…</p>
+{:else if error && !account}
+	<p class="text-sm text-rose-300">{error}</p>
+{:else if account}
+	{#if tab === 'paper'}
+		<PaperAccountView {account} {trades} />
+	{:else}
+		<BrokerageSettings {account} onchange={(a) => (account = a)} />
+	{/if}
+{/if}
+
+<style>
+	.sub-tab {
+		padding: 0.35rem 0.85rem;
+		border-radius: 999px;
+		border: 1px solid rgba(120, 140, 170, 0.3);
+		font-size: 0.74rem;
+		font-weight: 600;
+		color: #94a3b8;
+	}
+	.sub-tab:hover {
+		color: #cbd5e1;
+	}
+	.sub-tab.active {
+		color: #bbf7d0;
+		border-color: rgba(34, 197, 94, 0.45);
+		background: rgba(34, 197, 94, 0.14);
+	}
+</style>
