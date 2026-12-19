@@ -1082,6 +1082,16 @@ latency to the actual trading logic). What's built on top is a
   above), and `done=true` watcher rows older than **24h** — matching the
   Orders panel's own "Past Orders" window, so persisted state never outlives
   what the UI itself already treats as current.
+- **Retention by order type** (also in the operating manual, "What Torque keeps"):
+  manual orders from the page → no database row, broker history only (an order
+  rejected at submit exists only in the UI panel and the backend log); manual
+  auto-close / watched-stop orders → `torque_watchers` row (only for per-user
+  accounts), deleted ≥24h after `done`; Reflex orders → `torque_orders`, one row per
+  (signal, account) plus one per step-up / hold re-place, rejected and canceled
+  included, deleted ≥24h after `placed_at`; Reflex signals → `news_reactor_signals`
+  with outcome/reason, deleted ≥24h after `received_at`; `torque_guarded_positions`
+  → deleted when the position closes. The purge runs only on an open→closed edge
+  the poller observes: a backend down at the close skips that day's purge.
 
 ## Branding & assets
 

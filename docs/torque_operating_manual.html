@@ -1099,6 +1099,42 @@ The sound style and volume are set in <code>edgelane_market.config</code>
 <p>The order-status confirmation under the builder ("✓ ENTRY SENT · entry id N") auto-dismisses
 after 10s — the order itself lives on in Working/Past Orders below.</p>
 
+<h3 id="records">What Torque keeps, and for how long</h3>
+<p>Torque is not a trade journal. Your broker (Tradier) holds the permanent history of every order.
+Torque keeps only short-lived working records:</p>
+<table>
+  <tr><th>Order type</th><th>What Torque saves</th><th>Kept for</th></tr>
+  <tr><td><strong>Orders you place on this page</strong></td>
+      <td>Nothing in the database. Past Orders reads today's orders straight from the broker. An order
+      rejected at submission never reaches the broker, so the red "✗ ENTRY REJECTED" panel is its only record.</td>
+      <td>Broker history only</td></tr>
+  <tr><td><strong>Your orders with auto-close or a Torque-watched stop</strong></td>
+      <td>The watcher's state (entry, fill, close/stop orders), so a restart can resume it.</td>
+      <td>While it's running; about 24 h once done</td></tr>
+  <tr><td><strong>Reflex orders</strong></td>
+      <td>One row per account per signal, <em>including</em> rejected and cancelled ones. Each price step-up is
+      its own row; the order it replaced is marked <em>canceled</em>.</td>
+      <td>About 24 h</td></tr>
+  <tr><td><strong>Reflex signals</strong></td>
+      <td>Every signal received, whole message, plus what Torque did with it (placed, dropped and why, cancel
+      handled).</td>
+      <td>About 24 h</td></tr>
+  <tr><td><strong>Stop-guardian positions</strong></td>
+      <td>What the guardian is protecting.</td>
+      <td>Until the position closes</td></tr>
+</table>
+<ul>
+  <li><strong>When they're deleted:</strong> once a day, at the market close (~4:00 PM ET), Torque deletes
+  every saved order record and signal that's at least 24 hours old. A morning order goes at the
+  <em>next</em> day's close; a Friday order goes Monday at the close. There's no separate cleanup job; the
+  backend does it when it sees the market close.</li>
+  <li><strong>If the backend was down or restarted after the close</strong>, nothing is deleted that day;
+  the records go at the next close it sees.</li>
+  <li><strong>Backend logs</strong> also show each order, but they're lost when the backend is rebuilt.
+  Don't rely on them.</li>
+  <li><strong>Need an older record?</strong> Use the broker's order history.</li>
+</ul>
+
 <hr>
 
 <!-- ══════════════════════════════════════════════════════════════ -->
