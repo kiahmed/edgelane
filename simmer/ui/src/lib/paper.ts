@@ -5,11 +5,18 @@ export interface PaperTrade {
 	id: string;
 	symbol: string;
 	session_date: string; // YYYY-MM-DD, the trading day it was opened
-	structure: 'sell_bull_put' | 'sell_bear_call';
+	structure: 'sell_bull_put' | 'sell_bear_call' | 'buy_bull_call' | 'buy_bear_put';
+	/** credit spread, or its debit shadow (same direction, opened and closed with it) */
+	kind?: 'credit' | 'debit';
+	/** base = the engine's call; bias = with the user's market bias for that day */
+	variant?: 'base' | 'bias';
+	entry_grade?: string | null;
+	exit_grade?: string | null;
 	expiration: string;
 	short_strike: number;
 	long_strike: number;
 	qty: number;
+	/** price per share at entry: credit received, or debit paid for a debit spread */
 	entry_credit: number;
 	entry_at: string;
 	entry_conf: number | null;
@@ -29,12 +36,52 @@ export interface PaperAccount {
 	paper_enabled: boolean;
 	broker: 'webull' | 'tradier' | 'snaptrade' | null;
 	created_at: string;
-	/** trades older than 90 days are deleted; their totals are kept here */
-	carried_pnl?: number;
-	carried_backtest_pnl?: number;
-	carried_trades?: number;
-	carried_wins?: number;
 }
+
+/** Totals of trades rolled off after 90 days, per strategy and view. */
+export interface PaperCarried {
+	kind: 'credit' | 'debit';
+	variant: 'base' | 'bias';
+	pnl: number;
+	backtest_pnl: number;
+	trades: number;
+	wins: number;
+}
+
+export interface BiasDay {
+	session_date: string;
+	mode: 'auto' | 'manual';
+	bias: string | null;
+}
+
+export type Strategy = 'credit' | 'debit' | 'all';
+
+/** The trades one view shows: the strategy picked, with or without the market bias. */
+export function viewTrades(trades: PaperTrade[], strategy: Strategy, withBias: boolean): PaperTrade[] {
+	const variant = withBias ? 'bias' : 'base';
+	return trades.filter(
+		(t) =>
+			(t.variant ?? 'base') === variant &&
+			(strategy === 'all' || (t.kind ?? 'credit') === strategy)
+	);
+}
+
+/** The rolled-off totals for the same view. */
+export function viewCarried(carried: PaperCarried[], strategy: Strategy, withBias: boolean) {
+	const variant = withBias ? 'bias' : 'base';
+	const rows = carried.filter((c) => c.variant === variant && (strategy === 'all' || c.kind === strategy));
+	const add = (k: 'pnl' | 'backtest_pnl' | 'trades' | 'wins') =>
+		rows.reduce((s, c) => s + Number(c[k] ?? 0), 0);
+	return { pnl: add('pnl'), backtest: add('backtest_pnl'), trades: add('trades'), wins: add('wins') };
+}
+
+export const BIAS_LABEL: Record<string, string> = {
+	bullish: 'Bullish',
+	mild_bullish: 'Mild bullish',
+	neutral: 'Neutral',
+	mild_bearish: 'Mild bearish',
+	bearish: 'Bearish'
+};
 
 const DAY = 86_400_000;
 const iso = (d: Date): string => d.toISOString().slice(0, 10);
@@ -73,14 +120,15 @@ export function weekTrades(trades: PaperTrade[], monday: string): PaperTrade[] {
 		.sort((a, b) => a.entry_at.localeCompare(b.entry_at));
 }
 
-/** Dollars at risk if the spread goes fully against it: (width − credit) × 100 × qty. */
-export const maxLoss = (t: PaperTrade): number =>
-	Math.round(
-		(Math.abs(t.short_strike - t.long_strike) - t.entry_credit) *
-			100 *
-			(t.qty || 1) *
-			100,
-	) / 100;
+/** Dollars at risk if the spread goes fully against it: (width − credit) × 100 × qty for a
+ *  credit spread, the debit paid × 100 × qty for a debit spread. */
+export const maxLoss = (t: PaperTrade): number => {
+	const per =
+		(t.kind ?? 'credit') === 'debit'
+			? t.entry_credit
+			: Math.abs(t.short_strike - t.long_strike) - t.entry_credit;
+	return Math.round(per * 100 * (t.qty || 1) * 100) / 100;
+};
 
 export interface PaperSummary {
 	balance: number;
@@ -135,6 +183,8 @@ export const usd = (v: number | null | undefined, sign = false): string => {
 export const STRUCTURE_LABEL: Record<string, string> = {
 	sell_bull_put: 'Bull put',
 	sell_bear_call: 'Bear call',
+	buy_bull_call: 'Bull call debit',
+	buy_bear_put: 'Bear put debit'
 };
 
 export const EXIT_LABEL: Record<string, string> = {

@@ -203,7 +203,9 @@ def reactive_call(frozen: dict, live_premium: dict, *, drift_cfg: dict | None = 
 # `enter_confirm_sec` comes from `overnight_alert.flip_confirm_sec`); they are starting
 # points to grade from outcomes, not proven values.
 MEMORY_DEFAULTS = {"against_min": 0.01, "against_frac": 0.33,
-                   "exit_confirm_sec": 180, "enter_confirm_sec": 540, "max_gap_sec": 900}
+                   "exit_confirm_sec": 180, "enter_confirm_sec": 540, "max_gap_sec": 900,
+                   # consistency grade (docs/simmer_overnight_rq_impl_spec.md §9)
+                   "giveback_frac": 0.5, "giveback_min": 0.005, "grade_min_sec": 900}
 _STAND_DOWN_CONF = 30
 
 
@@ -212,6 +214,15 @@ def seconds_since(iso: Any, now: datetime) -> float:
         return (now - datetime.fromisoformat(str(iso))).total_seconds()
     except (TypeError, ValueError):
         return 0.0
+
+
+def _age(iso: Any, now: datetime) -> float:
+    """Seconds since `iso`; infinity when it is missing or unreadable (the grade and the
+    bias rule must not read a bad time as "just now")."""
+    try:
+        return (now - datetime.fromisoformat(str(iso))).total_seconds()
+    except (TypeError, ValueError):
+        return float("inf")
 
 
 def _wait(source: str, reason: str) -> dict:
@@ -276,6 +287,98 @@ def _judge(state: dict, premium: dict, scored: dict, cfg: dict) -> dict:
 
 
 def advance(state: Optional[dict], premium: dict, scored: Optional[dict], *,
+            now: datetime, cfg: dict | None = None) -> dict[str, Any]:
+    """One Path B check: the decision (`_decide`, unchanged) plus the bookkeeping the
+    consistency grade reads — flips, near-flips, the best price since the call and the
+    give-back — and the grade itself. The bookkeeping never changes the call."""
+    out = _decide(state, premium, scored, now=now, cfg=cfg)
+    return _track(state, out, premium, now, {**DRIFT_DEFAULTS, **MEMORY_DEFAULTS, **(cfg or {})})
+
+
+def _track(prev: Optional[dict], new: dict, premium: dict, now: datetime, cfg: dict) -> dict:
+    prev = prev or {}
+    was, call = prev.get("call"), new.get("call")
+    out = dict(new)
+    flips, wobbles = int(prev.get("flips") or 0), int(prev.get("wobbles") or 0)
+    if was in _SIDES and call != was:
+        flips += 1                                   # left a sell call (stand-down / reversal)
+    elif (was in _SIDES and call == was and (prev.get("pending") or {}).get("call")
+          and not out.get("pending")
+          and seconds_since(prev.get("read_at"), now) <= float(cfg["max_gap_sec"])):
+        wobbles += 1                                 # leaned away, never confirmed
+    out["flips"], out["wobbles"] = flips, wobbles
+
+    spot = premium.get("spot_now")
+    side = dict(out.get("side") or {})
+    gb = None
+    if call in _SIDES and side.get("call") == call and side.get("spot") and spot:
+        old = prev.get("side") or {}
+        same = was == call and old.get("call") == call      # the same call, held since the last check
+        if same and old.get("spot"):
+            side["spot"] = old["spot"]                       # measured from where it was made
+        best = float(old.get("best") or side["spot"]) if same else float(side["spot"])
+        best = max(best, float(spot)) if call == "sell_bull_put" else min(best, float(spot))
+        side["best"] = best
+        out["side"] = side
+        ref, sign = float(side["spot"]), (1.0 if call == "sell_bull_put" else -1.0)
+        fav, cur = sign * (best - ref) / ref, sign * (float(spot) - ref) / ref
+        if fav >= float(cfg["giveback_min"]) and cur <= fav * (1 - float(cfg["giveback_frac"])):
+            gb = prev.get("giveback_since") if same and prev.get("giveback_since") else now.isoformat()
+    out["giveback_since"] = gb
+    out["grade"] = grade(out, now, cfg)
+    return out
+
+
+def grade(st: dict, now: datetime, cfg: dict | None = None) -> Optional[str]:
+    """A / B / C / "new" for the running call, None when there is no sell call.
+    C: 2+ flips today. new: the call is under 15 min old, or before 10:00. B: one flip,
+    a near-flip, or the stock gave back half its move. A: none of that."""
+    cfg = {**MEMORY_DEFAULTS, **(cfg or {})}
+    if st.get("call") not in _SIDES:
+        return None
+    if int(st.get("flips") or 0) >= 2:
+        return "C"
+    if _age(st.get("since"), now) < float(cfg["grade_min_sec"]) or \
+            (now.hour, now.minute) < (10, 0):
+        return "new"
+    if int(st.get("flips") or 0) == 1 or int(st.get("wobbles") or 0) or st.get("giveback_since"):
+        return "B"
+    return "A"
+
+
+# ── Market bias (per user, docs/simmer_overnight_rq_impl_spec.md §9.2) ─────────
+BIAS_FROM = (10, 30)
+# bias label → the sell call it is against. Strong labels also block new entries; mild
+# ones only close a held against-bias call sooner; neutral / none change nothing.
+_AGAINST = {"bullish": "sell_bear_call", "mild_bullish": "sell_bear_call",
+            "bearish": "sell_bull_put", "mild_bearish": "sell_bull_put"}
+_STRONG = ("bullish", "bearish")
+BIAS_LABELS = ("bullish", "mild_bullish", "neutral", "mild_bearish", "bearish")
+
+
+def biased_call(live: dict, bias: Optional[str], now: datetime, holding: Optional[str],
+                cfg: dict | None = None) -> tuple[str, float, Optional[str]]:
+    """The call one user acts on, given their market bias for today. Pure.
+    From 10:30: a strong bias (bullish / bearish) allows no new entry against it; any
+    bias but neutral drops a held call against it once the stock gave back half its
+    move and that held for the exit confirm. Returns (call, confidence,
+    reason-if-the-bias-changed-it)."""
+    cfg = {**MEMORY_DEFAULTS, **(cfg or {})}
+    call, conf = str(live.get("call") or "wait"), float(live.get("confidence") or 0)
+    if bias not in _AGAINST or (now.hour, now.minute) < BIAS_FROM or call != _AGAINST[bias]:
+        return call, conf, None
+    word = bias.replace("_", " ")
+    gb = live.get("giveback_since")
+    if gb and _age(gb, now) >= float(cfg["exit_confirm_sec"]):
+        # held → close it; not held → don't re-open it while the give-back lasts
+        return "wait", _STAND_DOWN_CONF, (f"against today's {word} market bias and the stock "
+                                          "gave back half its move")
+    if holding != call and bias in _STRONG:
+        return "wait", _STAND_DOWN_CONF, f"against today's {word} market bias"
+    return call, conf, None
+
+
+def _decide(state: Optional[dict], premium: dict, scored: Optional[dict], *,
             now: datetime, cfg: dict | None = None) -> dict[str, Any]:
     """One Path B check: last decision + live tape → the decision now. Pure fn.
 

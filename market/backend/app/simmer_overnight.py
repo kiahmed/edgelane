@@ -38,6 +38,11 @@ def session_date() -> str:
     return datetime.now(_ET).date().isoformat()
 
 
+async def log_call(row: dict) -> bool:
+    """Keep one confirmed Path B call change (spec §9.1). Never read back by the engine."""
+    return await supabase_admin.insert_row("simmer_overnight_calls", row)
+
+
 def display_session(now: Optional[datetime] = None) -> str:
     """The session whose RQ roster is on the watchlist right now. The roster is cleared
     by the next weekday's 07:00 ET import, so overnight and over a weekend the cards keep
@@ -686,6 +691,16 @@ async def refresh_analysis(provider, *, sentiment_by_symbol: Optional[dict] = No
                 scored_by.get(str(row["symbol"]).upper()), now=datetime.now(_ET), cfg=memory_cfg)
         if memory:
             verdict["live"] = memory
+            was = ((row.get("verdict") or {}).get("live") or {}).get("call")
+            if memory.get("call") != was:
+                # Every confirmed call change is kept (spec §9.1) — a record, never read
+                # back by the engine, so a failed write costs nothing but the row.
+                await log_call({
+                    "session_date": session, "symbol": row["symbol"],
+                    "at": memory.get("at") or datetime.now(_ET).isoformat(),
+                    "call": memory.get("call"), "prev_call": was,
+                    "confidence": memory.get("confidence"), "source": memory.get("source"),
+                    "grade": memory.get("grade")})
         # NOTE: this is an INSERT-on-conflict (PostgREST upsert), so the payload
         # must satisfy the table's NOT NULL columns (dir, gap) even though the row
         # already exists — carry them from the row being refreshed. On conflict,

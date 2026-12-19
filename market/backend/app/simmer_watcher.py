@@ -1759,6 +1759,50 @@ def _overnight_alert_action(call: str, conf: float, shown: dict | None, cfg: dic
     return "enter" if strong else "exit"
 
 
+MATRIX_BIAS_SYMBOLS = ("NDX", "SPX")     # RQ movers are Nasdaq-100 names: NDX first
+MATRIX_BIAS_MAX_AGE = 1200.0             # seconds; older than this → no auto bias
+
+
+def matrix_bias(now: datetime | None = None) -> str | None:
+    """The Matrix bias engine's live label (bullish … bearish), from the poller's cache in
+    this same process. None when it hasn't polled recently."""
+    from .poller import state as poller_state
+    now = now or datetime.now(timezone.utc)
+    for sym in MATRIX_BIAS_SYMBOLS:
+        out = poller_state.latest_by_symbol.get(sym) or {}
+        at = poller_state.last_poll_at.get(sym)
+        label = (out.get("bias") or {}).get("bias_label")
+        try:
+            age = (now - datetime.fromisoformat(str(at).replace("Z", "+00:00"))).total_seconds()
+        except (TypeError, ValueError):
+            continue                                     # no poll time → not trusted
+        if label in combiner.BIAS_LABELS and 0 <= age <= MATRIX_BIAS_MAX_AGE:
+            return label
+    return None
+
+
+def resolve_bias(row: dict | None) -> str | None:
+    """A bias row → the label that applies now (auto reads Matrix live). None = no bias."""
+    if not row or not row.get("enabled"):
+        return None
+    label = matrix_bias() if row.get("mode") == "auto" else row.get("bias")
+    return label if label in combiner.BIAS_LABELS else None
+
+
+async def market_biases(session_day: str, users: set[str]) -> dict[str, str] | None:
+    """{user_id: label} for users with a market bias on today (spec §9.2). No row, or a
+    row turned off, means no bias. None on a failed read."""
+    if not users:
+        return {}
+    rows = await supabase_admin.select_many(
+        "simmer_market_bias", "user_id,enabled,mode,bias",
+        {"session_date": f"eq.{session_day}", "user_id": f"in.({','.join(sorted(users))})"})
+    if rows is None:
+        return None
+    out = {str(r["user_id"]): resolve_bias(r) for r in rows}
+    return {u: b for u, b in out.items() if b}
+
+
 def _contradicts(structure: str, call: str) -> bool:
     """Does the overnight call take back a regular pick? The other side does, and so does
     wait/skip. An iron condor already holds both sides, so a sell call never reverses it
@@ -1853,6 +1897,11 @@ async def overnight_alert_fanout(session: str) -> int:
         return 0
     opted_out = {str(r["user_id"]) for r in srows
                  if r.get("user_id") and r.get("notify_overnight") is False}
+    biases = await market_biases(session_day, {u for u, _ in people})
+    if biases is None:          # never hold back alerts (exits included) over a bias read
+        log.warning("[overnight] market-bias read failed — alerting the engine's call this tick")
+        biases = {}
+    now_et = datetime.now(_EASTERN)
     an_by = {str(a.get("symbol") or "").upper(): a
              for a in await supabase_admin.list_simmer_overnight_analysis(session) or []}
 
@@ -1888,11 +1937,13 @@ async def overnight_alert_fanout(session: str) -> int:
             continue
         row = live_rows[symbol]
         live = row["verdict"]["live"]
-        call, conf = str(live["call"]), float(live.get("confidence") or 0)
         mine = held.get((uid, symbol)) or []
         shown = None
         if mine:
             shown = {**mine[0], "call": str(mine[0].get("structure") or "")}
+        # The user's market bias for today, if they set one (spec §9.2); none → the call.
+        holding = shown["call"] if shown and shown.get("state") != "exit" else None
+        call, conf, bias_why = combiner.biased_call(live, biases.get(uid), now_et, holding)
         action = _overnight_alert_action(call, conf, shown, alert_cfg)
         if action is None:
             continue
@@ -1904,6 +1955,7 @@ async def overnight_alert_fanout(session: str) -> int:
             "sentiment": llm.get("web_social_sentiment"), "sustain": llm.get("sustain"),
             "call": call, "confidence": round(conf, 2), "source": live.get("source"),
             "dir": row.get("dir"), "gap": row.get("gap"),
+            "grade": live.get("grade"), "bias": biases.get(uid),
         }
         if action == "update":
             await supabase_admin.update_rows(
@@ -1912,7 +1964,7 @@ async def overnight_alert_fanout(session: str) -> int:
             continue
         if shown and shown["call"] != call:
             was, is_ = _CALL_NAME.get(shown["call"], shown["call"]), _CALL_NAME.get(call, call)
-            why = _plain_calls(str((live.get("reasons") or [""])[0]))
+            why = bias_why or _plain_calls(str((live.get("reasons") or [""])[0]))
             payload["exit" if action == "exit" else "changed"] = {
                 "from_structure": shown["call"], "to_structure": call, "to_decision": call,
                 "reason": f"Was {was}, now {is_}" + (f": {why}" if why else ""),

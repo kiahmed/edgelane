@@ -4,6 +4,8 @@ import {
 	maxLoss,
 	mondayOf,
 	summarize,
+	viewCarried,
+	viewTrades,
 	weekLabel,
 	weekTrades,
 	type PaperTrade,
@@ -84,5 +86,34 @@ describe('paper account math', () => {
 		expect(
 			summarize([t({ pnl: 30 })], 10000, { pnl: -100, backtest: -40, trades: 4, wins: 1 })
 		).toMatchObject({ balance: 9930, realized: -70, closed: 5, wins: 2, winRate: 0.4, backtest: -40 });
+	});
+
+	it('each view is one strategy and one variant', () => {
+		const rows = [
+			t({ id: 'cb' }),
+			t({ id: 'cx', variant: 'bias' }),
+			t({ id: 'db', kind: 'debit', variant: 'base', structure: 'buy_bull_call' }),
+			t({ id: 'dx', kind: 'debit', variant: 'bias', structure: 'buy_bull_call' })
+		];
+		const ids = (s: 'credit' | 'debit' | 'all', b: boolean) => viewTrades(rows, s, b).map((r) => r.id);
+		expect(ids('credit', false)).toEqual(['cb']);
+		expect(ids('credit', true)).toEqual(['cx']);
+		expect(ids('debit', true)).toEqual(['dx']);
+		expect(ids('all', false)).toEqual(['cb', 'db']);
+	});
+
+	it('carried totals follow the view', () => {
+		const c = [
+			{ kind: 'credit', variant: 'base', pnl: 10, backtest_pnl: 0, trades: 2, wins: 1 },
+			{ kind: 'debit', variant: 'base', pnl: -5, backtest_pnl: 0, trades: 1, wins: 0 },
+			{ kind: 'credit', variant: 'bias', pnl: 40, backtest_pnl: 0, trades: 2, wins: 2 }
+		] as const;
+		expect(viewCarried([...c], 'credit', true)).toEqual({ pnl: 40, backtest: 0, trades: 2, wins: 2 });
+		expect(viewCarried([...c], 'all', false).pnl).toBe(5);
+	});
+
+	it('a debit spread risks what was paid', () => {
+		expect(maxLoss(t({ kind: 'debit', structure: 'buy_bull_call', entry_credit: 0.45 }))).toBe(45);
+		expect(maxLoss(t({ entry_credit: 0.4 }))).toBe(60);
 	});
 });

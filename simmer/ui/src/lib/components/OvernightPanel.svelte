@@ -4,12 +4,12 @@
 	// call (data.verdict) plus the ordered steps that produced it (data.verdict.steps).
 	// No second opinion, no mode toggle: the card shows the one call and, beneath it,
 	// the factors in sequence, then the premium tables as optional detail.
-	import type { OvernightData } from '$lib/types';
+	import type { OvernightData, OvernightVerdict } from '$lib/types';
 	import { etTime } from '$lib/fmt';
 
 	let { data }: { data: OvernightData } = $props();
 
-	const v = $derived(data.verdict ?? { call: 'wait', confidence: 0, steps: [] });
+	const v = $derived<OvernightVerdict>(data.verdict ?? { call: 'wait', confidence: 0, steps: [] });
 	const CALL_LABEL: Record<string, string> = {
 		sell_bear_call: 'Sell bear-call',
 		sell_bull_put: 'Sell bull-put',
@@ -26,6 +26,12 @@
 					: 'call--wait'
 	);
 	const steps = $derived(v.steps ?? []);
+	const GRADE_TIP: Record<string, string> = {
+		A: 'Steady: no flips, no wobble, the stock kept its move',
+		B: 'Wavered: one flip, a near-flip, or the stock gave back half its move',
+		C: 'Choppy: the call flipped two or more times today',
+		new: 'Too early to grade: under 15 minutes old, or before 10:00'
+	};
 	const STEP_LABEL: Record<string, string> = {
 		setup: 'Setup',
 		premium: 'Premium & tape',
@@ -52,7 +58,13 @@
 			{#if data.as_of}<span class="call-time" title="when this call was last computed">{etTime(data.as_of)}</span>{/if}
 			<span class="call-label">{CALL_LABEL[v.call] ?? v.call}</span>
 		</span>
-		<span class="call-conf">confidence {v.confidence}%</span>
+		<span class="call-conf">
+			{#if v.grade && (v.call === 'sell_bull_put' || v.call === 'sell_bear_call')}<span
+					class="grade grade--{v.grade}"
+					title={GRADE_TIP[v.grade] ?? ''}>{v.grade === 'new' ? 'new' : `grade ${v.grade}`}</span
+				>{/if}
+			confidence {v.confidence}%</span
+		>
 	</div>
 
 	<!-- 2. Thesis -->
@@ -143,6 +155,25 @@
 	.call-conf {
 		font-size: 0.72rem;
 		opacity: 0.8;
+	}
+	.grade {
+		margin-right: 0.4rem;
+		padding: 0 0.35rem;
+		border-radius: 4px;
+		font-weight: 700;
+		border: 1px solid rgba(148, 163, 184, 0.4);
+	}
+	.grade--A {
+		color: #86efac;
+		border-color: rgba(34, 197, 94, 0.5);
+	}
+	.grade--B {
+		color: #fcd34d;
+		border-color: rgba(245, 158, 11, 0.5);
+	}
+	.grade--C {
+		color: #fda4af;
+		border-color: rgba(244, 63, 94, 0.5);
 	}
 	.call--bear {
 		border-color: rgba(244, 63, 94, 0.5);

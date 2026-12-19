@@ -7,6 +7,7 @@
 	// the already-analyzed result, and only tighten (never loosen) the floors.
 	import { settingsStore, PRESETS, type Preset } from '$lib/stores/settings.svelte';
 	import { toast } from '$lib/stores/toast.svelte';
+	import MarketBiasSettings from './MarketBiasSettings.svelte';
 
 	const s = $derived(settingsStore.settings);
 
@@ -125,6 +126,8 @@
 			/>
 		</label>
 	</div>
+
+	<MarketBiasSettings />
 
 	<!-- Notifications -->
 	<div class="card p-4">

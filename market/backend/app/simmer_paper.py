@@ -11,6 +11,11 @@ side. Every open position is bought back 5 minutes before the real close (Tradie
 calendar: 15:55, 12:55 on a half day, no trading on a holiday). A position whose
 options expired first is settled at what it was worth at that day's close.
 
+Each position is kept in two variants — `base` (the engine's call) and `bias` (the user's
+market bias for today applied, `combiner.biased_call`; identical when none is set) — and
+each credit spread has a debit shadow (TWIN), open exactly while its credit is open.
+Shadows and the bias variant never touch the credit/base balance; the page picks the view.
+
 Who: the same names the user gets Path B alerts on — their RQ list (watchlist rows with
 the overnight overlay) — for every user with the paper account on. A position already
 open is still managed and closed if the name leaves that list. Any failed read skips
@@ -30,7 +35,12 @@ log = logging.getLogger("edgelane.simmer.paper")
 
 STARTING_BALANCE = 10_000
 CLOSE_BEFORE_MIN = 5                   # every open position is bought back 5 min before the close
-_SIDE = {"sell_bull_put": "put", "sell_bear_call": "call"}
+# credit spread → its debit shadow (same direction, spec §9.3); option side per structure
+TWIN = {"sell_bull_put": "buy_bull_call", "sell_bear_call": "buy_bear_put"}
+_SIDE = {"sell_bull_put": "put", "sell_bear_call": "call",
+         "buy_bull_call": "call", "buy_bear_put": "put"}
+VARIANTS = ("base", "bias")
+SHADOW_WINDOW_SEC = 900                # a debit shadow not priced within 15 min of its credit is skipped
 _closes: dict[str, tuple[int, int]] = {}
 
 
@@ -76,30 +86,46 @@ async def close_on(provider, sym: str, day: str) -> float | None:
     return None
 
 
-def legs(spot: float, chain: list[dict], call: str) -> tuple[float, float] | None:
-    """(short, long) strikes: the nearest OTM strike on the sold side and the next one out."""
-    otm = pt.pick_otm_side(float(spot), chain, _SIDE[call], n=2)
-    return (otm[0], otm[1]) if len(otm) == 2 else None
+def kind_of(structure: str) -> str:
+    return "debit" if structure.startswith("buy_") else "credit"
+
+
+def legs(spot: float, chain: list[dict], structure: str) -> tuple[float, float] | None:
+    """(sold, bought) strikes. Credit: sell the nearest OTM strike, buy one further out.
+    Debit: buy the nearest OTM strike (nearest the money), sell one further out."""
+    otm = pt.pick_otm_side(float(spot), chain, _SIDE[structure], n=2)
+    if len(otm) < 2:
+        return None
+    return (otm[0], otm[1]) if kind_of(structure) == "credit" else (otm[1], otm[0])
+
+
+def mark(chain: list[dict], structure: str, short: float, long: float) -> float | None:
+    """What the spread is worth now, per share (> 0 when priced): the credit to open /
+    debit to close a credit spread, the debit to open / value of a debit spread."""
+    mids = pt.premium_map(chain, [short, long], _SIDE[structure])
+    s_, l_ = mids.get(pt.strike_key(short)), mids.get(pt.strike_key(long))
+    if s_ is None or l_ is None:
+        return None
+    return round((s_ - l_) if kind_of(structure) == "credit" else (l_ - s_), 2)
 
 
 def spread_mid(chain: list[dict], call: str, short: float, long: float) -> float | None:
-    """The vertical's mid (short mid − long mid), or None when a leg has no quote."""
-    mids = pt.premium_map(chain, [short, long], _SIDE[call])
-    s, l_ = mids.get(pt.strike_key(short)), mids.get(pt.strike_key(long))
-    if s is None or l_ is None:
-        return None
-    return round(s - l_, 2)
+    return mark(chain, call, short, long)
 
 
-def pnl(credit: float, debit: float, qty: int = 1) -> float:
-    return round((float(credit) - float(debit)) * 100 * int(qty), 2)
+def pnl(entry: float, exit_: float, qty: int = 1, kind: str = "credit") -> float:
+    """Dollars: credit keeps what it sold for less what it cost to close; debit the reverse."""
+    per = float(entry) - float(exit_) if kind == "credit" else float(exit_) - float(entry)
+    return round(per * 100 * int(qty), 2)
 
 
 def intrinsic(trade: dict, spot: float) -> float:
-    """What the spread is worth at expiry: how far the short strike is in the money, capped
-    at the width. Settles a position whose options expired before it was bought back."""
+    """What the spread is worth at expiry, capped at the width. Settles a position whose
+    options expired before it was closed."""
     short, long_ = float(trade["short_strike"]), float(trade["long_strike"])
-    itm = short - float(spot) if trade["structure"] == "sell_bull_put" else float(spot) - short
+    spot, st = float(spot), trade["structure"]
+    itm = {"sell_bull_put": short - spot, "sell_bear_call": spot - short,
+           "buy_bull_call": spot - long_, "buy_bear_put": long_ - spot}[st]
     return round(min(max(itm, 0.0), abs(short - long_)), 2)
 
 
@@ -164,21 +190,23 @@ async def roll_off() -> int | None:
     return n
 
 
-async def _close(trade: dict, debit: float, spot: Any, reason: str, call: str) -> bool:
+async def _close(trade: dict, price: float, spot: Any, reason: str, call: str,
+                 grade: str | None) -> bool:
     return await supabase_admin.update_rows(
         "simmer_paper_trades", {"id": f"eq.{trade['id']}", "status": "eq.open"},
-        {"status": "closed", "exit_debit": debit, "exit_at": datetime.now(timezone.utc).isoformat(),
-         "exit_spot": spot, "exit_reason": reason, "exit_call": call,
-         "pnl": pnl(trade["entry_credit"], debit, trade.get("qty") or 1)})
+        {"status": "closed", "exit_debit": price, "exit_at": datetime.now(timezone.utc).isoformat(),
+         "exit_spot": spot, "exit_reason": reason, "exit_call": call, "exit_grade": grade,
+         "pnl": pnl(trade["entry_credit"], price, trade.get("qty") or 1,
+                    trade.get("kind") or kind_of(trade["structure"]))})
 
 
 async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
     """One paper-trading pass, right after the alert fan-out. Returns trades opened + closed."""
-    from .simmer_watcher import _overnight_alert_action     # the alert's own rule
+    from .simmer_watcher import _overnight_alert_action, market_biases   # the alert's own rule
     ch, cm = await session_close(provider, session)
-    cut = ch * 60 + cm - CLOSE_BEFORE_MIN
-    after_close = now_et.hour * 60 + now_et.minute >= ch * 60 + cm
-    closing = now_et.hour * 60 + now_et.minute >= cut
+    minute = now_et.hour * 60 + now_et.minute
+    after_close = minute >= ch * 60 + cm
+    closing = minute >= ch * 60 + cm - CLOSE_BEFORE_MIN
     accounts = await select_all("simmer_paper_accounts", "user_id,paper_enabled", {}, "user_id.asc")
     trades = await select_all(
         "simmer_paper_trades", "*",
@@ -189,9 +217,15 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
         return 0
     users = sorted(str(a["user_id"]) for a in accounts)
     enabled = {str(a["user_id"]) for a in accounts if a.get("paper_enabled")}
-    last: dict[tuple[str, str], dict] = {}
+    Key = tuple[str, str, str]
+    credit: dict[Key, dict] = {}            # the newest credit position today (or still open)
+    debit: dict[Key, dict] = {}             # the open debit shadow
     for t in trades:
-        last[(str(t["user_id"]), t["symbol"])] = t       # entry_at asc → the newest wins
+        k = (str(t["user_id"]), t["symbol"], t.get("variant") or "base")
+        if (t.get("kind") or "credit") == "credit":
+            credit[k] = t                                  # entry_at asc → the newest wins
+        elif t["status"] == "open":
+            debit[k] = t
 
     rows: dict[str, dict] = {}
     if open_ and not closing:
@@ -202,6 +236,8 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
             if live.get("call") and combiner.seconds_since(live.get("read_at"), now) <= max_gap:
                 rows[str(r["symbol"]).upper()] = r
     owners: set[tuple[str, str]] = set()
+    biases: dict[str, str] = {}
+    bias_ok = True
     if rows:
         watch = await select_all(
             "simmer_watchlist", "user_id,symbol,overrides",
@@ -218,31 +254,62 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
                     "simmer_paper_accounts", {"user_id": uid}, "user_id"):
                 users.append(uid)
                 enabled.add(uid)
+        got = await market_biases(session, set(users))
+        if got is None:       # base trades go on; the bias view waits for the next tick
+            log.warning("[paper] market-bias read failed — bias view skipped this tick")
+            bias_ok = False
+        else:
+            biases = got
     cfg = simmer_config.overnight_alert()
 
-    # symbol → [(what, user, their position)], what = open | exit | flip | close
-    todo: dict[str, list[tuple[str, str, dict | None]]] = {}
+    # credit decisions: symbol → [(what, key, position, call, why)], what = open|exit|flip|close
+    todo: dict[str, list[tuple[str, Key, dict | None, str]]] = {}
+    keys: set[Key] = set(debit)
     for uid in users:
-        for sym in sorted({s for (u, s) in set(last) | owners if u == uid}):
-            t = last.get((uid, sym))
-            is_open = bool(t and t["status"] == "open")
-            if is_open and str(t["expiration"]) < session:        # expired: settle it now
-                todo.setdefault(sym, []).append(("close", uid, t))
-                continue
-            if closing or sym not in rows or ((uid, sym) not in owners and not is_open):
-                if is_open and closing:
-                    todo.setdefault(sym, []).append(("close", uid, t))
-                continue
-            live = rows[sym]["verdict"]["live"]
-            action = _overnight_alert_action(
-                str(live["call"]), float(live.get("confidence") or 0), shown(t), cfg)
-            if action == "enter" and uid not in enabled:      # paper off: only wind down
-                if is_open:
-                    todo.setdefault(sym, []).append(("exit", uid, t))
-            elif action == "enter":
-                todo.setdefault(sym, []).append(("flip" if is_open else "open", uid, t))
-            elif action == "exit" and is_open:
-                todo.setdefault(sym, []).append(("exit", uid, t))
+        syms = {s for (u, s, _) in set(credit) | set(debit) if u == uid} | \
+               {s for (u, s) in owners if u == uid}
+        for sym in sorted(syms):
+            for variant in VARIANTS:
+                k = (uid, sym, variant)
+                keys.add(k)
+                if variant == "bias" and not bias_ok:
+                    continue
+                t = credit.get(k)
+                is_open = bool(t and t["status"] == "open")
+                if is_open and str(t["expiration"]) < session:   # expired: settle it now
+                    todo.setdefault(sym, []).append(("close", k, t, "close"))
+                    continue
+                if closing or sym not in rows or ((uid, sym) not in owners and not is_open):
+                    if is_open and closing:
+                        todo.setdefault(sym, []).append(("close", k, t, "close"))
+                    continue
+                live = rows[sym]["verdict"]["live"]
+                if variant == "bias":
+                    call, conf, _ = combiner.biased_call(
+                        live, biases.get(uid), now_et, t["structure"] if is_open else None)
+                else:
+                    call, conf = str(live["call"]), float(live.get("confidence") or 0)
+                action = _overnight_alert_action(call, conf, shown(t), cfg)
+                if action == "enter" and uid not in enabled:      # paper off: only wind down
+                    if is_open:
+                        todo.setdefault(sym, []).append(("exit", k, t, call))
+                elif action == "enter":
+                    todo.setdefault(sym, []).append(("flip" if is_open else "open", k, t, call))
+                elif action == "exit" and is_open:
+                    todo.setdefault(sym, []).append(("exit", k, t, call))
+    def shadow_due(k: Key) -> bool:
+        """A credit open with no shadow, that may still get one (spec §9.3)."""
+        c = credit.get(k)
+        return bool(c and c["status"] == "open" and not debit.get(k) and not closing
+                    and k[0] in enabled and combiner.seconds_since(
+                        c.get("entry_at"), datetime.now(timezone.utc)) <= SHADOW_WINDOW_SEC
+                    and (k[2] != "bias" or bias_ok))
+
+    for k in keys:                       # a debit shadow out of step with its credit → fix it
+        c, d = credit.get(k), debit.get(k)
+        c_open = c["structure"] if c and c["status"] == "open" else None
+        if (d and d["structure"] != TWIN.get(c_open)) or shadow_due(k):
+            todo.setdefault(k[1], [])
     if not todo:
         return 0
 
@@ -250,7 +317,7 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
     for sym, jobs in todo.items():
         row = rows.get(sym) or {}
         live = (row.get("verdict") or {}).get("live") or {}
-        call = str(live.get("call") or "close")
+        grade_now = live.get("grade")
         spot = None
         try:
             spot = (await provider.quote(sym)).get("last")
@@ -267,39 +334,69 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
                     chains[exp] = []
             return chains[exp]
 
-        for kind, uid, t in jobs:
-            if kind in ("close", "exit", "flip") and t:
-                exp_day = str(t["expiration"])
-                if exp_day < session:                  # expired: settle at that day's close
-                    px = await close_on(provider, sym, exp_day)
-                    debit = intrinsic(t, px) if px else None
-                else:
-                    debit = spread_mid(await chain_for(exp_day), t["structure"],
-                                       float(t["short_strike"]), float(t["long_strike"]))
-                    if debit is None and exp_day == session and after_close and spot:
-                        debit = intrinsic(t, spot)     # expiring now: the closing price settles it
-                if debit is None:
+        async def value(t: dict) -> float | None:
+            exp_day = str(t["expiration"])
+            if exp_day < session:                          # expired: that day's close settles it
+                px = await close_on(provider, sym, exp_day)
+                return intrinsic(t, px) if px else None
+            v = mark(await chain_for(exp_day), t["structure"],
+                     float(t["short_strike"]), float(t["long_strike"]))
+            if v is None and exp_day == session and after_close and spot:
+                v = intrinsic(t, spot)                     # expiring now: the close settles it
+            return v
+
+        async def open_new(k: Key, structure: str, exp: str | None = None) -> dict | None:
+            exp = exp or str(row.get("expiration") or session)
+            chain = await chain_for(exp)
+            pick = legs(spot, chain, structure) if spot and structure in _SIDE else None
+            price = mark(chain, structure, *pick) if pick else None
+            if not pick or price is None or price <= 0:
+                log.warning("[paper] no tradeable %s on %s — retrying", structure, sym)
+                return None
+            new = {"user_id": k[0], "symbol": sym, "session_date": session,
+                   "structure": structure, "kind": kind_of(structure), "variant": k[2],
+                   "expiration": exp, "short_strike": pick[0], "long_strike": pick[1], "qty": 1,
+                   "entry_credit": price, "entry_at": datetime.now(timezone.utc).isoformat(),
+                   "entry_conf": round(float(live.get("confidence") or 0), 2),
+                   "entry_spot": spot, "entry_grade": grade_now, "status": "open"}
+            return new if await supabase_admin.insert_row("simmer_paper_trades", new) else None
+
+        why_closed: dict[Key, tuple[str, str]] = {}
+        for what, k, t, call in jobs:
+            if what in ("close", "exit", "flip") and t:
+                px = await value(t)
+                if px is None:
                     log.warning("[paper] no quote to close %s %s — retrying", sym, t["structure"])
                     continue
-                reason = {"close": "close", "exit": "exit", "flip": "flip"}[kind]
-                if not await _close(t, debit, spot, reason, call):
+                if not await _close(t, px, spot, what, call, grade_now):
                     continue
+                credit[k] = {**t, "status": "closed", "exit_reason": what, "exit_call": call}
+                why_closed[k] = (what, call)
                 done += 1
-            if kind in ("open", "flip"):
-                exp = str(row.get("expiration") or session)
-                chain = await chain_for(exp)
-                pick = legs(spot, chain, call) if spot and call in _SIDE else None
-                credit = spread_mid(chain, call, *pick) if pick else None
-                if not pick or credit is None or credit <= 0:
-                    log.warning("[paper] no tradeable %s on %s — retrying", call, sym)
+            if what in ("open", "flip"):
+                new = await open_new(k, call)
+                if new:
+                    credit[k] = new
+                    done += 1
+
+        # Debit shadows follow their credit: open while it is open, closed when it closes.
+        for k in [k for k in keys if k[1] == sym]:
+            c, d = credit.get(k), debit.get(k)
+            c_open = c["structure"] if c and c["status"] == "open" else None
+            want = TWIN.get(c_open) if c_open else None
+            if d and d["structure"] != want:
+                px = await value(d)
+                if px is None:
                     continue
-                if await supabase_admin.insert_row("simmer_paper_trades", {
-                        "user_id": uid, "symbol": sym, "session_date": session,
-                        "structure": call, "expiration": exp,
-                        "short_strike": pick[0], "long_strike": pick[1], "qty": 1,
-                        "entry_credit": credit, "entry_at": datetime.now(timezone.utc).isoformat(),
-                        "entry_conf": round(float(live.get("confidence") or 0), 2),
-                        "entry_spot": spot}):
+                what, call = why_closed.get(k, ("close" if closing else "exit", "close"))
+                if await _close(d, px, spot, what, call, grade_now):
+                    debit.pop(k, None)
+                    d = None
+                    done += 1
+            # A shadow opens with its credit (or on a retry soon after), for a user with paper on
+            # — never for a credit that was already open before, at an unrelated price.
+            if want and not d and shadow_due(k):
+                if await open_new(k, want, str(c["expiration"])):     # same expiry as its credit
                     done += 1
     if done:
         log.info("[paper] %d paper trade(s) placed or closed", done)

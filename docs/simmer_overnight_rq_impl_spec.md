@@ -311,3 +311,88 @@ No per-minute premium recording (3 readings/day). No LLM-computed numbers. No ca
 promoting a trade the engine disallows (outside blended-promote). No framework
 dependency (thin adapter, mirrors reflex's gemini/openai split). Thresholds live in the
 DB and are graded, never hardcoded guesses.
+
+---
+
+## 9. Enhancement 2026-12-18 — consistency grade, market bias, paper-account views
+
+**Goal.** Out of the RQ movers, pick out the ones whose premiums and price agree and hold
+steady, and get premium out of those for the day — not the ones the engine flips back
+and forth on. Path B keeps every RQ name; this only adds a grade, an optional market
+bias, and ways to see what each would have done in the paper account.
+
+### 9.1 Consistency grade (A / B / C), live, system-wide
+
+The engine's own confirmed decision is the unit — no second premium analysis. The
+running decision (`verdict.live`) now also counts, from the open:
+
+| Field | Meaning |
+|---|---|
+| `flips` | confirmed changes AWAY from a sell call (stand-down or reversal). wait↔skip and the first commitment (wait → sell) don't count. |
+| `wobbles` | near-flips: while holding a sell call the engine started leaning another way but it never confirmed. |
+| `side.best` | the stock's best price for the current sell call since it was made (highest for a bull put, lowest for a bear call). |
+| `giveback_since` | when the stock first gave back half of that best move (move of at least 0.5%); cleared when it recovers. |
+
+Grade, recomputed every check (`verdict.live.grade`):
+
+| Grade | Rule |
+|---|---|
+| — | no sell call (wait / skip) |
+| **C** | 2+ flips today — it doesn't know where it's going |
+| **new** | the call is under 15 min old, or it is before 10:00 (gap direction often turns around 10) |
+| **B** | 1 flip, or a near-flip, or the stock gave back half its move |
+| **A** | none of the above: the call held, premium and price stayed with it |
+
+The grade is shown on the card, carried on every Path B alert, and stamped on every
+paper trade (grade when opened → grade when closed). It does **not** block or close
+trades on its own; trades happen as they do today. Every confirmed call change is also
+written to `simmer_overnight_calls` (a few rows per name per day), kept 90 days.
+
+### 9.2 Market bias (per user, per day)
+
+Settings → **Market bias today**: a toggle, then a source:
+
+- **Auto** — read live from the Matrix bias engine (NDX, else SPX), the same label
+  Matrix shows: bullish / mild bullish / neutral / mild bearish / bearish. If Matrix
+  hasn't polled in 20 min, no bias applies until it does.
+- **Manual** — pick one of the same five labels.
+
+Stored per user per trading day (`simmer_market_bias`); nothing to reset — the next day
+has no row, so it starts off and blank. It acts only **from 10:30 ET**, only for that
+user (their alerts and their paper account; the shared engine call and card don't change):
+
+| Bias | New entry against it | Held call against it |
+|---|---|---|
+| bullish / bearish | blocked (held as wait, "against today's market bias") | closed once the stock gave back half its best move and that held 3 min |
+| mild bullish / mild bearish | allowed | same early close |
+| neutral, off, or before 10:30 | allowed | normal engine exit |
+
+Calls with the bias are never touched. "Against": a bear call on a bullish day, a bull
+put on a bearish day.
+
+Worked example (2026-12-18, bullish day): MU bear call sold 09:32 ≈ $792, MU low ≈ $767
+at 10:30, then followed the market up. The early close fires ≈ 11:10 ≈ +$85 instead of the
+actual 13:19 stand-down at −$24.
+
+### 9.3 Paper account: variants and debit shadow trades
+
+- Every paper position is recorded in two **variants**: `base` (the engine call, no
+  bias) and `bias` (the user's bias applied). With no bias set they are identical.
+- Each credit spread gets a **debit shadow**: a bull put also buys a bull call debit
+  spread, a bear call also buys a bear put — same direction, same width, the strike
+  nearest the money bought, opened and closed at the same moments. Shadows never touch
+  the credit balance.
+- Performance tab: a **Strategy** dropdown next to the calendar (Credit / Debit / All)
+  and a **With market bias** checkbox, shown once the user has set a bias on any day,
+  checked by default. Unchecked shows what the same days did without the bias; days
+  with no bias are the same either way. Trades from before this change were copied
+  into the bias view once, so each view is a plain filter.
+- A debit shadow opens with its credit (retried for up to 15 min if it can't be
+  priced), only while paper trading is on.
+- The 07:00 roll-off keeps 90 days and folds older trades into the account per
+  strategy and variant (`carried_by`), so every view's balance stays exact.
+
+### 9.4 Not in this change
+
+Waiting for an A before entering, and closing on a lost A without a bias — both
+deliberately left off; the grade on every paper trade will show whether they would pay.

@@ -329,6 +329,13 @@ def _no_real_services(monkeypatch):
     monkeypatch.setattr(supabase_admin, "insert_row_ignore_duplicates", _no_supabase)
     monkeypatch.setattr(supabase_admin, "insert_row", _no_supabase)
     monkeypatch.setattr(simmer_events, "_get_publisher", _no_pubsub)
+    # The Path B call log is a best-effort record of each call change: a no-op here
+    # (tests that check it stub simmer_overnight.log_call themselves).
+    from app import simmer_overnight
+
+    async def _no_log(row):
+        return True
+    monkeypatch.setattr(simmer_overnight, "log_call", _no_log)
     yield
 
 

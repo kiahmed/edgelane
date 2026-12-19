@@ -3,6 +3,7 @@
 	import { etTime } from '$lib/fmt';
 	import {
 		addWeeks,
+		BIAS_LABEL,
 		EXIT_LABEL,
 		maxLoss,
 		mondayOf,
@@ -10,25 +11,42 @@
 		summarize,
 		todayET,
 		usd,
+		viewCarried,
+		viewTrades,
 		weekLabel,
 		weekTrades,
+		type BiasDay,
 		type PaperAccount,
-		type PaperTrade
+		type PaperCarried,
+		type PaperTrade,
+		type Strategy
 	} from '$lib/paper';
 
-	let { account, trades }: { account: PaperAccount; trades: PaperTrade[] } = $props();
+	let {
+		account,
+		trades,
+		carried = [],
+		biasDays = []
+	}: { account: PaperAccount; trades: PaperTrade[]; carried?: PaperCarried[]; biasDays?: BiasDay[] } =
+		$props();
 
 	const thisWeek = mondayOf(todayET());
 	let week = $state(thisWeek);
-	const sum = $derived(
-		summarize(trades, account.starting_balance, {
-			pnl: account.carried_pnl,
-			backtest: account.carried_backtest_pnl,
-			trades: account.carried_trades,
-			wins: account.carried_wins
-		})
+	let strategy = $state<Strategy>('credit');
+	// "With market bias" is offered once you've set a bias on any day, and is on by default;
+	// unchecked shows every day as the engine traded it without the bias. Days with no bias
+	// are the same either way. One choice for the whole account, so totals never depend on
+	// the week being viewed.
+	let withBias = $state(true);
+	const weekBias = $derived(
+		biasDays.filter((d) => d.session_date >= week && d.session_date < addWeeks(week, 1))
 	);
-	const rows = $derived(weekTrades(trades, week));
+	const biased = $derived(withBias && biasDays.length > 0);
+	const shown = $derived(viewTrades(trades, strategy, biased));
+	const sum = $derived(summarize(shown, account.starting_balance, viewCarried(carried, strategy, biased)));
+	const rows = $derived(weekTrades(shown, week));
+	const biasNote = (d: BiasDay) =>
+		d.mode === 'auto' ? 'auto (Matrix)' : (BIAS_LABEL[d.bias ?? ''] ?? d.bias ?? '');
 	const weekPnl = $derived(
 		Math.round(rows.reduce((s, t) => s + (t.status === 'closed' ? Number(t.pnl ?? 0) : 0), 0) * 100) / 100
 	);
@@ -104,6 +122,22 @@
 			{#if week !== thisWeek}
 				<button class="btn" type="button" onclick={() => (week = thisWeek)}>This week</button>
 			{/if}
+			<select class="week-pick" bind:value={strategy} aria-label="Strategy">
+				<option value="credit">Credit spreads</option>
+				<option value="debit">Debit spreads</option>
+				<option value="all">All</option>
+			</select>
+			{#if biasDays.length}
+				<label
+					class="flex items-center gap-1.5 text-[0.74rem] text-slate-300"
+					title={weekBias.length
+						? weekBias.map((d) => `${day(d.session_date)}: ${biasNote(d)}`).join('\n')
+						: 'No bias set this week — same trades either way'}
+				>
+					<input type="checkbox" bind:checked={withBias} />
+					With market bias
+				</label>
+			{/if}
 			<div class="ml-auto text-right text-[0.74rem] text-slate-400">
 				Week: <span class="font-semibold {pnlClass(weekPnl)}">{usd(weekPnl, true)}</span>
 				· {weekWins}/{weekClosed} wins · {rows.length} trade{rows.length === 1 ? '' : 's'}
@@ -120,8 +154,9 @@
 							<th class="py-1.5 pr-2">Day</th>
 							<th class="pr-2">Ticker</th>
 							<th class="pr-2">Trade</th>
-							<th class="pr-2 text-right">Sold</th>
-							<th class="pr-2 text-right">Bought back</th>
+							<th class="pr-2 text-right">Opened</th>
+							<th class="pr-2 text-right">Closed</th>
+							<th class="pr-2" title="consistency grade when opened → when closed">Grade</th>
 							<th class="pr-2">Why closed</th>
 							<th class="text-right">P&amp;L</th>
 						</tr>
@@ -151,6 +186,11 @@
 										<span class="block text-[0.65rem] text-slate-500">{etTime(t.exit_at)}</span>
 									{/if}
 								</td>
+								<td class="pr-2 whitespace-nowrap text-slate-300">
+									{#if t.entry_grade || t.exit_grade}
+										{t.entry_grade ?? '—'}{#if t.status === 'closed'} → {t.exit_grade ?? '—'}{/if}
+									{:else}—{/if}
+								</td>
 								<td class="pr-2 text-slate-400">{t.exit_reason ? EXIT_LABEL[t.exit_reason] : '—'}</td>
 								<td class="text-right font-mono font-semibold {pnlClass(t.pnl)}">
 									{t.status === 'open' ? '—' : usd(t.pnl, true)}
@@ -167,7 +207,11 @@
 		Every overnight-mover (RelativeQs) call is traded here: one contract of the credit spread one
 		strike wide at the nearest out-of-the-money strike, filled at the mid when the alert fires. It is
 		bought back when the call turns off or flips, and every position is closed 5 minutes before the
-		close (3:55 PM ET, 12:55 PM on a half day). No fees. Rows marked backtest were replayed from the engine's recorded calls at real traded prices.
+		close (3:55 PM ET, 12:55 PM on a half day). No fees. Each one also has a debit spread the same
+		direction (bull call for a bull put, bear put for a bear call), bought nearest the money and
+		closed with it — pick Debit spreads to see those (from Dec 21, 2026). Grade: A held steady, B
+		wavered once, C flipped twice or more, new = too early to tell. Rows marked backtest were
+		replayed from the engine's recorded calls at real traded prices.
 	</p>
 </div>
 

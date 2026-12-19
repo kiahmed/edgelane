@@ -4,19 +4,28 @@
 	import PaperAccountView from '$lib/components/PaperAccountView.svelte';
 	import BrokerageSettings from '$lib/components/BrokerageSettings.svelte';
 	import { getJSON, errorMessage } from '$lib/api';
-	import type { PaperAccount, PaperTrade } from '$lib/paper';
+	import type { BiasDay, PaperAccount, PaperCarried, PaperTrade } from '$lib/paper';
 
 	let tab = $state<'paper' | 'brokerage'>('paper');
 	let account = $state<PaperAccount | null>(null);
 	let trades = $state<PaperTrade[]>([]);
+	let carried = $state<PaperCarried[]>([]);
+	let biasDays = $state<BiasDay[]>([]);
 	let error = $state<string | null>(null);
 	let loading = $state(true);
 
 	async function load() {
 		try {
-			const res = await getJSON<{ account: PaperAccount; trades: PaperTrade[] }>('/simmer/paper');
+			const res = await getJSON<{
+				account: PaperAccount;
+				trades: PaperTrade[];
+				carried?: PaperCarried[];
+				bias_days?: BiasDay[];
+			}>('/simmer/paper');
 			account = res.account;
 			trades = res.trades ?? [];
+			carried = res.carried ?? [];
+			biasDays = res.bias_days ?? [];
 			error = null;
 		} catch (e) {
 			error = errorMessage(e);
@@ -50,7 +59,7 @@
 	<p class="text-sm text-rose-300">{error}</p>
 {:else if account}
 	{#if tab === 'paper'}
-		<PaperAccountView {account} {trades} />
+		<PaperAccountView {account} {trades} {carried} {biasDays} />
 	{:else}
 		<BrokerageSettings {account} onchange={(a) => (account = a)} />
 	{/if}

@@ -344,6 +344,8 @@ export interface OvernightVerdict {
 	confidence: number;
 	steps: OvernightStep[];
 	source?: string;
+	/** consistency of the running call: A steady, B wavered, C flipped 2+, new = too early */
+	grade?: 'A' | 'B' | 'C' | 'new' | null;
 }
 export interface OvernightData {
 	active: boolean;

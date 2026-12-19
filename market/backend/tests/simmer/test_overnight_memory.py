@@ -198,13 +198,21 @@ async def test_refresh_advances_and_persists_the_decision(monkeypatch):
     monkeypatch.setattr(supabase_admin, "list_simmer_overnight_analysis", _an)
     monkeypatch.setattr(supabase_admin, "upsert_simmer_overnight", _up)
     monkeypatch.setattr(ov, "refresh_live", _live)
+    logged = []
+
+    async def _log(r): logged.append(("simmer_overnight_calls", r)); return True
+    monkeypatch.setattr(ov, "log_call", _log)
 
     await ov.refresh_analysis(object())
     first = row["verdict"]["live"]
     assert first["call"] == "sell_bull_put" and first["side"]["spot"] == 100.0
+    # the new call is written to the call log once (spec §9.1)
+    assert [(t, r["symbol"], r["call"], r["prev_call"]) for t, r in logged] == \
+        [("simmer_overnight_calls", "MU", "sell_bull_put", None)]
     feed["live"] = {**feed["live"], "latest": {}, "spot_now": None}      # no usable quotes
     await ov.refresh_analysis(object())
     assert row["verdict"]["live"] == first                               # carried, not advanced
+    assert len(logged) == 1                                              # no change, no row
 
 
 # ── ownership: RQ rows never reach the regular sweep ────────────────────────
@@ -372,6 +380,8 @@ class FakeDB:
             return self.watch
         if table == "simmer_settings":
             return self.settings
+        if table == "simmer_market_bias":
+            return getattr(self, "biases", [])
         want = filters["state"].replace("in.(", "").replace("eq.", "").rstrip(")").split(",")
         return [{**a, "path": (a.get("payload") or {}).get("path")}
                 for a in reversed(self.alerts) if a["state"] in want]
@@ -729,3 +739,124 @@ def test_watchlist_route_shows_one_opinion_for_an_rq_row(monkeypatch):
     _serves(monkeypatch)                          # overnight can't read it → regular card back
     rq, _ = _route_client()[0].get("/simmer/watchlist").json()["watchlist"]
     assert rq["readiness"]["structure"] == "bull_put" and not rq["rq_owned"]
+
+
+# ── consistency grade + market bias (spec §9) ──────────────────────────────────
+from app.simmer_overnight_combiner import _track, biased_call, grade as _grade
+
+_ETZ = __import__("zoneinfo").ZoneInfo("America/New_York")
+
+
+def _t(h, m):
+    return datetime(2026, 12, 18, h, m, tzinfo=_ETZ)
+
+
+def _st(call, since, spot=100.0, **kw):
+    return {"call": call, "confidence": 80, "since": since.isoformat(),
+            "read_at": since.isoformat(), "side": {"call": call, "spot": spot, "at": since.isoformat()},
+            **kw}
+
+
+def test_grade_is_new_before_10_and_for_15_minutes():
+    assert _grade(_st("sell_bull_put", _t(9, 35)), _t(9, 58)) == "new"
+    assert _grade(_st("sell_bull_put", _t(10, 0)), _t(10, 10)) == "new"
+    assert _grade(_st("sell_bull_put", _t(9, 35)), _t(10, 1)) == "A"
+    assert _grade({"call": "wait"}, _t(11, 0)) is None
+
+
+def test_grade_b_for_one_flip_a_wobble_or_a_giveback_and_c_for_two_flips():
+    base = _st("sell_bull_put", _t(9, 35))
+    assert _grade({**base, "flips": 1}, _t(11, 0)) == "B"
+    assert _grade({**base, "wobbles": 1}, _t(11, 0)) == "B"
+    assert _grade({**base, "giveback_since": _t(10, 50).isoformat()}, _t(11, 0)) == "B"
+    assert _grade({**base, "flips": 2}, _t(9, 40)) == "C"            # C shows at once
+
+
+def test_flips_count_only_leaving_a_sell_call():
+    s = _track({"call": "wait"}, _st("sell_bull_put", _t(9, 40)), {"spot_now": 100}, _t(9, 40), _CFG)
+    assert s["flips"] == 0                                           # first commitment
+    s2 = _track(s, {**_st("wait", _t(10, 0)), "side": {}}, {"spot_now": 99}, _t(10, 0), _CFG)
+    assert s2["flips"] == 1
+    s3 = _track(s2, {**_st("skip", _t(10, 5)), "side": {}}, {"spot_now": 99}, _t(10, 5), _CFG)
+    assert s3["flips"] == 1                                          # wait ↔ skip: not a flip
+
+
+def test_a_pending_lean_cleared_without_confirming_is_a_wobble():
+    held = _st("sell_bull_put", _t(9, 40), pending={"call": "wait", "since": _t(10, 30).isoformat()})
+    held["read_at"] = _t(10, 30).isoformat()
+    out = _track(held, _st("sell_bull_put", _t(9, 40)), {"spot_now": 101}, _t(10, 33), _CFG)
+    assert out["wobbles"] == 1 and out["grade"] == "B"
+
+
+def test_giveback_tracks_the_best_price_since_the_call():
+    st = _track({"call": "wait"}, _st("sell_bull_put", _t(9, 40)), {"spot_now": 100}, _t(9, 40), _CFG)
+    for spot, t in ((102, _t(10, 0)), (101.2, _t(10, 30))):
+        st = _track(st, _st("sell_bull_put", _t(9, 40)), {"spot_now": spot}, t, _CFG)
+    assert st["side"]["best"] == 102 and st["giveback_since"] is None and st["grade"] == "A"
+    st = _track(st, _st("sell_bull_put", _t(9, 40)), {"spot_now": 100.9}, _t(10, 40), _CFG)
+    assert st["giveback_since"] == _t(10, 40).isoformat() and st["grade"] == "B"
+    st = _track(st, _st("sell_bull_put", _t(9, 40)), {"spot_now": 101.8}, _t(10, 50), _CFG)
+    assert st["giveback_since"] is None                              # recovered
+
+
+_CFG = {**cb.DRIFT_DEFAULTS, **cb.MEMORY_DEFAULTS}
+
+
+def test_bias_blocks_a_new_entry_against_it_only_when_strong_and_after_1030():
+    live = {"call": "sell_bear_call", "confidence": 80}
+    assert biased_call(live, "bullish", _t(10, 29), None)[0] == "sell_bear_call"
+    call, _, why = biased_call(live, "bullish", _t(10, 31), None)
+    assert call == "wait" and "bullish" in why
+    assert biased_call(live, "mild_bullish", _t(10, 31), None)[0] == "sell_bear_call"
+    assert biased_call(live, "neutral", _t(10, 31), None)[0] == "sell_bear_call"
+    assert biased_call(live, "bearish", _t(10, 31), None)[0] == "sell_bear_call"   # with it
+    assert biased_call(live, None, _t(10, 31), None)[0] == "sell_bear_call"
+
+
+def test_bias_closes_a_held_against_call_after_a_giveback_held_3_minutes():
+    live = {"call": "sell_bear_call", "confidence": 80, "giveback_since": _t(11, 0).isoformat()}
+    assert biased_call(live, "bullish", _t(11, 2), "sell_bear_call")[0] == "sell_bear_call"
+    call, _, why = biased_call(live, "mild_bullish", _t(11, 3), "sell_bear_call")
+    assert call == "wait" and "gave back" in why
+    assert biased_call({**live, "giveback_since": None}, "bullish", _t(12, 0),
+                       "sell_bear_call")[0] == "sell_bear_call"
+
+
+def test_after_a_giveback_close_a_mild_bias_does_not_reopen_it():
+    live = {"call": "sell_bear_call", "confidence": 80, "giveback_since": _t(11, 0).isoformat()}
+    assert biased_call(live, "mild_bullish", _t(11, 6), None)[0] == "wait"
+    assert biased_call({**live, "giveback_since": None}, "mild_bullish", _t(11, 30), None)[0] == \
+        "sell_bear_call"                                             # recovered → allowed again
+
+
+async def test_a_failed_bias_read_still_sends_the_engine_call(monkeypatch):
+    db = FakeDB(None).install(monkeypatch)
+    db.set_live("sell_bull_put", 80, 600)
+    db.fail = {"simmer_market_bias"}
+    assert await sw.overnight_alert_fanout("2026-12-16") == 1
+    assert db.rows[0]["structure"] == "sell_bull_put" and db.rows[0]["payload"]["bias"] is None
+
+
+async def test_the_alert_carries_the_grade_and_the_users_bias(monkeypatch):
+    db = FakeDB(None).install(monkeypatch)
+    db.set_live("sell_bull_put", 80, 600)
+    db.row["verdict"]["live"]["grade"] = "A"
+    uid = db.watch[0]["user_id"]
+    db.biases = [{"user_id": uid, "enabled": True, "mode": "manual", "bias": "mild_bearish"}]
+    await sw.overnight_alert_fanout("2026-12-16")
+    assert (db.rows[0]["payload"]["grade"], db.rows[0]["payload"]["bias"]) == ("A", "mild_bearish")
+
+
+def test_giveback_is_tracked_with_drift_off():
+    cfg = {**_CFG, "enabled": False}
+    st = _track({"call": "wait"}, _st("sell_bull_put", _t(9, 40)), {"spot_now": 100}, _t(9, 40), cfg)
+    for spot, t in ((102, _t(10, 0)), (100.9, _t(10, 40))):
+        # drift off: every check rebuilds `side` from the current spot and a new stamp
+        fresh = {**_st("sell_bull_put", _t(9, 40)), "side": {"call": "sell_bull_put",
+                                                             "spot": spot, "at": t.isoformat()}}
+        st = _track(st, fresh, {"spot_now": spot}, t, cfg)
+    assert st["side"]["best"] == 102 and st["giveback_since"] == _t(10, 40).isoformat()
+
+
+def test_a_missing_since_is_not_read_as_just_now():
+    assert _grade({"call": "sell_bull_put", "since": None}, _t(11, 0)) == "A"

@@ -52,7 +52,7 @@ class Provider:
 def db(monkeypatch):
     state = {"accounts": [{"user_id": "u1", "paper_enabled": True},
                           {"user_id": "u2", "paper_enabled": False}],
-             "trades": [], "rows": [], "fail": set(),
+             "trades": [], "rows": [], "fail": set(), "bias": [],
              "watch": [{"user_id": u, "symbol": s, "overrides": {"overnight": {"source": "rq"}}}
                        for u in ("u1", "u2") for s in ("NVDA", "AMD")]}
     sa = paper.supabase_admin
@@ -71,11 +71,13 @@ def db(monkeypatch):
             return []
         if table == "simmer_watchlist":
             return state["watch"]
+        if table == "simmer_market_bias":
+            return state["bias"]
         return []
 
     async def insert_row(table, row):
-        if any(t["user_id"] == row["user_id"] and t["symbol"] == row["symbol"]
-               and t["status"] == "open" for t in state["trades"]):
+        key = lambda t: (t["user_id"], t["symbol"], t.get("kind", "credit"), t.get("variant", "base"))
+        if any(key(t) == key(row) and t["status"] == "open" for t in state["trades"]):
             return False                                  # the open-position unique index
         state["trades"].append({"id": f"t{len(state['trades'])}", "status": "open", **row})
         return True
@@ -101,9 +103,19 @@ def db(monkeypatch):
     return state
 
 
-def _row(call: str, conf: float = 80, sym: str = "NVDA") -> dict:
+def _row(call: str, conf: float = 80, sym: str = "NVDA", **live) -> dict:
     return {"symbol": sym, "expiration": "2026-12-24", "verdict": {"live": {
-        "call": call, "confidence": conf, "read_at": datetime.now(timezone.utc).isoformat()}}}
+        "call": call, "confidence": conf, "read_at": datetime.now(timezone.utc).isoformat(),
+        "grade": "A", **live}}}
+
+
+def rows(db, kind="credit", variant="base"):
+    return [t for t in db["trades"] if t.get("kind", "credit") == kind
+            and t.get("variant", "base") == variant]
+
+
+def bias(db, label, mode="manual", enabled=True):
+    db["bias"] = [{"user_id": "u1", "enabled": enabled, "mode": mode, "bias": label}]
 
 
 def _at(h: int, m: int) -> datetime:
@@ -113,20 +125,27 @@ def _at(h: int, m: int) -> datetime:
 def test_legs_are_the_nearest_otm_strike_and_the_next_one_out():
     assert paper.legs(100.4, _chain(), "sell_bull_put") == (100.0, 99.0)
     assert paper.legs(100.4, _chain(), "sell_bear_call") == (101.0, 102.0)
+    # debit shadows buy the strike nearest the money and sell one further out
+    assert paper.legs(100.4, _chain(), "buy_bull_call") == (102.0, 101.0)
+    assert paper.legs(100.4, _chain(), "buy_bear_put") == (99.0, 100.0)
 
 
 def test_pnl_is_credit_minus_debit_per_contract():
     assert paper.pnl(0.85, 0.30) == 55.0
     assert paper.pnl(0.50, 1.20, qty=2) == -140.0
+    assert paper.pnl(0.40, 0.90, kind="debit") == 50.0          # bought 0.40, sold 0.90
 
 
-async def test_a_sell_call_opens_one_position_for_each_enabled_account(db):
+async def test_a_sell_call_opens_a_credit_and_its_debit_shadow_in_both_views(db):
     db["rows"] = [_row("sell_bull_put")]
-    assert await paper.run(Provider(), SESSION, _at(10, 0), True) == 1
-    (t,) = db["trades"]
-    assert (t["user_id"], t["structure"], t["short_strike"], t["long_strike"]) == \
-        ("u1", "sell_bull_put", 100.0, 99.0)
+    assert await paper.run(Provider(), SESSION, _at(10, 0), True) == 4
+    (t,) = rows(db)
+    assert (t["user_id"], t["structure"], t["short_strike"], t["long_strike"], t["entry_grade"]) == \
+        ("u1", "sell_bull_put", 100.0, 99.0, "A")
     assert t["entry_credit"] > 0 and t["expiration"] == "2026-12-24"
+    (d,) = rows(db, "debit")
+    assert (d["structure"], d["long_strike"], d["short_strike"]) == ("buy_bull_call", 101.0, 102.0)
+    assert [x["structure"] for x in rows(db, variant="bias")] == ["sell_bull_put"]
     assert await paper.run(Provider(), SESSION, _at(10, 3), True) == 0     # no double entry
 
 
@@ -135,43 +154,46 @@ async def test_a_weak_first_call_opens_nothing(db):
     assert await paper.run(Provider(), SESSION, _at(10, 0), True) == 0
 
 
-async def test_an_exit_closes_and_a_later_sell_call_reopens(db):
+async def test_an_exit_closes_both_legs_and_a_later_sell_call_reopens(db):
     db["rows"] = [_row("sell_bull_put")]
     await paper.run(Provider(), SESSION, _at(10, 0), True)
-    db["rows"] = [_row("wait", conf=30)]
-    assert await paper.run(Provider(), SESSION, _at(11, 0), True) == 1
-    t = db["trades"][0]
+    db["rows"] = [_row("wait", conf=30, grade=None)]
+    assert await paper.run(Provider(), SESSION, _at(11, 0), True) == 4
+    t, d = rows(db)[0], rows(db, "debit")[0]
     assert t["status"] == "closed" and t["exit_reason"] == "exit" and t["exit_call"] == "wait"
     assert t["pnl"] == paper.pnl(t["entry_credit"], t["exit_debit"])
+    assert d["status"] == "closed" and d["exit_reason"] == "exit"
+    assert d["pnl"] == paper.pnl(d["entry_credit"], d["exit_debit"], kind="debit")
     db["rows"] = [_row("sell_bull_put", conf=65)]          # any sell call after an exit
-    assert await paper.run(Provider(), SESSION, _at(12, 0), True) == 1
-    assert [x["status"] for x in db["trades"]] == ["closed", "open"]
+    assert await paper.run(Provider(), SESSION, _at(12, 0), True) == 4
+    assert [x["status"] for x in rows(db)] == ["closed", "open"]
 
 
-async def test_a_flip_closes_one_side_and_opens_the_other(db):
+async def test_a_flip_swaps_the_credit_and_its_shadow(db):
     db["rows"] = [_row("sell_bull_put")]
     await paper.run(Provider(), SESSION, _at(10, 0), True)
     db["rows"] = [_row("sell_bear_call", conf=75)]
-    assert await paper.run(Provider(), SESSION, _at(11, 0), True) == 2
-    old, new = db["trades"]
-    assert old["exit_reason"] == "flip" and old["status"] == "closed"
-    assert new["structure"] == "sell_bear_call" and new["status"] == "open"
+    assert await paper.run(Provider(), SESSION, _at(11, 0), True) == 8
+    old, new = rows(db)
+    assert old["exit_reason"] == "flip" and new["structure"] == "sell_bear_call"
+    assert [(x["structure"], x["status"]) for x in rows(db, "debit")] == \
+        [("buy_bull_call", "closed"), ("buy_bear_put", "open")]
 
 
-async def test_every_open_position_is_bought_back_at_1555_and_none_opened(db):
+async def test_every_open_position_is_closed_at_1555_and_none_opened(db):
     db["rows"] = [_row("sell_bull_put")]
     await paper.run(Provider(), SESSION, _at(15, 50), True)
     db["rows"] = [_row("sell_bull_put"), _row("sell_bear_call", sym="AMD")]
-    assert await paper.run(Provider(), SESSION, _at(15, 55), True) == 1
-    (t,) = db["trades"]
-    assert t["status"] == "closed" and t["exit_reason"] == "close"
+    assert await paper.run(Provider(), SESSION, _at(15, 55), True) == 4
+    assert {(t["symbol"], t["status"], t["exit_reason"]) for t in db["trades"]} == \
+        {("NVDA", "closed", "close")}
 
 
 async def test_a_close_that_failed_is_retried_after_the_bell(db):
     db["rows"] = [_row("sell_bull_put")]
     await paper.run(Provider(), SESSION, _at(15, 0), True)
-    assert await paper.run(Provider(), SESSION, _at(16, 2), False) == 1
-    assert db["trades"][0]["exit_reason"] == "close"
+    assert await paper.run(Provider(), SESSION, _at(16, 2), False) == 4
+    assert {t["exit_reason"] for t in db["trades"]} == {"close"}
 
 
 async def test_a_failed_read_trades_nothing(db):
@@ -181,6 +203,16 @@ async def test_a_failed_read_trades_nothing(db):
     assert db["trades"] == []
 
 
+async def test_a_failed_bias_read_trades_the_base_view_and_holds_the_bias_view(db):
+    db["rows"] = [_row("sell_bull_put")]
+    db["fail"] = {"simmer_market_bias"}
+    await paper.run(Provider(), SESSION, _at(10, 0), True)
+    assert len(rows(db)) == 1 and rows(db, variant="bias") == []          # base only
+    db["fail"] = set()
+    await paper.run(Provider(), SESSION, _at(10, 3), True)
+    assert len(rows(db, variant="bias")) == 1                             # caught up
+
+
 async def test_no_quote_means_no_trade_and_a_retry_next_tick(db):
     db["rows"] = [_row("sell_bull_put")]
 
@@ -188,7 +220,19 @@ async def test_no_quote_means_no_trade_and_a_retry_next_tick(db):
         async def chain(self, sym, exp):
             return []
     assert await paper.run(NoChain(), SESSION, _at(10, 0), True) == 0
-    assert await paper.run(Provider(), SESSION, _at(10, 1), True) == 1
+    assert await paper.run(Provider(), SESSION, _at(10, 1), True) == 4
+
+
+async def test_a_shadow_that_could_not_be_priced_is_opened_on_the_next_tick(db):
+    db["rows"] = [_row("sell_bull_put")]
+
+    class NoCalls(Provider):                                   # puts only: no bull call
+        async def chain(self, sym, exp):
+            return [c for c in _chain() if c["side"] == "put"]
+    assert await paper.run(NoCalls(), SESSION, _at(10, 0), True) == 2
+    assert rows(db, "debit") == []
+    assert await paper.run(Provider(), SESSION, _at(10, 3), True) == 2
+    assert [d["structure"] for d in rows(db, "debit")] == ["buy_bull_call"]
 
 
 async def test_only_names_on_the_users_rq_list_are_traded(db):
@@ -202,8 +246,8 @@ async def test_a_position_is_still_closed_if_the_name_left_the_list(db):
     await paper.run(Provider(), SESSION, _at(10, 0), True)
     db["watch"] = []
     db["rows"] = [_row("wait", conf=30)]
-    assert await paper.run(Provider(), SESSION, _at(11, 0), True) == 1
-    assert db["trades"][0]["exit_reason"] == "exit"
+    assert await paper.run(Provider(), SESSION, _at(11, 0), True) == 4
+    assert rows(db)[0]["exit_reason"] == "exit"
 
 
 async def test_turning_paper_off_stops_new_trades_but_still_closes_open_ones(db):
@@ -212,9 +256,9 @@ async def test_turning_paper_off_stops_new_trades_but_still_closes_open_ones(db)
     db["accounts"][0]["paper_enabled"] = False
     db["rows"] = [_row("sell_bull_put"), _row("sell_bull_put", sym="AMD")]
     assert await paper.run(Provider(), SESSION, _at(10, 5), True) == 0      # no AMD entry
-    assert await paper.run(Provider(), SESSION, _at(15, 55), True) == 1     # NVDA still closed
-    assert [t["symbol"] for t in db["trades"]] == ["NVDA"]
-    assert db["trades"][0]["status"] == "closed"
+    assert await paper.run(Provider(), SESSION, _at(15, 55), True) == 4     # NVDA still closed
+    assert {t["symbol"] for t in db["trades"]} == {"NVDA"}
+    assert {t["status"] for t in db["trades"]} == {"closed"}
 
 
 async def test_a_flip_whose_new_side_cannot_be_priced_is_retried_even_when_weak(db):
@@ -225,16 +269,17 @@ async def test_a_flip_whose_new_side_cannot_be_priced_is_retried_even_when_weak(
     class NoCalls(Provider):
         async def chain(self, sym, exp):
             return [c for c in _chain() if c["side"] == "put"]
-    assert await paper.run(NoCalls(), SESSION, _at(11, 0), True) == 1        # closed only
+    await paper.run(NoCalls(), SESSION, _at(11, 0), True)                    # closed only
     db["rows"] = [_row("sell_bear_call", conf=65)]                           # weak now
-    assert await paper.run(Provider(), SESSION, _at(11, 3), True) == 1
-    assert [(t["structure"], t["status"]) for t in db["trades"]] == \
+    await paper.run(Provider(), SESSION, _at(11, 3), True)
+    assert [(t["structure"], t["status"]) for t in rows(db)] == \
         [("sell_bull_put", "closed"), ("sell_bear_call", "open")]
 
 
 async def test_an_expired_position_is_settled_at_its_expiry_day_close(db):
     db["trades"] = [{"id": "old", "user_id": "u1", "symbol": "NVDA", "session_date": "2026-12-17",
-                     "structure": "sell_bull_put", "expiration": "2026-12-17", "short_strike": 101.0,
+                     "structure": "sell_bull_put", "kind": "credit", "variant": "base",
+                     "expiration": "2026-12-17", "short_strike": 101.0,
                      "long_strike": 100.0, "qty": 1, "entry_credit": 0.4, "status": "open"}]
     assert await paper.run(Provider(spot=90.0, tradier=FakeTradier(hist=100.4)),
                            SESSION, _at(10, 0), True) == 1                  # not today's 90
@@ -245,6 +290,8 @@ async def test_an_expired_position_is_settled_at_its_expiry_day_close(db):
 def test_intrinsic_is_capped_at_the_width():
     t = {"structure": "sell_bear_call", "short_strike": 100, "long_strike": 102}
     assert paper.intrinsic(t, 99) == 0 and paper.intrinsic(t, 101) == 1 and paper.intrinsic(t, 110) == 2
+    d = {"structure": "buy_bull_call", "short_strike": 102, "long_strike": 101}
+    assert paper.intrinsic(d, 100) == 0 and paper.intrinsic(d, 101.5) == 0.5 and paper.intrinsic(d, 105) == 1
 
 
 @pytest.fixture(autouse=True)
@@ -257,9 +304,9 @@ async def test_a_half_day_closes_everything_at_1255_and_opens_nothing_after(db):
     db["rows"] = [_row("sell_bull_put")]
     await paper.run(half, SESSION, _at(11, 0), True)
     db["rows"] = [_row("sell_bull_put"), _row("sell_bear_call", sym="AMD")]
-    assert await paper.run(half, SESSION, _at(12, 55), True) == 1
-    assert [(t["symbol"], t["status"], t["exit_reason"]) for t in db["trades"]] == \
-        [("NVDA", "closed", "close")]
+    assert await paper.run(half, SESSION, _at(12, 55), True) == 4
+    assert {(t["symbol"], t["status"], t["exit_reason"]) for t in db["trades"]} == \
+        {("NVDA", "closed", "close")}
 
 
 async def test_nothing_is_traded_on_a_holiday(db):
@@ -270,7 +317,7 @@ async def test_nothing_is_traded_on_a_holiday(db):
 async def test_a_new_user_holding_an_rq_name_gets_an_account_and_the_trade(db):
     db["accounts"] = []
     db["rows"] = [_row("sell_bull_put")]
-    assert await paper.run(Provider(), SESSION, _at(10, 0), True) == 2       # u1 and u2
+    assert await paper.run(Provider(), SESSION, _at(10, 0), True) == 8       # u1 and u2
 
 
 async def test_roll_off_calls_the_database_function_with_90_days(monkeypatch):
@@ -282,3 +329,143 @@ async def test_roll_off_calls_the_database_function_with_90_days(monkeypatch):
     monkeypatch.setattr(paper.supabase_admin, "_rpc", rpc)
     assert await paper.roll_off() == 4
     assert seen == {"fn": "simmer_paper_roll_off", "keep_days": 90}
+
+
+# ── market bias (spec §9.2): only the user's `bias` view changes ───────────────
+async def test_a_strong_bias_blocks_a_new_entry_against_it_after_1030_only(db):
+    bias(db, "bullish")
+    db["rows"] = [_row("sell_bear_call")]
+    await paper.run(Provider(), SESSION, _at(10, 31), True)
+    assert [t["structure"] for t in rows(db)] == ["sell_bear_call"]           # base: as is
+    assert rows(db, variant="bias") == []                                     # bias: held off
+    assert [t["structure"] for t in rows(db, variant="bias") if t["user_id"] == "u2"] == []
+
+
+async def test_before_1030_the_bias_changes_nothing(db):
+    bias(db, "bullish")
+    db["rows"] = [_row("sell_bear_call")]
+    await paper.run(Provider(), SESSION, _at(10, 20), True)
+    assert len([t for t in rows(db, variant="bias") if t["user_id"] == "u1"]) == 1
+
+
+async def test_a_mild_bias_does_not_block_the_entry(db):
+    bias(db, "mild_bullish")
+    db["rows"] = [_row("sell_bear_call")]
+    await paper.run(Provider(), SESSION, _at(11, 0), True)
+    assert [t["structure"] for t in rows(db, variant="bias") if t["user_id"] == "u1"] == ["sell_bear_call"]
+
+
+async def test_against_bias_trade_is_closed_once_the_stock_gave_back_half(db):
+    bias(db, "mild_bullish")
+    db["rows"] = [_row("sell_bear_call")]
+    await paper.run(Provider(), SESSION, _at(10, 0), True)
+    long_ago = datetime(2026, 12, 18, 11, 0, tzinfo=ET).isoformat()
+    db["rows"] = [_row("sell_bear_call", giveback_since=long_ago, grade="B")]
+    await paper.run(Provider(), SESSION, _at(11, 10), True)
+    b = [t for t in rows(db, variant="bias") if t["user_id"] == "u1"][0]
+    assert b["status"] == "closed" and b["exit_reason"] == "exit" and b["exit_grade"] == "B"
+    assert rows(db)[0]["status"] == "open"                                    # base: as is
+    assert [t["status"] for t in rows(db, "debit", "bias") if t["user_id"] == "u1"] == ["closed"]
+    await paper.run(Provider(), SESSION, _at(11, 13), True)               # not re-opened
+    assert [t["status"] for t in rows(db, variant="bias") if t["user_id"] == "u1"] == ["closed"]
+
+
+async def test_a_with_bias_trade_and_a_neutral_or_off_bias_change_nothing(db):
+    for label, enabled in (("bearish", True), ("neutral", True), ("bullish", False)):
+        db["trades"] = []
+        bias(db, label, enabled=enabled)
+        db["rows"] = [_row("sell_bull_put" if label == "bearish" else "sell_bear_call")]
+        await paper.run(Provider(), SESSION, _at(11, 0), True)
+        if label == "bearish":           # bull put on a bearish day IS against it
+            assert [t for t in rows(db, variant="bias") if t["user_id"] == "u1"] == []
+        else:
+            assert len([t for t in rows(db, variant="bias") if t["user_id"] == "u1"]) == 1
+
+
+async def test_auto_bias_follows_the_matrix_engine(db, monkeypatch):
+    from app import simmer_watcher as w
+    monkeypatch.setattr(w, "matrix_bias", lambda now=None: "bullish")
+    bias(db, None, mode="auto")
+    db["rows"] = [_row("sell_bear_call")]
+    await paper.run(Provider(), SESSION, _at(11, 0), True)
+    assert [t for t in rows(db, variant="bias") if t["user_id"] == "u1"] == []
+    monkeypatch.setattr(w, "matrix_bias", lambda now=None: None)          # Matrix silent
+    await paper.run(Provider(), SESSION, _at(11, 3), True)
+    assert len([t for t in rows(db, variant="bias") if t["user_id"] == "u1"]) == 1
+
+
+# ── /simmer/market-bias and /simmer/paper (routes) ─────────────────────────────
+def _api(monkeypatch, store):
+    sa = paper.supabase_admin
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.routes import simmer as sroute
+    from app import simmer_watcher as w
+
+    async def sel(table, select="*", filters=None, **kw):
+        if table == "simmer_market_bias":
+            return [r for r in store["bias"] if r["session_date"] == filters["session_date"][3:]] \
+                if "session_date" in filters else [r for r in store["bias"] if r.get("enabled")]
+        return store.get(table, [])
+
+    async def ups(table, row, on_conflict):
+        store["bias"] = [r for r in store["bias"] if r["session_date"] != row["session_date"]] + [row]
+        return True
+
+    async def acct(uid):
+        return {"starting_balance": 10000, "paper_enabled": True}
+    monkeypatch.setattr(sa, "select_many", sel)
+    monkeypatch.setattr(sa, "upsert_row", ups)
+    monkeypatch.setattr(paper, "ensure_account", acct)
+    monkeypatch.setattr(w, "matrix_bias", lambda now=None: "mild_bullish")
+    app = FastAPI()
+    app.include_router(sroute.router)
+    app.dependency_overrides[sroute.require_simmer_access] = lambda: {"id": "u1"}
+    return TestClient(app)
+
+
+def test_a_new_day_starts_with_the_bias_off(monkeypatch):
+    c = _api(monkeypatch, {"bias": [{"session_date": "2000-01-03", "enabled": True,
+                                     "mode": "manual", "bias": "bullish"}]})
+    r = c.get("/simmer/market-bias").json()
+    assert (r["enabled"], r["bias"], r["applies"], r["matrix_bias"]) == \
+        (False, None, None, "mild_bullish")
+
+
+def test_setting_manual_and_auto_bias(monkeypatch):
+    store = {"bias": []}
+    c = _api(monkeypatch, store)
+    r = c.post("/simmer/market-bias", json={"enabled": True, "mode": "manual", "bias": "bearish"})
+    assert r.status_code == 200 and r.json()["applies"] == "bearish"
+    r = c.post("/simmer/market-bias", json={"enabled": True, "mode": "auto"})
+    assert r.json()["applies"] == "mild_bullish" and store["bias"][-1]["bias"] is None
+    assert c.get("/simmer/market-bias").json()["mode"] == "auto"
+    r = c.post("/simmer/market-bias", json={"enabled": False, "mode": "auto"})
+    assert r.json()["applies"] is None
+    assert c.post("/simmer/market-bias", json={"enabled": True, "mode": "manual"}).status_code == 422
+    assert c.post("/simmer/market-bias", json={"enabled": True, "mode": "manual",
+                                               "bias": "very_bullish"}).status_code == 422
+    assert c.post("/simmer/market-bias", json={"enabled": True, "mode": "guess"}).status_code == 422
+
+
+def test_paper_returns_trades_carried_totals_and_bias_days(monkeypatch):
+    store = {"bias": [{"session_date": "2026-12-18", "enabled": True, "mode": "manual", "bias": "bullish"}],
+             "simmer_paper_trades": [{"id": "t1", "kind": "debit", "variant": "bias"}],
+             "simmer_paper_carried": [{"kind": "credit", "variant": "base", "pnl": 5}]}
+    r = _api(monkeypatch, store).get("/simmer/paper").json()
+    assert r["trades"][0]["variant"] == "bias" and r["carried"][0]["pnl"] == 5
+    assert [d["session_date"] for d in r["bias_days"]] == ["2026-12-18"]
+
+
+async def test_no_shadow_for_a_credit_opened_long_ago_or_with_paper_off(db):
+    old = datetime(2026, 12, 18, 9, 40, tzinfo=timezone.utc).isoformat()
+    db["trades"] = [{"id": "c1", "user_id": "u1", "symbol": "NVDA", "session_date": SESSION,
+                     "structure": "sell_bull_put", "kind": "credit", "variant": "base",
+                     "expiration": "2026-12-24", "short_strike": 100.0, "long_strike": 99.0,
+                     "qty": 1, "entry_credit": 0.4, "entry_at": old, "status": "open"}]
+    db["rows"] = [_row("sell_bull_put")]
+    await paper.run(Provider(), SESSION, _at(10, 0), True)
+    assert [t for t in rows(db, "debit") if t["user_id"] == "u1"] == []
+    db["trades"], db["accounts"][0]["paper_enabled"] = [], False
+    await paper.run(Provider(), SESSION, _at(10, 3), True)
+    assert [t for t in db["trades"] if t["user_id"] == "u1"] == []
