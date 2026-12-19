@@ -96,14 +96,14 @@ body.busy * {
 		font-weight: 900;
 		letter-spacing: 0.06em;
 	}
+	/* Facades byline — white italic, like Torque and Reflex (the SIMMER wordmark carries the green) */
 	.brand-byline {
 		font-style: italic;
 		font-size: 10.5px;
-		letter-spacing: 0.15em;
-		color: #34d399;
-		font-weight: 600;
+		letter-spacing: 0.1em;
+		color: #ffffff;
+		font-weight: 500;
 		margin-top: 0.28rem;
-		text-transform: uppercase;
 	}
 	.pill {
 		display: inline-flex;
