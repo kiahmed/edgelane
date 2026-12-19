@@ -1760,12 +1760,6 @@ def _overnight_alert_action(call: str, conf: float, shown: dict | None, cfg: dic
     return "enter" if strong else "exit"
 
 
-def matrix_bias(now: datetime | None = None) -> str | None:
-    """The Matrix bias engine's live label (read-only, from the poller's cache)."""
-    m = direction.matrix_reading(now)
-    return m["label"] if m else None
-
-
 def resolve_bias(row: dict | None) -> dict | None:
     """A user's bias row for today → what applies now (spec §9.2), or None for no bias.
     Manual: the label picked (none picked = no bias). Auto: the settled reading of the

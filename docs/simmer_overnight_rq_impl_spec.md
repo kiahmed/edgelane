@@ -354,8 +354,10 @@ Settings → **Market bias today**: a toggle, then **Auto** or **Manual**.
 
 - **Auto** (the default when the toggle is turned on) reads a live source, picked by the
   user: **RQ breadth** (default — RelativeQs's share of Nasdaq-100 names up vs yesterday's
-  close; ≥60% bullish, ≤40% bearish, else neutral) or the **Matrix** bias engine (its own
-  five labels, NDX else SPX; Matrix code is only read). Auto acts on a **settled** reading:
+  close; ≥60% bullish, ≤40% bearish, else neutral) or **Matrix** — the bias Matrix shows on
+  SPX: in levels mode (production) the level engine's combined bias, otherwise its SPX
+  GEX label; same five labels; Matrix code is only read. Nasdaq participation comes from
+  RQ, so no NDX read. Auto acts on a **settled** reading:
   a new label counts only once it has held 15 min, until then the last settled one stays
   (the day's first reading counts at once). No fresh reading for 20 min → no bias.
 - **Manual** — pick bullish / mild bullish / neutral / mild bearish / bearish. On with
@@ -423,7 +425,7 @@ Breadth (or Matrix) acting on the engine's call itself, for everyone — not unt
 ### 9.5 Market direction readings and bias records (2026-12-19)
 
 - `market_directions` (90 days, both sources mixed): **matrix** — a row on each label change
-  and at least every 5 min (label, score, NDX/SPX — so a restart rebuilds the same settled
+  and at least every 5 min (label, score, SPX — so a restart rebuilds the same settled
   reading); **rq_breadth** — one row every 5 min while the
   market is open (share of names up, share of index weight up, up / down / measured
   counts, broad / mixed / narrow, and the label). Fetched from RelativeQs's

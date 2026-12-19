@@ -4,9 +4,10 @@ Two sources, both recorded to `market_directions` (90 days), neither computed he
 - rq_breadth — RelativeQs's Nasdaq-100 breadth (share of members up vs yesterday's close),
   read from its `/api/prediction` every 5 min (RQ's own refresh pace). ≥60% up → bullish,
   ≤40% → bearish, else neutral. One row per read.
-- matrix — the Matrix bias engine's live label (NDX, else SPX), read from the poller's
-  in-process cache. Matrix code is only read, never changed. A row on each label change
-  and at least every 5 min (so a restart rebuilds the same settled reading).
+- matrix — the bias Matrix shows on SPX: in levels mode (production) the level engine's
+  combined bias, read through Matrix's own `level_pick.fetch_decision` (cached 5 s);
+  otherwise the poller's SPX bias label. Matrix code is only read, never changed. A row
+  on each label change and at least every 5 min (so a restart rebuilds the same reading).
 
 Auto mode acts on a SETTLED reading: a new label counts only once it has held 15 min; until
 then the last settled one stays (the first reading of the day counts at once). The settled
@@ -30,7 +31,7 @@ HOLD_SEC = 900                    # a new reading counts once it has held 15 min
 RQ_EVERY_SEC = 300                # RelativeQs refreshes breadth every 5 min
 STALE_SEC = 1200                  # no reading for 20 min → no auto bias
 BREADTH_HI, BREADTH_LO = 0.60, 0.40
-MATRIX_SYMBOLS = ("NDX", "SPX")   # RQ movers are Nasdaq-100 names: NDX first
+MATRIX_SYMBOL = "SPX"             # Matrix decides on SPX only (levels mode); Nasdaq comes from RQ
 MATRIX_MAX_AGE = 1200.0
 
 
@@ -131,16 +132,27 @@ def _detail(r: dict) -> dict:
     return {k: r.get(k) for k in keys if r.get(k) is not None}
 
 
-def matrix_reading(now: datetime | None = None) -> Optional[dict]:
-    """The Matrix bias engine's live label (read-only, from the poller's cache)."""
+async def matrix_reading(now: datetime | None = None) -> Optional[dict]:
+    """The bias Matrix shows on SPX right now (read-only), or None.
+    Levels mode: the level engine's combined bias — None when the level engine is
+    unreachable (Matrix shows nothing then either). Engine mode: the poller's SPX label."""
+    from . import level_pick, level_view
+    from .config import get_settings
+    settings = get_settings()
+    if level_view.levels_mode(settings):
+        dec = await level_pick.fetch_decision(settings, MATRIX_SYMBOL)
+        b = (dec or {}).get("bias") if isinstance(dec, dict) else None
+        if isinstance(b, dict) and b.get("bias_label") in combiner.BIAS_LABELS:
+            return {"label": b["bias_label"], "symbol": MATRIX_SYMBOL,
+                    "score": b.get("directional_score")}
+        return None
     from .poller import state as poller_state
     now = now or _now()
-    for sym in MATRIX_SYMBOLS:
-        out = poller_state.latest_by_symbol.get(sym) or {}
-        bias = out.get("bias") or {}
-        label = bias.get("bias_label")
-        if label in combiner.BIAS_LABELS and 0 <= _age(poller_state.last_poll_at.get(sym), now) <= MATRIX_MAX_AGE:
-            return {"label": label, "symbol": sym, "score": bias.get("directional_score")}
+    bias = (poller_state.latest_by_symbol.get(MATRIX_SYMBOL) or {}).get("bias") or {}
+    label = bias.get("bias_label")
+    if label in combiner.BIAS_LABELS and \
+            0 <= _age(poller_state.last_poll_at.get(MATRIX_SYMBOL), now) <= MATRIX_MAX_AGE:
+        return {"label": label, "symbol": MATRIX_SYMBOL, "score": bias.get("directional_score")}
     return None
 
 
@@ -170,7 +182,7 @@ async def tick(session: str, now: datetime | None = None) -> int:
     now = now or _now()
     await ensure_loaded(session)
     wrote = 0
-    m = matrix_reading(now)
+    m = await matrix_reading(now)
     if m:
         trk = _state["trk"]["matrix"]
         mx_at = _state["mx_at"]
