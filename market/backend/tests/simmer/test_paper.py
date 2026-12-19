@@ -271,3 +271,14 @@ async def test_a_new_user_holding_an_rq_name_gets_an_account_and_the_trade(db):
     db["accounts"] = []
     db["rows"] = [_row("sell_bull_put")]
     assert await paper.run(Provider(), SESSION, _at(10, 0), True) == 2       # u1 and u2
+
+
+async def test_roll_off_calls_the_database_function_with_90_days(monkeypatch):
+    seen = {}
+
+    async def rpc(fn, payload):
+        seen.update(fn=fn, **payload)
+        return 4
+    monkeypatch.setattr(paper.supabase_admin, "_rpc", rpc)
+    assert await paper.roll_off() == 4
+    assert seen == {"fn": "simmer_paper_roll_off", "keep_days": 90}

@@ -29,6 +29,11 @@ export interface PaperAccount {
 	paper_enabled: boolean;
 	broker: 'webull' | 'tradier' | 'snaptrade' | null;
 	created_at: string;
+	/** trades older than 90 days are deleted; their totals are kept here */
+	carried_pnl?: number;
+	carried_backtest_pnl?: number;
+	carried_trades?: number;
+	carried_wins?: number;
 }
 
 const DAY = 86_400_000;
@@ -92,21 +97,25 @@ export interface PaperSummary {
 export function summarize(
 	trades: PaperTrade[],
 	starting: number,
+	carried: { pnl?: number; backtest?: number; trades?: number; wins?: number } = {}
 ): PaperSummary {
 	const closed = trades.filter((t) => t.status === 'closed' && t.pnl != null);
 	const open = trades.filter((t) => t.status === 'open');
 	const realized =
-		Math.round(closed.reduce((s, t) => s + Number(t.pnl), 0) * 100) / 100;
-	const wins = closed.filter((t) => Number(t.pnl) > 0).length;
+		Math.round(
+			(closed.reduce((s, t) => s + Number(t.pnl), 0) + Number(carried.pnl ?? 0)) * 100
+		) / 100;
+	const wins = closed.filter((t) => Number(t.pnl) > 0).length + Number(carried.wins ?? 0);
+	const count = closed.length + Number(carried.trades ?? 0);
 	const backtest = closed
 		.filter((t) => t.source === 'backtest')
-		.reduce((s, t) => s + Number(t.pnl), 0);
+		.reduce((s, t) => s + Number(t.pnl), Number(carried.backtest ?? 0));
 	return {
 		balance: Math.round((Number(starting) + realized) * 100) / 100,
 		realized,
-		closed: closed.length,
+		closed: count,
 		wins,
-		winRate: closed.length ? wins / closed.length : null,
+		winRate: count ? wins / count : null,
 		open: open.length,
 		atRisk: Math.round(open.reduce((s, t) => s + maxLoss(t), 0) * 100) / 100,
 		backtest: Math.round(backtest * 100) / 100

@@ -71,9 +71,18 @@ describe('paper account math', () => {
 			wins: 1,
 			winRate: 0.5,
 			open: 1,
-			atRisk: 75, backtest: 0 });
+			atRisk: 75,
+			backtest: 0
+		});
 		expect(
 			maxLoss(t({ short_strike: 100, long_strike: 95, entry_credit: 1.2 })),
 		).toBe(380);
+	});
+
+	it('keeps rolled-off trades in the balance, win rate and backtest share', () => {
+		expect(summarize([t({ pnl: 30, source: 'backtest' }), t({ pnl: 10 })], 10000).backtest).toBe(30);
+		expect(
+			summarize([t({ pnl: 30 })], 10000, { pnl: -100, backtest: -40, trades: 4, wins: 1 })
+		).toMatchObject({ balance: 9930, realized: -70, closed: 5, wins: 2, winRate: 0.4, backtest: -40 });
 	});
 });

@@ -2822,6 +2822,13 @@ async def overnight_loop(provider, tz_name: str) -> None:
                         today_rows = await supabase_admin.list_simmer_overnight(today)
                         do_reset, mark_done = _new_day_reset_action(today_rows)
                         if do_reset:
+                            # Paper account keeps 90 days of trades; older ones fold into
+                            # the balance as they go (one statement, nothing is lost). On
+                            # its own, so a failure below can't skip it.
+                            try:
+                                await simmer_paper.roll_off()
+                            except Exception:
+                                log.exception("paper roll-off failed")
                             rres = await overnight.reset_rq_end_of_day()
                             log.info("overnight new-day RQ reset: %s", rres)
                             # Clear every user's PRIOR-day overnight alerts so they don't

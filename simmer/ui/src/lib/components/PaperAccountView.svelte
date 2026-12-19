@@ -20,7 +20,14 @@
 
 	const thisWeek = mondayOf(todayET());
 	let week = $state(thisWeek);
-	const sum = $derived(summarize(trades, account.starting_balance));
+	const sum = $derived(
+		summarize(trades, account.starting_balance, {
+			pnl: account.carried_pnl,
+			backtest: account.carried_backtest_pnl,
+			trades: account.carried_trades,
+			wins: account.carried_wins
+		})
+	);
 	const rows = $derived(weekTrades(trades, week));
 	const weekPnl = $derived(
 		Math.round(rows.reduce((s, t) => s + (t.status === 'closed' ? Number(t.pnl ?? 0) : 0), 0) * 100) / 100

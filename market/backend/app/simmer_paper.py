@@ -148,6 +148,22 @@ async def ensure_account(user_id: str) -> dict | None:
     return rows[0] if rows else None
 
 
+KEEP_DAYS = 90
+
+
+async def roll_off() -> int | None:
+    """Delete closed paper trades older than 90 days, folding their P&L, count and wins
+    into the account in the same transaction (migration 0049). Runs in the 07:00
+    new-day reset. Returns rows deleted, None on failure."""
+    res = await supabase_admin._rpc("simmer_paper_roll_off", {"keep_days": KEEP_DAYS})
+    if res is None:
+        return None
+    n = int(res) if isinstance(res, (int, float)) else int((res or [0])[0] or 0)
+    if n:
+        log.info("[paper] rolled off %d trade(s) older than %d days", n, KEEP_DAYS)
+    return n
+
+
 async def _close(trade: dict, debit: float, spot: Any, reason: str, call: str) -> bool:
     return await supabase_admin.update_rows(
         "simmer_paper_trades", {"id": f"eq.{trade['id']}", "status": "eq.open"},

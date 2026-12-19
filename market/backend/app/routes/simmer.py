@@ -1104,17 +1104,21 @@ def _paper_uid(user: dict) -> str:
 @router.get("/simmer/paper")
 async def get_paper(user: dict = Depends(require_simmer_access)):
     uid = _paper_uid(user)
-    account = await simmer_paper.ensure_account(uid)
+    # Trades first, account second: a 07:00 roll-off landing in between then counts some
+    # trades twice until the next load, instead of losing them from the balance.
     trades = await simmer_paper.select_all(        # every trade: the balance is the sum of all
         "simmer_paper_trades",
         "id,symbol,session_date,structure,expiration,short_strike,long_strike,qty,"
         "entry_credit,entry_at,entry_conf,entry_spot,exit_debit,exit_at,exit_spot,"
         "exit_reason,exit_call,pnl,status,source",
         {"user_id": f"eq.{uid}"}, "entry_at.desc,id.desc")
+    account = await simmer_paper.ensure_account(uid)
     if account is None or trades is None:
         raise HTTPException(503, "paper account unavailable — try again shortly")
     return {"account": {k: account.get(k) for k in
-                        ("starting_balance", "paper_enabled", "broker", "created_at")},
+                        ("starting_balance", "paper_enabled", "broker", "created_at",
+                         "carried_pnl", "carried_backtest_pnl", "carried_trades",
+                         "carried_wins")},
             "trades": trades}
 
 
