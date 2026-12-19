@@ -12,6 +12,13 @@ export interface PaperTrade {
 	variant?: 'base' | 'bias';
 	entry_grade?: string | null;
 	exit_grade?: string | null;
+	/** the user's market bias when it opened / closed (null = none) */
+	entry_bias?: string | null;
+	exit_bias?: string | null;
+	bias_mode?: 'auto' | 'manual' | null;
+	bias_source?: 'rq_breadth' | 'matrix' | null;
+	/** auto: how many times the bias reading changed that day before it opened */
+	bias_changes?: number | null;
 	expiration: string;
 	short_strike: number;
 	long_strike: number;
@@ -52,6 +59,7 @@ export interface BiasDay {
 	session_date: string;
 	mode: 'auto' | 'manual';
 	bias: string | null;
+	source?: 'rq_breadth' | 'matrix';
 }
 
 export type Strategy = 'credit' | 'debit' | 'all';

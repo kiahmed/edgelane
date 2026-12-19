@@ -336,7 +336,17 @@ def _no_real_services(monkeypatch):
     async def _no_log(row):
         return True
     monkeypatch.setattr(simmer_overnight, "log_call", _no_log)
+    # Market direction readings: no RelativeQs calls, no rows written, fresh trackers
+    # (tests that check them stub simmer_market_direction themselves).
+    from app import simmer_market_direction as direction
+
+    async def _no_breadth():
+        return None
+    monkeypatch.setattr(direction, "_save", _no_log)
+    monkeypatch.setattr(direction, "fetch_breadth", _no_breadth)
+    direction.reset()
     yield
+    direction.reset()
 
 
 @pytest.fixture(autouse=True)

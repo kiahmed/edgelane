@@ -1,24 +1,39 @@
 <script lang="ts">
 	// Market bias for today (docs/simmer_overnight_rq_impl_spec.md §9.2). Per day: a new
-	// day starts off and blank. From 10:30 ET it steers YOUR overnight-mover alerts and
-	// the "with market bias" view of your paper account; the engine's call stays as is.
+	// day starts off. From 10:00 ET it steers YOUR overnight-mover alerts and the "with
+	// market bias" view of your paper account; the engine's own call stays as is.
 	import { getJSON, postJSON, errorMessage } from '$lib/api';
 	import { toast } from '$lib/stores/toast.svelte';
 	import { BIAS_LABEL } from '$lib/paper';
 
+	interface Reading {
+		settled: string | null;
+		latest: string | null;
+		at: string | null;
+		changes: number;
+		detail: { equal_pct?: number; advancers?: number; measured?: number; symbol?: string };
+	}
+	interface Applies {
+		label: string;
+		mode: 'auto' | 'manual';
+		source: string | null;
+	}
 	interface BiasState {
 		session_date: string;
 		enabled: boolean;
 		mode: 'auto' | 'manual';
+		source: 'rq_breadth' | 'matrix';
 		bias: string | null;
-		matrix_bias: string | null;
-		applies: string | null;
+		applies: Applies | null;
+		readings: Record<'rq_breadth' | 'matrix', Reading>;
+		from: string;
 	}
 
 	let st = $state<BiasState | null>(null);
 	let error = $state<string | null>(null);
 	let saving = $state(false);
 	const LABELS = ['bullish', 'mild_bullish', 'neutral', 'mild_bearish', 'bearish'];
+	const SOURCE_LABEL = { rq_breadth: 'RQ breadth', matrix: 'Matrix bias engine' };
 
 	async function load() {
 		try {
@@ -29,21 +44,25 @@
 		}
 	}
 
+	// Every change is saved as chosen — the toggle alone, a mode, a source, a label.
 	async function save(patch: Partial<BiasState>) {
 		if (!st) return;
 		const next = { ...st, ...patch };
-		if (next.enabled && next.mode === 'manual' && !next.bias) {
-			st = next; // wait for a pick before saving
-			return;
-		}
 		saving = true;
 		try {
 			st = await postJSON<BiasState>('/simmer/market-bias', {
 				enabled: next.enabled,
 				mode: next.mode,
+				source: next.source,
 				bias: next.mode === 'manual' ? next.bias : null
 			});
-			toast(st.enabled ? `Market bias: ${st.applies ? BIAS_LABEL[st.applies] : 'none yet'}` : 'Market bias off');
+			toast(
+				!st.enabled
+					? 'Market bias off'
+					: st.applies
+						? `Market bias: ${BIAS_LABEL[st.applies.label]}`
+						: 'Market bias on — nothing applies yet'
+			);
 		} catch (e) {
 			toast(errorMessage(e));
 			await load();
@@ -52,9 +71,21 @@
 		}
 	}
 
+	const readingText = (src: 'rq_breadth' | 'matrix') => {
+		const r = st?.readings?.[src];
+		if (!r || !r.latest) return 'no reading yet';
+		const now = r.settled ? BIAS_LABEL[r.settled] : 'none (no fresh reading)';
+		const pct =
+			src === 'rq_breadth' && r.detail?.equal_pct != null
+				? ` · ${r.detail.advancers}/${r.detail.measured} names up`
+				: '';
+		const moving = r.latest !== r.settled ? ` · now reading ${BIAS_LABEL[r.latest]}, not settled` : '';
+		return `${now}${pct}${moving}`;
+	};
+
 	$effect(() => {
 		void load();
-		const id = setInterval(load, 120_000); // auto mode follows Matrix during the day
+		const id = setInterval(load, 60_000); // auto readings move during the day
 		return () => clearInterval(id);
 	});
 </script>
@@ -62,9 +93,9 @@
 <div class="card p-4">
 	<h2 class="mb-1 text-[0.7rem] font-bold tracking-wider text-slate-400 uppercase">Market bias today</h2>
 	<p class="mb-3 text-[0.72rem] text-slate-500">
-		From 10:30 AM ET, overnight-mover calls against the market are held back (bullish / bearish) and
-		closed sooner if the stock gives back half its move (any bias but neutral). Today only — it's off
-		again tomorrow. Your paper account shows P&amp;L with and without it.
+		From 10:00 AM ET, no new overnight-mover trade is opened against the market's direction; it goes
+		in later if the direction turns neutral or its way. Today only — it's off again tomorrow. Your
+		paper account shows P&amp;L with and without it.
 	</p>
 	{#if error && !st}
 		<p class="text-[0.72rem] text-rose-300">{error}</p>
@@ -88,8 +119,21 @@
 						disabled={saving}
 						onchange={() => save({ mode: 'auto' })}
 					/>
-					Auto-detect (Matrix bias engine)
+					Auto-detect
 				</label>
+				{#if st.mode === 'auto'}
+					<select
+						class="bias-pick"
+						value={st.source}
+						disabled={saving}
+						aria-label="Auto source"
+						onchange={(e) =>
+							save({ source: (e.currentTarget as HTMLSelectElement).value as BiasState['source'] })}
+					>
+						<option value="rq_breadth">RQ breadth (Nasdaq-100 names up)</option>
+						<option value="matrix">Matrix bias engine</option>
+					</select>
+				{/if}
 				<label class="flex items-center gap-1.5">
 					<input
 						type="radio"
@@ -113,14 +157,15 @@
 					</select>
 				{/if}
 			</div>
-			<p class="mt-2 text-[0.68rem] text-slate-500">
+			<p class="mt-2 text-[0.68rem] leading-relaxed text-slate-500">
 				{#if st.mode === 'auto'}
-					Matrix reads {st.matrix_bias ? BIAS_LABEL[st.matrix_bias] : 'nothing right now (not polling)'}
-					— {st.matrix_bias ? 'applied from 10:30' : 'no bias applies until it does'}.
-				{:else if st.applies}
-					{BIAS_LABEL[st.applies]} — applied from 10:30.
+					{SOURCE_LABEL[st.source]}: {readingText(st.source)}. A new reading counts once it has held 15
+					minutes.
+				{:else if st.bias}
+					{BIAS_LABEL[st.bias]} — applied from {st.from}. Also closes a trade against it if the stock
+					gives back half its move.
 				{:else}
-					Pick a bias to turn it on.
+					Pick a bias — nothing applies until you do.
 				{/if}
 			</p>
 		{/if}

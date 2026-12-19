@@ -802,31 +802,35 @@ def test_giveback_tracks_the_best_price_since_the_call():
 _CFG = {**cb.DRIFT_DEFAULTS, **cb.MEMORY_DEFAULTS}
 
 
-def test_bias_blocks_a_new_entry_against_it_only_when_strong_and_after_1030():
+def test_from_10_any_against_bias_blocks_a_new_entry():
     live = {"call": "sell_bear_call", "confidence": 80}
-    assert biased_call(live, "bullish", _t(10, 29), None)[0] == "sell_bear_call"
-    call, _, why = biased_call(live, "bullish", _t(10, 31), None)
-    assert call == "wait" and "bullish" in why
-    assert biased_call(live, "mild_bullish", _t(10, 31), None)[0] == "sell_bear_call"
-    assert biased_call(live, "neutral", _t(10, 31), None)[0] == "sell_bear_call"
-    assert biased_call(live, "bearish", _t(10, 31), None)[0] == "sell_bear_call"   # with it
-    assert biased_call(live, None, _t(10, 31), None)[0] == "sell_bear_call"
+    assert biased_call(live, "bullish", _t(9, 59), None)[0] == "sell_bear_call"     # before 10
+    for b in ("bullish", "mild_bullish"):
+        call, _, why = biased_call(live, b, _t(10, 0), None)
+        assert call == "wait" and "bullish" in why
+    for b in ("neutral", "bearish", "mild_bearish", None):                           # not against
+        assert biased_call(live, b, _t(10, 5), None)[0] == "sell_bear_call"
 
 
-def test_bias_closes_a_held_against_call_after_a_giveback_held_3_minutes():
+def test_a_held_call_against_the_bias_is_kept_unless_manual_and_given_back():
     live = {"call": "sell_bear_call", "confidence": 80, "giveback_since": _t(11, 0).isoformat()}
-    assert biased_call(live, "bullish", _t(11, 2), "sell_bear_call")[0] == "sell_bear_call"
-    call, _, why = biased_call(live, "mild_bullish", _t(11, 3), "sell_bear_call")
+    # auto (no early close): held, even with the give-back
+    assert biased_call(live, "bullish", _t(11, 30), "sell_bear_call")[0] == "sell_bear_call"
+    # manual: closed once the give-back held 3 min, not before
+    assert biased_call(live, "mild_bullish", _t(11, 2), "sell_bear_call", True)[0] == "sell_bear_call"
+    call, _, why = biased_call(live, "mild_bullish", _t(11, 3), "sell_bear_call", True)
     assert call == "wait" and "gave back" in why
+    # and kept out while the give-back lasts; back once it recovers and the bias allows
+    assert biased_call(live, "neutral", _t(11, 6), None, True)[0] == "sell_bear_call"
     assert biased_call({**live, "giveback_since": None}, "bullish", _t(12, 0),
-                       "sell_bear_call")[0] == "sell_bear_call"
+                       "sell_bear_call", True)[0] == "sell_bear_call"
 
 
-def test_after_a_giveback_close_a_mild_bias_does_not_reopen_it():
-    live = {"call": "sell_bear_call", "confidence": 80, "giveback_since": _t(11, 0).isoformat()}
-    assert biased_call(live, "mild_bullish", _t(11, 6), None)[0] == "wait"
-    assert biased_call({**live, "giveback_since": None}, "mild_bullish", _t(11, 30), None)[0] == \
-        "sell_bear_call"                                             # recovered → allowed again
+def test_a_blocked_call_goes_in_once_the_bias_turns_neutral_or_its_way():
+    live = {"call": "sell_bull_put", "confidence": 80}
+    assert biased_call(live, "mild_bearish", _t(10, 30), None)[0] == "wait"
+    assert biased_call(live, "neutral", _t(10, 45), None)[0] == "sell_bull_put"
+    assert biased_call(live, "mild_bullish", _t(10, 45), None)[0] == "sell_bull_put"
 
 
 async def test_a_failed_bias_read_still_sends_the_engine_call(monkeypatch):
@@ -842,9 +846,10 @@ async def test_the_alert_carries_the_grade_and_the_users_bias(monkeypatch):
     db.set_live("sell_bull_put", 80, 600)
     db.row["verdict"]["live"]["grade"] = "A"
     uid = db.watch[0]["user_id"]
-    db.biases = [{"user_id": uid, "enabled": True, "mode": "manual", "bias": "mild_bearish"}]
+    db.biases = [{"user_id": uid, "enabled": True, "mode": "manual", "bias": "mild_bullish"}]
     await sw.overnight_alert_fanout("2026-12-16")
-    assert (db.rows[0]["payload"]["grade"], db.rows[0]["payload"]["bias"]) == ("A", "mild_bearish")
+    p = db.rows[0]["payload"]
+    assert (p["grade"], p["bias"], p["bias_mode"], p["bias_source"]) == ("A", "mild_bullish", "manual", None)
 
 
 def test_giveback_is_tracked_with_drift_off():

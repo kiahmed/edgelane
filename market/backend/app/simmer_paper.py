@@ -12,7 +12,8 @@ calendar: 15:55, 12:55 on a half day, no trading on a holiday). A position whose
 options expired first is settled at what it was worth at that day's close.
 
 Each position is kept in two variants — `base` (the engine's call) and `bias` (the user's
-market bias for today applied, `combiner.biased_call`; identical when none is set) — and
+market bias for today applied, `combiner.biased_call`; identical when none is set; the bias
+at entry and exit is stamped on every row) — and
 each credit spread has a debit shadow (TWIN), open exactly while its credit is open.
 Shadows and the bias variant never touch the credit/base balance; the page picks the view.
 
@@ -191,13 +192,27 @@ async def roll_off() -> int | None:
 
 
 async def _close(trade: dict, price: float, spot: Any, reason: str, call: str,
-                 grade: str | None) -> bool:
+                 grade: str | None, bias: str | None = None) -> bool:
     return await supabase_admin.update_rows(
         "simmer_paper_trades", {"id": f"eq.{trade['id']}", "status": "eq.open"},
         {"status": "closed", "exit_debit": price, "exit_at": datetime.now(timezone.utc).isoformat(),
          "exit_spot": spot, "exit_reason": reason, "exit_call": call, "exit_grade": grade,
+         "exit_bias": bias,
          "pnl": pnl(trade["entry_credit"], price, trade.get("qty") or 1,
                     trade.get("kind") or kind_of(trade["structure"]))})
+
+
+_biases_seen: dict[str, Any] = {"session": None, "biases": {}}
+
+
+def _remember_biases(session: str, got: dict) -> dict:
+    _biases_seen.update(session=session, biases=got)
+    return got
+
+
+def _last_biases(session: str) -> dict:
+    """The last good bias read today — what a failed read stamps instead of "none"."""
+    return _biases_seen["biases"] if _biases_seen["session"] == session else {}
 
 
 async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
@@ -236,7 +251,7 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
             if live.get("call") and combiner.seconds_since(live.get("read_at"), now) <= max_gap:
                 rows[str(r["symbol"]).upper()] = r
     owners: set[tuple[str, str]] = set()
-    biases: dict[str, str] = {}
+    biases: dict[str, dict] = {}
     bias_ok = True
     if rows:
         watch = await select_all(
@@ -258,8 +273,9 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
         if got is None:       # base trades go on; the bias view waits for the next tick
             log.warning("[paper] market-bias read failed — bias view skipped this tick")
             bias_ok = False
+            biases = _last_biases(session)          # stamps: the last good read
         else:
-            biases = got
+            biases = _remember_biases(session, got)
     cfg = simmer_config.overnight_alert()
 
     # credit decisions: symbol → [(what, key, position, call, why)], what = open|exit|flip|close
@@ -285,8 +301,10 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
                     continue
                 live = rows[sym]["verdict"]["live"]
                 if variant == "bias":
+                    b = biases.get(uid) or {}
                     call, conf, _ = combiner.biased_call(
-                        live, biases.get(uid), now_et, t["structure"] if is_open else None)
+                        live, b.get("label"), now_et, t["structure"] if is_open else None,
+                        b.get("early_close", False))
                 else:
                     call, conf = str(live["call"]), float(live.get("confidence") or 0)
                 action = _overnight_alert_action(call, conf, shown(t), cfg)
@@ -312,12 +330,20 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
             todo.setdefault(k[1], [])
     if not todo:
         return 0
+    if not rows:            # closing / settling only: still stamp the bias at exit
+        got = await market_biases(session, set(users))
+        biases = _remember_biases(session, got) if got is not None else _last_biases(session)
+    active = (now_et.hour, now_et.minute) >= combiner.BIAS_FROM
 
     done = 0
     for sym, jobs in todo.items():
         row = rows.get(sym) or {}
         live = (row.get("verdict") or {}).get("live") or {}
         grade_now = live.get("grade")
+
+        def bias_of(uid: str) -> dict:
+            """The bias stamped on a row: only while it is in effect (from 10:00)."""
+            return (biases.get(uid) or {}) if active else {}
         spot = None
         try:
             spot = (await provider.quote(sym)).get("last")
@@ -358,7 +384,11 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
                    "expiration": exp, "short_strike": pick[0], "long_strike": pick[1], "qty": 1,
                    "entry_credit": price, "entry_at": datetime.now(timezone.utc).isoformat(),
                    "entry_conf": round(float(live.get("confidence") or 0), 2),
-                   "entry_spot": spot, "entry_grade": grade_now, "status": "open"}
+                   "entry_spot": spot, "entry_grade": grade_now, "status": "open",
+                   # the user's market bias at entry, stamped on both views (spec §9.5)
+                   "entry_bias": bias_of(k[0]).get("label"), "bias_mode": bias_of(k[0]).get("mode"),
+                   "bias_source": bias_of(k[0]).get("source"),
+                   "bias_changes": bias_of(k[0]).get("changes")}
             return new if await supabase_admin.insert_row("simmer_paper_trades", new) else None
 
         why_closed: dict[Key, tuple[str, str]] = {}
@@ -368,7 +398,7 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
                 if px is None:
                     log.warning("[paper] no quote to close %s %s — retrying", sym, t["structure"])
                     continue
-                if not await _close(t, px, spot, what, call, grade_now):
+                if not await _close(t, px, spot, what, call, grade_now, bias_of(k[0]).get("label")):
                     continue
                 credit[k] = {**t, "status": "closed", "exit_reason": what, "exit_call": call}
                 why_closed[k] = (what, call)
@@ -389,7 +419,7 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
                 if px is None:
                     continue
                 what, call = why_closed.get(k, ("close" if closing else "exit", "close"))
-                if await _close(d, px, spot, what, call, grade_now):
+                if await _close(d, px, spot, what, call, grade_now, bias_of(k[0]).get("label")):
                     debit.pop(k, None)
                     d = None
                     done += 1

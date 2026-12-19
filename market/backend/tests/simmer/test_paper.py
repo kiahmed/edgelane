@@ -297,6 +297,7 @@ def test_intrinsic_is_capped_at_the_width():
 @pytest.fixture(autouse=True)
 def _fresh_calendar():
     paper._closes.clear()
+    paper._biases_seen.update(session=None, biases={})
 
 
 async def test_a_half_day_closes_everything_at_1255_and_opens_nothing_after(db):
@@ -332,66 +333,99 @@ async def test_roll_off_calls_the_database_function_with_90_days(monkeypatch):
 
 
 # ── market bias (spec §9.2): only the user's `bias` view changes ───────────────
-async def test_a_strong_bias_blocks_a_new_entry_against_it_after_1030_only(db):
-    bias(db, "bullish")
-    db["rows"] = [_row("sell_bear_call")]
-    await paper.run(Provider(), SESSION, _at(10, 31), True)
-    assert [t["structure"] for t in rows(db)] == ["sell_bear_call"]           # base: as is
-    assert rows(db, variant="bias") == []                                     # bias: held off
-    assert [t["structure"] for t in rows(db, variant="bias") if t["user_id"] == "u2"] == []
+def _reading(source, label):
+    """An Auto source whose reading has settled on `label`."""
+    from app import simmer_market_direction as direction
+    direction._state["trk"][source].observe(label, datetime.now(timezone.utc))
 
 
-async def test_before_1030_the_bias_changes_nothing(db):
+def _mine(db, kind="credit", variant="bias"):
+    return [t for t in rows(db, kind, variant) if t["user_id"] == "u1"]
+
+
+async def test_from_10_any_against_bias_blocks_the_entry_in_the_bias_view_only(db):
+    for label in ("bullish", "mild_bullish"):
+        db["trades"] = []
+        bias(db, label)
+        db["rows"] = [_row("sell_bear_call")]
+        await paper.run(Provider(), SESSION, _at(10, 0), True)
+        assert [t["structure"] for t in rows(db)] == ["sell_bear_call"]          # base: as is
+        assert _mine(db) == []                                                    # bias: held off
+
+
+async def test_before_10_the_bias_changes_nothing(db):
     bias(db, "bullish")
     db["rows"] = [_row("sell_bear_call")]
+    await paper.run(Provider(), SESSION, _at(9, 55), True)
+    (t,) = _mine(db)
+    assert (t["entry_bias"], t["bias_mode"]) == (None, None)                 # not in effect yet
+    await paper.run(Provider(), SESSION, _at(15, 55), True)                  # the end-of-day close
+    assert _mine(db)[0]["exit_bias"] == "bullish"                            # stamped at exit
+
+
+async def test_a_blocked_call_goes_in_when_the_bias_turns_neutral(db):
+    bias(db, "mild_bearish")
+    db["rows"] = [_row("sell_bull_put")]
+    await paper.run(Provider(), SESSION, _at(10, 5), True)
+    assert _mine(db) == []
+    bias(db, "neutral")
     await paper.run(Provider(), SESSION, _at(10, 20), True)
-    assert len([t for t in rows(db, variant="bias") if t["user_id"] == "u1"]) == 1
+    (t,) = _mine(db)
+    assert t["structure"] == "sell_bull_put" and t["entry_bias"] == "neutral"
 
 
-async def test_a_mild_bias_does_not_block_the_entry(db):
+async def test_manual_bias_closes_an_against_trade_once_the_stock_gave_back_half(db):
     bias(db, "mild_bullish")
     db["rows"] = [_row("sell_bear_call")]
-    await paper.run(Provider(), SESSION, _at(11, 0), True)
-    assert [t["structure"] for t in rows(db, variant="bias") if t["user_id"] == "u1"] == ["sell_bear_call"]
-
-
-async def test_against_bias_trade_is_closed_once_the_stock_gave_back_half(db):
-    bias(db, "mild_bullish")
-    db["rows"] = [_row("sell_bear_call")]
-    await paper.run(Provider(), SESSION, _at(10, 0), True)
+    await paper.run(Provider(), SESSION, _at(9, 45), True)
     long_ago = datetime(2026, 12, 18, 11, 0, tzinfo=ET).isoformat()
     db["rows"] = [_row("sell_bear_call", giveback_since=long_ago, grade="B")]
     await paper.run(Provider(), SESSION, _at(11, 10), True)
-    b = [t for t in rows(db, variant="bias") if t["user_id"] == "u1"][0]
-    assert b["status"] == "closed" and b["exit_reason"] == "exit" and b["exit_grade"] == "B"
+    (b,) = _mine(db)
+    assert (b["status"], b["exit_reason"], b["exit_grade"], b["exit_bias"]) == \
+        ("closed", "exit", "B", "mild_bullish")
     assert rows(db)[0]["status"] == "open"                                    # base: as is
-    assert [t["status"] for t in rows(db, "debit", "bias") if t["user_id"] == "u1"] == ["closed"]
-    await paper.run(Provider(), SESSION, _at(11, 13), True)               # not re-opened
-    assert [t["status"] for t in rows(db, variant="bias") if t["user_id"] == "u1"] == ["closed"]
+    assert [t["status"] for t in _mine(db, "debit")] == ["closed"]
+    await paper.run(Provider(), SESSION, _at(11, 13), True)                   # not re-opened
+    assert [t["status"] for t in _mine(db)] == ["closed"]
 
 
-async def test_a_with_bias_trade_and_a_neutral_or_off_bias_change_nothing(db):
-    for label, enabled in (("bearish", True), ("neutral", True), ("bullish", False)):
-        db["trades"] = []
-        bias(db, label, enabled=enabled)
-        db["rows"] = [_row("sell_bull_put" if label == "bearish" else "sell_bear_call")]
-        await paper.run(Provider(), SESSION, _at(11, 0), True)
-        if label == "bearish":           # bull put on a bearish day IS against it
-            assert [t for t in rows(db, variant="bias") if t["user_id"] == "u1"] == []
-        else:
-            assert len([t for t in rows(db, variant="bias") if t["user_id"] == "u1"]) == 1
-
-
-async def test_auto_bias_follows_the_matrix_engine(db, monkeypatch):
-    from app import simmer_watcher as w
-    monkeypatch.setattr(w, "matrix_bias", lambda now=None: "bullish")
+async def test_auto_bias_never_closes_a_held_trade(db):
+    _reading("rq_breadth", "bullish")
     bias(db, None, mode="auto")
     db["rows"] = [_row("sell_bear_call")]
+    await paper.run(Provider(), SESSION, _at(9, 45), True)                   # before 10: in
+    long_ago = datetime(2026, 12, 18, 11, 0, tzinfo=ET).isoformat()
+    db["rows"] = [_row("sell_bear_call", giveback_since=long_ago)]
+    await paper.run(Provider(), SESSION, _at(11, 30), True)
+    (t,) = _mine(db)
+    assert t["status"] == "open" and t["bias_mode"] is None                  # opened before 10
+
+
+async def test_auto_reads_the_chosen_source(db):
+    _reading("rq_breadth", "neutral")
+    _reading("matrix", "bullish")
+    db["rows"] = [_row("sell_bear_call")]
+    bias(db, None, mode="auto")
+    db["bias"][0]["source"] = "matrix"
     await paper.run(Provider(), SESSION, _at(11, 0), True)
-    assert [t for t in rows(db, variant="bias") if t["user_id"] == "u1"] == []
-    monkeypatch.setattr(w, "matrix_bias", lambda now=None: None)          # Matrix silent
+    assert _mine(db) == []                                                    # matrix: blocked
+    db["bias"][0]["source"] = "rq_breadth"
     await paper.run(Provider(), SESSION, _at(11, 3), True)
-    assert len([t for t in rows(db, variant="bias") if t["user_id"] == "u1"]) == 1
+    (t,) = _mine(db)                                                          # breadth: neutral
+    assert (t["entry_bias"], t["bias_mode"], t["bias_source"], t["bias_changes"]) == \
+        ("neutral", "auto", "rq_breadth", 0)
+
+
+async def test_manual_with_nothing_picked_or_turned_off_is_no_bias(db):
+    for row in ({"enabled": True, "mode": "manual", "bias": None},
+                {"enabled": False, "mode": "manual", "bias": "bullish"}):
+        db["trades"] = []
+        db["bias"] = [{"user_id": "u1", **row}]
+        db["rows"] = [_row("sell_bear_call")]
+        await paper.run(Provider(), SESSION, _at(11, 0), True)
+        (t,) = _mine(db)
+        assert t["entry_bias"] is None
 
 
 # ── /simmer/market-bias and /simmer/paper (routes) ─────────────────────────────
@@ -400,8 +434,6 @@ def _api(monkeypatch, store):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from app.routes import simmer as sroute
-    from app import simmer_watcher as w
-
     async def sel(table, select="*", filters=None, **kw):
         if table == "simmer_market_bias":
             return [r for r in store["bias"] if r["session_date"] == filters["session_date"][3:]] \
@@ -417,35 +449,42 @@ def _api(monkeypatch, store):
     monkeypatch.setattr(sa, "select_many", sel)
     monkeypatch.setattr(sa, "upsert_row", ups)
     monkeypatch.setattr(paper, "ensure_account", acct)
-    monkeypatch.setattr(w, "matrix_bias", lambda now=None: "mild_bullish")
     app = FastAPI()
     app.include_router(sroute.router)
     app.dependency_overrides[sroute.require_simmer_access] = lambda: {"id": "u1"}
     return TestClient(app)
 
 
-def test_a_new_day_starts_with_the_bias_off(monkeypatch):
+def test_a_new_day_starts_off_on_auto_reading_rq_breadth(monkeypatch):
     c = _api(monkeypatch, {"bias": [{"session_date": "2000-01-03", "enabled": True,
                                      "mode": "manual", "bias": "bullish"}]})
+    _reading("rq_breadth", "neutral")
     r = c.get("/simmer/market-bias").json()
-    assert (r["enabled"], r["bias"], r["applies"], r["matrix_bias"]) == \
-        (False, None, None, "mild_bullish")
+    assert (r["enabled"], r["mode"], r["source"], r["applies"], r["from"]) == \
+        (False, "auto", "rq_breadth", None, "10:00")
+    assert r["readings"]["rq_breadth"]["settled"] == "neutral"
 
 
-def test_setting_manual_and_auto_bias(monkeypatch):
+def test_setting_the_bias(monkeypatch):
     store = {"bias": []}
     c = _api(monkeypatch, store)
-    r = c.post("/simmer/market-bias", json={"enabled": True, "mode": "manual", "bias": "bearish"})
-    assert r.status_code == 200 and r.json()["applies"] == "bearish"
-    r = c.post("/simmer/market-bias", json={"enabled": True, "mode": "auto"})
-    assert r.json()["applies"] == "mild_bullish" and store["bias"][-1]["bias"] is None
-    assert c.get("/simmer/market-bias").json()["mode"] == "auto"
-    r = c.post("/simmer/market-bias", json={"enabled": False, "mode": "auto"})
+    _reading("rq_breadth", "bearish")
+    _reading("matrix", "mild_bullish")
+    r = c.post("/simmer/market-bias", json={"enabled": True})                 # the toggle alone
+    assert r.status_code == 200 and r.json()["applies"]["label"] == "bearish"
+    assert c.get("/simmer/market-bias").json()["enabled"] is True               # it stays on
+    r = c.post("/simmer/market-bias", json={"enabled": True, "mode": "auto", "source": "matrix"})
+    assert r.json()["applies"] == {"label": "mild_bullish", "mode": "auto", "source": "matrix",
+                                   "changes": 0, "early_close": False}
+    r = c.post("/simmer/market-bias", json={"enabled": True, "mode": "manual"})   # nothing picked
+    assert r.status_code == 200 and r.json()["enabled"] and r.json()["applies"] is None
+    r = c.post("/simmer/market-bias", json={"enabled": True, "mode": "manual", "bias": "bullish"})
+    assert r.json()["applies"]["early_close"] is True
+    r = c.post("/simmer/market-bias", json={"enabled": False, "mode": "manual", "bias": "bullish"})
     assert r.json()["applies"] is None
-    assert c.post("/simmer/market-bias", json={"enabled": True, "mode": "manual"}).status_code == 422
-    assert c.post("/simmer/market-bias", json={"enabled": True, "mode": "manual",
-                                               "bias": "very_bullish"}).status_code == 422
-    assert c.post("/simmer/market-bias", json={"enabled": True, "mode": "guess"}).status_code == 422
+    for bad in ({"enabled": True, "mode": "manual", "bias": "very_bullish"},
+                {"enabled": True, "mode": "guess"}, {"enabled": True, "source": "tea_leaves"}):
+        assert c.post("/simmer/market-bias", json=bad).status_code == 422
 
 
 def test_paper_returns_trades_carried_totals_and_bias_days(monkeypatch):
@@ -469,3 +508,12 @@ async def test_no_shadow_for_a_credit_opened_long_ago_or_with_paper_off(db):
     db["trades"], db["accounts"][0]["paper_enabled"] = [], False
     await paper.run(Provider(), SESSION, _at(10, 3), True)
     assert [t for t in db["trades"] if t["user_id"] == "u1"] == []
+
+
+async def test_a_failed_bias_read_stamps_the_last_good_bias(db):
+    bias(db, "bullish")
+    db["rows"] = [_row("sell_bull_put")]
+    await paper.run(Provider(), SESSION, _at(10, 5), True)
+    db["fail"] = {"simmer_market_bias"}
+    await paper.run(Provider(), SESSION, _at(15, 55), True)                  # close, read fails
+    assert {t["exit_bias"] for t in rows(db) if t["user_id"] == "u1"} == {"bullish"}

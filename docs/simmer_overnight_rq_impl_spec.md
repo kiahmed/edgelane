@@ -348,31 +348,52 @@ paper trade (grade when opened → grade when closed). It does **not** block or 
 trades on its own; trades happen as they do today. Every confirmed call change is also
 written to `simmer_overnight_calls` (a few rows per name per day), kept 90 days.
 
-### 9.2 Market bias (per user, per day)
+### 9.2 Market bias (per user, per day) — revised 2026-12-19
 
-Settings → **Market bias today**: a toggle, then a source:
+Settings → **Market bias today**: a toggle, then **Auto** or **Manual**.
 
-- **Auto** — read live from the Matrix bias engine (NDX, else SPX), the same label
-  Matrix shows: bullish / mild bullish / neutral / mild bearish / bearish. If Matrix
-  hasn't polled in 20 min, no bias applies until it does.
-- **Manual** — pick one of the same five labels.
+- **Auto** (the default when the toggle is turned on) reads a live source, picked by the
+  user: **RQ breadth** (default — RelativeQs's share of Nasdaq-100 names up vs yesterday's
+  close; ≥60% bullish, ≤40% bearish, else neutral) or the **Matrix** bias engine (its own
+  five labels, NDX else SPX; Matrix code is only read). Auto acts on a **settled** reading:
+  a new label counts only once it has held 15 min, until then the last settled one stays
+  (the day's first reading counts at once). No fresh reading for 20 min → no bias.
+- **Manual** — pick bullish / mild bullish / neutral / mild bearish / bearish. On with
+  nothing picked = no bias (it does not fall back to neutral).
 
-Stored per user per trading day (`simmer_market_bias`); nothing to reset — the next day
-has no row, so it starts off and blank. It acts only **from 10:30 ET**, only for that
-user (their alerts and their paper account; the shared engine call and card don't change):
+Stored per user per trading day (`simmer_market_bias`); the next day has no row, so it
+starts off. It acts only **from 10:00 ET**, only for that user (their alerts and the
+"with bias" view of their paper account; the shared engine call and card don't change):
 
-| Bias | New entry against it | Held call against it |
+| | Auto | Manual |
 |---|---|---|
-| bullish / bearish | blocked (held as wait, "against today's market bias") | closed once the stock gave back half its best move and that held 3 min |
-| mild bullish / mild bearish | allowed | same early close |
-| neutral, off, or before 10:30 | allowed | normal engine exit |
+| New entry against the bias (mild counts as against) | held back as wait; goes in later if the bias turns neutral or its way while the call still stands | same |
+| Call already held against the bias | kept — the engine's normal exit | closed once the stock gave back half its best move and that held 3 min; kept out while the give-back lasts |
+| Neutral, off, nothing picked, before 10:00 | no effect | no effect |
 
-Calls with the bias are never touched. "Against": a bear call on a bullish day, a bull
-put on a bearish day.
+Calls with the bias are never touched. "Against": a bear call on a bullish reading, a
+bull put on a bearish one. The bias on its own never closes a trade.
 
-Worked example (2026-12-18, bullish day): MU bear call sold 09:32 ≈ $792, MU low ≈ $767
-at 10:30, then followed the market up. The early close fires ≈ 11:10 ≈ +$85 instead of the
-actual 13:19 stand-down at −$24.
+Why these rules (replays in `market/backend/tests/research/`):
+- Friday 2026-12-18 replayed under a bias that changes after 6, 3 and 20 min: the first
+  version (live reading, early close on any bias) churned 22 trades / 44 alerts vs 9 / 18
+  with none; blocking entries only, on a settled reading, stayed at 8–9 trades.
+- The early close paid only when the bias was right and steady (+$99, mostly MU), so it
+  stays manual-only; Auto readings move too much for it.
+- 369 RQ mover-days (Nov 2 – Dec 18), gap-direction call held to the close, as the share
+  that closed on the call's side / average move for the call:
+
+  | Entry from | No filter | QQQ price direction | RQ breadth |
+  |---|---|---|---|
+  | 09:30 | 54%, +0.31% | 57%, +0.51% | 55%, +0.44% |
+  | 10:00 | 53%, +0.29% | 54%, +0.43% | 55%, +0.47% |
+  | 10:30 | 52%, +0.07% | 54%, +0.12% | 54%, +0.21% |
+
+  Entering earlier matters far more than the filter; breadth and QQQ price are about
+  even (≈0.1% apart, inside the noise), both a small, steady gain over none — hence
+  10:00, and breadth as the default source. 3-min samples were no better than 5-min.
+  Matrix couldn't be replayed (it keeps no history); `market_directions` (§9.5) now
+  records it next to breadth for a head-to-head.
 
 ### 9.3 Paper account: variants and debit shadow trades
 
@@ -396,3 +417,23 @@ actual 13:19 stand-down at −$24.
 
 Waiting for an A before entering, and closing on a lost A without a bias — both
 deliberately left off; the grade on every paper trade will show whether they would pay.
+Breadth (or Matrix) acting on the engine's call itself, for everyone — not until
+`market_directions` has enough days to compare the two.
+
+### 9.5 Market direction readings and bias records (2026-12-19)
+
+- `market_directions` (90 days, both sources mixed): **matrix** — a row on each label change
+  and at least every 5 min (label, score, NDX/SPX — so a restart rebuilds the same settled
+  reading); **rq_breadth** — one row every 5 min while the
+  market is open (share of names up, share of index weight up, up / down / measured
+  counts, broad / mixed / narrow, and the label). Fetched from RelativeQs's
+  `/api/prediction` with the same token as the morning movers pull — Simmer never
+  computes breadth itself. Recorded for everyone; used only by users on Auto.
+- Every Path B alert carries the bias in effect when it fired (label, auto / manual,
+  source) — exits and waits included. Alerts are still cleared at 07:00.
+- Every paper trade (credit and debit, both views) keeps the bias at entry and at exit
+  (only while it is in effect — from 10:00; earlier stays blank),
+  auto / manual, the source, and — on Auto — how many times the settled reading changed
+  that day before it opened. Rolls off with the trade at 90 days.
+- Code: `app/simmer_market_direction.py` (readings, settle rule, restart rebuild from
+  today's rows), `combiner.biased_call` (the rule), `simmer_watcher.resolve_bias`.

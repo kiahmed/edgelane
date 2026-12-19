@@ -69,6 +69,7 @@ from . import simmer_ledger
 from . import simmer_overnight as overnight
 from . import simmer_overnight_catalyst as catalyst
 from . import simmer_overnight_combiner as combiner
+from . import simmer_market_direction as direction
 from . import simmer_paper
 from . import supabase_admin
 from .config import get_settings
@@ -1759,43 +1760,37 @@ def _overnight_alert_action(call: str, conf: float, shown: dict | None, cfg: dic
     return "enter" if strong else "exit"
 
 
-MATRIX_BIAS_SYMBOLS = ("NDX", "SPX")     # RQ movers are Nasdaq-100 names: NDX first
-MATRIX_BIAS_MAX_AGE = 1200.0             # seconds; older than this → no auto bias
-
-
 def matrix_bias(now: datetime | None = None) -> str | None:
-    """The Matrix bias engine's live label (bullish … bearish), from the poller's cache in
-    this same process. None when it hasn't polled recently."""
-    from .poller import state as poller_state
-    now = now or datetime.now(timezone.utc)
-    for sym in MATRIX_BIAS_SYMBOLS:
-        out = poller_state.latest_by_symbol.get(sym) or {}
-        at = poller_state.last_poll_at.get(sym)
-        label = (out.get("bias") or {}).get("bias_label")
-        try:
-            age = (now - datetime.fromisoformat(str(at).replace("Z", "+00:00"))).total_seconds()
-        except (TypeError, ValueError):
-            continue                                     # no poll time → not trusted
-        if label in combiner.BIAS_LABELS and 0 <= age <= MATRIX_BIAS_MAX_AGE:
-            return label
-    return None
+    """The Matrix bias engine's live label (read-only, from the poller's cache)."""
+    m = direction.matrix_reading(now)
+    return m["label"] if m else None
 
 
-def resolve_bias(row: dict | None) -> str | None:
-    """A bias row → the label that applies now (auto reads Matrix live). None = no bias."""
+def resolve_bias(row: dict | None) -> dict | None:
+    """A user's bias row for today → what applies now (spec §9.2), or None for no bias.
+    Manual: the label picked (none picked = no bias). Auto: the settled reading of the
+    chosen source (RQ breadth by default, or Matrix). `early_close` is manual only."""
     if not row or not row.get("enabled"):
         return None
-    label = matrix_bias() if row.get("mode") == "auto" else row.get("bias")
-    return label if label in combiner.BIAS_LABELS else None
+    mode = row.get("mode") or "manual"
+    source = row.get("source") or "rq_breadth"
+    if mode == "auto":
+        label, changes = direction.settled(source), direction.changes(source)
+    else:
+        label, changes, source = row.get("bias"), None, None
+    if label not in combiner.BIAS_LABELS:
+        return None
+    return {"label": label, "mode": mode, "source": source, "changes": changes,
+            "early_close": mode == "manual"}
 
 
-async def market_biases(session_day: str, users: set[str]) -> dict[str, str] | None:
-    """{user_id: label} for users with a market bias on today (spec §9.2). No row, or a
-    row turned off, means no bias. None on a failed read."""
+async def market_biases(session_day: str, users: set[str]) -> dict[str, dict] | None:
+    """{user_id: bias} for users with a market bias on today. No row, a row turned off,
+    or manual with nothing picked means no bias. None on a failed read."""
     if not users:
         return {}
     rows = await supabase_admin.select_many(
-        "simmer_market_bias", "user_id,enabled,mode,bias",
+        "simmer_market_bias", "user_id,enabled,mode,bias,source",
         {"session_date": f"eq.{session_day}", "user_id": f"in.({','.join(sorted(users))})"})
     if rows is None:
         return None
@@ -1943,7 +1938,9 @@ async def overnight_alert_fanout(session: str) -> int:
             shown = {**mine[0], "call": str(mine[0].get("structure") or "")}
         # The user's market bias for today, if they set one (spec §9.2); none → the call.
         holding = shown["call"] if shown and shown.get("state") != "exit" else None
-        call, conf, bias_why = combiner.biased_call(live, biases.get(uid), now_et, holding)
+        b = biases.get(uid) or {}
+        call, conf, bias_why = combiner.biased_call(live, b.get("label"), now_et, holding,
+                                                    b.get("early_close", False))
         action = _overnight_alert_action(call, conf, shown, alert_cfg)
         if action is None:
             continue
@@ -1955,7 +1952,8 @@ async def overnight_alert_fanout(session: str) -> int:
             "sentiment": llm.get("web_social_sentiment"), "sustain": llm.get("sustain"),
             "call": call, "confidence": round(conf, 2), "source": live.get("source"),
             "dir": row.get("dir"), "gap": row.get("gap"),
-            "grade": live.get("grade"), "bias": biases.get(uid),
+            "grade": live.get("grade"), "bias": b.get("label"),
+            "bias_mode": b.get("mode"), "bias_source": b.get("source"),
         }
         if action == "update":
             await supabase_admin.update_rows(
@@ -2967,6 +2965,12 @@ async def overnight_loop(provider, tz_name: str) -> None:
                 imported_date = today
             open_, _ = _is_market_open(tz_name)
             if open_:
+                # Market direction readings (Matrix label changes, RQ breadth every 5 min)
+                # — recorded, and settled for users whose market bias is on Auto.
+                try:
+                    await direction.tick(today)
+                except Exception:
+                    log.exception("market direction readings failed")
                 try:
                     # Capture a still-PENDING baseline only in the early-open window
                     # (~09:35–10:30 ET): skip the widest opening prints, and never take

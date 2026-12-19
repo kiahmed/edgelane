@@ -3,7 +3,7 @@ engine-verdict independence from user settings."""
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, timezone
+from datetime import timedelta, date, datetime, timezone
 
 import pytest
 
@@ -12,7 +12,7 @@ from app import simmer_watcher as sw
 from .conftest import EXP, FakeSimmerTradier
 
 PAST_EXP = "2026-08-07"      # already expired relative to today
-FUTURE_EXP = "2026-12-18"
+FUTURE_EXP = (date.today() + timedelta(days=30)).isoformat()   # always ahead of today
 
 
 def _naive_utc() -> datetime:

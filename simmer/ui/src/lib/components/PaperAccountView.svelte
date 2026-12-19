@@ -45,8 +45,17 @@
 	const shown = $derived(viewTrades(trades, strategy, biased));
 	const sum = $derived(summarize(shown, account.starting_balance, viewCarried(carried, strategy, biased)));
 	const rows = $derived(weekTrades(shown, week));
+	const short = (b: string | null | undefined) => (b ? (BIAS_LABEL[b] ?? b) : '—');
+	const biasTip = (t: PaperTrade) =>
+		t.bias_mode === 'auto'
+			? `auto · ${t.bias_source === 'matrix' ? 'Matrix' : 'RQ breadth'} · ${t.bias_changes ?? 0} change(s) before entry`
+			: t.bias_mode === 'manual'
+				? 'manual'
+				: '';
 	const biasNote = (d: BiasDay) =>
-		d.mode === 'auto' ? 'auto (Matrix)' : (BIAS_LABEL[d.bias ?? ''] ?? d.bias ?? '');
+		d.mode === 'auto'
+			? `auto (${d.source === 'matrix' ? 'Matrix' : 'RQ breadth'})`
+			: (BIAS_LABEL[d.bias ?? ''] ?? d.bias ?? 'manual, none picked');
 	const weekPnl = $derived(
 		Math.round(rows.reduce((s, t) => s + (t.status === 'closed' ? Number(t.pnl ?? 0) : 0), 0) * 100) / 100
 	);
@@ -157,6 +166,7 @@
 							<th class="pr-2 text-right">Opened</th>
 							<th class="pr-2 text-right">Closed</th>
 							<th class="pr-2" title="consistency grade when opened → when closed">Grade</th>
+							<th class="pr-2" title="your market bias when opened → when closed">Bias</th>
 							<th class="pr-2">Why closed</th>
 							<th class="text-right">P&amp;L</th>
 						</tr>
@@ -189,6 +199,11 @@
 								<td class="pr-2 whitespace-nowrap text-slate-300">
 									{#if t.entry_grade || t.exit_grade}
 										{t.entry_grade ?? '—'}{#if t.status === 'closed'} → {t.exit_grade ?? '—'}{/if}
+									{:else}—{/if}
+								</td>
+								<td class="pr-2 whitespace-nowrap text-slate-400" title={biasTip(t)}>
+									{#if t.entry_bias || t.exit_bias}
+										{short(t.entry_bias)}{#if t.status === 'closed'} → {short(t.exit_bias)}{/if}
 									{:else}—{/if}
 								</td>
 								<td class="pr-2 text-slate-400">{t.exit_reason ? EXIT_LABEL[t.exit_reason] : '—'}</td>

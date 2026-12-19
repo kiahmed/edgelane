@@ -159,6 +159,14 @@
         <li><a href="#alerts-erosion">The erosion chip</a></li>
       </ol>
     </li>
+    <li><a href="#performance">Performance tab &amp; market bias</a>
+      <ul>
+        <li><a href="#perf-paper">The paper account</a></li>
+        <li><a href="#perf-grade">The A / B / C grade</a></li>
+        <li><a href="#perf-bias">Market bias today</a></li>
+        <li><a href="#perf-records">What gets recorded</a></li>
+      </ul>
+    </li>
     <li><a href="#gates">The 10 gates, under the hood</a>
       <ol>
         <li><a href="#gates-locked">Locked (safety)</a></li>
@@ -439,6 +447,74 @@
       (<code>erosion_window_sec</code>, <code>erosion_warn_ratio</code>, <code>erosion_clear_ratio</code>) — live
       in the DB-overridable <code>readiness_drift</code> settings section. Code defaults: 5&nbsp;points, ~10&nbsp;min,
       1.20×, 1.05×. Changing the code defaults needs a backend restart; a DB override is live.</p>
+    </div>
+  </section>
+
+  <section id="performance">
+    <h2>Performance tab &amp; market bias</h2>
+    <p>Everything the overnight engine (RQ tickers) calls is traded on a <strong>$10,000 paper account</strong>
+    so its calls can be judged on dollars. Full design: <code>docs/simmer_overnight_rq_impl_spec.md</code> §9.</p>
+
+    <h3 id="perf-paper">The paper account</h3>
+    <ol class="body">
+      <li><strong>What it trades.</strong> Every RQ call you'd get an alert for: one contract of the credit spread
+      one strike wide at the nearest out-of-the-money strike, filled at the mid. Closed when the call turns off or
+      flips, and everything is closed at 3:55&nbsp;PM ET (12:55 on a half day). No fees.</li>
+      <li><strong>Debit spreads alongside.</strong> Each credit spread also buys a debit spread the same way (bull
+      call for a bull put, bear put for a bear call), nearest the money, opened and closed with it. They never touch
+      the credit balance.</li>
+      <li><strong>Strategy dropdown</strong> next to the week picker: Credit spreads, Debit spreads, or All.</li>
+      <li><strong>With market bias</strong> checkbox: appears once you've set a bias on any day, on by default.
+      Unchecked shows every day as the engine traded it with no bias. Days with no bias are the same either way.</li>
+      <li><strong>Turning paper off</strong> (Brokerage sub-tab) stops new trades; open ones are still closed.
+      Trades older than 90 days are folded into the totals and removed at 7:00&nbsp;AM.</li>
+    </ol>
+
+    <h3 id="perf-grade">The A / B / C grade</h3>
+    <p>How steady the engine has been on a call, live on the card, every RQ alert and every paper trade (grade when
+    opened → when closed). It's information only; trades happen the same either way.</p>
+    <table>
+      <tr><th>Grade</th><th>Means</th></tr>
+      <tr><td><strong>A</strong></td><td>Held steady: no flips, no near-flip, the stock kept its move.</td></tr>
+      <tr><td><strong>B</strong></td><td>Wavered once: one flip, a near-flip, or the stock gave back half its best move.</td></tr>
+      <tr><td><strong>C</strong></td><td>Flipped two or more times today.</td></tr>
+      <tr><td><strong>new</strong></td><td>Too early: the call is under 15 minutes old, or it's before 10:00.</td></tr>
+    </table>
+
+    <h3 id="perf-bias">Market bias today (Settings)</h3>
+    <p>A per-day setting — it's off again the next morning. It changes only <em>your</em> RQ alerts and the
+    "with market bias" view of your paper account; the engine's call on the card stays the same.</p>
+    <ol class="body">
+      <li><strong>Auto</strong> (default when you turn it on) follows a live source you pick: <strong>RQ
+      breadth</strong> (default — how many Nasdaq-100 names are up: 60%+ bullish, 40% or less bearish, in between
+      neutral) or the <strong>Matrix</strong> bias engine. A new reading counts only after it has held 15 minutes,
+      so quick flips are ignored. If the source goes quiet for 20 minutes, no bias applies.</li>
+      <li><strong>Manual</strong>: pick bullish, mild bullish, neutral, mild bearish or bearish. Manual with nothing
+      picked = no bias.</li>
+      <li><strong>What it does, from 10:00&nbsp;AM ET:</strong> no new trade against the bias (mild counts) — it
+      waits and goes in later if the bias turns neutral or its way while the call still stands. A trade you already
+      hold is kept. <strong>Manual only:</strong> a trade against your bias is also closed if the stock gives back
+      half its best move for 3 minutes.</li>
+    </ol>
+    <p class="small muted">Why 10:00 and why breadth by default: a replay of 369 past RQ mover-days found entering
+    earlier mattered far more than any filter, and breadth was as good as QQQ's price with a small, steady edge over
+    no filter. Matrix had no history to test; it's being recorded now. The replays live in
+    <code>market/backend/tests/research/</code>.</p>
+
+    <h3 id="perf-records">What gets recorded</h3>
+    <table>
+      <tr><th>Record</th><th>Kept</th></tr>
+      <tr><td><code>market_directions</code> — Matrix (each label change, and every 5 minutes) and RQ breadth every 5 minutes</td><td>90 days</td></tr>
+      <tr><td>Each paper trade — bias at open and close (from 10:00), auto/manual, source, changes that day before it opened</td><td>90 days</td></tr>
+      <tr><td><code>simmer_overnight_calls</code> — every confirmed engine call change</td><td>90 days</td></tr>
+      <tr><td>RQ alerts — bias in effect when each fired, exits and waits included</td><td>until 7:00&nbsp;AM next day</td></tr>
+    </table>
+    <div class="callout">
+      <p style="margin:0"><strong>Ops:</strong> RQ breadth is read from RelativeQs's <code>/api/prediction</code>
+      with the same <code>relativeqs_api_base</code> / <code>relativeqs_api_token</code> (<code>app_config</code>)
+      as the morning movers pull. If RelativeQs is down, Auto on RQ breadth applies no bias (trades go ahead as the
+      engine calls them) and the readings resume when it's back. The 90-day clean-up runs in the 7:00&nbsp;AM job
+      (<code>simmer_paper_roll_off</code>).</p>
     </div>
   </section>
 

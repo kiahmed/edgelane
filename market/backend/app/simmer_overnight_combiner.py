@@ -347,33 +347,32 @@ def grade(st: dict, now: datetime, cfg: dict | None = None) -> Optional[str]:
 
 
 # ── Market bias (per user, docs/simmer_overnight_rq_impl_spec.md §9.2) ─────────
-BIAS_FROM = (10, 30)
-# bias label → the sell call it is against. Strong labels also block new entries; mild
-# ones only close a held against-bias call sooner; neutral / none change nothing.
+BIAS_FROM = (10, 0)
+# bias label → the sell call it is against (mild counts the same as strong); neutral and
+# no bias change nothing.
 _AGAINST = {"bullish": "sell_bear_call", "mild_bullish": "sell_bear_call",
             "bearish": "sell_bull_put", "mild_bearish": "sell_bull_put"}
-_STRONG = ("bullish", "bearish")
 BIAS_LABELS = ("bullish", "mild_bullish", "neutral", "mild_bearish", "bearish")
 
 
 def biased_call(live: dict, bias: Optional[str], now: datetime, holding: Optional[str],
-                cfg: dict | None = None) -> tuple[str, float, Optional[str]]:
+                early_close: bool = False, cfg: dict | None = None) -> tuple[str, float, Optional[str]]:
     """The call one user acts on, given their market bias for today. Pure.
-    From 10:30: a strong bias (bullish / bearish) allows no new entry against it; any
-    bias but neutral drops a held call against it once the stock gave back half its
-    move and that held for the exit confirm. Returns (call, confidence,
-    reason-if-the-bias-changed-it)."""
+    From 10:00, against any bias but neutral: no NEW entry (held back as wait; it goes in
+    later if the bias turns neutral or its way while the call still stands). A call
+    already held is kept — except with `early_close` (manual bias only), which drops it
+    once the stock gave back half its move and that held for the exit confirm, and keeps
+    it out while the give-back lasts. Returns (call, confidence, reason-if-changed)."""
     cfg = {**MEMORY_DEFAULTS, **(cfg or {})}
     call, conf = str(live.get("call") or "wait"), float(live.get("confidence") or 0)
     if bias not in _AGAINST or (now.hour, now.minute) < BIAS_FROM or call != _AGAINST[bias]:
         return call, conf, None
     word = bias.replace("_", " ")
     gb = live.get("giveback_since")
-    if gb and _age(gb, now) >= float(cfg["exit_confirm_sec"]):
-        # held → close it; not held → don't re-open it while the give-back lasts
+    if early_close and gb and _age(gb, now) >= float(cfg["exit_confirm_sec"]):
         return "wait", _STAND_DOWN_CONF, (f"against today's {word} market bias and the stock "
                                           "gave back half its move")
-    if holding != call and bias in _STRONG:
+    if holding != call:
         return "wait", _STAND_DOWN_CONF, f"against today's {word} market bias"
     return call, conf, None
 

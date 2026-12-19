@@ -47,6 +47,7 @@ from .. import simmer_config
 from .. import simmer_news
 from .. import simmer_overnight as overnight
 from .. import simmer_overnight_combiner as combiner
+from .. import simmer_market_direction as direction
 from .. import simmer_paper
 from .. import simmer_watcher
 from .. import supabase_admin
@@ -1111,13 +1112,14 @@ async def get_paper(user: dict = Depends(require_simmer_access)):
         "simmer_paper_trades",
         "id,symbol,session_date,structure,expiration,short_strike,long_strike,qty,"
         "entry_credit,entry_at,entry_conf,entry_spot,exit_debit,exit_at,exit_spot,"
-        "exit_reason,exit_call,pnl,status,source,kind,variant,entry_grade,exit_grade",
+        "exit_reason,exit_call,pnl,status,source,kind,variant,entry_grade,exit_grade,"
+        "entry_bias,exit_bias,bias_mode,bias_source,bias_changes",
         {"user_id": f"eq.{uid}"}, "entry_at.desc,id.desc")
     carried = await simmer_paper.select_all(
         "simmer_paper_carried", "kind,variant,pnl,backtest_pnl,trades,wins",
         {"user_id": f"eq.{uid}"}, "kind.asc,variant.asc")
     bias_days = await simmer_paper.select_all(
-        "simmer_market_bias", "session_date,mode,bias",
+        "simmer_market_bias", "session_date,mode,bias,source",
         {"user_id": f"eq.{uid}", "enabled": "eq.true"}, "session_date.desc")
     account = await simmer_paper.ensure_account(uid)
     if account is None or trades is None or carried is None or bias_days is None:
@@ -1131,22 +1133,26 @@ async def get_paper(user: dict = Depends(require_simmer_access)):
 # Per user, per ET date: a new day has no row, so it starts off. Acts from 10:30 on that
 # user's Path B alerts and the `bias` view of their paper account.
 _BIAS_MODES = ("auto", "manual")
+_BIAS_SOURCES = ("rq_breadth", "matrix")
 
 
 def _bias_view(row: dict | None, day: str) -> dict:
+    """Today's setting + what applies now + both live readings. A day with no row starts
+    off, on Auto reading RQ breadth (the toggle alone then means something)."""
     row = row or {}
+    applies = simmer_watcher.resolve_bias(row) if row else None
     return {"session_date": day, "enabled": bool(row.get("enabled")),
-            "mode": row.get("mode") or "manual", "bias": row.get("bias"),
-            "matrix_bias": simmer_watcher.matrix_bias(),
-            "applies": simmer_watcher.resolve_bias(row) if row else None,
-            "from": "10:30"}
+            "mode": row.get("mode") or "auto", "source": row.get("source") or "rq_breadth",
+            "bias": row.get("bias"), "applies": applies,
+            "readings": direction.snapshot(),
+            "from": f"{combiner.BIAS_FROM[0]}:{combiner.BIAS_FROM[1]:02d}"}
 
 
 @router.get("/simmer/market-bias")
 async def get_market_bias(user: dict = Depends(require_simmer_access)):
     uid, day = _paper_uid(user), overnight.session_date()
     rows = await supabase_admin.select_many(
-        "simmer_market_bias", "enabled,mode,bias",
+        "simmer_market_bias", "enabled,mode,bias,source",
         {"user_id": f"eq.{uid}", "session_date": f"eq.{day}"})
     if rows is None:
         raise HTTPException(503, "market bias unavailable — try again shortly")
@@ -1155,21 +1161,24 @@ async def get_market_bias(user: dict = Depends(require_simmer_access)):
 
 class MarketBiasPatch(BaseModel):
     enabled: bool
-    mode: str = "manual"
+    mode: str = "auto"
+    source: str = "rq_breadth"
     bias: str | None = None
 
 
 @router.post("/simmer/market-bias")
 async def set_market_bias(body: MarketBiasPatch, user: dict = Depends(require_simmer_access)):
+    """Saves exactly what was chosen. Manual with nothing picked is allowed: it is on, but
+    no bias applies until a label is picked."""
     uid, day = _paper_uid(user), overnight.session_date()
     if body.mode not in _BIAS_MODES:
         raise HTTPException(422, "mode must be auto or manual")
+    if body.source not in _BIAS_SOURCES:
+        raise HTTPException(422, "source must be rq_breadth or matrix")
     if body.bias is not None and body.bias not in combiner.BIAS_LABELS:
         raise HTTPException(422, f"bias must be one of {', '.join(combiner.BIAS_LABELS)}")
-    if body.enabled and body.mode == "manual" and body.bias is None:
-        raise HTTPException(422, "pick a bias for manual mode")
     row = {"user_id": uid, "session_date": day, "enabled": body.enabled, "mode": body.mode,
-           "bias": body.bias if body.mode == "manual" else None,
+           "source": body.source, "bias": body.bias if body.mode == "manual" else None,
            "updated_at": datetime.now(timezone.utc).isoformat()}
     if not await supabase_admin.upsert_row("simmer_market_bias", row, "user_id,session_date"):
         raise HTTPException(503, "could not save — try again shortly")
