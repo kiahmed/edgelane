@@ -48,13 +48,13 @@
 	const short = (b: string | null | undefined) => (b ? (BIAS_LABEL[b] ?? b) : '—');
 	const biasTip = (t: PaperTrade) =>
 		t.bias_mode === 'auto'
-			? `auto · ${t.bias_source === 'matrix' ? 'Matrix' : 'RQ breadth'} · ${t.bias_changes ?? 0} change(s) before entry`
+			? `auto · ${t.bias_source === 'matrix' ? 'engine bias' : 'RQ breadth'} · ${t.bias_changes ?? 0} change(s) before entry`
 			: t.bias_mode === 'manual'
 				? 'manual'
 				: '';
 	const biasNote = (d: BiasDay) =>
 		d.mode === 'auto'
-			? `auto (${d.source === 'matrix' ? 'Matrix' : 'RQ breadth'})`
+			? `auto (${d.source === 'matrix' ? 'engine bias' : 'RQ breadth'})`
 			: (BIAS_LABEL[d.bias ?? ''] ?? d.bias ?? 'manual, none picked');
 	const weekPnl = $derived(
 		Math.round(rows.reduce((s, t) => s + (t.status === 'closed' ? Number(t.pnl ?? 0) : 0), 0) * 100) / 100

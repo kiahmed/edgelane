@@ -33,7 +33,7 @@
 	let error = $state<string | null>(null);
 	let saving = $state(false);
 	const LABELS = ['bullish', 'mild_bullish', 'neutral', 'mild_bearish', 'bearish'];
-	const SOURCE_LABEL = { rq_breadth: 'RQ breadth', matrix: 'Matrix bias engine' };
+	const SOURCE_LABEL = { rq_breadth: 'RQ breadth', matrix: 'Engine bias' };
 
 	async function load() {
 		try {
@@ -131,7 +131,7 @@
 							save({ source: (e.currentTarget as HTMLSelectElement).value as BiasState['source'] })}
 					>
 						<option value="rq_breadth">RQ breadth (Nasdaq-100 names up)</option>
-						<option value="matrix">Matrix bias engine</option>
+						<option value="matrix">Engine bias</option>
 					</select>
 				{/if}
 				<label class="flex items-center gap-1.5">
