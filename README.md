@@ -33,6 +33,7 @@ to Cloudflare Pages; see its `docs/hosting.md` before touching the domains.
 | **Sign up, connect a broker, use Matrix** | [docs/matrix_operating_manual.html](./docs/matrix_operating_manual.html) |
 | **Run the Python tests** | `tests/` — `tradier_smoke.py`, `tradier_execute_ticket.py` |
 | **Understand Simmer's readiness scoring** | [docs/simmer_operating_manual.html](./docs/simmer_operating_manual.html) |
+| **Simmer design specs** | [docs/simmer_path_a_spec.md](./docs/simmer_path_a_spec.md) (platform + Path A) · [docs/simmer_path_b_spec.md](./docs/simmer_path_b_spec.md) (Path B: overnight movers, paper, live) |
 | **Place multi-leg orders fast (Torque)** | [docs/torque.md](./docs/torque.md) — `cd market/backend && make run-dev`, open `:8789/torque` |
 | **Understand Torque's controls, readings, and labels** | [docs/torque_operating_manual.html](./docs/torque_operating_manual.html) |
 | **Positions & realized P&L CLI (`tp`)** | [tools/tp_operating_manual.html](./tools/tp_operating_manual.html) |

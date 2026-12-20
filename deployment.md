@@ -127,6 +127,8 @@ same trade pick, and no LLM is in the decision path. Torque itself does
 | `docs/matrix_operating_manual.html` | Matrix: onboarding, badges, scores, decision rules. | ✓ |
 | `docs/torque_operating_manual.html` | Torque: controls, readings, labels. | ✓ |
 | `docs/simmer_operating_manual.html` | Simmer: readiness scoring + operations. | ✓ |
+| `docs/simmer_path_a_spec.md` | Simmer spec: shared platform + Path A (research engine). | ✓ |
+| `docs/simmer_path_b_spec.md` | Simmer spec: Path B (overnight movers, paper, live trading). | ✓ |
 | `deployment.md` | This file. | ✓ |
 
 ### Deploy / production

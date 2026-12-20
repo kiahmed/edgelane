@@ -1,10 +1,17 @@
-# Simmer Overnight (RelativeQs movers) — implementation spec
+# Simmer — Path B spec: overnight movers (RelativeQs), paper and live trading
 
-**Single source of truth for the overnight-mover pipeline.** Merges the former
-`simmer_overnight_llm_spec.md` (LLM catalyst analyzer) and `simmer_overnight_option_b.md`
-(Matrix-engine route), adds the multi-day live findings, and specs the drift work
-(Phase A built, Phase B planned). Related: `docs/simmer.md` → "Overnight movers",
-`docs/simmer_off_hours_catalyst.md`.
+**One of two Simmer specs.** This one holds **Path B**: the system-wide overnight-movers
+engine (RelativeQs import → premium tracking + LLM catalyst read → one call per name),
+its market bias, the paper account and live trading. The shared Simmer platform (auth,
+data model, API, frontend, deploy, config, events) and **Path A** are in
+**`docs/simmer_path_a_spec.md`**. How to run it: **`docs/simmer_operating_manual.html`**.
+
+Merged 2026-12-20 from: `simmer_path_b_spec.md`, the "Overnight movers"
+section of `simmer.md`, `simmer_overnight_llm_spec.md` and `simmer_overnight_option_b.md`
+(both already redirects). All removed; their history is in git.
+
+Naming: "Phase A / Phase B" in §5–§6 are Path B's own drift-override phases — not
+Path A / Path B.
 
 Status legend: **BUILT** = shipped & tested · **PLANNED** = specced, not built ·
 **PARKED** = explored, not pursued.
@@ -32,6 +39,310 @@ Core rules (CLAUDE.md): **never delegate math/decisions to the LLM**; **catalyst
 promotes** a trade the deterministic engine didn't already allow (except the explicit
 blended-promote path). Imported RQ tickers are deleted EOD; **the analysis history is
 kept** (`simmer_overnight_analysis` rows are never deleted — they are the forward test).
+
+---
+
+## C. The pipeline contract (original design, 2026-10-11)
+
+**Status: built.** The original implementation contract (brief approved 2026-10-11),
+kept as the design record. Where later sections differ, they win — notably the import
+now starts at **07:00** (§5c), the LLM read is OpenAI (§2), and the roster mirrors
+RelativeQs until the open (§C9).
+
+### What it does
+
+Right before the open, import the overnight's biggest movers from the sibling
+**RelativeQs** app into each opted-in user's watchlist for the next expiry,
+research *why* each moved, then — once the market opens — watch how the options
+premiums on those names behave versus last night's close and collapse all of it
+into **ONE decision per name: sell this credit side / wait / skip**, shown in a
+new "Overnight" tab on the expanded card.
+
+**Decision-first, not a dashboard.** The premium sampling and smoothing run under
+the hood; the card surfaces the call, the one-line thesis, and two supporting
+lines — never EMA numbers or a minute-by-minute readout the user has to assemble.
+
+### C1. Data source — RelativeQs `/api/premarket`
+
+- Sibling repo `../RelativeQs` (Nasdaq-100 overnight board). The source of truth
+  is **`GET {base}/api/premarket`**, which is **unauthenticated today** — the
+  RelativeQs UI calls it with no token (`src/services/marketApi.ts`); only its
+  Pro routes use a Supabase bearer.
+- Response carries a `movers[]` array (`backend/app/core/premarket.py`). Per
+  mover Simmer consumes: `symbol`, `gap` (signed overnight fractional move, e.g.
+  `-0.06` = −6%), `dir` (`up`/`down`), `sector`, `crowd`
+  (`sector_wide`/`lone`/`mixed`, or `with_market`/`against_market`), `vs_tape`,
+  `sustain`. **`crowd` is the peer-confirmation signal** (sector-wide =
+  systemic/durable; lone = idiosyncratic/revert-prone), so Simmer does NOT
+  recompute peers — it reads RelativeQs's.
+- **Config:** the base URL lives in `public.app_config` under key
+  `relativeqs_api_base` (non-sensitive; service-role read, same posture as the
+  existing `api_base` row). No token today. The client
+  (`app/simmer_relativeqs.py`) accepts an **optional** bearer so a future
+  lockdown is a one-line change here.
+- **RelativeQs-repo checklist (NOT EdgeLane's work):** `/api/premarket` is open —
+  add a checklist item in the RelativeQs repo to require a token / allow-listed
+  caller later. EdgeLane's client already sends one when configured.
+
+### C2. Config + schema changes
+
+- `app_config`: new row `relativeqs_api_base`.
+- `config.py` Settings: `relativeqs_overnight_enabled` (master kill-switch,
+  default true). The fetch time is fixed at **09:25 ET** in code, not a knob.
+- `simmer_settings` (per-user) — migration adds two booleans:
+  - `import_rq_overnight boolean default false` — **toggle 1**, "Import
+    RelativeQs Overnight Moves".
+  - `overnight_analyze_all boolean default true` — **toggle 2**, "Run overnight
+    analysis on my overnight-mover watchlist names". Scope is the **intersection**
+    of the user's active watchlist and today's RQ board — a watched name that
+    *also* gapped overnight — NOT the whole watchlist (a name that didn't move has
+    no baseline, thesis, or move to analyze). It attaches the same read-only
+    overnight overlay to a name the user already watches; it never imports a new
+    name and never touches the 10-gate readiness score. **Default ON** (migration
+    0027): the analysis depends on the frozen 09:25 baseline, so enabling it
+    mid-day would be pointless — it must be on before the open to be useful.
+    Backend default-ON is authoritative — `users_with_overnight_analyze_all()`
+    returns the watchlist universe minus explicit opt-outs, so a user with no
+    `simmer_settings` row is still ON — with the column default/backfill in 0027
+    only keeping the UI checkbox in sync.
+- `simmer_watchlist`: migration adds `source text not null default 'user'`
+  (`'user'` | `'rq'`) — drives the **(RQ)** badge. Overnight metadata lives in
+  the existing `overrides` jsonb under an `overnight` key
+  (`{gap, dir, crowd, imported_at, thesis}`).
+- New table `public.simmer_overnight` — shared, multi-container analyzer state,
+  keyed **user-agnostic** `(symbol, expiration, session_date)` so one analysis
+  serves every user watching that name (the readiness math is already
+  user-agnostic). Columns: `symbol`, `expiration`, `session_date`, `dir`, `gap`,
+  `crowd`, `thesis`, `strikes` jsonb (chosen strikes toward the move), `baseline`
+  jsonb (frozen last-night-close premiums+OI per strike, set once at 9:25),
+  `latest` jsonb (most recent live premiums+volume per strike), `verdict` jsonb
+  (`{call, premium_trend, underlying_trend, confidence, reasons}`), `created_at`,
+  `updated_at`. RLS on, no policies (service-role; the UI reads it via a backend
+  route, never directly). Seeded by `make db-setup` migration, next free number.
+
+### C3. The 09:25 ET pre-open import job
+
+A time-gated branch in `simmer_watcher.simmer_loop` (mirrors the existing
+market-open gating), firing **once per session at 09:25 America/New_York**:
+
+1. Fetch via `simmer_relativeqs.fetch_movers()`.
+2. Keep movers with **|gap| ≥ 0.02 (2%)** that are **Simmer-eligible**
+   (`ticker_rule(sym)["eligible"]` and not in `blocked_tickers()`).
+3. Resolve the **next available expiry** (existing `choose_expiration`).
+4. For each eligible (symbol, expiry), ensure a `simmer_overnight` row exists and
+   run the thesis + baseline step (§4–5) **first** — user-agnostic, computed once,
+   before any per-user write. A name with no usable baseline is dropped (not
+   imported, not analyzed).
+5. **Toggle 1 (import)** — for each user with `import_rq_overnight = true`, upsert
+   `simmer_watchlist (user_id, symbol, expiration)` with `source='rq'` and the
+   `overrides.overnight` overlay (adds the name if new).
+   - **Override, not skip:** if a row already exists for that (user, symbol),
+     **UPDATE** it — merge *only* the `overnight` overlay, leaving the user's
+     pinned expiry / active flag / `source='user'` untouched — so an existing name
+     is refreshed with last night's news, never left stale and never hijacked.
+6. **Toggle 2 (analyze intersection)** — for each user with
+   `overnight_analyze_all` on (default) who did *not* opt into toggle 1, attach the
+   same non-destructive `overrides.overnight` overlay **only** to movers the user
+   **already watches** (watchlist ∩ board). Never adds a name; the shared
+   `simmer_overnight` row from step 4 is what lights up the Overnight tab.
+
+Fetch failures are best-effort (logged; no import that session) — never block the
+sweep. Honors `setup_loaded()` fail-closed like the rest of the watcher.
+
+### C4. Overnight thesis — "why it moved"
+
+- At 9:25 the market is closed → chain quotes are last-night close. Run one
+  research pass per imported name: `app/simmer_overnight.py::research_thesis(sym,
+  gap, dir)` → a **one-line** cause via **Gemini with Google-Search grounding**
+  (real web), falling back to summarizing the overnight Finnhub/Alpaca
+  company-news we already pull. Stored on `simmer_overnight.thesis` and mirrored
+  into `overrides.overnight.thesis`.
+- **Social (X/Reddit/StockTwits) is out of v1** — a later source behind the same
+  `research_thesis` seam; grounded web + our news carries most of the signal.
+- Gemini stays **prose-only** (Simmer rule): the thesis is narrative; it never
+  feeds scoring.
+
+### C5. The premium-decision analyzer (standalone routine)
+
+New module `app/simmer_premium_tracker.py` — takes `(baseline, live samples, dir,
+crowd, thesis)` → a verdict. Invoked by a **dedicated loop** (`overnight_loop`)
+that runs the import once at 09:25 and refreshes verdicts every ~3 min after the
+open. It is a **separate pluggable**: it writes only `simmer_overnight` + the
+read-only watchlist overlay and never participates in the regular sweep's 10-gate
+scoring or model data. (Whether a premium-trend signal should later feed a sweep
+gate is a deliberately deferred exploration, not part of this.)
+
+- **Strikes:** pick a few strikes **toward the move** off the last-night chain —
+  `dir=down` → the call strikes that become sellable **above** the new level (and
+  the OTM puts below for the deflation read); `dir=up` → OTM **calls above**.
+  Reuse the engine's strike picker / `strike_profiles`; store in
+  `simmer_overnight.strikes`.
+- **Baseline (frozen):** ONE snapshot at 9:25 of those strikes' premiums (+ OI) =
+  last-night close. Written **once** to `simmer_overnight.baseline`; **never
+  overwritten** — this is the immutable "table 1", so a later read can't replace
+  it.
+- **Live:** after the open, re-fetch the **same strikes** → `simmer_overnight.latest`
+  (premium + volume per strike); per strike `ratio = premium_now /
+  premium_baseline`.
+- **Cadence (under the hood):** normal sweep cadence, tightened to ~1-min for the
+  first ~30 min after open; recompute the verdict each sample. Nothing per-sample
+  is surfaced — only the current verdict.
+- **Classification (internal):** smooth each strike's ratio (short EMA) and
+  classify premium as **holding / building / fading** (slope with a dead-band),
+  confirmed by volume (premium↑ + volume↑ = conviction; premium↑ + volume thin =
+  weak). Track the underlying separately: holding the gap level vs retracing.
+- **Verdict (the only thing surfaced):** `{call, premium_trend, underlying_trend,
+  confidence, reasons[]}`, `call ∈ {sell_bear_call, sell_bull_put, wait, skip}`.
+  Heuristic mapping — **never auto-promotes**, only flags a side the deterministic
+  engine has already built & gated (Simmer's "catalyst never promotes" rule):
+  - down move + confirmed bad news + premiums holding/building + sector-wide →
+    **sell_bear_call** above the new level.
+  - underlying holding + premiums fading + not violently rebounding →
+    **sell_bull_put** (IV-crush / time-decay) once gates clear.
+  - premiums collapsing fast / move reversing / news debunked → **skip** (fade).
+  - mixed / too early → **wait**.
+- **Calibration:** every verdict snapshot is logged (reuse the
+  `settings_fingerprint` + outcomes posture) so the heuristic can be validated
+  and tuned. It is explicitly unproven on day one — ship it labeled.
+
+### C6. Backend read surface + the "Overnight" card tab
+
+- New state block: **`GET /simmer/state/{symbol}?block=overnight`** →
+  `{thesis, verdict, baseline, latest, strikes, dir, crowd, as_of}` from
+  `simmer_overnight` (503 until `setup_loaded()`, like the other scoring routes).
+- Frontend (SvelteKit expanded card): a second **"Overnight"** tab that **lights
+  up only when** a `simmer_overnight` row exists for the name, showing
+  decision-first:
+  1. **The call** — sell bear-call / sell bull-put / wait / skip + confidence.
+  2. **Thesis** — one line.
+  3. **Two supporting lines** — premium trend (holding/building/fading) and peer
+     context (sector-wide/lone).
+  4. Optional **collapsible** drill-down: the baseline-vs-live premium tables,
+     collapsed by default — not the headline.
+- Settings tab: the two toggles, between RISK PRESET and NOTIFICATIONS.
+- Watchlist: **(RQ)** badge on `source='rq'` rows.
+
+### C7. Phasing
+
+1. RQ client + `app_config`/`config` + 9:25 import + toggle 1 + `source` badge +
+   override-not-skip.
+2. Thesis (grounded Gemini) + `simmer_overnight` table + `block=overnight` route +
+   the card tab (thesis only to start).
+3. Premium tracker (baseline + live + classification) + the verdict + toggle 2.
+4. Calibration logging + peer/strategy tuning.
+
+### C8. Open risks
+
+- Grounded-search quality/latency for the thesis (why the fetch is at 9:25, not
+  9:28 — leaves headroom before the open).
+- The verdict heuristic is unvalidated — ship labeled, log it, tune from outcomes.
+- RelativeQs's universe is Nasdaq-100; movers outside Simmer's eligible set are
+  dropped at import.
+
+### C9. Roster lifecycle: mirror until the open, then freeze
+
+**Before the open the roster is RelativeQs's latest board, on every pull** (07:00, then
+about every 5 min until 09:30). RelativeQs returns only its **top 8** movers by gap size,
+so names leave and return all morning: a name that left is removed, and a name that comes
+back is tagged again on the next pull. A user's own watchlist edits have no say before the
+open, because the RQ list is system-wide (Path B).
+
+The RQ roster is **frozen at the open**. The 2%-gap eligibility filter and the
+"follow RelativeQs's live board" prune are **pre-market only** (the import window,
+~07:00–09:30 ET). Once the market opens the roster is the **last snapshot of
+qualified RQ names**, and Simmer's own analysis takes over — the loop no longer
+re-imports or prunes against RQ's live `/api/premarket` (which sheds pre-market
+movers its dashboard keeps showing "since open"). Completion is tracked by
+`imported_date`: set when every mover has a row **placed** (captured *or* pending),
+and a restart-safe freeze probe re-sets it after a mid-session restart so a
+post-open boot can't re-open the import. A still-**pending** name (no pre-open
+quotes) is captured in a bounded early-open window only (~09:35–10:30 ET); past
+that it stays pending rather than taking a misleading mid-session baseline.
+
+**Recovery — `POST /simmer/overnight/resync`** (admin only — `X-Admin-Token:
+$ADMIN_API_TOKEN`, *not* the read-only `SIMMER_API_TOKEN`, since this WRITES):
+rebuilds today's RQ watchlist rows from the **preserved `simmer_overnight`
+snapshot** (analysis rows survive a prune as history). For import users the
+`source='rq'` row is re-created; for analyze users the overlay is re-attached only
+onto a name they still hold. It re-fetches **nothing** from RelativeQs (respects
+the freeze — today's snapshot only). It is a **manual one-shot**: the snapshot
+holds every name RQ listed at any point that morning, so it also brings back names that
+had left RQ's final pre-open list, and it does so for **every import user**, not just
+the operator.
+
+### C10. One owner, one memory
+
+**Two independent paths.** The *regular sweep* evaluates each user's own watchlist
+(`sweep.enabled`). The *overnight loop* evaluates today's RQ roster, system-wide, on its
+own clock (~1 min for the first 30 min and from 15:45, ~3 min otherwise). Either can run
+without the other.
+
+**Overlap.** A watchlist row carrying `overrides.overnight` is on both. For that day the
+overnight loop **alone** owns it (`simmer_overnight.owner_check`): the sweep does not
+evaluate it, `/simmer/watchlist` returns `rq_owned: true`, `readiness: null` and
+`overnight_call`, and the sweep's ready/exit alerts skip that user. Only its tier-1 research (news) is still
+refreshed. Ownership is per **row**: a user who opted out of RQ has no overlay and keeps
+the regular sweep for the same ticker. When the next weekday's 07:00 import strips the
+overlay, the row is back exactly as it was — the import no longer pins an expiry on a
+user's own auto-expiry row. A name added mid-day that is already on the roster gets the
+overlay at once (`attach_if_on_roster`). Until that 07:00 import the cards keep showing
+the last session's final call (`display_session`).
+
+**Never ownerless.** Owned means tagged *and* readable (`can_serve`). From 09:45 a name with
+no captured baseline, or whose read is older than `max_gap_sec` while the market is open,
+goes back to the regular sweep — card, alerts and exits — until the overnight engine can
+read it again. (With `sweep.enabled` off it is then paused like any other watchlist name.)
+Switching the RQ toggles off mid-day releases the user's own rows at once
+(`sync_user_overlay`). Alerts do not depend on `overnight_llm.enabled`.
+
+Trade-off: while RQ owns a name it has no readiness envelope, so it is absent from
+`/simmer/ready`, the snap card and the poster events, and gets no `simmer_iv_history` row
+for that day (unless a non-RQ user also watches it).
+
+**The running decision.** `simmer_overnight.verdict.live` holds the last **confirmed**
+call, when it was made, the price it was made at, and any change still being confirmed.
+Each check (`simmer_overnight_combiner.advance`) judges the tape against *that*, not
+against the 09:30 baseline or the call scored at 10:00:
+
+- the call stops being backed, or the stock moves ≥ `against_min` / `against_frac` × gap
+  against the price it was called at → **wait**, after `exit_confirm_sec` (~3 min);
+- the other side takes over → **flip**, after `overnight_alert.flip_confirm_sec` (~9 min).
+  Either the premium verdict names it, or the stock is twice that distance against the
+  call, beyond its opening baseline, and options confirm (`skew_flip`). So a gapped-down
+  bull put that keeps diving goes bull put → wait → bear call.
+- no fresh read for `max_gap_sec` restarts the clocks — silence never confirms a change.
+
+It is stored, so a restart neither loses nor repeats a change. Thresholds are in the
+DB-held `overnight_drift` section and are **provisional**: reasoned, not yet calibrated
+on outcomes. The graded forward-test columns (`combiner.final`, `premium_reactive`) are
+computed exactly as before and never read `live`.
+
+**Alerts** (`overnight_alert_fanout`) read the same decision the card shows. A sell call
+alerts once it reaches `min_conf`. After that **every confirmed change
+replaces the old alert, acknowledged or not**: `state="exit"` with `payload.exit` when
+the call is off, or a new `overnight` alert (`payload.changed`) when it turned. An
+unchanged call never re-pops. The alert has no timer and no daily limit of its own: the
+engine alone decides when a call changes. After an exit, a confirmed return to *either* side alerts even below `min_conf` (the number is shown).
+
+**Alert ids and history** (migration 0047; applies to the regular alerts too). Every alert
+has its own id. One that takes over from another stores that id in `replaces`, and the old
+row gets `replaced_at`: it leaves the feed but is not deleted at that point. `replaces` is unique, so an
+alert can be replaced exactly once. If a write half-fails, the next check finds the
+replacement by id and only finishes the marking (`_place_alert`). There is no retry loop:
+the next check is the retry. A new `ready` fires only once, so a fan-out that hit a failed
+read or write stays pending (`_unsent_ready`, in memory) and resumes on the next sweep, for
+the users not handled yet, while the pick is still ready. On the first failed read or write
+the fan-outs stop instead of trying every remaining user; the feed keeps the alerts already
+on screen and shows an error (`supabase: false` from `/simmer/alerts`). A failed alert write emails `SUPPORT_EMAIL` with the error, at
+most once an hour (`emailer.notify_admin`). The 07:00 reset deletes
+prior-day overnight alerts, replaced ones included.
+
+**Open regular `ready` alerts** on an owned name are corrected here too, one by one: each
+becomes a regular exit with its own expiry and legs, also for `notify_overnight` opt-outs.
+The overnight engine must have an actual opinion (it has held a side, or a scored read
+exists) that contradicts the pick, and have confirmed it: the day's first call counts only
+after holding `exit_confirm_sec` (`verdict.live.confirmed`), so one opening read cannot
+cancel an older position's alert. An iron condor is only taken back by wait/skip.
 
 ---
 
@@ -211,7 +522,7 @@ combiner toggle (they resolved to the same call). The internal bake-off candidat
 in `simmer_overnight_analysis` for grading — not user-facing.
 
 Once the open has produced a running decision (`verdict.live`), that IS the reconciled
-call, and the **in-app alert** reads the same one. See `docs/simmer.md` → "One owner, one
+call, and the **in-app alert** reads the same one. See §C10 "One owner, one
 memory" for the decision memory and the alert rules. In short: an unchanged call never
 re-pops after you acknowledge it; a **confirmed change always does**, replacing the old
 alert. The confirm timers belong to the engine and are stored with the decision; the alert
@@ -546,4 +857,3 @@ limits, fills, re-pricing steps, P&L = (credit − exit) × 100, errors; kept, n
   touches its own orders and its own spreads; two writers have not been tested together.
 - Webull live orders, partial fills (1 contract), and orders placed while the backend is
   down (an entry whose send timed out is marked `failed`; check the broker).
-

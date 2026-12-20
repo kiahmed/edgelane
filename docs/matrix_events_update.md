@@ -4,7 +4,7 @@
 Matrix's own product.** Nothing here needs to ship before soljet-postiz's own
 build starts — it exists so that when someone *does* build it, the engine
 side and the Postiz side agree on the contract in advance, the same way
-Simmer's `docs/simmer.md` › "Snapshot render endpoint (simmer-snap)" and the
+Simmer's `docs/simmer_path_a_spec.md` › "Snapshot render endpoint (simmer-snap)" and the
 event-publisher section already do for Simmer. Postiz's side of this same
 plan (post moments, screenshot design, gating philosophy) is
 `soljet-postiz/docs/matrix_integration.md` — read that first for the "why,"
@@ -15,7 +15,7 @@ Matrix's engine and UI already exist and need no redesign for this
 `app/routes/accuracy.py`, `market/ui/`). What's missing is purely additive: a
 Pub/Sub event publisher, a read-only API, and snapshot-render endpoints —
 exactly the three things Simmer's engine had to add on top of its own
-already-working readiness logic (see `docs/simmer.md`'s "What EdgeLane must
+already-working readiness logic (see `docs/simmer_path_a_spec.md`'s "What EdgeLane must
 provide" for that precedent).
 
 ## 1. Event publisher — `app/matrix_events.py`
@@ -107,7 +107,7 @@ bearer `MATRIX_API_TOKEN` (a new, separate token from `simmer-api-token`):
 Simmer's first snap implementation screenshotted the live
 `simmer.facades.trade` SPA directly and it silently only ever captured the
 sign-in dialog — that page sits behind a user-login session a headless
-browser doesn't have. The fix (already shipped, see `docs/simmer.md` ›
+browser doesn't have. The fix (already shipped, see `docs/simmer_path_a_spec.md` ›
 "Snapshot render endpoint") was a dedicated, server-rendered, bearer-authed
 endpoint that never touches the SPA or a user session. Matrix should launch
 with that pattern from day one instead of repeating the bug:

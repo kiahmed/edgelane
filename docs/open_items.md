@@ -60,7 +60,7 @@ session since 2026-11-16 (plus the Reflex and portal sessions where they touch t
 - **DuckDB elimination (separate):** Simmer still uses ~10 DuckDB tables, so that migration is Simmer's own work. Matrix and the level engine leave DuckDB with this build.
 
 ## Simmer
-- **Retire DuckDB `simmer_published_events`:** still in `db.py`; drop it once the ledger is verified ([simmer_events_update.md](simmer_events_update.md) §8).
+- **Retire DuckDB `simmer_published_events`:** still in `db.py`; drop it once the ledger is verified ([simmer_path_a_spec.md](simmer_path_a_spec.md) Part II → event ledger §8).
 - **RelativeQs board size:** RQ returns only its top ~8 movers (LRCX missed); widen on the RQ side if you want more.
 - **Overnight combiner modes:** your feedback is pending after live days (`llm_only` vs `combiner_blended`).
 - **Gemini NEWS path:** out of prepaid credit (HTTP 402); billing, not code.
