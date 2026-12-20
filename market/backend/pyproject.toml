@@ -19,9 +19,10 @@ dependencies = [
     # modern crypto for PyJWT). Verified: SDK + option preview + ES256 all work.
     "webull-openapi-python-sdk>=2.0",
     "defusedxml>=0.7",   # hardened XML parse for untrusted wire-RSS feeds
-    # Simmer live trading through SnapTrade (E*TRADE etc.): the official SDK, pinned to the
-    # same version Reflex runs (one SnapTrade app shared by both).
-    "snaptrade-python-sdk==13.4.22",
+    # Simmer live trading through SnapTrade (snaptrade-python-sdk==13.4.22, the version
+    # Reflex runs) is NOT listed here: it needs cryptography>=43 and the Webull SDK above
+    # pins <42 on Python 3.11, so pip can't resolve both in one install. The Dockerfile and
+    # `make setup` install it in a second step, after the cryptography override.
     # Simmer → Facades posting pipeline: publishes ticker state-transition events
     # to Pub/Sub (app/simmer_events.py). Imported lazily and best-effort, so a
     # missing client only disables events — it never breaks the sweep.

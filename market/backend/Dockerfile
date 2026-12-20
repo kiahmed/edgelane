@@ -44,7 +44,10 @@ RUN pip install -e . \
  # JWT verification) use HMAC/stdlib + a modern cryptography. Override the SDK's
  # dead-weight pin so the auth backend ships current crypto, not a 2-yr-old one.
  # (Verified: SDK + option preview + ES256 JWT all work on cryptography>=43.)
- && pip install --upgrade 'cryptography>=43'
+ && pip install --upgrade 'cryptography>=43' \
+ # Simmer live trading (SnapTrade). Its own step: it needs cryptography>=43, which the
+ # Webull SDK's pin above would make unresolvable in one install (see pyproject.toml).
+ && pip install 'snaptrade-python-sdk==13.4.22'
 
 # DuckDB lives under ~/.edgelane (DB_PATH in the config) — persisted by a
 # named volume in compose. CORS origins, tokens, market-hours gating all come

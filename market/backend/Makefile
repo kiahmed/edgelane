@@ -87,6 +87,7 @@ setup:
 	fi
 	@echo ">>> installing in editable mode"
 	@$(VENV_PY) -m pip install -e . --quiet
+	@$(VENV_PY) -m pip install --quiet --upgrade 'cryptography>=43' 'snaptrade-python-sdk==13.4.22'
 	@echo ">>> done. activate with:  source $(VENV)/bin/activate  (optional — make run handles this)"
 
 clean:
