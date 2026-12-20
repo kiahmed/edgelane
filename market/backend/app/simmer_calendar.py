@@ -10,7 +10,7 @@ reliability spectrum:
           policy, and api.bls.gov serves *data*, not the schedule). The dates
           essentially never move and forward visibility is enormous, so a
           hand-refreshed table beats every scrapeable alternative. See
-          docs/simmer.md → "Macro calendar — a hardcoded table is the correct
+          docs/simmer_path_a_spec.md → "Macro calendar — a hardcoded table is the correct
           choice".
 
   EARNINGS Vendor calendars, none of which is trustworthy alone. ~35-45% of

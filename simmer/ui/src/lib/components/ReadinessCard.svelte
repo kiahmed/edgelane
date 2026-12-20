@@ -72,7 +72,7 @@
 		if (startExpanded) expanded = true;
 	});
 
-	// Overnight tab (docs/simmer.md → "Overnight movers"). Lazy-loaded from the
+	// Overnight tab (docs/simmer_path_b_spec.md §C). Lazy-loaded from the
 	// backend when the card expands; the tab only appears when there's an
 	// analysis for this name, and lights up when the call is decisive.
 	let tab = $state<'readiness' | 'overnight'>('readiness');

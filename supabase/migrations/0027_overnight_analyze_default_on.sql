@@ -1,6 +1,6 @@
 -- ============================================================================
 -- Migration 0027 — overnight analysis (toggle 2) defaults ON
--- (docs/simmer.md → "Overnight movers"). Toggle 2 — "run overnight analysis on
+-- (docs/simmer_path_b_spec.md §C). Toggle 2 — "run overnight analysis on
 -- my overnight-mover watchlist names" (the intersection of a user's watchlist
 -- and today's RelativeQs board) — shipped as a no-op defaulting OFF in 0026.
 -- It is now wired and defaults ON: enabling it mid-day misses the frozen 09:25

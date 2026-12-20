@@ -11,7 +11,7 @@
 -- the poster after the row exists. The engine detects and records; it no longer
 -- serves the poster.
 --
--- WHAT'S DIFFERENT FROM MATRIX (docs/simmer_events_update.md §3): Simmer keeps an
+-- WHAT'S DIFFERENT FROM MATRIX (docs/simmer_path_a_spec.md "Events to Postiz — the event ledger" §3): Simmer keeps an
 -- EXACTLY-ONCE publish guarantee — a transition re-seen across sweeps, or watched
 -- by many users, publishes ONCE per (symbol, expiry, state, UTC day). The
 -- event_id (SMR-<SYM>-<YYMMDD>-<expiryYYMMDD>-<state>) is that key, and it lives

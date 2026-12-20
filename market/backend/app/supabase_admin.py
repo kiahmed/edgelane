@@ -538,7 +538,7 @@ async def get_app_config(key: str) -> Optional[str]:
     return None
 
 
-# ── Overnight movers (docs/simmer.md → "Overnight movers") ──────────────────
+# ── Overnight movers (docs/simmer_path_b_spec.md §C) ──────────────────
 async def users_with_overnight_import() -> Optional[list[str]]:
     """user_ids who turned on toggle 1 (import_rq_overnight). None on read error."""
     rows = await select_many("simmer_settings", select="user_id",

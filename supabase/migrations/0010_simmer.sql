@@ -1,7 +1,7 @@
 -- ============================================================================
 -- Migration 0010 — Simmer: per-user watchlists, alert feed, and settings
 -- ----------------------------------------------------------------------------
--- Simmer is the premium-selling readiness engine (see docs/simmer.md). It adds
+-- Simmer is the premium-selling readiness engine (see docs/simmer_path_a_spec.md). It adds
 -- three USER-SCOPED tables here; everything it computes (readiness scores,
 -- research cache, news, catalysts, outcomes) is market data and lives in DuckDB
 -- on the backend, keyed by symbol only and carrying no user identifier. That
@@ -85,7 +85,7 @@ create index if not exists simmer_alerts_unacked_idx
     on public.simmer_alerts (user_id) where not acknowledged;
 
 -- ---------------------------------------------------------------------------
--- settings — the tunable/toggleable tiers (see docs/simmer.md "User settings")
+-- settings — the tunable/toggleable tiers (see docs/simmer_path_a_spec.md "User settings")
 -- ---------------------------------------------------------------------------
 -- LOCKED gates (catalyst lockout, liquidity floor, friction test, chain sanity,
 -- macro-table validity) are deliberately absent: they are correctness, not

@@ -1,4 +1,4 @@
-"""RelativeQs overnight-movers client (docs/simmer.md → "Overnight movers").
+"""RelativeQs overnight-movers client (docs/simmer_path_b_spec.md §C).
 
 Reads the sibling RelativeQs app's pre-open board — `GET {base}/api/premarket` —
 and normalizes the `movers[]` it returns into the fields Simmer's import job uses.

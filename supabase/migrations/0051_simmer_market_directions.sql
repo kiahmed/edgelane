@@ -1,7 +1,7 @@
 -- ============================================================================
 -- Migration 0051 — market direction readings, auto bias source, bias on paper trades
 -- ----------------------------------------------------------------------------
--- docs/simmer_overnight_rq_impl_spec.md §9.5. Backend-only tables (RLS on, no browser
+-- docs/simmer_path_b_spec.md §9.5. Backend-only tables (RLS on, no browser
 -- policies; the service role writes).
 --
 -- APPLY: make db-push   (idempotent)

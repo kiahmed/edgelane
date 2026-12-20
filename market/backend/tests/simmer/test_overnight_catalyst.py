@@ -1,4 +1,4 @@
-"""Overnight catalyst analyzer orchestration (docs/simmer_overnight_llm_spec.md).
+"""Overnight catalyst analyzer orchestration (docs/simmer_path_b_spec.md).
 Fully mocked — no network, no DB. Verifies: read-only persistence to the SEPARATE
 analysis table, live+shadow logging, all combiner modes computed, the enabled gate,
 and readings/outcome stamping."""

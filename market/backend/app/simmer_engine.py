@@ -308,7 +308,7 @@ def close_to_close_rv(rows: Iterable[Any], annualization: int = 252,
 def intraday_realized_vol(rows: Iterable[Any], bars_per_day: int = 78,
                           annualization: int = 252,
                           min_bars: int = 4) -> float | None:
-    """Annualized realized vol from TODAY's intraday bars (docs/simmer_dte_tiers.md
+    """Annualized realized vol from TODAY's intraday bars (docs/simmer_path_a_spec.md "DTE-tiered rules + debit handoff"
     §1) — the short-tenor VRP's realized reference.
 
     Zero-mean close-to-close variance of the intraday bars, scaled to annual:
@@ -1037,7 +1037,7 @@ def sentiment_persistence(score: float, horizon_days: float, cfg_sent: dict,
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# DTE tiers (docs/simmer_dte_tiers.md)
+# DTE tiers (docs/simmer_path_a_spec.md "DTE-tiered rules + debit handoff")
 # ─────────────────────────────────────────────────────────────────────────────
 def classify_dte_tier(dte: Any, cfg: dict | None = None) -> str:
     """Map a tenor to its DTE tier: ``"0-1"``, ``"2-5"``, ``"6-21"``,
@@ -1718,7 +1718,7 @@ def compute_metrics(ctx: dict, cfg: dict) -> dict[str, Any]:
         if (yz is not None and cc is not None) else True
     vrp = vrp_ratio(iv, yz)
 
-    # ── Tier-branched vol reference (docs/simmer_dte_tiers.md §1-2) ──────────
+    # ── Tier-branched vol reference (docs/simmer_path_a_spec.md "DTE-tiered rules + debit handoff" Section 1-2) ──────────
     # SHORT tiers (0-1, 2-5) prefer an intraday realized vol and an IV-change
     # signal WHEN the caller injects them (`research.rv_intraday`, an annualized
     # same-session RV; `research.iv_change`, the ATM-IV richening signal). These
@@ -1878,7 +1878,7 @@ def _data_quality(ctx: dict, cand: dict | None, cfg: dict) -> tuple[dict, float]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Catalyst-driven tier logic (docs/simmer_dte_tiers.md §4, §6)
+# Catalyst-driven tier logic (docs/simmer_path_a_spec.md "DTE-tiered rules + debit handoff" Section 4, §6)
 # ─────────────────────────────────────────────────────────────────────────────
 def _catalyst_sign(ctx: dict, cfg: dict) -> int:
     """Directional read for short-tier steering: +1 bullish, −1 bearish, 0

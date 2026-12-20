@@ -57,7 +57,7 @@ SUB_WEIGHTS: dict[str, dict[str, float]] = {
 }
 
 # ── Hard gates (veto — no score overrides these) ───────────────────────────
-# Every number here is derived in docs/simmer.md, not chosen by convention:
+# Every number here is derived in docs/simmer_path_a_spec.md, not chosen by convention:
 #   * 8% of credit — friction eats the whole edge between $0.20 and $0.40 of
 #     quoted width on a 5-wide (gross EV is only ~7% of max risk at 20% VRP).
 #   * IVP floor, not IVR — IVR is a two-point statistic that a single vol spike
@@ -78,7 +78,7 @@ GATES: dict[str, Any] = {
     "iv_percentile_floor":            40.0,  # IVP < 40 → veto (gate on this)
     "iv_rank_floor":                  25.0,  # advisory alternate, displayed not gated
     "vrp_ratio_floor":                1.15,  # IV / RV_YangZhang
-    # Short-tenor IV gate (docs/simmer_dte_tiers.md §1). At 0-5 DTE, when a live
+    # Short-tenor IV gate (docs/simmer_path_a_spec.md "DTE-tiered rules + debit handoff" Section 1). At 0-5 DTE, when a live
     # IV-change signal is present, the engine gates on it INSTEAD of the 252-day
     # percentile: IV richening into a catalyst (change ≥ this) is a GO, not a
     # veto. A negative change (premium bleeding out post-event) still vetoes.
@@ -196,7 +196,7 @@ SOCIAL: dict[str, Any] = {
     "linkedin_share_url": "https://www.linkedin.com/feed/?shareActive=true",
 }
 
-# ── Overnight catalyst analyzer (docs/simmer_overnight_llm_spec.md) ──────────
+# ── Overnight catalyst analyzer (docs/simmer_path_b_spec.md) ──────────
 # The grounded-LLM "why it moved / will it hold" read on overnight movers. All
 # DB-held in the `overnight_llm` section of simmer_engine_settings — swap provider
 # / model / mode with no redeploy (refreshes within SIMMER_SETUP_REFRESH_SEC). API
@@ -239,7 +239,7 @@ OVERNIGHT_LLM: dict[str, Any] = {
 # fallback.
 VERSION: dict[str, Any] = {"version": "1.0.0"}
 
-# ── Overnight premium-drift override (Phase A; docs/simmer_overnight_rq_impl_spec.md) ──
+# ── Overnight premium-drift override (Phase A; docs/simmer_path_b_spec.md) ──
 # The scored overnight call freezes at 10:00 for a clean bake-off, which also leaves it
 # stuck on the pre-market/09:25 read when the tape turns intraday. This makes premium
 # the MASTER signal: a never-frozen reactive call tracks the live premium verdict and
@@ -319,7 +319,7 @@ VOL: dict[str, Any] = {
     "days_per_year":        365.0, # EM/DTE are CALENDAR days — IV30 is 30 calendar days
 }
 
-# ── DTE tiers (docs/simmer_dte_tiers.md) ───────────────────────────────────
+# ── DTE tiers (docs/simmer_path_a_spec.md "DTE-tiered rules + debit handoff") ───────────────────────────────────
 # A 0DTE and a 45DTE are different trades that today pass through the SAME vol
 # gates. These tiers make the vol reference and the catalyst weight depend on
 # tenor. Every boundary here is tunable so the seams (0-1 vs 2-5 vs 6-21) can be
@@ -357,7 +357,7 @@ DTE_TIERS: dict[str, Any] = {
     "debit_handoff_vrp": 1.0,
 }
 
-# ── Catalyst weight by DTE (docs/simmer_dte_tiers.md §5) ────────────────────
+# ── Catalyst weight by DTE (docs/simmer_path_a_spec.md "DTE-tiered rules + debit handoff" Section 5) ────────────────────
 # A catalyst's relevance to a CREDIT trade is inversely related to tenor: it is
 # the whole trade at 0DTE and mostly priced by 45DTE. This multiplier scales the
 # news `sentiment_lean` PENALTY and the earnings fold up at short tenor.
@@ -382,7 +382,7 @@ CATALYST: dict[str, Any] = {
     "iron_condor_min_vrp": 1.35, # neutral + VRP ≥ this → prefer the condor
 }
 
-# ── Intraday feed (docs/simmer_dte_tiers.md "Prerequisite") ────────────────
+# ── Intraday feed (docs/simmer_path_a_spec.md "DTE-tiered rules + debit handoff" → "Prerequisite") ────────────────
 # The live data path that populates `research.rv_intraday` and
 # `research.iv_change` during market hours, so the short (0-1 / 2-5 DTE) tiers
 # activate for real instead of falling back to the daily gates. Off-hours and on
@@ -477,7 +477,7 @@ VELOCITY: dict[str, Any] = {
 # negative sentiment is still significant at week 13. Sentiment SELECTS THE SIDE
 # and CAN VETO — it never promotes. The half-lives are fits to published
 # coefficient decay, not numbers any paper states.
-# ── News fetch escalation (docs/simmer.md "News, sentiment, and catalysts") ──
+# ── News fetch escalation (docs/simmer_path_a_spec.md "News, sentiment, and catalysts") ──
 # Per-symbol, per-refresh window widen before falling back to the secondary
 # provider (simmer_news.refresh_news). Reasoned starting points, calibration-
 # pending — not fitted.

@@ -1,6 +1,6 @@
 """SEC EDGAR catalyst detector — the hard gate for Simmer.
 
-Authority: `docs/simmer.md`, "Catalyst detection — the hard gate".
+Authority: `docs/simmer_path_a_spec.md`, "Catalyst detection — the hard gate".
 
 Selling a credit spread through an unpriced binary event is the fastest way to
 lose more than the position was ever going to earn. This module is the veto: it
@@ -1138,7 +1138,7 @@ def persist_catalysts(db: Any, catalysts: Sequence[Catalyst]) -> int:
 
 async def persist_catalysts_async(db: Any, catalysts: Sequence[Catalyst]) -> int:
     """`persist_catalysts` off the event loop — all DuckDB writes go via
-    to_thread, per the watcher-loop conventions in docs/simmer.md."""
+    to_thread, per the watcher-loop conventions in docs/simmer_path_a_spec.md."""
     return await asyncio.to_thread(persist_catalysts, db, list(catalysts or []))
 
 

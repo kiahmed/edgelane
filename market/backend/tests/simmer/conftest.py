@@ -313,7 +313,7 @@ def _no_yahoo_pacing(monkeypatch):
 def _no_real_services(monkeypatch):
     """Ledger/events work must NEVER touch real Supabase or Pub/Sub from the
     suite. During the Matrix build the tests wrote fixture rows into the LIVE
-    ledger before anyone noticed (docs/simmer_events_update.md §9). Stub the
+    ledger before anyone noticed (docs/simmer_path_a_spec.md "Events to Postiz — the event ledger" §9). Stub the
     lowest real layers to FAIL the test if reached; everything above them
     (simmer_ledger.fire/record, publish_transition) still runs for real and tests
     that need them stub at their own layer."""

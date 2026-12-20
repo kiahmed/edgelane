@@ -1,6 +1,6 @@
 -- ============================================================================
 -- Migration 0028 — simmer_overnight_analysis: the overnight catalyst analyzer's
--- dedicated, DROPPABLE table (docs/simmer_overnight_llm_spec.md). Kept SEPARATE
+-- dedicated, DROPPABLE table (docs/simmer_path_b_spec.md). Kept SEPARATE
 -- from public.simmer_overnight (the lean core the Overnight tab reads) so the
 -- experimental LLM + bake-off data never touches / bloats the core row.
 --

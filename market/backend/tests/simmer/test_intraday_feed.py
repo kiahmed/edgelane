@@ -1,6 +1,6 @@
 """Intraday data feed that drives the short-tier (0-1 / 2-5 DTE) logic.
 
-Covers docs/simmer_dte_tiers.md "Prerequisite": the intraday realized-vol math,
+Covers docs/simmer_path_a_spec.md "DTE-tiered rules + debit handoff" → "Prerequisite": the intraday realized-vol math,
 the ATM-IV snapshot table + `iv_change`, the provider's `intraday_ohlc`, and the
 watcher wiring that injects `rv_intraday` / `iv_change` into `research` during
 market hours (and SKIPS the fetch off-hours, keeping the closed-freeze intact).

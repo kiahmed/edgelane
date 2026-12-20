@@ -1,4 +1,4 @@
-"""Overnight catalyst analyzer — orchestration (docs/simmer_overnight_llm_spec.md).
+"""Overnight catalyst analyzer — orchestration (docs/simmer_path_b_spec.md).
 
 Ties the grounded-LLM adapter (`simmer_llm`) + the premium verdict + the
 deterministic combiner into one per-ticker analysis row, persisted to the

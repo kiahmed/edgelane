@@ -1,4 +1,4 @@
-"""Simmer news ingestion + LLM sentiment scoring (Phase 3a — docs/simmer.md,
+"""Simmer news ingestion + LLM sentiment scoring (Phase 3a — docs/simmer_path_a_spec.md,
 "News, sentiment, and catalysts").
 
 Pipeline, per 15-minute news refresh (TTL `ticker_sentiment` in simmer_config):
@@ -16,7 +16,7 @@ Pipeline, per 15-minute news refresh (TTL `ticker_sentiment` in simmer_config):
     per-symbol escalation windows are simmer_config.NEWS (primary_hours=24,
     widen_hours=36), calibration-pending.
 
-Four load-bearing decisions, all from docs/simmer.md:
+Four load-bearing decisions, all from docs/simmer_path_a_spec.md:
 
 1. **Store only derived outputs + headline + publisher URL. Never article
    bodies.** Alpaca's payload carries `content`/`summary`; both are dropped at
@@ -201,7 +201,7 @@ def parse_alpaca_news(payload: Any) -> tuple[list[dict], str | None]:
 
     Only headline-level fields survive. `content` and `summary` are dropped
     HERE, at the parse boundary, so no caller can accidentally persist an
-    article body (the licensing rule in docs/simmer.md).
+    article body (the licensing rule in docs/simmer_path_a_spec.md).
     """
     if not isinstance(payload, Mapping):
         return [], None
@@ -1104,7 +1104,7 @@ def _has_heavy(pool: Sequence[dict], symbol: str, now: datetime,
     names the symbol is dropped by `_article_rows_for_symbol` anyway. Kept
     Gemini-independent on purpose: it also serves as the "any fresh article"
     stop when Gemini is unavailable, so escalation never widens forever. Simple
-    and calibration-pending by design (docs/simmer.md)."""
+    and calibration-pending by design (docs/simmer_path_a_spec.md)."""
     sym = str(symbol).upper()
     cutoff = now - timedelta(hours=float(hours))
     for a in pool or []:

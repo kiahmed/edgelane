@@ -571,7 +571,7 @@ class YahooDataProvider(_NotesMixin):
     async def intraday_ohlc(self, symbol: str) -> list[dict]:
         """Today's session OHLC bars via the v8 chart endpoint
         (range=1d, interval=5m), oldest→newest, for the short-tier intraday
-        realized-vol estimate (docs/simmer_dte_tiers.md §1). Rows:
+        realized-vol estimate (docs/simmer_path_a_spec.md "DTE-tiered rules + debit handoff" Section 1). Rows:
         {t, open, high, low, close, volume} with `t` the bar's UTC ISO time.
 
         Degrades SOFT: any failure — network, throttle, auth, non-JSON, empty

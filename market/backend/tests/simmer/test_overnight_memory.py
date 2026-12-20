@@ -1,4 +1,4 @@
-"""Path B's running decision (docs/simmer.md → "Overnight: one owner, one memory").
+"""Path B's running decision (docs/simmer_path_b_spec.md §C10 "One owner, one memory").
 
 An RQ ticker is owned by the overnight loop alone for the day. Every check is judged
 against the LAST confirmed call, can end in wait or the other side, and every confirmed

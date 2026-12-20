@@ -1,6 +1,6 @@
 <script lang="ts">
 	// Horizontal composite-score bar with Matrix's composite-good/meh/bad color
-	// semantics. Deliberately NOT a radar/pentagon chart — docs/simmer.md
+	// semantics. Deliberately NOT a radar/pentagon chart — docs/simmer_path_a_spec.md
 	// rejects those explicitly. The score supports the gate checklist; it never
 	// leads the card.
 	import { scoreBarClass, scoreClass, money } from '$lib/fmt';

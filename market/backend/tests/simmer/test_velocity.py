@@ -2,7 +2,7 @@
 
 Every case is an explicit input→expected table (mirroring `test_engine.py`).
 The NB tail cases are computed by hand from the pmf; the scenario tests
-reproduce the failure modes `docs/simmer.md` designs against — the 08:30
+reproduce the failure modes `docs/simmer_path_a_spec.md` designs against — the 08:30
 seasonality spike, the one-article-is-∞σ failure, cold starts, and a burst
 inflating its own baseline.
 """

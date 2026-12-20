@@ -1,6 +1,6 @@
 -- ============================================================================
 -- Migration 0026 — overnight movers: RelativeQs import + premium-decision analyzer
--- (docs/simmer.md → "Overnight movers — RelativeQs import + premium-decision
+-- (docs/simmer_path_b_spec.md §C → "Overnight movers — RelativeQs import + premium-decision
 -- analyzer"). Adds the per-user toggles + import source flag, the shared
 -- user-agnostic analysis table, and the RelativeQs base-URL config row.
 --

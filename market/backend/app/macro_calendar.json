@@ -7,7 +7,7 @@
     "Macro RELEASE SCHEDULE for the Simmer catalyst gate. This file holds dates,",
     "never data — nothing here is a print, a consensus, or a surprise.",
     "",
-    "WHY A HARDCODED TABLE (see docs/simmer.md, 'Macro calendar'): no free",
+    "WHY A HARDCODED TABLE (see docs/simmer_path_a_spec.md, 'Macro calendar'): no free",
     "machine-readable source exists. The Fed publishes no ICS/JSON/feed, and",
     "bls.gov actively 403s scripted requests under an explicit anti-bot policy",
     "(api.bls.gov serves data, not the schedule). The dates essentially never",

@@ -80,7 +80,7 @@
 		</div>
 	</div>
 
-	<!-- Overnight movers (docs/simmer.md → "Overnight movers") -->
+	<!-- Overnight movers (docs/simmer_path_b_spec.md §C) -->
 	<div class="card p-4">
 		<h2 class="mb-1 text-[0.7rem] font-bold tracking-wider text-slate-400 uppercase">
 			Overnight movers

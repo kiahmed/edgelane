@@ -1,5 +1,5 @@
 <script lang="ts">
-	// Market bias for today (docs/simmer_overnight_rq_impl_spec.md §9.2). Per day: a new
+	// Market bias for today (docs/simmer_path_b_spec.md §9.2). Per day: a new
 	// day starts off. From 10:00 ET it steers YOUR overnight-mover alerts and the "with
 	// market bias" view of your paper account; the engine's own call stays as is.
 	import { getJSON, postJSON, errorMessage } from '$lib/api';

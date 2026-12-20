@@ -1,4 +1,4 @@
-"""SnapTrade for Simmer live trading (docs/simmer_overnight_rq_impl_spec.md §10).
+"""SnapTrade for Simmer live trading (docs/simmer_path_b_spec.md §10).
 
 Same SnapTrade app as Reflex (SNAPTRADE_CLIENT_ID / SNAPTRADE_CONSUMER_KEY), and for a
 user who connected a broker in Reflex the SAME SnapTrade user — copied once into

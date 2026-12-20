@@ -1,5 +1,5 @@
 """Overnight premium-decision analyzer — the pure verdict logic under faked
-inflate / hold / deflate / reversal premium scenarios (docs/simmer.md → Overnight
+inflate / hold / deflate / reversal premium scenarios (docs/simmer_path_b_spec.md §C → Overnight
 movers). No network, no DB."""
 from __future__ import annotations
 

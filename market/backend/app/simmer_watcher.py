@@ -1,4 +1,4 @@
-"""Simmer watcher — the 5-minute union-of-watchlists sweep (docs/simmer.md).
+"""Simmer watcher — the 5-minute union-of-watchlists sweep (docs/simmer_path_a_spec.md).
 
 Shape follows `poller.py` exactly: a module-level `state = SimmerState()`
 singleton that routes import directly, a `try: while True:` loop with
@@ -135,7 +135,7 @@ class SimmerState:
         self.last_outcome_run_ts: float | None = None
         self.outcomes_recorded: int = 0
         self.last_iv_history_date: str | None = None
-        # Cross-sectional VRP bootstrap (docs/simmer.md "cold start"): each
+        # Cross-sectional VRP bootstrap (docs/simmer_path_a_spec.md "cold start"): each
         # symbol's live IV/RV ratio, harvested from the previous sweep. iv_rv is
         # a per-(symbol,expiration) quantity known only AFTER analyze runs the
         # chain, so it can't come from tier-1 research — this persistent cache is
@@ -592,7 +592,7 @@ async def _refresh_daily(db, symbol: str, row: dict, provider=None) -> dict:
     rank over DAILY history — recomputing it intraday is meaningless, hence
     the until-next-close TTL.
 
-    COLD START (the day-one path from docs/simmer.md): the history table only
+    COLD START (the day-one path from docs/simmer_path_a_spec.md): the history table only
     accrues one row per session, so on a fresh deploy RV would be None for ~20
     sessions and every candidate would veto `vrp_unavailable`. When the table
     can't supply RV and the provider has real daily bars (Yahoo), compute
@@ -942,7 +942,7 @@ def _iv_change_from_snaps(snaps: Sequence[dict], icfg: dict) -> float | None:
 
 async def _intraday_signals(db, provider, symbol: str, atm_iv: float | None,
                             session_date: str, persist: bool) -> dict:
-    """Live short-tier inputs (docs/simmer_dte_tiers.md §1), computed only during
+    """Live short-tier inputs (docs/simmer_path_a_spec.md "DTE-tiered rules + debit handoff" Section 1), computed only during
     market hours by the caller. Returns {"rv_intraday", "iv_change"} — either may
     be None, which the engine reads as "absent" and falls back to the daily vol
     reference. NEVER raises and NEVER fabricates: every fetch/DB failure leaves
@@ -1042,7 +1042,7 @@ async def analyze_symbol(tradier, db, symbol: str, expiration: str | None = None
     earnings_vrp_event = _earnings_within_days(
         research, far_window * 365.0 if far_window else None)
 
-    # Short-tier intraday feed (docs/simmer_dte_tiers.md §1) — ONLY during market
+    # Short-tier intraday feed (docs/simmer_path_a_spec.md "DTE-tiered rules + debit handoff" Section 1) — ONLY during market
     # hours. Off-hours we do NOT fetch intraday (the closed-hours freeze stays
     # intact and short tiers fall back to the daily vol reference). A snapshot is
     # appended only on the persisted sweep path (persist=True), never on-demand.
@@ -1292,7 +1292,7 @@ _EVENT_FOR_RANK = {1: "watch_entered", 2: "ready"}
 
 def event_transitions(key: str, env: dict, watch_threshold: float,
                       ready_threshold: float) -> list[str]:
-    """Upstream Pub/Sub edge detector (docs/simmer_dte_tiers.md sibling contract).
+    """Upstream Pub/Sub edge detector (docs/simmer_path_a_spec.md "DTE-tiered rules + debit handoff" sibling contract).
 
     Returns the state(s) to publish for THIS sweep of one (symbol, expiration):
     a `watch_entered` when the score first crosses the watch threshold upward and
@@ -1724,7 +1724,7 @@ async def update_erosion_chips(results: dict[str, dict]) -> None:
         state.erosion_by_alert.pop(gone, None)
 
 
-# ── Overnight catalyst alerts (docs/simmer_overnight_llm_spec.md) ────────────
+# ── Overnight catalyst alerts (docs/simmer_path_b_spec.md) ────────────
 OVERNIGHT_ALERT_MIN = 70        # fallback; live value from simmer_config.overnight_alert()
 
 _SELL_CALLS = ("sell_bear_call", "sell_bull_put")
@@ -2065,7 +2065,7 @@ def _off_hours_catalyst(env: dict) -> bool:
     so they never surface here, and news sentiment never *promotes* a score to
     ready. So the earnings block is the honest, engine-set signal — the same
     detector the in-hours path uses, read the other direction
-    (docs/simmer_off_hours_catalyst.md §1).
+    (docs/simmer_path_a_spec.md "Events to Postiz — the off-hours catalyst exception" §1).
 
     But `in_window` alone is not enough: a NO-GO read (or a cold cache with no
     analyzer read at all) is `held_back`, capped by the engine at ready−0.01 =
@@ -2567,7 +2567,7 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
     if state.market_open:
         await process_alerts(results, regime, db)
     else:
-        # Off-hours exception (docs/simmer_off_hours_catalyst.md): the market is
+        # Off-hours exception (docs/simmer_path_a_spec.md "Events to Postiz — the off-hours catalyst exception"): the market is
         # closed, so the normal alert/event path is silent — EXCEPT a ready/watch
         # name with a live catalyst (an earnings run-up), which publishes with the
         # `off_hours_catalyst=true` attribute so the postiz poster posts it with a
@@ -2811,7 +2811,7 @@ def _overnight_sleep(now, open_: bool, import_pending: bool = False) -> float:
 
 
 async def overnight_loop(provider, tz_name: str) -> None:
-    """Dedicated overnight scheduler (docs/simmer.md → "Overnight movers").
+    """Dedicated overnight scheduler (docs/simmer_path_b_spec.md §C).
 
     Wakes near **07:00 ET** for the RelativeQs import + frozen baseline + RQ crowd
     (quotes are the prior close pre-open); the LLM catalyst is deferred to 09:25.
@@ -3078,7 +3078,7 @@ async def simmer_loop(tradier_client, db, settings) -> None:
         log.warning("EDGAR client unavailable: %s", e)
     log.info("simmer loop started — interval=%ss tz=%s closed_policy=%s",
              interval, tz_name, "sweep-anytime" if poll_when_closed else "skip-off-hours")
-    # Overnight movers: a dedicated child scheduler (docs/simmer.md → "Overnight
+    # Overnight movers: a dedicated child scheduler (docs/simmer_path_b_spec.md §C → "Overnight
     # movers") so the 09:25 import + frozen baseline land on time regardless of
     # the sweep cadence. Gated by the master switch; cancelled with the loop.
     ovn_task = live_task = None

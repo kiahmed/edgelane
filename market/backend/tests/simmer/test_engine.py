@@ -1,7 +1,7 @@
 """Simmer engine math — hand-computed / published fixtures, no I/O.
 
 Every table here is checked in as explicit input→expected values. Several of
-them reproduce tables published in `docs/simmer.md`, so a regression shows up
+them reproduce tables published in `docs/simmer_path_a_spec.md`, so a regression shows up
 as a diff against the document the engine was specified from.
 """
 from __future__ import annotations
@@ -245,7 +245,7 @@ def test_prob_itm_always_exceeds_delta():
 # ═══════════════════════════════════════════════════════════════════════════
 # Credit-to-width is a DEPENDENT variable, bounded by N(−d2)
 # ═══════════════════════════════════════════════════════════════════════════
-# This table is reproduced verbatim from docs/simmer.md (σ = 0.30, 45 DTE).
+# This table is reproduced verbatim from docs/simmer_path_a_spec.md (σ = 0.30, 45 DTE).
 
 CW_CASES = [
     # (k_short, |delta|, N(−d2), C/W @ W=1, W=5, W=10)

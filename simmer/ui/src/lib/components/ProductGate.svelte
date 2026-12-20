@@ -2,7 +2,7 @@
 	// The one genuinely new gating concept vs Matrix: signed in, but not
 	// entitled — GET /simmer/status answered 403 (the backend checks
 	// profiles.tools_enabled server-side). A proper screen instead of a bare
-	// 403 (docs/simmer.md, "Product gating").
+	// 403 (docs/simmer_path_a_spec.md, "Product gating").
 	import { asset } from '$app/paths';
 	import { auth } from '$lib/stores/auth.svelte';
 	import ContactModal from './ContactModal.svelte';

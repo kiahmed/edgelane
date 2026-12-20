@@ -1,6 +1,6 @@
 """Simmer news-velocity detector + sentiment aggregation — pure math, no I/O.
 
-Implements the two Phase-3b algorithms specified in `docs/simmer.md`:
+Implements the two Phase-3b algorithms specified in `docs/simmer_path_a_spec.md`:
 
 **News velocity** — a negative-binomial upper-tail p-value on deduped CLUSTER
 counts over a rolling 60-minute window, against a seasonally-matched,

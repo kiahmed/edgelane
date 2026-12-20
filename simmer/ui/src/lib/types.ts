@@ -308,7 +308,7 @@ export interface SimmerSettings {
 	gate_overrides?: Record<string, boolean>;
 	notify_email?: boolean;
 	notify_overnight?: boolean;
-	/** Overnight movers (docs/simmer.md → "Overnight movers"). */
+	/** Overnight movers (docs/simmer_path_b_spec.md §C). */
 	import_rq_overnight?: boolean;
 	overnight_analyze_all?: boolean;
 	prefs?: Record<string, unknown>;
@@ -328,7 +328,7 @@ export interface OutcomesSummary {
 	[k: string]: unknown;
 }
 
-/** The "Overnight" card tab (docs/simmer.md → "Overnight movers"). `active`
+/** The "Overnight" card tab (docs/simmer_path_b_spec.md §C). `active`
  *  false = the tab stays dark (no overnight analysis for this name).
  *
  *  ONE reconciled verdict: the backend folds the premium/price read, the catalyst

@@ -1,6 +1,6 @@
 """Overnight movers: RelativeQs client parsing, the 2%/eligibility filter, the
 frozen-baseline capture, and the 09:25 import orchestration (mocked Supabase +
-a fake provider) — docs/simmer.md → "Overnight movers"."""
+a fake provider) — docs/simmer_path_b_spec.md §C."""
 from __future__ import annotations
 
 import pytest

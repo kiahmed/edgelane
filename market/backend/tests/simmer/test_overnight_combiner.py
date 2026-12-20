@@ -1,5 +1,5 @@
 """Overnight catalyst+premium combiner — the pure decision logic
-(docs/simmer_overnight_llm_spec.md §6). No network, no DB."""
+(docs/simmer_path_b_spec.md §0). No network, no DB."""
 from __future__ import annotations
 
 from app import simmer_premium_tracker as pt

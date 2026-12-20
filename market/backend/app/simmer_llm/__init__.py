@@ -1,7 +1,7 @@
 """Provider-agnostic LLM adapter for the Simmer overnight catalyst analyzer.
 
 A thin internal seam (NOT LangChain/LangGraph — see
-`docs/simmer_overnight_llm_spec.md` §4). Two calls per read:
+`docs/simmer_path_b_spec.md`). Two calls per read:
 
     1. grounded_read   — web-grounded prose analyst note (call 1)
     2. structured_read — strict-schema verdict extract (call 2)

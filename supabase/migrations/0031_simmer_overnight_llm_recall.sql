@@ -1,6 +1,6 @@
 -- ============================================================================
 -- Migration 0031 — Phase B llm_recall column
--- (docs/simmer_overnight_rq_impl_spec.md §6). The premium-triggered LLM recall
+-- (docs/simmer_path_b_spec.md §6). The premium-triggered LLM recall
 -- (simmer_overnight_catalyst.run_recall) persists its re-read here. Without the
 -- column the recall upsert fails (PGRST204 unknown column) and silently drops,
 -- so this must exist before overnight_llm.recall_enabled is turned on.

@@ -300,7 +300,7 @@ class Settings(BaseModel):
     # Scores are NOT reproducible across models — the model id is recorded on
     # every scored row. flash-lite is the cheapest with thinking off by default.
     gemini_model: str = Field(default="gemini-2.5-flash-lite")
-    # OpenAI (overnight catalyst analyzer, docs/simmer_overnight_llm_spec.md). No
+    # OpenAI (overnight catalyst analyzer, docs/simmer_path_b_spec.md). No
     # key → the OpenAI provider is unavailable (factory returns None, logged).
     openai_api_key: str = Field(default="")
     # News layer, primary→fallback (both swappable). PRIMARY:
@@ -409,13 +409,13 @@ class Settings(BaseModel):
     # Same, for Simmer's public.simmer_tickers_setup + simmer_engine_settings.
     simmer_setup_refresh_sec: int = Field(default=60)
 
-    # Overnight movers (docs/simmer.md → "Overnight movers"). Master kill-switch
+    # Overnight movers (docs/simmer_path_b_spec.md §C). Master kill-switch
     # for the 09:25 RelativeQs import + the premium-decision analyzer. The base
     # URL is normally read from public.app_config (relativeqs_api_base); this is
     # a fallback for local/dev.
     relativeqs_overnight_enabled: bool = Field(default=True)
     relativeqs_api_base: str = Field(default="")
-    # Simmer live trading (docs/simmer_overnight_rq_impl_spec.md §10). SnapTrade app keys
+    # Simmer live trading (docs/simmer_path_b_spec.md §10). SnapTrade app keys
     # (the same app as Reflex, so a broker linked there shows up here); gitignored config only.
     snaptrade_client_id: str = Field(default="")
     snaptrade_consumer_key: str = Field(default="")

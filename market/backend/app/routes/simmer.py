@@ -1,4 +1,4 @@
-"""Simmer — premium-selling readiness engine, HTTP surface (docs/simmer.md).
+"""Simmer — premium-selling readiness engine, HTTP surface (docs/simmer_path_a_spec.md).
 
 Every endpoint sits behind the `ensure_tool(user, "simmer")` gate, follows the
 repo's no-prefix convention (full path in each decorator) and returns plain
@@ -108,7 +108,7 @@ _SIMMER_STATE_BLOCKS = ("card", "score", "gates", "sentiment", "evolution", "ove
 
 
 async def _overnight_block(sym: str) -> dict:
-    """The "Overnight" card tab's data (docs/simmer.md → "Overnight movers").
+    """The "Overnight" card tab's data (docs/simmer_path_b_spec.md §C).
     `active` False → the tab stays dark (no overnight analysis for this name).
 
     Keyed to (symbol, today's session) only — NOT the readiness card's current
@@ -308,7 +308,7 @@ async def simmer_state_block(symbol: str, request: Request,
 
 @router.get("/simmer/overnight/{symbol}", dependencies=_GATE)
 async def simmer_overnight_block(symbol: str):
-    """The Overnight card tab's data for a signed-in user (docs/simmer.md →
+    """The Overnight card tab's data for a signed-in user (docs/simmer_path_b_spec.md §C →
     "Overnight movers"). User-JWT gated (unlike /simmer/state, which is for the
     token-bearing snap/postiz readers). `active` false → the tab stays dark."""
     sym = (symbol or "").upper()
@@ -969,7 +969,7 @@ _ALLOWED_STRICTNESS = ("relaxed", "balanced", "strict")
 
 def sanitize_settings(payload: dict) -> dict:
     """Clamp bounded knobs, reject locked-gate overrides with 422 (never a
-    silent ignore — see docs/simmer.md, 'User settings and overrides')."""
+    silent ignore — see docs/simmer_path_a_spec.md, 'User settings and overrides')."""
     out: dict = {}
     # Keys are the simmer_settings COLUMN names (migration 0010) — not the
     # engine-internal gates() keys (dte_min/dte_max). A wrong key here doesn't
@@ -1027,7 +1027,7 @@ def sanitize_settings(payload: dict) -> dict:
         out["notify_email"] = bool(payload["notify_email"])
     if payload.get("notify_overnight") is not None:
         out["notify_overnight"] = bool(payload["notify_overnight"])
-    # Overnight-movers toggles (docs/simmer.md → "Overnight movers").
+    # Overnight-movers toggles (docs/simmer_path_b_spec.md §C).
     if payload.get("import_rq_overnight") is not None:
         out["import_rq_overnight"] = bool(payload["import_rq_overnight"])
     if payload.get("overnight_analyze_all") is not None:
@@ -1129,7 +1129,7 @@ async def get_paper(user: dict = Depends(require_simmer_access)):
             "carried": carried, "bias_days": bias_days, "trades": trades}
 
 
-# ── Market bias for today (docs/simmer_overnight_rq_impl_spec.md §9.2) ─────────
+# ── Market bias for today (docs/simmer_path_b_spec.md §9.2) ─────────
 # Per user, per ET date: a new day has no row, so it starts off. Acts from 10:30 on that
 # user's Path B alerts and the `bias` view of their paper account.
 _BIAS_MODES = ("auto", "manual")

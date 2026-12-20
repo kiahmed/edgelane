@@ -1,7 +1,7 @@
 -- ============================================================================
 -- Migration 0050 — Simmer Path B: call log, market bias, paper variants + debit shadows
 -- ----------------------------------------------------------------------------
--- docs/simmer_overnight_rq_impl_spec.md §9. Backend-only tables (RLS on, no browser
+-- docs/simmer_path_b_spec.md §9. Backend-only tables (RLS on, no browser
 -- policies; the service role writes).
 --
 -- APPLY: make db-push   (idempotent)

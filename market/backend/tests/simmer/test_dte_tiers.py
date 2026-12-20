@@ -1,6 +1,6 @@
 """DTE-tiered rules + catalyst weighting + debit handoff.
 
-Covers docs/simmer_dte_tiers.md. The load-bearing property throughout is
+Covers docs/simmer_path_a_spec.md "DTE-tiered rules + debit handoff". The load-bearing property throughout is
 PARITY: the 6-21 and 22-45 tiers, and any short tier missing its intraday
 inputs, must behave exactly as the current daily engine. The final regression
 test proves a 30-DTE envelope is byte-identical whether or not the new intraday

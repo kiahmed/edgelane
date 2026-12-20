@@ -655,7 +655,7 @@ sync_supabase_site_url() {
     return 0
   fi
   # Simmer origins ride along so magic-link/confirmation emails can redirect to
-  # either app (docs/simmer.md "Deployment" item 2).
+  # either app (docs/simmer_path_a_spec.md "Deployment" item 2).
   local allow; allow=$(_auth_allow_list "$origin")
   local site="$origin"
   [ -n "$FACADES_DOMAIN" ] && site="https://$FACADES_DOMAIN"

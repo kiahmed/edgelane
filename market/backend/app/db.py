@@ -147,7 +147,7 @@ CREATE TABLE IF NOT EXISTS strike_profiles (
 );
 
 -- ---------------------------------------------------------------------------
--- Simmer — premium-selling readiness engine (see docs/simmer.md).
+-- Simmer — premium-selling readiness engine (see docs/simmer_path_a_spec.md).
 -- NOTE: none of these tables carries a user identifier. They are market data,
 -- computed once per (symbol[, expiration]) and shared across every user
 -- watching that ticker; all user-scoped state (watchlists, alerts, settings)
@@ -337,7 +337,7 @@ CREATE INDEX IF NOT EXISTS idx_simmer_outcomes_symbol
 ALTER TABLE simmer_outcomes ADD COLUMN IF NOT EXISTS settings_fingerprint VARCHAR;
 
 -- Intraday ATM-IV snapshots — one row per market-hours sweep, per symbol.
--- Powers the short-tier `iv_change` signal (docs/simmer_dte_tiers.md §1): is IV
+-- Powers the short-tier `iv_change` signal (docs/simmer_path_a_spec.md "DTE-tiered rules + debit handoff" Section 1): is IV
 -- richening into a catalyst (GO) or bleeding out post-event (veto)? DISTINCT
 -- from the once-a-day simmer_iv_history (an end-of-day rank) — this is
 -- timestamped, same-session, and only written while the market is open.

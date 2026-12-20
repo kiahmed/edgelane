@@ -1,4 +1,4 @@
-"""Overnight premium-decision analyzer — pure functions (docs/simmer.md →
+"""Overnight premium-decision analyzer — pure functions (docs/simmer_path_b_spec.md §C →
 "Overnight movers").
 
 A stock gapped overnight on news. Pre-market already priced a reaction. The

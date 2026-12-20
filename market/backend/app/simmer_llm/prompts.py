@@ -1,7 +1,7 @@
 """The two decision-first prompts, provider-agnostic.
 
 Wording is the proven text from the Oct 2026 grounded-LLM experiments
-(docs/simmer_overnight_llm_spec.md). STEP1 carries the anti-"down-gap bounce"
+(docs/simmer_path_b_spec.md). STEP1 carries the anti-"down-gap bounce"
 line that fixes the one repeatable Gemini bias (it assumed gaps mean-revert).
 """
 from __future__ import annotations

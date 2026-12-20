@@ -409,7 +409,7 @@ check-tunnel: ## Verify the prod backend end-to-end (tunnel + CORS + auth)
 
 # ---- Simmer ----
 # Simmer UI (simmer/ui — SvelteKit 5 SPA) + its Vercel deploy. Backend routes
-# (/simmer/*) ship inside the existing market image. See docs/simmer.md.
+# (/simmer/*) ship inside the existing market image. See docs/simmer_path_a_spec.md.
 #
 # Config, same rule as Matrix: nothing here reads deploy/.env directly. Every
 # target that produces a *shippable* build shells out to deploy.sh, which owns

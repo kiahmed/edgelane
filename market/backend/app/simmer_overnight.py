@@ -1,4 +1,4 @@
-"""Overnight-movers orchestration (docs/simmer.md → "Overnight movers").
+"""Overnight-movers orchestration (docs/simmer_path_b_spec.md §C).
 
 Ties the pieces together:
   * `simmer_relativeqs.fetch_movers` — the pre-open board,

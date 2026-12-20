@@ -144,7 +144,7 @@ BREVO_API_KEY=
 # Base URL used for the "open in Simmer" link inside alert emails.
 # SIMMER_APP_URL=https://simmer.your-domain
 
-# ── Simmer live trading (docs/simmer_overnight_rq_impl_spec.md §10) ──
+# ── Simmer live trading (docs/simmer_path_b_spec.md §10) ──
 # SnapTrade app keys — the SAME app as Reflex, so a broker linked there shows here.
 # SNAPTRADE_CLIENT_ID=
 # SNAPTRADE_CONSUMER_KEY=

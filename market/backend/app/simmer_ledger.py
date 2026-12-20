@@ -12,7 +12,7 @@ numbers, the snap service loading /simmer/snap for the image), both rendered fro
 the readiness cache at FETCH time — a post could show a later state than the
 event it described. Now the row is the event, as it was.
 
-Simmer-specific vs Matrix (docs/simmer_events_update.md §3): EXACTLY-ONCE publish.
+Simmer-specific vs Matrix (docs/simmer_path_a_spec.md "Events to Postiz — the event ledger" §3): EXACTLY-ONCE publish.
 The engine publishes only when its INSERT created a NEW row — a transition
 re-seen across sweeps, or watched by many users, publishes once per
 ``(symbol, expiry, state, UTC day)`` (the ``event_id``). ``record`` reports the

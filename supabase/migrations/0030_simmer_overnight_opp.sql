@@ -1,6 +1,6 @@
 -- ============================================================================
 -- Migration 0030 — overnight two-sided (opposite/reversal) premium snapshot
--- (docs/simmer_overnight_rq_impl_spec.md §5). Adds one jsonb column holding the
+-- (docs/simmer_path_b_spec.md §5). Adds one jsonb column holding the
 -- OPPOSITE-side (reversal) strikes + baseline + live premiums, captured from the
 -- SAME chain the toward side already fetches (zero extra broker calls). Powers the
 -- leading reversal signals (skew_shift, gap_retraced) the drift override reads so

@@ -1,6 +1,6 @@
 -- ============================================================================
 -- Migration 0022 — simmer_tickers_setup + simmer_engine_settings: Simmer's
--- ticker and engine config, in the DB (docs/simmer.md → "Database-held ticker
+-- ticker and engine config, in the DB (docs/simmer_path_a_spec.md → "Database-held ticker
 -- and engine setup"). Same move Torque made in 0021: every setting that is data
 -- rather than algorithm lives in Supabase, every backend container reads the
 -- same rows and refreshes an in-memory copy, an edit applies without a redeploy,

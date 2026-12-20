@@ -1,5 +1,5 @@
 """Overnight catalyst + premium combiner — pure, deterministic (docs/
-simmer_overnight_llm_spec.md §6).
+docs/simmer_path_b_spec.md §0).
 
 Produces the final overnight call from THREE deterministic inputs:
   * the premium engine's own call + trends (simmer_premium_tracker) — price/
@@ -75,7 +75,7 @@ def combine(premium: dict, catalyst: Optional[dict], *, promote: bool = False) -
             "source": "premium_catalyst_unsure", "reasons": reasons}
 
 
-# ── Phase A: premium-is-master drift override (docs/simmer_overnight_rq_impl_spec.md) ──
+# ── Phase A: premium-is-master drift override (docs/simmer_path_b_spec.md) ──
 _SIDE_OPPOSITE = {"sell_bear_call": "sell_bull_put", "sell_bull_put": "sell_bear_call"}
 
 # Calibrated defaults (DB-held in the `overnight_drift` settings section; grade them
@@ -204,7 +204,7 @@ def reactive_call(frozen: dict, live_premium: dict, *, drift_cfg: dict | None = 
 # points to grade from outcomes, not proven values.
 MEMORY_DEFAULTS = {"against_min": 0.01, "against_frac": 0.33,
                    "exit_confirm_sec": 180, "enter_confirm_sec": 540, "max_gap_sec": 900,
-                   # consistency grade (docs/simmer_overnight_rq_impl_spec.md §9)
+                   # consistency grade (docs/simmer_path_b_spec.md §9)
                    "giveback_frac": 0.5, "giveback_min": 0.005, "grade_min_sec": 900}
 _STAND_DOWN_CONF = 30
 
@@ -346,7 +346,7 @@ def grade(st: dict, now: datetime, cfg: dict | None = None) -> Optional[str]:
     return "A"
 
 
-# ── Market bias (per user, docs/simmer_overnight_rq_impl_spec.md §9.2) ─────────
+# ── Market bias (per user, docs/simmer_path_b_spec.md §9.2) ─────────
 BIAS_FROM = (10, 0)
 # bias label → the sell call it is against (mild counts the same as strong); neutral and
 # no bias change nothing.

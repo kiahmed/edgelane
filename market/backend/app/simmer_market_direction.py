@@ -1,4 +1,4 @@
-"""Market direction readings for Simmer's market bias (docs/simmer_overnight_rq_impl_spec.md §9.5).
+"""Market direction readings for Simmer's market bias (docs/simmer_path_b_spec.md §9.5).
 
 Two sources, both recorded to `market_directions` (90 days), neither computed here:
 - rq_breadth — RelativeQs's Nasdaq-100 breadth (share of members up vs yesterday's close),

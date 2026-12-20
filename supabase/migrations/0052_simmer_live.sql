@@ -1,5 +1,5 @@
 -- ============================================================================
--- Migration 0052 — Simmer live trading (docs/simmer_overnight_rq_impl_spec.md §10)
+-- Migration 0052 — Simmer live trading (docs/simmer_path_b_spec.md §10)
 -- ----------------------------------------------------------------------------
 -- 1. snaptrade_users: a user's SnapTrade user (id + secret) — the SAME SnapTrade user
 --    Reflex created, so a broker linked in Reflex (E*TRADE) shows up here with no new

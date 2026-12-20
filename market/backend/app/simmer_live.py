@@ -1,4 +1,4 @@
-"""Simmer live trading (docs/simmer_overnight_rq_impl_spec.md §10).
+"""Simmer live trading (docs/simmer_path_b_spec.md §10).
 
 A user picks ONE live account (or none) in the Broker tab and tests it. While the test is
 green, every credit spread their paper account opens — in the view their settings choose:

@@ -1,4 +1,4 @@
-"""Off-hours catalyst exception (docs/simmer_off_hours_catalyst.md): a closed-market
+"""Off-hours catalyst exception (docs/simmer_path_a_spec.md "Events to Postiz — the off-hours catalyst exception"): a closed-market
 ready/watch name WITH a live catalyst publishes an event flagged
 `off_hours_catalyst=true`; everything else stays silent off-hours."""
 from __future__ import annotations
