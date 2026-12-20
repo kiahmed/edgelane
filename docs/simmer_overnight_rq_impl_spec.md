@@ -478,6 +478,7 @@ and keeps running; live copies it.
   positions are read; if either leg is already held (e.g. a Reflex position on the same
   E*TRADE account) the entry is skipped (`failed`, "skipped: …"). Positions unreadable →
   no entry. Simmer only ever cancels or closes its own orders.
+- **SnapTrade accounts** are listed per connection (`list_connection_accounts`, investment accounts only — the all-accounts call answers 410 Gone).
 - **SnapTrade sends** are matched in its order list (last 24 h) by their exact legs, placed
   at/after the send (its records carry no client id).
 - **After the close nothing is sent** — only reads. An order from an earlier session that is

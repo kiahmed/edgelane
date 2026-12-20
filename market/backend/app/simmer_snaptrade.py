@@ -190,13 +190,18 @@ async def accounts(pu: str, secret: str) -> list[dict]:
             "broker": b.get("display_name") or b.get("name") or (b.get("slug") or "").title(),
             "trade": str(c.get("type", "")).lower() == "trade", "disabled": bool(c.get("disabled"))}
     out = []
-    for a in await _call("accounts", "account_information.list_user_accounts",
-                         user_id=pu, user_secret=secret) or []:
-        c = by_conn.get(str(a.get("brokerage_authorization")), {})
-        out.append({"id": str(a.get("id")), "name": a.get("name") or "",
-                    "broker": c.get("broker") or a.get("institution_name") or "Broker",
-                    "mask": _mask(a.get("number")), "trade": bool(c.get("trade")),
-                    "disabled": bool(c.get("disabled"))})
+    # GET /connections/{id}/accounts — the all-accounts call answers 410 Gone for this app
+    # (as Reflex found). Only investment accounts can take orders.
+    for cid, c in by_conn.items():
+        body = await _call("accounts", "connections.list_connection_accounts",
+                           connection_id=cid, user_id=pu, user_secret=secret) or {}
+        for a in ((body.get("results") or []) if isinstance(body, dict) else []):
+            if a.get("kind") not in (None, "investment"):
+                continue
+            out.append({"id": str(a.get("id")), "name": a.get("display_name") or a.get("name") or "",
+                        "broker": c.get("broker") or "Broker",
+                        "mask": _mask(a.get("masked_account_number") or a.get("number")),
+                        "trade": bool(c.get("trade")), "disabled": bool(c.get("disabled"))})
     return out
 
 

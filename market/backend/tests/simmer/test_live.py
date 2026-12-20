@@ -863,3 +863,22 @@ async def test_manual_bias_with_nothing_picked_mirrors_the_base_view(env):
     paper(env, variant="base")
     await tick(env)
     assert len(env["orders"]) == 1
+
+
+async def test_snaptrade_accounts_are_listed_per_connection(monkeypatch):
+    calls = []
+
+    async def call(what, method, **kw):
+        calls.append(method)
+        if method == "connections.list_brokerage_authorizations":
+            return [{"id": "c1", "type": "trade", "disabled": False, "brokerage": {"display_name": "E*Trade"}}]
+        if method == "connections.list_connection_accounts":
+            assert kw["connection_id"] == "c1"
+            return {"results": [{"id": "a1", "display_name": "Brokerage", "kind": "investment",
+                                 "masked_account_number": "****1234"},
+                                {"id": "a2", "display_name": "Savings", "kind": "deposit"}]}
+        raise AssertionError(f"retired call used: {method}")
+    monkeypatch.setattr(snap, "_call", call)
+    got = await snap.accounts("p", "s")
+    assert [(a["id"], a["broker"], a["trade"], a["disabled"]) for a in got] == [("a1", "E*Trade", True, False)]
+    assert "account_information.list_user_accounts" not in calls
