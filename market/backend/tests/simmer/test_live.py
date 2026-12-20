@@ -522,7 +522,7 @@ async def test_get_live_shows_options_selection_and_orders(env, monkeypatch):
     monkeypatch.setattr(r.simmer_snaptrade, "configured", lambda: False)
     await live.select("u1", "bc:bc1")
     got = await r.get_live(user={"id": "u1"})
-    assert got["admin"] is False and got["live_orders_on"] is True
+    assert got["admin"] is False and got["live_orders_on"] is r.get_settings().simmer_live_orders
     assert got["selected"]["key"] == "bc:bc1" and got["selected"]["test_status"] == "untested"
     assert [o["key"] for o in got["options"]] == ["bc:bc1"] and got["orders"] == []
 
@@ -904,3 +904,32 @@ async def test_snaptrade_accounts_are_listed_per_connection(monkeypatch):
     got = await snap.accounts("p", "s")
     assert [(a["id"], a["broker"], a["trade"], a["disabled"]) for a in got] == [("a1", "E*Trade", True, False)]
     assert "account_information.list_user_accounts" not in calls
+
+
+def test_the_master_switch_is_off_unless_the_config_says_on():
+    from app.config import Settings
+    assert Settings.model_fields["simmer_live_orders"].default is False
+
+
+async def test_manual_tests_are_rate_limited(monkeypatch):
+    live._last_test.clear()
+    assert live.test_cooldown("u9") == 0
+    assert 0 < live.test_cooldown("u9") <= live.TEST_COOLDOWN_SEC
+    assert live.test_cooldown("u8") == 0                       # per user
+
+
+async def test_the_snaptrade_account_list_is_cached_briefly(monkeypatch):
+    calls = []
+
+    async def raw(pu, secret):
+        calls.append(pu)
+        return [{"id": "a1"}]
+    monkeypatch.setattr(snap, "_accounts", raw)
+    snap._accounts_cache.clear()
+    await snap.accounts("p", "s")
+    await snap.accounts("p", "s")
+    assert calls == ["p"]
+    await snap.accounts("p", "s", fresh=True)
+    snap.forget_accounts("p")
+    await snap.accounts("p", "s")
+    assert calls == ["p", "p", "p"]

@@ -485,8 +485,12 @@ and keeps running; live copies it.
   no longer in the broker's list is settled from the account's positions: short leg still
   held → it didn't fill (DAY order) and the exit is re-sent; gone → filled (price unknown,
   operator emailed).
+- **Master switch `SIMMER_LIVE_ORDERS` is off unless the config says `true`** (a missing key
+  never trades). Manual connection tests: one per user per 15 s (429 otherwise); the
+  SnapTrade account list is cached 30 s (the test and a return from sign-in read it fresh).
 - **A key with an open live position can't be deleted** (DB trigger on `broker_configs`, so
-  also from Matrix's list); deleting any other key turns off a Simmer live pick on it.
+  also from Matrix's list, and also a user's own account deletion, which cascades into
+  `broker_configs`); deleting any other key turns off a Simmer live pick on it.
 - **One live spread per name:** a paper trade isn't copied while the user still has a
   working live order on that symbol (so switching the bias view mid-day can't stack two). A
   paper trade that waited on that (a flip) gets its 5-minute window counted from when the

@@ -422,6 +422,20 @@ async def _test_spread(provider) -> dict:
             "short_strike": below[-1], "long_strike": below[-2]}
 
 
+TEST_COOLDOWN_SEC = 15        # a user's manual tests: at most one per 15 s (broker rate limits)
+_last_test: dict[str, float] = {}
+
+
+def test_cooldown(uid: str) -> int:
+    """Seconds until this user may test again (0 = now); a test now starts the clock."""
+    import time
+    left = TEST_COOLDOWN_SEC - (time.time() - _last_test.get(uid, 0.0))
+    if left > 0:
+        return math.ceil(left)
+    _last_test[uid] = time.time()
+    return 0
+
+
 async def test(uid: str, provider, now_et: Optional[datetime] = None) -> dict:
     """Check the selected account can take a spread order (broker preview — nothing is
     placed). ok = live orders may go; waiting = connection fine, market closed (re-run at
@@ -434,7 +448,7 @@ async def test(uid: str, provider, now_et: Optional[datetime] = None) -> dict:
     try:
         h = await handle_for(uid, sel)
         if h.target == "snaptrade":
-            acct = next((a for a in await snap.accounts(h.pu, h.secret) if a["id"] == h.account), None)
+            acct = next((a for a in await snap.accounts(h.pu, h.secret, fresh=True) if a["id"] == h.account), None)
             if not acct:
                 raise LiveError("That account isn't in your broker links any more.")
             if not acct["trade"] or acct["disabled"]:

@@ -150,7 +150,8 @@ BREVO_API_KEY=
 # SNAPTRADE_CONSUMER_KEY=
 # Signed-in users who see the house Tradier account (comma-separated Supabase user ids).
 # SIMMER_ADMIN_USER_IDS=
-# Master switch for real orders from Simmer (false = pick and test only; open positions still close).
+# Master switch for real orders from Simmer. OFF unless set to true (false = pick and test only;
+# open positions still close).
 # SIMMER_LIVE_ORDERS=true
 
 # ── Off-hours polling policy ──

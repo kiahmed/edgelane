@@ -422,7 +422,7 @@ class Settings(BaseModel):
     # Signed-in users who see the house broker (comma-separated Supabase user ids).
     simmer_admin_user_ids: str = Field(default="")
     # Master switch for real orders from Simmer; off = selections and tests only.
-    simmer_live_orders: bool = Field(default=True)
+    simmer_live_orders: bool = Field(default=False)   # real-money orders: off unless the config says on
 
     # GEX weighting for the Tradier fallback walls (no external feed):
     #   "oi"     -> gamma × open_interest  (resting positioning; default)

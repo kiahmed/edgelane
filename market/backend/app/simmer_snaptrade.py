@@ -190,8 +190,27 @@ async def connection_ids(pu: str, secret: str) -> set[str]:
     return {str(c.get("id")) for c in conns}
 
 
-async def accounts(pu: str, secret: str) -> list[dict]:
-    """Every account the user's SnapTrade connections hold, with whether it can trade."""
+_accounts_cache: dict[str, tuple[float, list[dict]]] = {}
+ACCOUNTS_CACHE_SEC = 30        # the Brokerage tab polls; SnapTrade's rate limit is shared with Reflex
+
+
+def forget_accounts(pu: str) -> None:
+    _accounts_cache.pop(pu, None)
+
+
+async def accounts(pu: str, secret: str, fresh: bool = False) -> list[dict]:
+    """Every account the user's SnapTrade connections hold, with whether it can trade
+    (cached 30 s; fresh=True reads SnapTrade now)."""
+    import time
+    hit = _accounts_cache.get(pu)
+    if hit and not fresh and time.time() - hit[0] < ACCOUNTS_CACHE_SEC:
+        return [dict(a) for a in hit[1]]
+    got = await _accounts(pu, secret)
+    _accounts_cache[pu] = (time.time(), got)
+    return [dict(a) for a in got]
+
+
+async def _accounts(pu: str, secret: str) -> list[dict]:
     conns = await _call("connections", "connections.list_brokerage_authorizations",
                         user_id=pu, user_secret=secret) or []
     by_conn = {}

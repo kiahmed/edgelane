@@ -1276,6 +1276,9 @@ async def select_live(body: LiveSelect, user: dict = Depends(require_simmer_acce
 async def test_live(request: Request, user: dict = Depends(require_simmer_access)):
     """Broker check of a test spread (nothing placed). Green = live orders may go."""
     uid = _paper_uid(user)
+    wait = simmer_live.test_cooldown(uid)
+    if wait:
+        raise HTTPException(429, f"Just tested — try again in {wait}s")
     provider = simmer_state.provider            # the market-data provider (expirations/quote/chain)
     if provider is None:
         raise HTTPException(503, "Simmer is still starting — try the test again in a minute")
@@ -1350,6 +1353,7 @@ async def connect_live(body: LiveConnect, user: dict = Depends(require_simmer_ac
         raise HTTPException(503, "Connecting brokers isn't set up on this server yet")
     try:
         pu, secret = await simmer_snaptrade.ensure_user(uid)
+        simmer_snaptrade.forget_accounts(pu)    # back from the sign-in → a fresh account list
         again = body.reconnect or ""
         if again and again not in await simmer_snaptrade.connection_ids(pu, secret):
             raise HTTPException(404, "that broker link isn't yours")
