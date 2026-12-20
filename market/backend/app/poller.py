@@ -76,6 +76,132 @@ def _is_market_open(tz_name: str = "America/New_York", now: datetime | None = No
     return True, "open"
 
 
+# ── Matrix regular session (Tradier market calendar) ─────────────────────────
+# Matrix polls ONLY in the regular session of a trading day: 09:30–16:00 ET,
+# the real close on a half day, nothing on a holiday or weekend. The window
+# comes from Tradier's market calendar (read once per day, like Simmer's
+# simmer_paper.session_close); when the calendar can't be read the plain
+# weekday 09:30–16:00 is used and the read is retried after 10 minutes.
+# `_is_market_open` above stays the simple clock — Simmer imports it.
+_sessions: dict[str, tuple[time, time] | None] = {}
+_session_retry_at: dict[str, float] = {}
+_FALLBACK_SESSION = (time(9, 30), time(16, 0))
+
+
+def _hhmm(v) -> time | None:
+    try:
+        return time(int(str(v)[:2]), int(str(v)[3:5]))
+    except (TypeError, ValueError):
+        return None
+
+
+async def matrix_session(tradier_client, day: date) -> tuple[time, time] | None:
+    """(open, close) ET of `day`'s regular session, or None when the market is
+    closed all day (weekend / holiday). Weekends never call Tradier."""
+    if day.weekday() >= 5:
+        return None
+    key = day.isoformat()
+    if key in _sessions:
+        return _sessions[key]
+    loop_t = asyncio.get_running_loop().time()
+    if loop_t < _session_retry_at.get(key, 0.0):
+        return _FALLBACK_SESSION
+    cal_fn = getattr(tradier_client, "market_calendar", None)
+    try:
+        if cal_fn is None:
+            raise RuntimeError("client has no market calendar")
+        cal = await cal_fn(day.month, day.year)
+        days = (((cal or {}).get("calendar") or {}).get("days") or {}).get("day") or []
+        for d in days if isinstance(days, list) else [days]:
+            if isinstance(d, dict) and d.get("date") == key:
+                if d.get("status") != "open":
+                    _sessions[key] = None                       # holiday
+                else:
+                    o = d.get("open") or {}
+                    start, end = _hhmm(o.get("start")), _hhmm(o.get("end"))
+                    _sessions[key] = (start or _FALLBACK_SESSION[0], end or _FALLBACK_SESSION[1])
+                return _sessions[key]
+        raise RuntimeError(f"{key} not in the calendar")
+    except Exception as e:                                       # noqa: BLE001
+        log.warning("market calendar unavailable for %s (%s) — using 09:30–16:00", key, e)
+        _session_retry_at[key] = loop_t + 600
+        return _FALLBACK_SESSION
+
+
+def matrix_market_state(session: tuple[time, time] | None, now: datetime) -> tuple[bool, str]:
+    """Open / reason for Matrix given today's session window (see matrix_session)."""
+    if now.weekday() >= 5:
+        return False, f"weekend ({now.strftime('%A')})"
+    if session is None:
+        return False, "holiday"
+    start, end = session
+    t = now.time()
+    if t < start:
+        mins = (start.hour * 60 + start.minute) - (t.hour * 60 + t.minute)
+        return False, f"pre_market (opens in {mins}m ET)"
+    if t >= end:
+        return False, "after_hours" + ("" if end == time(16, 0) else f" (early close {end:%H:%M})")
+    return True, "open"
+
+
+# The last in-session snapshot per symbol, kept on disk so the UI still shows
+# the previous session after a restart outside market hours (nothing is
+# fetched then). Written at the close and on shutdown; read once at boot.
+# The chain + quotes are kept too, so /internal/feed still serves the last
+# session off-hours (the level admin's prior-close typo check needs it).
+def _last_snapshot_path(settings):
+    try:
+        return settings.db_path_expanded.with_name("matrix_last_snapshot.json")
+    except Exception:                                            # noqa: BLE001
+        return None
+
+
+def save_last_snapshots(settings) -> None:
+    p = _last_snapshot_path(settings)
+    if p is None or not state.latest_by_symbol:
+        return
+    try:
+        data = {sym: {"snap": snap, "polled_at": state.last_poll_at.get(sym),
+                      "contracts": state.latest_contracts_by_symbol.get(sym)}
+                for sym, snap in state.latest_by_symbol.items()}
+        data = {"symbols": data, "quotes": state.latest_quote_by_symbol,
+                "spy_spot": state.latest_spy_spot}
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, default=str))
+        tmp.replace(p)
+    except Exception as e:                                       # noqa: BLE001
+        log.warning("could not save the last snapshot: %s", e)
+
+
+def load_last_snapshots(settings) -> int:
+    """Seed the (empty) cache from the saved snapshot; returns symbols loaded."""
+    p = _last_snapshot_path(settings)
+    if p is None or not p.exists():
+        return 0
+    try:
+        data = json.loads(p.read_text())
+    except Exception as e:                                       # noqa: BLE001
+        log.warning("could not read the last snapshot: %s", e)
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    n = 0
+    for sym, row in (data.get("symbols") or {}).items():
+        if sym not in state.latest_by_symbol and isinstance(row, dict) and isinstance(row.get("snap"), dict):
+            state.latest_by_symbol[sym] = row["snap"]
+            if row.get("polled_at"):
+                state.last_poll_at[sym] = row["polled_at"]
+            if isinstance(row.get("contracts"), list):
+                state.latest_contracts_by_symbol[sym] = row["contracts"]
+            n += 1
+    if n:
+        for k, v in (data.get("quotes") or {}).items():
+            state.latest_quote_by_symbol.setdefault(k, v)
+        if state.latest_spy_spot is None and data.get("spy_spot") is not None:
+            state.latest_spy_spot = data["spy_spot"]
+    return n
+
+
 def _seconds_until_open(tz_name: str = "America/New_York",
                         now: datetime | None = None) -> float:
     """Seconds from `now` to the NEXT regular open (09:30 ET, weekdays). Mirrors
@@ -430,7 +556,6 @@ async def poll_loop(tradier_client, db, settings) -> None:
     poll_when_closed = bool(getattr(settings, "should_poll_when_market_closed",
                                     getattr(settings, "force_poll_when_closed", False)))
     display_when_closed = bool(getattr(settings, "display_when_closed", True))
-    closed_interval = max(30, int(getattr(settings, "closed_display_interval_sec", 60)))
     mode = getattr(settings, "tradier_mode", "unknown")
     mode_label = _MODE_DESCRIPTIONS.get(mode, mode)
     log.info("poll loop started — mode=%s symbols=%s interval=%ss tz=%s closed_policy=%s",
@@ -438,11 +563,15 @@ async def poll_loop(tradier_client, db, settings) -> None:
              tz_name, "poll-anytime" if poll_when_closed else "skip-off-hours")
 
     prev_open: bool | None = None   # tracks the open->closed edge, for the Torque signal/watcher purge below
+    tz = ZoneInfo(tz_name)
+    seeded = False
     try:
         while True:
             try:
                 state.last_loop_at = _utc_iso()
-                open_, reason = _is_market_open(tz_name)
+                now_et = datetime.now(tz)
+                open_, reason = matrix_market_state(
+                    await matrix_session(tradier_client, now_et.date()), now_et)
                 state.market_open = open_
                 state.market_reason = reason
 
@@ -453,6 +582,7 @@ async def poll_loop(tradier_client, db, settings) -> None:
                 # already recomputes market state every cycle. See
                 # docs/torque.md "Multi-user order persistence".
                 if prev_open is True and open_ is False:
+                    save_last_snapshots(settings)      # the session's last read, for the UI
                     try:
                         await supabase_admin.purge_stale_torque_records()
                     except Exception as e:
@@ -466,18 +596,18 @@ async def poll_loop(tradier_client, db, settings) -> None:
                         state.evaluation_active = True
                         await _poll_all(symbols, tradier_client, db, settings, persist=True)
                         await asyncio.sleep(interval)
-                    elif display_when_closed:
-                        # Production-live + after-hours: keep the UI alive by
-                        # polling the last-available chain on a slow, courteous
-                        # cadence, overlaying fresh EdgelaneProvider walls if present —
-                        # but DISPLAY-ONLY: no persistence, self-eval paused.
-                        state.evaluation_active = False
-                        await _poll_all(symbols, tradier_client, db, settings, persist=False)
-                        await asyncio.sleep(closed_interval)
                     else:
-                        # Fully idle off-hours: re-check every 5 minutes.
+                        # Live, outside the regular session (after hours,
+                        # overnight, pre-market, weekend, holiday): nothing is
+                        # fetched from Tradier (owner, 2026-12-20). The UI keeps
+                        # the last session's snapshot (DISPLAY_WHEN_CLOSED),
+                        # loaded from disk after a restart. Re-check each minute.
                         state.evaluation_active = False
-                        await asyncio.sleep(300)
+                        if not seeded and display_when_closed:
+                            seeded = True
+                            if load_last_snapshots(settings):
+                                log.info("market closed (%s) — showing the last session's snapshot", reason)
+                        await asyncio.sleep(60)
                     continue
 
                 state.evaluation_active = True
@@ -490,6 +620,7 @@ async def poll_loop(tradier_client, db, settings) -> None:
                 await asyncio.sleep(10)
     finally:
         state.is_polling = False
+        save_last_snapshots(settings)
         log.info("poll loop stopped")
 
 

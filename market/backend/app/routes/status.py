@@ -44,6 +44,9 @@ def _latest_poll_symbol() -> str | None:
 async def status(request: Request):
     s = request.app.state.settings
     is_open, reason = _is_market_open(s.market_hours_tz, s.market_open, s.market_close)
+    if poller_state.is_polling and poller_state.last_loop_at:
+        # the poller's gate is the real one (Tradier calendar: holidays, half days)
+        is_open, reason = bool(poller_state.market_open), poller_state.market_reason or reason
     using_mock = bool(getattr(request.app.state, "using_mock", False))
     rl = get_rate_limit_state() or None
     # NOTE: the house Tradier account number is deliberately NOT exposed here.

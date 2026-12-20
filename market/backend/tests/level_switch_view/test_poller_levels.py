@@ -138,7 +138,7 @@ async def _loop_symbols(monkeypatch, settings) -> list[str]:
         raise asyncio.CancelledError
 
     monkeypatch.setattr(poller, "_poll_all", _poll_all)
-    monkeypatch.setattr(poller, "_is_market_open", lambda *a, **k: (True, "open"))
+    monkeypatch.setattr(poller, "matrix_market_state", lambda *a, **k: (True, "open"))
     with pytest.raises(asyncio.CancelledError):
         await poller.poll_loop(MockTradierClient(), FakeDB(), settings)
     return seen[0]

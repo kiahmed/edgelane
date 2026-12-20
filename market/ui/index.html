@@ -938,8 +938,8 @@
     const wasOpen = state.marketOpen, wasThrottled = state.pollThrottled;
     state.marketOpen = !!st.market_open;
     // Mock/dev/forced backends keep polling on full cadence off-hours, so the
-    // UI must keep up with them; a live backend only does one slow display-only
-    // poll per closed_display_interval_sec, and idles entirely if that's off.
+    // UI must keep up with them; a live backend fetches nothing off-hours and
+    // serves the last session's snapshot, so the page checks back slowly.
     state.pollWhenClosed  = !!st.poll_when_closed;
     state.closedInterval  = Math.max(30, Number(st.closed_display_interval_sec) || 60);
     state.displayWhenClosed = st.display_when_closed !== false;
@@ -947,7 +947,7 @@
     if (st.market_open) {
       mkt.className = 'pill bg-emerald-500/20 text-emerald-200';
       mkt.innerHTML = '<span class="dot bg-emerald-400 dot-pulse"></span>Market Open';
-      mkt.title = 'Regular session (NYSE Mon-Fri 9:30-16:00 ET). Live cadence.';
+      mkt.title = 'Regular session (Tradier market calendar: 9:30-16:00 ET, early close on half days). Live cadence.';
     } else {
       mkt.className = 'pill bg-amber-500/20 text-amber-200';
       const throttled = !state.pollWhenClosed;
@@ -955,9 +955,9 @@
         + (throttled ? ' · paused' : '');
       mkt.title = throttled
         ? (state.displayWhenClosed
-            ? `Market closed. The backend drops to one display-only poll every ${state.closedInterval}s `
-              + '(nothing persisted, self-eval paused), so this page slows to match instead of '
-              + 're-fetching unchanged data. Full cadence resumes automatically at the bell.'
+            ? 'Market closed. Nothing is fetched outside the regular session; this page shows '
+              + 'the last session\'s read and checks back every ' + state.closedInterval + 's. '
+              + 'Live cadence resumes automatically at the bell.'
             : 'Market closed and off-hours polling is disabled — the backend is idle, so this '
               + 'page only checks back periodically. Resumes automatically at the bell.')
         : 'Market closed, but this backend is configured to poll anytime (mock / dev / forced), '

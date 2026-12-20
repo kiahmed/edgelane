@@ -224,10 +224,10 @@ class Settings(BaseModel):
     # Dev override: keep polling even when market is closed (mock-mode dev)
     force_poll_when_closed: bool = Field(default=False)
 
-    # When the market is closed, still poll on a slow cadence to keep the UI
-    # rendering off the last-available chain + private GEX provider overlay — but WITHOUT
-    # persisting bias_decisions or running the self-eval (frozen prices would
-    # only manufacture meaningless "neutral" outcomes). Display-only.
+    # Outside the regular session (Tradier calendar: holidays, half days) Matrix
+    # fetches NOTHING (2026-12-20). display_when_closed: the UI keeps showing the
+    # last session's snapshot (saved to disk at the close, loaded after a restart).
+    # closed_display_interval_sec: how often the UI re-checks the backend then.
     display_when_closed: bool = Field(default=True)
     closed_display_interval_sec: int = Field(default=60)
 
