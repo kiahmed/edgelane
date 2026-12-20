@@ -307,15 +307,37 @@ async def cancel(h: Handle, order_id: str) -> None:
 
 
 # ---- accounts a user can pick --------------------------------------------------------------
+_acct_cache: dict[str, tuple[float, str]] = {}      # broker config id → (when, account number)
+ACCT_CACHE_SEC = 600
+
+
+async def _tradier_account(uid: str, cfg_id: str) -> str:
+    """The Tradier account number a saved connection trades (its stored id if it is one,
+    else the login's account). Cached ten minutes; "" if it can't be read."""
+    import time
+    hit = _acct_cache.get(cfg_id)
+    if hit and time.time() - hit[0] < ACCT_CACHE_SEC:
+        return hit[1]
+    num = ""
+    try:
+        h = await handle_for(uid, {"target": "tradier", "broker_config_id": cfg_id})
+        num = str(h.account)
+        await h.close()
+    except Exception:                                      # noqa: BLE001
+        log.info("[live] couldn't read the account for broker config %s", cfg_id)
+    _acct_cache[cfg_id] = (time.time(), num)
+    return num
+
+
+def _ending(num: str) -> str:
+    return f"····{num[-4:]}" if num else ""
+
+
 async def options(uid: str) -> list[dict]:
-    """The accounts this user may trade live through (keys: house | bc:<id> | st:<account id>)."""
+    """The accounts this user may trade live through (keys: bc:<id> | st:<account id>).
+    A user's saved broker connections (the same ones Matrix and Torque use) are listed as
+    they are — nothing is copied."""
     out: list[dict] = []
-    s = get_settings()
-    admin = is_admin(uid)
-    if admin and s.active_tradier_token:
-        out.append({"key": "house", "target": "house", "label": "Tradier (house)",
-                    "detail": "sandbox" if "sandbox" in s.tradier_base_url else "production",
-                    "group": "house", "can_trade": True})
     rows = await supabase_admin.select_many(
         "broker_configs", "id,broker,tradier_env,token_last4,webull_app_key_last4,webull_env",
         {"user_id": f"eq.{uid}"}, order="created_at.asc")
@@ -323,18 +345,17 @@ async def options(uid: str) -> list[dict]:
         raise LiveError("Couldn't read your brokers. Try again shortly.")
     for r in rows:
         broker = (r.get("broker") or "tradier").lower()
-        if admin and broker == "tradier" and s.active_tradier_token:
-            cfg = await supabase_admin.get_broker_config(uid, r["id"])
-            if cfg and cfg.get("tradier_token") == s.active_tradier_token:
-                continue                                   # the house account itself: listed once
         if broker == "webull":
             out.append({"key": f"bc:{r['id']}", "target": "webull", "label": "Webull",
-                        "detail": f"key …{r.get('webull_app_key_last4') or ''}", "group": "mine",
-                        "can_trade": False, "broker_config_id": r["id"]})
-        else:
-            out.append({"key": f"bc:{r['id']}", "target": "tradier", "label": "Tradier",
-                        "detail": f"{r.get('tradier_env') or 'production'} · token …{r.get('token_last4') or ''}",
-                        "group": "mine", "can_trade": True, "broker_config_id": r["id"]})
+                        "detail": f"key …{r.get('webull_app_key_last4') or ''} · live orders not supported yet",
+                        "group": "mine", "can_trade": False, "broker_config_id": r["id"]})
+            continue
+        env = r.get("tradier_env") or "production"
+        num = await _tradier_account(uid, r["id"])
+        out.append({"key": f"bc:{r['id']}", "target": "tradier",
+                    "label": " ".join(x for x in ("Tradier", _ending(num)) if x),
+                    "detail": env if num else f"{env} · account not readable",
+                    "group": "mine", "can_trade": True, "broker_config_id": r["id"]})
     if snap.configured():
         try:
             got = await snap.user(uid)
@@ -345,12 +366,14 @@ async def options(uid: str) -> list[dict]:
         if got:
             try:
                 for a in await snap.accounts(*got):
-                    out.append({"key": f"st:{a['id']}", "target": "snaptrade", "label": a["broker"],
-                                "detail": " · ".join(x for x in (a["name"], a["mask"]) if x)
-                                          + ("" if a["trade"] else " · view only")
-                                          + (" · needs reconnecting" if a["disabled"] else ""),
+                    out.append({"key": f"st:{a['id']}", "target": "snaptrade",
+                                "label": " ".join(x for x in (a["broker"], a["mask"].replace("…", "····")) if x),
+                                "detail": " · ".join(x for x in (a["name"],
+                                                                 "" if a["trade"] else "view only",
+                                                                 "needs reconnecting" if a["disabled"] else "") if x),
                                 "group": "linked", "can_trade": a["trade"] and not a["disabled"],
-                                "snaptrade_account_id": a["id"]})
+                                "snaptrade_account_id": a["id"],
+                                "reconnect": a["connection"] if a["disabled"] else None})
             except snap.SnapTradeError as e:
                 out.append({"key": "st:error", "target": "snaptrade", "label": "Linked brokers",
                             "detail": e.public, "group": "linked", "can_trade": False})
@@ -391,7 +414,7 @@ async def _test_spread(provider) -> dict:
     if not exp or spot <= 0:
         raise LiveError("Couldn't price the test order (no SPY quote).")
     strikes = sorted({float(c["strike"]) for c in await provider.chain(TEST_SYMBOL, exp)
-                      if str(c.get("option_type", "")).lower() == "put" and c.get("strike")})
+                      if str(c.get("side") or c.get("option_type") or "").lower() == "put" and c.get("strike")})
     below = [k for k in strikes if k <= spot * 0.93]
     if len(below) < 2:
         raise LiveError("Couldn't price the test order (no SPY strikes).")
@@ -415,7 +438,9 @@ async def test(uid: str, provider, now_et: Optional[datetime] = None) -> dict:
             if not acct:
                 raise LiveError("That account isn't in your broker links any more.")
             if not acct["trade"] or acct["disabled"]:
-                raise LiveError("That connection can't trade (view only, or needs reconnecting).")
+                raise LiveError("That connection can't trade: " + (
+                    "it needs reconnecting — press Reconnect next to it." if acct["disabled"]
+                    else "it's view only."))
         t = await _test_spread(provider)
         try:
             await submit(h, t["symbol"], spread_legs(t, False), 0.05, closing=False, preview=True)

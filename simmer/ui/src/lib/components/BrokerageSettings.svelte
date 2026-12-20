@@ -116,10 +116,10 @@
 		}
 	}
 
-	async function connect() {
+	async function connect(reconnect: string | null = null) {
 		busy = true;
 		try {
-			const res = await postJSON<{ url: string }>('/simmer/live/connect', {});
+			const res = await postJSON<{ url: string }>('/simmer/live/connect', reconnect ? { reconnect } : {});
 			window.location.href = res.url;
 		} catch (e) {
 			toast(errorMessage(e));
@@ -231,6 +231,17 @@
 								/>
 								<span class="font-semibold">{o.label}</span>
 								<span class="text-[0.7rem] text-slate-500">{o.detail}</span>
+								{#if o.reconnect}
+									<button
+										type="button"
+										class="btn ml-auto !px-2 !py-0.5 text-[0.68rem]"
+										disabled={busy}
+										onclick={(e) => {
+											e.preventDefault();
+											connect(o.reconnect ?? null);
+										}}>Reconnect</button
+									>
+								{/if}
 							</label>
 						{/each}
 					</div>
@@ -242,7 +253,7 @@
 					Add a new broker
 				</button>
 				{#if live.snaptrade.configured}
-					<button type="button" class="btn" disabled={busy} onclick={connect}>Connect another broker</button>
+					<button type="button" class="btn" disabled={busy} onclick={() => connect()}>Connect another broker</button>
 				{/if}
 			</div>
 			{#if live.snaptrade.configured}

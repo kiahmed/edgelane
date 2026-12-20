@@ -2,12 +2,13 @@
 // before it trades; every credit spread the paper account opens is also placed there.
 
 export interface LiveOption {
-	key: string; // house | bc:<broker config id> | st:<SnapTrade account id>
+	key: string; // bc:<broker config id> | st:<SnapTrade account id> (house: older picks only)
 	target: 'house' | 'tradier' | 'webull' | 'snaptrade';
 	label: string;
 	detail: string;
 	group: 'house' | 'mine' | 'linked';
 	can_trade: boolean;
+	reconnect?: string | null; // a disabled linked connection: repair it in place
 }
 
 export interface LiveSelected {

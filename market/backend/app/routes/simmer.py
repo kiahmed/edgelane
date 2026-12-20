@@ -1228,10 +1228,13 @@ def _live_key(sel: dict | None) -> str | None:
     return f"bc:{sel.get('broker_config_id')}"
 
 
-def _live_selected(sel: dict | None) -> dict | None:
+def _live_selected(sel: dict | None, opts: list[dict] | None = None) -> dict | None:
     if not sel or not sel.get("target"):
         return None
-    return {"key": _live_key(sel), "target": sel["target"], "label": sel.get("label") or "",
+    key = _live_key(sel)
+    now = next((o for o in opts or [] if o.get("key") == key), None)   # today's name for it
+    label = " · ".join(x for x in (now["label"], now.get("detail")) if x) if now else (sel.get("label") or "")
+    return {"key": key, "target": sel["target"], "label": label,
             "test_status": sel.get("test_status") or "untested", "test_detail": sel.get("test_detail") or "",
             "tested_at": sel.get("tested_at")}
 
@@ -1252,7 +1255,7 @@ async def get_live(user: dict = Depends(require_simmer_access)):
         linked = False
     return {"admin": simmer_live.is_admin(uid), "live_orders_on": get_settings().simmer_live_orders,
             "snaptrade": {"configured": simmer_snaptrade.configured(), "linked": linked},
-            "options": opts, "selected": _live_selected(sel), "orders": orders or []}
+            "options": opts, "selected": _live_selected(sel, opts), "orders": orders or []}
 
 
 class LiveSelect(BaseModel):
@@ -1334,8 +1337,12 @@ async def add_live_broker(body: LiveBroker, user: dict = Depends(require_simmer_
         raise HTTPException(503, str(e))
 
 
+class LiveConnect(BaseModel):
+    reconnect: str | None = Field(default=None, max_length=64)   # a disabled connection to repair
+
+
 @router.post("/simmer/live/connect")
-async def connect_live(user: dict = Depends(require_simmer_access)):
+async def connect_live(body: LiveConnect, user: dict = Depends(require_simmer_access)):
     """SnapTrade's sign-in page for another broker. A broker linked here also shows in
     Reflex for a user who already has a Reflex link (one SnapTrade user)."""
     uid = _paper_uid(user)
@@ -1343,8 +1350,11 @@ async def connect_live(user: dict = Depends(require_simmer_access)):
         raise HTTPException(503, "Connecting brokers isn't set up on this server yet")
     try:
         pu, secret = await simmer_snaptrade.ensure_user(uid)
+        again = body.reconnect or ""
+        if again and again not in await simmer_snaptrade.connection_ids(pu, secret):
+            raise HTTPException(404, "that broker link isn't yours")
         url = await simmer_snaptrade.connect_link(
-            pu, secret, f"{get_settings().simmer_app_url}/performance?tab=brokerage&linked=1")
+            pu, secret, f"{get_settings().simmer_app_url}/performance?tab=brokerage&linked=1", again)
     except simmer_snaptrade.SnapTradeError as e:
         raise HTTPException(502, e.public)
     return {"url": url}

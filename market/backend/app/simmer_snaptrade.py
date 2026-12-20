@@ -164,9 +164,14 @@ async def ensure_user(uid: str) -> tuple[str, str]:
     raise SnapTradeError("Couldn't save the broker link. Contact support.")
 
 
-async def connect_link(pu: str, secret: str, redirect: str) -> str:
-    body = await _call("login", "authentication.login_snap_trade_user", user_id=pu, user_secret=secret,
-                       custom_redirect=redirect, connection_type="trade", immediate_redirect=False)
+async def connect_link(pu: str, secret: str, redirect: str, reconnect: str = "") -> str:
+    """SnapTrade's sign-in page. reconnect=<connection id> repairs a disabled connection in
+    place (same connection and account ids after) instead of adding a new one."""
+    kw = dict(user_id=pu, user_secret=secret, custom_redirect=redirect, connection_type="trade",
+              immediate_redirect=False)
+    if reconnect:
+        kw["reconnect"] = reconnect
+    body = await _call("login", "authentication.login_snap_trade_user", **kw)
     url = (body or {}).get("redirectURI") or ""
     if not url.startswith("https://"):
         raise SnapTradeError("Couldn't open the broker sign-in. Try again.")
@@ -177,6 +182,12 @@ async def connect_link(pu: str, secret: str, redirect: str) -> str:
 def _mask(number: Any) -> str:
     digits = "".join(ch for ch in str(number or "") if ch.isalnum())
     return ("…" + digits[-4:]) if digits else ""
+
+
+async def connection_ids(pu: str, secret: str) -> set[str]:
+    conns = await _call("connections", "connections.list_brokerage_authorizations",
+                        user_id=pu, user_secret=secret) or []
+    return {str(c.get("id")) for c in conns}
 
 
 async def accounts(pu: str, secret: str) -> list[dict]:
@@ -201,7 +212,8 @@ async def accounts(pu: str, secret: str) -> list[dict]:
             out.append({"id": str(a.get("id")), "name": a.get("display_name") or a.get("name") or "",
                         "broker": c.get("broker") or "Broker",
                         "mask": _mask(a.get("masked_account_number") or a.get("number")),
-                        "trade": bool(c.get("trade")), "disabled": bool(c.get("disabled"))})
+                        "trade": bool(c.get("trade")), "disabled": bool(c.get("disabled")),
+                        "connection": cid})
     return out
 
 

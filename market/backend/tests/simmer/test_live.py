@@ -29,7 +29,7 @@ class Provider:
         return ["2026-12-22", "2026-12-24", "2026-12-31"]
 
     async def chain(self, sym, exp):
-        return [{"option_type": "put", "strike": k, "side": "put", "bid": 0.1, "ask": 0.2}
+        return [{"strike": k, "side": "put", "bid": 0.1, "ask": 0.2}          # the provider's real shape
                 for k in range(540, 601, 5)]
 
 
@@ -135,7 +135,7 @@ def env(monkeypatch):
             raise live.LiveError("The house account is for admins only.")
         if sel.get("target") == "webull":
             raise live.LiveError("Live orders on Webull aren't supported in Simmer yet.")
-        return live.Handle(sel["target"], sel.get("label") or "", account="A1")
+        return live.Handle(sel["target"], sel.get("label") or "", account="6YA09610")
 
     async def notify(subject, detail):
         st["emails"].append(subject)
@@ -389,13 +389,35 @@ async def test_the_live_loop_has_nothing_to_do_without_working_orders(env):
 
 
 # ---- picking and testing an account --------------------------------------------------------------
-async def test_the_house_account_is_offered_to_admins_only(env):
+async def test_a_saved_connection_is_listed_as_a_regular_account_with_its_ending(env):
+    live._acct_cache.clear()
     env["settings"](devmode=False, tradier_env="production", tradier_token="house-token")
-    keys_user = [o["key"] for o in await live.options("u1")]
-    keys_admin = [o["key"] for o in await live.options("admin1")]
-    assert "house" not in keys_user and keys_admin[0] == "house"
+    for uid in ("u1", "admin1"):
+        opts = await live.options(uid)
+        assert "house" not in [o["key"] for o in opts]               # no special house entry
+    o = (await live.options("u1"))[0]
+    assert o["key"] == "bc:bc1" and o["label"] == "Tradier ····9610" and o["detail"] == "production"
     with pytest.raises(live.LiveError):
         await live.select("u1", "house")
+
+
+async def test_the_test_finds_strikes_in_the_providers_real_chain_shape(env):
+    t = await live._test_spread(Provider())
+    assert t["short_strike"] > t["long_strike"]
+
+
+async def test_a_disabled_link_offers_reconnect(monkeypatch, env):
+    async def user(uid):
+        return ("p", "s")
+
+    async def accounts(pu, secret):
+        return [{"id": "a1", "name": "Brokerage", "broker": "E*Trade", "mask": "…gz9A", "trade": True,
+                 "disabled": True, "connection": "c1"}]
+    monkeypatch.setattr(snap, "configured", lambda: True)
+    monkeypatch.setattr(snap, "user", user)
+    monkeypatch.setattr(snap, "accounts", accounts)
+    o = [x for x in await live.options("u1") if x["target"] == "snaptrade"][0]
+    assert o["label"] == "E*Trade ····gz9A" and o["reconnect"] == "c1" and o["can_trade"] is False
 
 
 async def test_a_new_pick_starts_untested_and_none_turns_live_off(env):
@@ -538,7 +560,7 @@ async def test_connect_needs_snaptrade_set_up(env, monkeypatch):
     from app.routes import simmer as r
     monkeypatch.setattr(r.simmer_snaptrade, "configured", lambda: False)
     with pytest.raises(HTTPException) as e:
-        await r.connect_live(user={"id": "u1"})
+        await r.connect_live(r.LiveConnect(), user={"id": "u1"})
     assert e.value.status_code == 503
 
 
