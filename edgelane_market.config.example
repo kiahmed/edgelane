@@ -144,6 +144,15 @@ BREVO_API_KEY=
 # Base URL used for the "open in Simmer" link inside alert emails.
 # SIMMER_APP_URL=https://simmer.your-domain
 
+# ── Simmer live trading (docs/simmer_overnight_rq_impl_spec.md §10) ──
+# SnapTrade app keys — the SAME app as Reflex, so a broker linked there shows here.
+# SNAPTRADE_CLIENT_ID=
+# SNAPTRADE_CONSUMER_KEY=
+# Signed-in users who see the house Tradier account (comma-separated Supabase user ids).
+# SIMMER_ADMIN_USER_IDS=
+# Master switch for real orders from Simmer (false = pick and test only; open positions still close).
+# SIMMER_LIVE_ORDERS=true
+
 # ── Off-hours polling policy ──
 # Auto-derived: poller skips off-hours when DEVMODE=false AND a real Tradier
 # token is set (avoid burning quota when no one's looking). Override with:

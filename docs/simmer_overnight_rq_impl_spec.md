@@ -439,3 +439,106 @@ Breadth (or Matrix) acting on the engine's call itself, for everyone — not unt
   that day before it opened. Rolls off with the trade at 90 days.
 - Code: `app/simmer_market_direction.py` (readings, settle rule, restart rebuild from
   today's rows), `combiner.biased_call` (the rule), `simmer_watcher.resolve_bias`.
+
+
+## 10. Live trading (2026-12-19)
+
+One live account per user (or none), tested before it trades. Paper trading is unchanged
+and keeps running; live copies it.
+
+### 10.1 What goes live
+
+- **Which trades:** the user's settings decide, same as paper. Market bias switched on
+  today (`simmer_market_bias.enabled`) → the paper trades of the `bias` view; off → the
+  `base` view. Credit spreads only; the debit shadows stay paper.
+- **Size:** 1 contract. Paper off → no new paper trades → no new live trades.
+- **Entry:** a paper credit open of the chosen view, at most `MIRROR_WINDOW_SEC` (5 min)
+  old, becomes one 2-leg LIMIT order at the paper credit less 1¢ (rounded down). The
+  `simmer_live_orders` row is claimed first (unique per paper trade), so a retry never
+  sends twice. Not filled in `ENTRY_WAIT_SEC` (3 min), or the paper trade closed first →
+  cancelled → `not_filled`. A refused entry is `failed`, not retried.
+- **Exit:** when the paper trade closes (exit, flip, 3:55 close) — or from 3:55 regardless
+  — one 2-leg LIMIT at the paper exit price plus 1¢ (rounded up); not filled in 60 s →
+  cancel, and once the broker confirms the cancel, re-send 5¢ higher; MARKET after 3
+  raises and from 3 min before the session close (15:57; 12:57 on a half day). Only one
+  order per position is ever working. A failed send retries every tick.
+- **One send at a time, each with its own id.** Before any order goes out, a fresh
+  `send_id` (UUID) is saved on the row — no save, no send. It goes to the broker as the
+  Tradier tag (`sim` + 24 hex) or SnapTrade `client_order_id`, and is cleared once the
+  broker's answer is saved. While a `send_id` is set nothing else is sent for that
+  position: it is looked up first. Found → adopted. Listed as absent after the wait (3 min
+  entry, 60 s exit) → entry `failed` / exit sent again under a new id (Tradier only — its
+  order list keeps tags). SnapTrade's order records carry no `client_order_id`, so a
+  SnapTrade send with no clear answer is never proven absent: held, operator emailed. A
+  list that can't be read is never "absent" either. So a timed-out exit can never be sent
+  twice. Errors on our side before anything is sent (bad payload, no account) are
+  definite refusals. A refused exit waits 60 s before the next send. Cancels go at most
+  once a minute per order. Nothing is sent on a market holiday.
+- **Never a contract the account already holds:** before an entry the account's option
+  positions are read; if either leg is already held (e.g. a Reflex position on the same
+  E*TRADE account) the entry is skipped (`failed`, "skipped: …"). Positions unreadable →
+  no entry. Simmer only ever cancels or closes its own orders.
+- **SnapTrade sends** are matched in its order list (last 24 h) by their exact legs, placed
+  at/after the send (its records carry no client id).
+- **After the close nothing is sent** — only reads. An order from an earlier session that is
+  no longer in the broker's list is settled from the account's positions: short leg still
+  held → it didn't fill (DAY order) and the exit is re-sent; gone → filled (price unknown,
+  operator emailed).
+- **A key with an open live position can't be deleted** (DB trigger on `broker_configs`, so
+  also from Matrix's list); deleting any other key turns off a Simmer live pick on it.
+- **One live spread per name:** a paper trade isn't copied while the user still has a
+  working live order on that symbol (so switching the bias view mid-day can't stack two). A
+  paper trade that waited on that (a flip) gets its 5-minute window counted from when the
+  old live spread closed. The view mirrored is the paper engine's own bias reading (a bias
+  turned on with nothing picked = the base view).
+- **Operator email, once per order:** an entry or exit still unsettled after 10 min, an
+  exit that couldn't be sent 6 times, or a position whose account can't be reached any
+  more (credentials deleted). Existing positions always close through the account they
+  were opened on, even if its admin is removed.
+- **Cadence:** entries in the overnight loop right after the paper pass; fills, cancels
+  and re-pricing in a 20 s live loop (`simmer_live.live_loop`, started even with the
+  overnight feature off), serialized by one lock.
+- `SIMMER_LIVE_ORDERS=false` stops new entries at once; open positions still close.
+
+### 10.2 Accounts
+
+| Target | Source | Who |
+|---|---|---|
+| `house` | the backend's Tradier token (the owner's account) | `SIMMER_ADMIN_USER_IDS` only |
+| `tradier` | the user's `broker_configs` row (key/secret, encrypted). Added from Simmer as inactive and `simmer_only`; `get_broker_secret`'s default lookup never falls back to a `simmer_only` row (only one the user explicitly made active in Matrix), so Matrix/Torque don't pick it up by accident | the user |
+| `snaptrade` | an account in the user's SnapTrade connections | the user |
+| `webull` | `broker_configs` | selectable; test fails — no live Webull orders yet (the client can't read or cancel orders) |
+
+SnapTrade: the same app as Reflex (`SNAPTRADE_CLIENT_ID` / `SNAPTRADE_CONSUMER_KEY`). For
+the owner, Reflex's SnapTrade user (id + secret) is copied once into `snaptrade_users`
+(secret encrypted at rest, Vault key `edgelane_broker_key`; read only via the
+service-role RPC `get_snaptrade_user`) — so the E*TRADE linked in Reflex appears with no
+new connection. A user with no SnapTrade user gets one on "Connect another broker",
+registered as `simmer-<uid>` (Reflex re-registers, deleting the old user, when its own id
+already exists; the prefix keeps the two apart). Simmer never deletes a SnapTrade user,
+removes a connection or resets a secret. Spreads go through SnapTrade's multi-leg order
+(`place_mleg_order`, preview `get_option_impact`), untested on E*TRADE until the first
+green test.
+
+### 10.3 Test connection
+
+The broker checks a far out-of-the-money SPY put credit spread (~7% below, next expiry ≥2
+days, 0.05 credit) — Tradier `preview=true`, SnapTrade option impact; nothing is placed.
+`ok` → live orders may go. Market closed → `waiting`, re-run by the live pass while the session is open (from
+9:31), at most every 5 min.
+Anything else → `failed` with the broker's reason. A new pick starts `untested`.
+
+### 10.4 Records
+
+`simmer_live_accounts` (the pick and its test), `simmer_live_orders` (every live order:
+limits, fills, re-pricing steps, P&L = (credit − exit) × 100, errors; kept, no roll-off;
+`paper_trade_id` set null if its paper trade rolls off), `snaptrade_users`. Migration
+`0052_simmer_live.sql`.
+
+### 10.5 Known limits
+
+- Reflex trades the same E*TRADE account through the same SnapTrade user. Simmer only
+  touches its own orders and its own spreads; two writers have not been tested together.
+- Webull live orders, partial fills (1 contract), and orders placed while the backend is
+  down (an entry whose send timed out is marked `failed`; check the broker).
+

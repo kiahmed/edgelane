@@ -165,6 +165,7 @@
         <li><a href="#perf-grade">The A / B / C grade</a></li>
         <li><a href="#perf-bias">Market bias today</a></li>
         <li><a href="#perf-records">What gets recorded</a></li>
+        <li><a href="#perf-live">Live trading (Brokerage tab)</a></li>
       </ul>
     </li>
     <li><a href="#gates">The 10 gates, under the hood</a>
@@ -515,6 +516,29 @@
       as the morning movers pull. If RelativeQs is down, Auto on RQ breadth applies no bias (trades go ahead as the
       engine calls them) and the readings resume when it's back. The 90-day clean-up runs in the 7:00&nbsp;AM job
       (<code>simmer_paper_roll_off</code>).</p>
+    </div>
+
+    <h3 id="perf-live">Live trading (Performance → Brokerage)</h3>
+    <p>Pick <strong>one</strong> live account, or none. Once its <strong>Test connection</strong> is green, every
+    credit spread the paper account opens is also placed there for real — <strong>1 contract</strong> — and bought
+    back when the paper trade closes (engine exit, flip, or 3:55&nbsp;PM). Paper keeps running either way.</p>
+    <table>
+      <tr><th>Rule</th><th>What it does</th></tr>
+      <tr><td>Which trades</td><td>The same settings as paper: market bias on today → the "with market bias" trades; off → the base trades. Credit spreads only (the debit shadows stay paper).</td></tr>
+      <tr><td>Entry</td><td>One 2-leg limit order at the paper credit less 1¢, sent within 5 minutes of the paper open (never chased later). Not filled in 3 minutes → cancelled, shown as "Not filled".</td></tr>
+      <tr><td>Exit</td><td>One 2-leg limit at the paper exit price plus 1¢, raised 5¢ a minute, at market after 3 raises — and at market from 3 minutes before the close (3:57&nbsp;PM; 12:57 on a half day). Only one order per position is ever working.</td></tr>
+      <tr><td>Test connection</td><td>The broker checks a far out-of-the-money SPY put spread (nothing is placed). Green = ready. Market closed = "Waiting for the open"; it re-tests itself at 9:31.</td></tr>
+      <tr><td>Accounts</td><td><strong>House</strong> Tradier (admins only) · <strong>your brokers</strong> added with a key/secret (same encrypted store as Matrix, added without changing Matrix/Torque's default) · <strong>linked brokers</strong> through SnapTrade (the E*TRADE linked in Reflex shows here; "Connect another broker" opens SnapTrade's sign-in).</td></tr>
+    </table>
+    <div class="callout">
+      <p style="margin:0"><strong>Ops:</strong> config keys (gitignored <code>edgelane_market.config</code>):
+      <code>SNAPTRADE_CLIENT_ID</code> / <code>SNAPTRADE_CONSUMER_KEY</code> (the same app as Reflex),
+      <code>SIMMER_ADMIN_USER_IDS</code> (who sees the house account), <code>SIMMER_LIVE_ORDERS=false</code> stops
+      every new live entry at once (open positions still close). Simmer never deletes the SnapTrade user, removes a
+      connection or resets its secret — Reflex trades through the same user. Webull can be added and tested but
+      doesn't place live orders yet. The operator gets one email per order that needs a person: an entry or exit unsettled after 10 minutes,
+      an exit that couldn't be sent 6 times, an order with no clear answer from the broker, or a position whose
+      account can't be reached. Check the position at the broker. Every live order is kept in <code>simmer_live_orders</code> (no roll-off).</p>
     </div>
   </section>
 

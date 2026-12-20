@@ -1,0 +1,865 @@
+"""Simmer live trading (spec §10): paper credit spreads copied to ONE tested live account."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from app import simmer_live as live
+from app import simmer_snaptrade as snap
+
+ET = ZoneInfo("America/New_York")
+SESSION = "2026-12-21"
+
+
+def _at(h: int, m: int) -> datetime:
+    return datetime(2026, 12, 21, h, m, tzinfo=ET)
+
+
+def _iso(sec_ago: float = 0) -> str:
+    return (datetime.now(timezone.utc) - timedelta(seconds=sec_ago)).isoformat()
+
+
+class Provider:
+    async def quote(self, sym):
+        return {"last": 600.0}
+
+    async def expirations(self, sym):
+        return ["2026-12-22", "2026-12-24", "2026-12-31"]
+
+    async def chain(self, sym, exp):
+        return [{"option_type": "put", "strike": k, "side": "put", "bid": 0.1, "ask": 0.2}
+                for k in range(540, 601, 5)]
+
+
+class Broker:
+    """Records every order call; answers with the scripted order states."""
+    def __init__(self):
+        self.sent: list[dict] = []
+        self.cancelled: list[str] = []
+        self.states: dict[str, dict] = {}
+        self.refuse: str | None = None
+        self.uncertain = False
+
+    async def submit(self, h, symbol, legs, limit, closing, send_id="", preview=False):
+        if self.refuse:
+            raise live.LiveError(self.refuse, uncertain=self.uncertain)
+        oid = "" if preview else f"o{len(self.sent) + 1}"
+        self.sent.append({"symbol": symbol, "legs": legs, "limit": limit, "closing": closing,
+                          "preview": preview, "target": h.target, "id": oid, "send_id": send_id})
+        return oid
+
+    async def order_state(self, h, oid):
+        return self.states.get(oid, {"status": "working", "fill": None})
+
+    async def cancel(self, h, oid):
+        self.cancelled.append(oid)
+
+
+@pytest.fixture
+def env(monkeypatch):
+    st = {"accounts": [], "orders": [], "paper": [], "bias": [], "fail": set(), "emails": []}
+    sa = live.supabase_admin
+
+    def split_top(x):
+        out, depth, cur = [], 0, ""
+        for ch in x:
+            if ch == "," and depth == 0:
+                out.append(cur)
+                cur = ""
+                continue
+            depth += ch == "("
+            depth -= ch == ")"
+            cur += ch
+        return out + [cur]
+
+    def match(row, filters):
+        for k, v in (filters or {}).items():
+            if k == "or":                       # PostgREST or=(col.op.val,…)
+                parts = [p.split(".", 1) for p in split_top(v[1:-1])]
+                if not any(match(row, {c: rest}) for c, rest in parts):
+                    return False
+                continue
+            op, _, val = v.partition(".")
+            cur = row.get(k)
+            if op == "eq" and str(cur) != val and not (val in ("true", "false") and str(cur).lower() == val):
+                return False
+            if op == "in" and str(cur) not in val.strip("()").split(","):
+                return False
+            if op == "not" and val == "is.null" and cur is None:
+                return False
+            if op == "is" and val == "null" and cur is not None:
+                return False
+        return True
+
+    async def select_many(table, select="*", filters=None, order=None, limit=None, offset=None):
+        if table in st["fail"]:
+            return None
+        src = {"simmer_live_accounts": st["accounts"], "simmer_live_orders": st["orders"],
+               "simmer_paper_trades": st["paper"], "simmer_market_bias": st["bias"],
+               "broker_configs": st.get("configs", [{"id": "bc1", "user_id": "u1", "broker": "tradier",
+                                                    "tradier_env": "production", "token_last4": "abcd"}])
+               }.get(table, [])
+        return [dict(r) for r in src if match(r, filters)]
+
+    async def insert_unique(table, row):
+        if any(o["paper_trade_id"] == row["paper_trade_id"] for o in st["orders"]):
+            return False
+        st["orders"].append({"id": f"L{len(st['orders']) + 1}", "created_at": _iso(), "close_steps": 0, **row})
+        return True
+
+    async def update_rows(table, filters, values):
+        src = st["accounts"] if table == "simmer_live_accounts" else st["orders"]
+        for r in src:
+            if match(r, filters):
+                r.update(values)
+        return True
+
+    async def upsert_row(table, row, on_conflict):
+        st["accounts"] = [a for a in st["accounts"] if a["user_id"] != row["user_id"]] + [dict(row)]
+        return True
+
+    async def get_broker_config(uid, cid=None):
+        return {"id": "bc1", "broker": "tradier", "tradier_token": "user-token", "tradier_env": "production"}
+
+    async def session_close(provider, day):
+        return st.get("close", (16, 0))
+
+    broker = Broker()
+
+    async def handle_for(uid, sel, existing=False):
+        if st.get("no_handle"):
+            raise live.LiveError(st["no_handle"])
+        if sel.get("target") == "house" and not existing and not live.is_admin(uid):
+            raise live.LiveError("The house account is for admins only.")
+        if sel.get("target") == "webull":
+            raise live.LiveError("Live orders on Webull aren't supported in Simmer yet.")
+        return live.Handle(sel["target"], sel.get("label") or "", account="A1")
+
+    async def notify(subject, detail):
+        st["emails"].append(subject)
+
+    monkeypatch.setattr(sa, "select_many", select_many)
+    monkeypatch.setattr(sa, "insert_unique", insert_unique)
+    monkeypatch.setattr(sa, "update_rows", update_rows)
+    monkeypatch.setattr(sa, "upsert_row", upsert_row)
+    monkeypatch.setattr(sa, "get_broker_config", get_broker_config)
+    monkeypatch.setattr("app.simmer_paper.session_close", session_close)
+    monkeypatch.setattr(live, "handle_for", handle_for)
+    monkeypatch.setattr(live, "submit", broker.submit)
+    monkeypatch.setattr(live, "order_state", broker.order_state)
+    monkeypatch.setattr(live, "cancel", broker.cancel)
+
+    async def find_sent(h, o):
+        got, send_id = st.get("found", {}), o["send_id"]
+        if got == "unknown":
+            return "unknown", None
+        return ("found", got[send_id]) if send_id in got else ("absent", None)
+    monkeypatch.setattr(live, "find_sent", find_sent)
+
+    async def held_contracts(h):
+        if st.get("positions") == "error":
+            raise live.LiveError("Couldn't read the account's positions")
+        return set(st.get("positions", ()))
+    monkeypatch.setattr(live, "held_contracts", held_contracts)
+    monkeypatch.setattr(live, "_notify", notify)
+    monkeypatch.setattr(snap, "configured", lambda: False)
+    base = live.get_settings()
+
+    def settings(**kw):
+        s = base.model_copy(update={"simmer_admin_user_ids": "admin1", "simmer_live_orders": True, **kw})
+        monkeypatch.setattr(live, "get_settings", lambda: s)
+    settings()
+    st["settings"] = settings
+    st["broker"] = broker
+    return st
+
+
+def account(st, uid="u1", target="tradier", status="ok"):
+    st["accounts"].append({"user_id": uid, "target": target, "broker_config_id": "bc1",
+                           "snaptrade_account_id": None, "label": "Tradier", "test_status": status})
+
+
+def paper(st, uid="u1", variant="base", sym="NVDA", age=30, credit=0.43, structure="sell_bull_put", **kw):
+    t = {"id": f"p{len(st['paper']) + 1}", "user_id": uid, "symbol": sym, "session_date": SESSION,
+         "structure": structure, "kind": "credit", "variant": variant, "source": "live",
+         "expiration": "2026-12-24", "short_strike": 180.0, "long_strike": 179.0, "qty": 1,
+         "entry_credit": credit, "entry_at": _iso(age), "status": "open", **kw}
+    st["paper"].append(t)
+    return t
+
+
+async def tick(st, h=10, m=5):
+    return await live.run(Provider(), SESSION, _at(h, m), True)
+
+
+# ---- entries ---------------------------------------------------------------------------------
+async def test_a_fresh_paper_credit_spread_goes_live_one_contract_at_the_credit_less_a_cent(env):
+    account(env)
+    paper(env, credit=0.43)
+    assert await tick(env) == 1
+    o = env["orders"][0]
+    assert o["status"] == "opening" and o["qty"] == 1 and o["open_order_id"] == "o1"
+    sent = env["broker"].sent[0]
+    assert sent["limit"] == 0.42 and not sent["closing"]
+    assert [a for _, a in sent["legs"]] == ["SELL_TO_OPEN", "BUY_TO_OPEN"]
+    assert sent["legs"][0][0] == "NVDA261224P00180000"
+    assert await tick(env) == 0 and len(env["broker"].sent) == 1          # never sent twice
+
+
+async def test_live_follows_the_view_the_settings_choose(env):
+    account(env)
+    paper(env, variant="base")
+    b = paper(env, variant="bias")
+    env["bias"] = [{"user_id": "u1", "session_date": SESSION, "enabled": True, "bias": "bullish"}]
+    await tick(env)
+    assert [o["paper_trade_id"] for o in env["orders"]] == [b["id"]]       # bias on → the bias view only
+
+
+async def test_bias_off_follows_the_base_view(env):
+    account(env)
+    base = paper(env, variant="base")
+    paper(env, variant="bias")
+    env["bias"] = [{"user_id": "u1", "session_date": SESSION, "enabled": False}]
+    await tick(env)
+    assert [o["paper_trade_id"] for o in env["orders"]] == [base["id"]]
+
+
+@pytest.mark.parametrize("status", ["untested", "failed"])
+async def test_nothing_goes_live_until_the_test_is_green(env, status):
+    account(env, status=status)
+    paper(env)
+    await tick(env)
+    assert env["orders"] == [] and env["broker"].sent == []
+
+
+async def test_a_waiting_test_that_still_cannot_check_places_nothing(env):
+    account(env, status="waiting")
+    paper(env)
+    env["broker"].refuse = "The market is closed."
+    await tick(env)
+    assert env["orders"] == [] and env["accounts"][0]["test_status"] == "waiting"
+
+
+async def test_no_live_account_means_paper_only(env):
+    paper(env)
+    await tick(env)
+    assert env["orders"] == []
+
+
+async def test_the_house_account_trades_only_for_an_admin(env):
+    account(env, uid="u1", target="house")
+    account(env, uid="admin1", target="house")
+    paper(env, uid="u1")
+    a = paper(env, uid="admin1")
+    await tick(env)
+    assert [o["paper_trade_id"] for o in env["orders"]] == [a["id"]]
+
+
+async def test_a_late_paper_trade_is_not_chased(env):
+    account(env)
+    paper(env, age=live.MIRROR_WINDOW_SEC + 60)
+    await tick(env)
+    assert env["orders"] == []
+
+
+async def test_the_master_switch_stops_new_entries(env):
+    env["settings"](simmer_live_orders=False)
+    account(env)
+    paper(env)
+    await tick(env)
+    assert env["orders"] == []
+
+
+async def test_no_new_entries_in_the_closing_window(env):
+    account(env)
+    paper(env)
+    await tick(env, 15, 56)
+    assert env["orders"] == []
+
+
+async def test_a_refused_entry_is_recorded_and_not_retried(env):
+    account(env)
+    paper(env)
+    env["broker"].refuse = "Tradier: not approved for spreads"
+    await tick(env)
+    o = env["orders"][0]
+    assert o["status"] == "failed" and "spreads" in o["error"]
+    env["broker"].refuse = None
+    await tick(env)
+    assert env["broker"].sent == []
+
+
+# ---- fills, exits ------------------------------------------------------------------------------
+async def _opened(env, credit=0.43):
+    account(env)
+    t = paper(env, credit=credit)
+    await tick(env)
+    env["broker"].states["o1"] = {"status": "filled", "fill": 0.42}
+    await tick(env)
+    o = env["orders"][0]
+    assert o["status"] == "open" and o["open_fill"] == 0.42
+    return t, o
+
+
+async def test_an_unfilled_entry_is_cancelled_then_marked_not_filled(env):
+    account(env)
+    paper(env)
+    await tick(env)
+    env["orders"][0]["open_sent_at"] = _iso(live.ENTRY_WAIT_SEC + 5)
+    await tick(env)
+    assert env["broker"].cancelled == ["o1"]
+    env["broker"].states["o1"] = {"status": "cancelled", "fill": None}
+    await tick(env)
+    assert env["orders"][0]["status"] == "not_filled"
+
+
+async def test_the_paper_close_buys_the_spread_back_and_books_the_pnl(env):
+    t, o = await _opened(env)
+    t.update(status="closed", exit_debit=0.20, exit_reason="exit")
+    await tick(env, 11, 0)
+    x = env["broker"].sent[-1]
+    assert x["closing"] and x["limit"] == 0.21
+    assert [a for _, a in x["legs"]] == ["BUY_TO_CLOSE", "SELL_TO_CLOSE"]
+    assert o["status"] == "closing" and o["close_reason"] == "exit"
+    env["broker"].states[o["close_order_id"]] = {"status": "filled", "fill": 0.21}
+    await tick(env, 11, 1)
+    assert o["status"] == "closed" and o["pnl"] == 21.0                 # (0.42 − 0.21) × 100
+
+
+async def test_an_unfilled_exit_steps_up_then_goes_at_market(env):
+    t, o = await _opened(env)
+    t.update(status="closed", exit_debit=0.20, exit_reason="exit")
+    await tick(env, 11, 0)
+    limits = [env["broker"].sent[-1]["limit"]]
+    for _ in range(live.CLOSE_STEPS_LIMIT):
+        o["close_sent_at"] = o["cancel_at"] = _iso(live.CLOSE_STEP_SEC + 1)
+        await tick(env, 11, 5)                                         # too slow → cancel
+        assert env["broker"].cancelled[-1] == o["close_order_id"]
+        env["broker"].states[o["close_order_id"]] = {"status": "cancelled", "fill": None}
+        await tick(env, 11, 5)                                         # cancelled → re-send higher
+        limits.append(env["broker"].sent[-1]["limit"])
+    assert limits == [0.21, 0.26, 0.31, None]                          # +0.05 a step, then market
+
+
+async def test_the_close_window_exits_even_while_paper_is_open(env):
+    t, o = await _opened(env)
+    await tick(env, 15, 55)
+    assert o["status"] == "closing" and o["close_reason"] == "close"
+    assert env["broker"].sent[-1]["closing"]
+
+
+async def test_exits_go_at_market_from_15_57(env):
+    t, o = await _opened(env)
+    await tick(env, 15, 57)
+    assert env["broker"].sent[-1]["limit"] is None
+
+
+async def test_a_failed_exit_send_is_retried_and_the_admin_is_told(env):
+    t, o = await _opened(env)
+    t.update(status="closed", exit_debit=0.20, exit_reason="exit")
+    env["broker"].refuse = "broker down"
+    for _ in range(live.CLOSE_TRIES_ALERT):
+        o["send_at"] = _iso(live.CLOSE_STEP_SEC + 1)          # a refused exit waits a step
+        await tick(env, 11, 0)
+    assert o["status"] == "closing" and not o.get("close_order_id") and "broker down" in o["error"]
+    assert len(env["emails"]) == 1
+    env["broker"].refuse = None
+    o["send_at"] = _iso(live.CLOSE_STEP_SEC + 1)
+    await tick(env, 11, 1)
+    assert o["close_order_id"] and env["broker"].sent[-1]["limit"] == 0.21   # back on the price ladder
+
+
+async def test_an_entry_filling_after_the_paper_closed_is_bought_straight_back(env):
+    account(env)
+    t = paper(env)
+    await tick(env)
+    t.update(status="closed", exit_debit=0.30, exit_reason="flip")
+    await tick(env)
+    assert env["broker"].cancelled == ["o1"]                            # paper gone → cancel the entry
+    env["broker"].states["o1"] = {"status": "filled", "fill": 0.42}     # … but it had filled
+    await tick(env)
+    await tick(env)
+    assert env["orders"][0]["status"] == "closing" and env["broker"].sent[-1]["closing"]
+
+
+async def test_the_live_loop_has_nothing_to_do_without_working_orders(env):
+    assert await live.advance(Provider(), SESSION, _at(11, 0)) is None
+
+
+# ---- picking and testing an account --------------------------------------------------------------
+async def test_the_house_account_is_offered_to_admins_only(env):
+    env["settings"](devmode=False, tradier_env="production", tradier_token="house-token")
+    keys_user = [o["key"] for o in await live.options("u1")]
+    keys_admin = [o["key"] for o in await live.options("admin1")]
+    assert "house" not in keys_user and keys_admin[0] == "house"
+    with pytest.raises(live.LiveError):
+        await live.select("u1", "house")
+
+
+async def test_a_new_pick_starts_untested_and_none_turns_live_off(env):
+    sel = await live.select("u1", "bc:bc1")
+    assert sel["target"] == "tradier" and sel["test_status"] == "untested"
+    assert (await live.select("u1", None))["target"] is None
+
+
+async def test_the_connection_test_goes_green_on_an_accepted_preview(env):
+    await live.select("u1", "bc:bc1")
+    got = await live.test("u1", Provider())
+    assert got["test_status"] == "ok"
+    p = env["broker"].sent[-1]
+    assert p["preview"] and p["symbol"] == "SPY" and p["limit"] == 0.05
+
+
+async def test_a_closed_market_leaves_the_test_waiting_then_it_reruns_at_the_open(env):
+    await live.select("u1", "bc:bc1")
+    env["broker"].refuse = "The market is closed."
+    assert (await live.test("u1", Provider()))["test_status"] == "waiting"
+    env["broker"].refuse = None
+    env["accounts"][0]["tested_at"] = _iso(live.RETEST_EVERY_SEC + 1)
+    await tick(env, 9, 31)
+    assert env["accounts"][0]["test_status"] == "ok"
+
+
+async def test_a_refused_preview_fails_the_test(env):
+    await live.select("u1", "bc:bc1")
+    env["broker"].refuse = "Tradier: account not approved for spreads"
+    got = await live.test("u1", Provider())
+    assert got["test_status"] == "failed" and "spreads" in got["test_detail"]
+
+
+# ---- pieces ----------------------------------------------------------------------------------
+def test_prices_round_to_the_cent_the_safe_way():
+    assert live.cents_down(0.429) == 0.42 and live.cents_down(0.004) == 0.01
+    assert live.cents_up(0.201) == 0.21 and live.cents_up(0.21) == 0.21
+
+
+def test_snaptrade_legs_use_padded_occ_symbols():
+    legs = snap._legs([("NVDA261224P00180000", "SELL_TO_OPEN")], 1)
+    assert legs[0]["instrument"] == {"symbol": "NVDA  261224P00180000", "instrument_type": "OPTION"}
+    with pytest.raises(snap.SnapTradeError):
+        snap.occ_padded("garbage")
+
+
+def test_snaptrade_errors_never_quote_the_request():
+    class E(Exception):
+        status, body = 400, {"code": "1076", "detail": "Option level too low"}
+    e = snap._error("place", E("https://api.snaptrade.com/...?userSecret=SECRET"))
+    assert "SECRET" not in e.public and "Option level too low" in e.public
+
+
+async def test_snaptrade_registers_a_prefixed_user_only_when_there_is_none(monkeypatch):
+    calls, saved = [], {}
+
+    async def rpc(fn, payload):
+        return [saved] if saved else []
+
+    async def call(what, fn, **kw):
+        calls.append((fn, kw))
+        return {"userId": kw["user_id"], "userSecret": "s"}
+
+    async def insert(table, row, conflict):
+        saved.update(provider_user_id=row["provider_user_id"], user_secret=row["user_secret"])
+        return True
+    monkeypatch.setattr(snap.supabase_admin, "_rpc", rpc)
+    monkeypatch.setattr(snap, "_call", call)
+    monkeypatch.setattr(snap.supabase_admin, "insert_row_ignore_duplicates", insert)
+    assert await snap.ensure_user("u1") == ("simmer-u1", "s")
+    assert calls == [("authentication.register_snap_trade_user", {"user_id": "simmer-u1"})]
+    assert await snap.ensure_user("u1") == ("simmer-u1", "s") and len(calls) == 1   # never again
+
+
+async def test_a_failed_snaptrade_read_never_registers_over_the_shared_link(monkeypatch):
+    async def rpc(fn, payload):
+        return None                                          # a database blip
+
+    async def call(*a, **k):
+        raise AssertionError("must not register")
+    monkeypatch.setattr(snap.supabase_admin, "_rpc", rpc)
+    monkeypatch.setattr(snap, "_call", call)
+    with pytest.raises(snap.SnapTradeError):
+        await snap.ensure_user("u1")
+
+
+def test_snaptrade_fills_are_always_positive():
+    assert snap._status("EXECUTED") == "filled"
+
+
+def test_snaptrade_never_deletes_users_connections_or_secrets():
+    import inspect
+    src = inspect.getsource(snap)
+    for forbidden in ("delete_snap_trade_user", "delete_connection", "reset_snap_trade_user_secret",
+                      "remove_brokerage_authorization"):
+        assert forbidden not in src
+
+
+# ---- routes ----------------------------------------------------------------------------------
+async def test_get_live_shows_options_selection_and_orders(env, monkeypatch):
+    from app.routes import simmer as r
+    monkeypatch.setattr(r.simmer_snaptrade, "configured", lambda: False)
+    await live.select("u1", "bc:bc1")
+    got = await r.get_live(user={"id": "u1"})
+    assert got["admin"] is False and got["live_orders_on"] is True
+    assert got["selected"]["key"] == "bc:bc1" and got["selected"]["test_status"] == "untested"
+    assert [o["key"] for o in got["options"]] == ["bc:bc1"] and got["orders"] == []
+
+
+@pytest.mark.parametrize("body", [
+    {"broker": "tradier"},
+    {"broker": "tradier", "tradier_token": "t", "tradier_env": "paper"},
+    {"broker": "webull", "webull_app_key": "k"},
+    {"broker": "schwab"},
+])
+async def test_adding_a_broker_needs_its_keys(env, body):
+    from fastapi import HTTPException
+    from app.routes import simmer as r
+    with pytest.raises(HTTPException) as e:
+        await r.add_live_broker(r.LiveBroker(**body), user={"id": "u1"})
+    assert e.value.status_code == 422
+
+
+async def test_an_added_broker_is_saved_inactive(env, monkeypatch):
+    from app.routes import simmer as r
+    saved = []
+
+    async def insert_row(table, row):
+        saved.append((table, row))
+        return True
+    monkeypatch.setattr(r.supabase_admin, "insert_row", insert_row)
+    await r.add_live_broker(r.LiveBroker(broker="tradier", tradier_token=" tok "), user={"id": "u1"})
+    assert saved == [("broker_configs", {"user_id": "u1", "broker": "tradier", "is_active": False,
+                                         "simmer_only": True, "tradier_token": "tok", "tradier_env": "production",
+                                         "tradier_account_id": None})]
+
+
+async def test_connect_needs_snaptrade_set_up(env, monkeypatch):
+    from fastapi import HTTPException
+    from app.routes import simmer as r
+    monkeypatch.setattr(r.simmer_snaptrade, "configured", lambda: False)
+    with pytest.raises(HTTPException) as e:
+        await r.connect_live(user={"id": "u1"})
+    assert e.value.status_code == 503
+
+
+# ---- review fixes ------------------------------------------------------------------------------
+async def test_an_entry_with_no_clear_answer_stays_tracked_and_is_found_by_its_send_id(env):
+    account(env)
+    paper(env)
+    env["broker"].refuse, env["broker"].uncertain = "Tradier: timed out", True
+    await tick(env)
+    o = env["orders"][0]
+    assert o["status"] == "opening" and not o.get("open_order_id") and o["send_id"] and env["emails"]
+    env["broker"].refuse = None
+    await tick(env)
+    assert env["broker"].sent == [] or all(x["preview"] for x in env["broker"].sent)   # never re-sent
+    env["found"] = {o["send_id"]: "o77"}
+    await tick(env)
+    assert o["open_order_id"] == "o77" and o["send_id"] is None      # adopted: followed like any entry
+
+
+async def test_an_entry_not_at_the_broker_after_the_wait_is_failed(env):
+    account(env)
+    paper(env)
+    env["broker"].refuse, env["broker"].uncertain = "Tradier: timed out", True
+    await tick(env)
+    o = env["orders"][0]
+    o["send_at"] = _iso(live.ENTRY_WAIT_SEC + 5)
+    await tick(env)
+    assert o["status"] == "failed" and o["send_id"] is None
+
+
+async def test_an_unreadable_order_list_never_counts_as_absent(env):
+    account(env)
+    paper(env)
+    env["broker"].refuse, env["broker"].uncertain = "SnapTrade: no answer", True
+    await tick(env)
+    o = env["orders"][0]
+    o["send_at"] = _iso(live.ENTRY_WAIT_SEC + 5)
+    env["found"] = "unknown"
+    await tick(env)
+    assert o["status"] == "opening" and o["send_id"]                  # held, operator told
+
+
+async def test_an_exit_with_no_clear_answer_is_never_sent_twice(env):
+    t, o = await _opened(env)
+    t.update(status="closed", exit_debit=0.20, exit_reason="exit")
+    env["broker"].refuse, env["broker"].uncertain = "no answer", True
+    await tick(env, 11, 0)
+    sid = o["send_id"]
+    assert sid and o["status"] == "open"
+    env["broker"].refuse = None
+    before = len(env["broker"].sent)
+    for _ in range(3):
+        await tick(env, 11, 0)
+    assert len(env["broker"].sent) == before                          # waiting for the lookup
+    env["found"] = {sid: "o9"}
+    await tick(env, 11, 1)
+    assert o["status"] == "closing" and o["close_order_id"] == "o9"
+
+
+async def test_an_exit_not_at_the_broker_is_sent_again_with_a_new_id(env):
+    t, o = await _opened(env)
+    t.update(status="closed", exit_debit=0.20, exit_reason="exit")
+    env["broker"].refuse, env["broker"].uncertain = "no answer", True
+    await tick(env, 11, 0)
+    first = o["send_id"]
+    env["broker"].refuse = None
+    o["send_at"] = _iso(live.CLOSE_STEP_SEC + 1)
+    await tick(env, 11, 1)                                            # absent → cleared
+    await tick(env, 11, 1)                                            # … and re-sent
+    assert o["close_order_id"] and env["broker"].sent[-1]["send_id"] not in ("", first)
+
+
+async def test_every_send_has_its_own_id(env):
+    t, o = await _opened(env)
+    t.update(status="closed", exit_debit=0.20, exit_reason="exit")
+    await tick(env, 11, 0)
+    o["close_sent_at"] = _iso(live.CLOSE_STEP_SEC + 1)
+    await tick(env, 11, 2)
+    env["broker"].states[o["close_order_id"]] = {"status": "cancelled", "fill": None}
+    await tick(env, 11, 3)
+    ids = [x["send_id"] for x in env["broker"].sent if not x["preview"]]
+    assert len(ids) == len(set(ids)) == 3
+
+
+async def test_entry_cancels_back_off(env):
+    account(env)
+    paper(env)
+    await tick(env)
+    env["orders"][0]["open_sent_at"] = _iso(live.ENTRY_WAIT_SEC + 5)
+    for _ in range(4):
+        await tick(env)
+    assert env["broker"].cancelled == ["o1"]
+
+
+async def test_a_test_result_lands_on_the_account_that_was_tested(env, monkeypatch):
+    await live.select("u1", "bc:bc1")
+    real_submit = env["broker"].submit
+
+    async def submit(h, *a, **k):                            # the user picks another key mid-test
+        env["accounts"][0]["broker_config_id"] = "bc2"
+        return await real_submit(h, *a, **k)
+    monkeypatch.setattr(live, "submit", submit)
+    await live.test("u1", Provider())
+    assert env["accounts"][0]["test_status"] == "untested"
+
+
+async def test_a_broker_read_failure_is_an_error_not_an_empty_list(env):
+    env["fail"].add("broker_configs")
+    with pytest.raises(live.LiveError):
+        await live.options("u1")
+
+
+async def test_a_duplicate_broker_key_is_refused(env, monkeypatch):
+    from fastapi import HTTPException
+    from app.routes import simmer as r
+    env["configs"] = [{"id": "bc1", "user_id": "u1", "broker": "tradier", "tradier_env": "production",
+                       "token_last4": "abcd"}]
+
+    async def insert_row(table, row):
+        raise AssertionError("must not save")
+    monkeypatch.setattr(r.supabase_admin, "insert_row", insert_row)
+    with pytest.raises(HTTPException) as e:
+        await r.add_live_broker(r.LiveBroker(broker="tradier", tradier_token="xxxxabcd"), user={"id": "u1"})
+    assert e.value.status_code == 409
+
+
+async def test_a_house_position_still_closes_after_its_admin_is_removed(env):
+    account(env, uid="admin1", target="house")
+    t = paper(env, uid="admin1")
+    await tick(env)
+    env["broker"].states["o1"] = {"status": "filled", "fill": 0.42}
+    await tick(env)
+    env["settings"](simmer_admin_user_ids="")
+    t.update(status="closed", exit_debit=0.20, exit_reason="exit")
+    await tick(env, 11, 0)
+    assert env["orders"][0]["status"] == "closing"
+
+
+async def test_a_position_that_cannot_reach_its_broker_alerts_the_operator(env):
+    t, o = await _opened(env)
+    env["no_handle"] = "That Tradier connection is gone."
+    t.update(status="closed", exit_debit=0.20)
+    await tick(env, 11, 0)
+    await tick(env, 11, 1)
+    assert len(env["emails"]) == 1 and o["status"] == "open" and "gone" in o["error"]
+
+
+async def test_a_stuck_exit_alerts_once(env):
+    t, o = await _opened(env)
+    t.update(status="closed", exit_debit=0.20, exit_reason="exit")
+    await tick(env, 11, 0)
+    o["exit_started_at"] = _iso(live.STUCK_SEC + 1)
+    await tick(env, 11, 1)
+    await tick(env, 11, 2)
+    assert len(env["emails"]) == 1
+
+
+async def test_half_day_market_exit_time(env):
+    env["close"] = (13, 0)
+    assert await live._window(Provider(), SESSION, _at(12, 57)) == (True, (12, 57))
+    env["close"] = (16, 0)
+    assert await live._window(Provider(), SESSION, _at(12, 57)) == (False, (15, 57))
+
+
+async def test_a_waiting_test_reruns_at_most_every_five_minutes(env):
+    await live.select("u1", "bc:bc1")
+    env["broker"].refuse = "The market is closed."
+    await live.test("u1", Provider())
+    env["broker"].refuse = None
+    await tick(env, 10, 0)                                   # tested seconds ago → not yet
+    assert env["accounts"][0]["test_status"] == "waiting"
+    env["accounts"][0]["tested_at"] = _iso(live.RETEST_EVERY_SEC + 1)
+    await tick(env, 10, 6)
+    assert env["accounts"][0]["test_status"] == "ok"
+
+
+# ---- third review ------------------------------------------------------------------------------
+def test_sdk_booleans_and_nulls_read_as_booleans_and_nulls():
+    from snaptrade_client.model.brokerage_authorization import BrokerageAuthorization
+    x = BrokerageAuthorization(disabled=False, type="trade", id="11111111-1111-1111-1111-111111111111",
+                               name="E")
+    assert snap._plain(x)["disabled"] is False
+    y = BrokerageAuthorization(disabled=True, type="read", id="11111111-1111-1111-1111-111111111111",
+                               name="E")
+    assert snap._plain(y)["disabled"] is True
+
+
+def _st_order(legs, placed, oid="b1"):
+    return {"brokerage_order_id": oid, "time_placed": placed,
+            "legs": [{"instrument": {"symbol": occ[:-15].ljust(6) + occ[-15:]}, "action": act} for occ, act in legs]}
+
+
+async def test_a_snaptrade_send_is_matched_by_its_legs_and_time(monkeypatch):
+    o = {"symbol": "NVDA", "structure": "sell_bull_put", "expiration": "2026-12-24", "short_strike": 180,
+         "long_strike": 179, "send_kind": "close", "send_id": "x", "send_at": "2026-12-21T16:00:00+00:00"}
+    legs = live.spread_legs(o, True)
+    rows = []
+
+    async def call(what, method, **kw):
+        if rows == "boom":
+            raise snap.SnapTradeError("no answer")
+        return {"orders": rows}
+    monkeypatch.setattr(snap, "_call", call)
+    h = live.Handle("snaptrade", "E*TRADE", account="A1", pu="p", secret="s")
+    rows.extend([_st_order(legs, "2026-12-21T15:58:00Z", "old"),            # an earlier send
+                 _st_order(live.spread_legs(o, False), "2026-12-21T16:00:02Z", "entry")])  # other legs
+    assert await live.find_sent(h, o) == ("absent", None)
+    rows.append(_st_order(legs, "2026-12-21T16:00:01Z", "new"))
+    assert await live.find_sent(h, o) == ("found", "new")
+    rows = "boom"
+    monkeypatch.setattr(snap, "_call", call)
+    assert await live.find_sent(h, o) == ("unknown", None)
+
+
+async def test_a_local_snaptrade_refusal_is_definite(monkeypatch):
+    async def place(*a, **k):
+        raise snap.SnapTradeError("That option contract isn't valid.", local=True)
+    monkeypatch.setattr(snap, "place", place)
+    h = live.Handle("snaptrade", "E*TRADE", account="A1", pu="p", secret="s")
+    with pytest.raises(live.LiveError) as e:
+        await live.submit(h, "NVDA", [("NVDA261224P00180000", "SELL_TO_OPEN")], 0.4, False, send_id="x")
+    assert e.value.uncertain is False
+
+
+async def test_one_live_spread_per_name_even_when_the_view_changes(env):
+    account(env)
+    paper(env, variant="base", structure="sell_bull_put")
+    await tick(env)
+    env["bias"] = [{"user_id": "u1", "session_date": SESSION, "enabled": True, "bias": "bullish"}]
+    paper(env, variant="bias", structure="sell_bear_call")
+    await tick(env)
+    assert len(env["orders"]) == 1
+
+
+async def test_nothing_is_sent_on_a_market_holiday(env):
+    t, o = await _opened(env)
+    env["close"] = (0, 0)
+    t.update(status="closed", exit_debit=0.20)
+    sent = len(env["broker"].sent)
+    assert await tick(env, 11, 0) == 0
+    assert await live.advance(Provider(), SESSION, _at(11, 0)) is None
+    assert len(env["broker"].sent) == sent
+
+
+async def test_the_test_waits_for_the_market_data_provider(env, monkeypatch):
+    from fastapi import HTTPException
+    from app.routes import simmer as r
+    monkeypatch.setattr(r.simmer_state, "provider", None)
+    with pytest.raises(HTTPException) as e:
+        await r.test_live(request=None, user={"id": "u1"})
+    assert e.value.status_code == 503
+
+
+async def test_an_entry_on_a_contract_the_account_already_holds_is_skipped(env):
+    account(env)
+    paper(env)
+    env["positions"] = {"NVDA261224P00180000"}                # e.g. Reflex holds the short leg
+    await tick(env)
+    o = env["orders"][0]
+    assert o["status"] == "failed" and "already holds" in o["error"] and env["broker"].sent == []
+
+
+async def test_unreadable_positions_mean_no_entry(env):
+    account(env)
+    paper(env)
+    env["positions"] = "error"
+    await tick(env)
+    assert env["orders"][0]["status"] == "failed" and env["broker"].sent == []
+
+
+# ---- fourth review -----------------------------------------------------------------------------
+async def test_nothing_is_sent_after_the_close(env):
+    t, o = await _opened(env)
+    t.update(status="closed", exit_debit=0.20)
+    sent = len(env["broker"].sent)
+    await tick(env, 16, 1)
+    assert len(env["broker"].sent) == sent and o["status"] == "open"
+
+
+async def test_an_exit_gone_from_the_list_next_session_is_decided_by_the_account(env):
+    t, o = await _opened(env)
+    t.update(status="closed", exit_debit=0.20)
+    await tick(env, 11, 0)
+    o["close_sent_at"] = "2026-12-01T20:58:00+00:00"           # an earlier session
+    env["broker"].states.pop(o["close_order_id"], None)
+    env["broker"].states[o["close_order_id"]] = None
+    env["positions"] = set()                                   # short leg no longer held → it filled
+    await tick(env, 11, 1)
+    assert o["status"] == "closed" and o["pnl"] is None and env["emails"]
+
+
+async def test_an_exit_gone_from_the_list_with_the_leg_still_held_is_sent_again(env):
+    t, o = await _opened(env)
+    t.update(status="closed", exit_debit=0.20)
+    await tick(env, 11, 0)
+    first = o["close_order_id"]
+    o["close_sent_at"] = "2026-12-01T20:58:00+00:00"
+    env["broker"].states[first] = None
+    env["positions"] = {live._short_leg(o)}
+    await tick(env, 11, 1)
+    await tick(env, 11, 1)
+    assert o["status"] == "closing" and o["close_order_id"] not in (None, first) and o["close_steps"] == 1
+
+
+async def test_a_flipped_trade_goes_live_once_the_old_spread_closes(env):
+    t, o = await _opened(env)                                  # NVDA bull put live
+    t.update(status="closed", exit_debit=0.20)
+    flip = paper(env, structure="sell_bear_call", short_strike=190, long_strike=191)
+    await tick(env, 11, 0)                                     # exit sent; the flip waits (busy)
+    assert len(env["orders"]) == 1
+    flip["entry_at"] = _iso(live.MIRROR_WINDOW_SEC + 120)     # the exit took longer than the window
+    env["broker"].states[o["close_order_id"]] = {"status": "filled", "fill": 0.20}
+    await tick(env, 11, 6)
+    assert o["status"] == "closed"
+    await tick(env, 11, 6)
+    assert len(env["orders"]) == 2 and env["orders"][1]["structure"] == "sell_bear_call"
+
+
+async def test_manual_bias_with_nothing_picked_mirrors_the_base_view(env):
+    account(env)
+    env["bias"] = [{"user_id": "u1", "session_date": SESSION, "enabled": True}]   # nothing picked
+    paper(env, variant="base")
+    await tick(env)
+    assert len(env["orders"]) == 1

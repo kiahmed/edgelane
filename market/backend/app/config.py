@@ -415,6 +415,14 @@ class Settings(BaseModel):
     # a fallback for local/dev.
     relativeqs_overnight_enabled: bool = Field(default=True)
     relativeqs_api_base: str = Field(default="")
+    # Simmer live trading (docs/simmer_overnight_rq_impl_spec.md §10). SnapTrade app keys
+    # (the same app as Reflex, so a broker linked there shows up here); gitignored config only.
+    snaptrade_client_id: str = Field(default="")
+    snaptrade_consumer_key: str = Field(default="")
+    # Signed-in users who see the house broker (comma-separated Supabase user ids).
+    simmer_admin_user_ids: str = Field(default="")
+    # Master switch for real orders from Simmer; off = selections and tests only.
+    simmer_live_orders: bool = Field(default=True)
 
     # GEX weighting for the Tradier fallback walls (no external feed):
     #   "oi"     -> gamma × open_interest  (resting positioning; default)
@@ -714,6 +722,11 @@ def _coerce(raw: dict[str, str]) -> dict[str, Any]:
         out["relativeqs_overnight_enabled"] = raw["RELATIVEQS_OVERNIGHT_ENABLED"].strip().lower() in ("true", "1", "yes", "on")
     if "RELATIVEQS_API_BASE" in raw:
         out["relativeqs_api_base"] = raw["RELATIVEQS_API_BASE"].strip()
+    for _k in ("SNAPTRADE_CLIENT_ID", "SNAPTRADE_CONSUMER_KEY", "SIMMER_ADMIN_USER_IDS"):
+        if _k in raw:
+            out[_k.lower()] = raw[_k].strip()
+    if "SIMMER_LIVE_ORDERS" in raw:
+        out["simmer_live_orders"] = raw["SIMMER_LIVE_ORDERS"].strip().lower() in ("true", "1", "yes", "on")
 
     if "GEX_SOURCE" in raw:
         v = raw["GEX_SOURCE"].strip().lower()

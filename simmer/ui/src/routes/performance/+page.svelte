@@ -1,12 +1,16 @@
 <script lang="ts">
 	// Performance tab: the paper account that trades every Path B signal, and the
-	// choice between that and a real brokerage (connection comes in phase 2).
+	// Brokerage tab — the one live account that copies those trades (spec §10).
+	import { page } from '$app/state';
 	import PaperAccountView from '$lib/components/PaperAccountView.svelte';
 	import BrokerageSettings from '$lib/components/BrokerageSettings.svelte';
 	import { getJSON, errorMessage } from '$lib/api';
 	import type { BiasDay, PaperAccount, PaperCarried, PaperTrade } from '$lib/paper';
 
-	let tab = $state<'paper' | 'brokerage'>('paper');
+	// ?tab=brokerage: back from SnapTrade's broker sign-in
+	let tab = $state<'paper' | 'brokerage'>(
+		page.url.searchParams.get('tab') === 'brokerage' ? 'brokerage' : 'paper'
+	);
 	let account = $state<PaperAccount | null>(null);
 	let trades = $state<PaperTrade[]>([]);
 	let carried = $state<PaperCarried[]>([]);

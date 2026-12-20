@@ -70,6 +70,7 @@ from . import simmer_overnight as overnight
 from . import simmer_overnight_catalyst as catalyst
 from . import simmer_overnight_combiner as combiner
 from . import simmer_market_direction as direction
+from . import simmer_live
 from . import simmer_paper
 from . import supabase_admin
 from .config import get_settings
@@ -3002,6 +3003,11 @@ async def overnight_loop(provider, tz_name: str) -> None:
                     await simmer_paper.run(provider, today, now, open_)
                 except Exception:
                     log.exception("paper account pass failed")
+                # Live account (spec §10): the same credit spreads, for real, on a tested account.
+                try:
+                    await simmer_live.run(provider, today, now, open_)
+                except Exception:
+                    log.exception("live account pass failed")
             # Forward-test readings (read-only), gated on the analyzer being enabled so
             # nothing is written / no quote reads on days it's off. Which labels are due
             # is pure timing (see _captures_due); capture_reading is idempotent per label.
@@ -3075,10 +3081,13 @@ async def simmer_loop(tradier_client, db, settings) -> None:
     # Overnight movers: a dedicated child scheduler (docs/simmer.md → "Overnight
     # movers") so the 09:25 import + frozen baseline land on time regardless of
     # the sweep cadence. Gated by the master switch; cancelled with the loop.
-    ovn_task = None
+    ovn_task = live_task = None
     if bool(getattr(settings, "relativeqs_overnight_enabled", True)):
         ovn_task = asyncio.create_task(overnight_loop(provider, tz_name),
                                        name="edgelane.simmer_overnight")
+    # Live account exits/fills (spec §10) run even with the overnight feature off: an open
+    # live position must always be closed.
+    live_task = asyncio.create_task(simmer_live.live_loop(provider, tz_name), name="edgelane.simmer_live")
     try:
         while True:
             try:
@@ -3132,12 +3141,13 @@ async def simmer_loop(tradier_client, db, settings) -> None:
                 await asyncio.sleep(10)
     finally:
         state.is_running = False
-        if ovn_task is not None:
-            ovn_task.cancel()
-            try:
-                await ovn_task
-            except (asyncio.CancelledError, Exception):
-                pass
+        for task in (ovn_task, live_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
         if edgar is not None:
             try:
                 await edgar.close()

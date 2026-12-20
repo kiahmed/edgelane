@@ -1207,3 +1207,144 @@ async def set_paper_account(body: PaperAccountPatch,
             "simmer_paper_accounts", {"user_id": f"eq.{uid}"}, values):
         raise HTTPException(503, "could not save — try again shortly")
     return {"saved": values}
+
+
+# ── Live trading (spec §10): one live account per user, tested before it trades ──
+
+from .. import simmer_live, simmer_snaptrade                      # noqa: E402
+
+_LIVE_ORDER_COLS = ("id,session_date,symbol,structure,expiration,short_strike,long_strike,qty,label,"
+                    "status,open_limit,open_fill,opened_at,close_limit,close_fill,closed_at,close_reason,"
+                    "pnl,error,created_at")
+
+
+def _live_key(sel: dict | None) -> str | None:
+    if not sel or not sel.get("target"):
+        return None
+    if sel["target"] == "house":
+        return "house"
+    if sel["target"] == "snaptrade":
+        return f"st:{sel.get('snaptrade_account_id')}"
+    return f"bc:{sel.get('broker_config_id')}"
+
+
+def _live_selected(sel: dict | None) -> dict | None:
+    if not sel or not sel.get("target"):
+        return None
+    return {"key": _live_key(sel), "target": sel["target"], "label": sel.get("label") or "",
+            "test_status": sel.get("test_status") or "untested", "test_detail": sel.get("test_detail") or "",
+            "tested_at": sel.get("tested_at")}
+
+
+@router.get("/simmer/live")
+async def get_live(user: dict = Depends(require_simmer_access)):
+    uid = _paper_uid(user)
+    try:
+        opts = await simmer_live.options(uid)
+        sel = await simmer_live.get_selection(uid)
+    except simmer_live.LiveError as e:
+        raise HTTPException(503, str(e))
+    orders = await supabase_admin.select_many(
+        "simmer_live_orders", _LIVE_ORDER_COLS, {"user_id": f"eq.{uid}"}, order="created_at.desc", limit=60)
+    try:
+        linked = bool(simmer_snaptrade.configured() and await simmer_snaptrade.user(uid))
+    except simmer_snaptrade.SnapTradeError:
+        linked = False
+    return {"admin": simmer_live.is_admin(uid), "live_orders_on": get_settings().simmer_live_orders,
+            "snaptrade": {"configured": simmer_snaptrade.configured(), "linked": linked},
+            "options": opts, "selected": _live_selected(sel), "orders": orders or []}
+
+
+class LiveSelect(BaseModel):
+    key: str | None = None
+
+
+@router.post("/simmer/live/select")
+async def select_live(body: LiveSelect, user: dict = Depends(require_simmer_access)):
+    """Pick the one live account, or none (key null). Open live positions still close."""
+    uid = _paper_uid(user)
+    try:
+        return {"selected": _live_selected(await simmer_live.select(uid, body.key))}
+    except simmer_live.LiveError as e:
+        raise HTTPException(422, str(e))
+
+
+@router.post("/simmer/live/test")
+async def test_live(request: Request, user: dict = Depends(require_simmer_access)):
+    """Broker check of a test spread (nothing placed). Green = live orders may go."""
+    uid = _paper_uid(user)
+    provider = simmer_state.provider            # the market-data provider (expirations/quote/chain)
+    if provider is None:
+        raise HTTPException(503, "Simmer is still starting — try the test again in a minute")
+    try:
+        return {"selected": _live_selected(await simmer_live.test(uid, provider))}
+    except simmer_live.LiveError as e:
+        raise HTTPException(422, str(e))
+
+
+_MAX_BROKERS = 10
+
+
+class LiveBroker(BaseModel):
+    broker: str
+    tradier_token: str | None = Field(default=None, max_length=200)
+    tradier_account_id: str | None = Field(default=None, max_length=40)
+    tradier_env: str = "production"
+    webull_app_key: str | None = Field(default=None, max_length=200)
+    webull_app_secret: str | None = Field(default=None, max_length=400)
+
+
+@router.post("/simmer/live/brokers")
+async def add_live_broker(body: LiveBroker, user: dict = Depends(require_simmer_access)):
+    """Add a broker by key/secret (the same encrypted broker_configs Matrix uses). Added
+    inactive and simmer_only, so Matrix/Torque's default lookup never picks it. Pick it,
+    then test it."""
+    uid = _paper_uid(user)
+    row: dict = {"user_id": uid, "broker": body.broker, "is_active": False, "simmer_only": True}
+    if body.broker == "tradier":
+        if not (body.tradier_token or "").strip():
+            raise HTTPException(422, "Tradier needs an access token")
+        if body.tradier_env not in ("production", "sandbox"):
+            raise HTTPException(422, "environment must be production or sandbox")
+        row.update(tradier_token=body.tradier_token.strip(), tradier_env=body.tradier_env,
+                   tradier_account_id=(body.tradier_account_id or "").strip() or None)
+    elif body.broker == "webull":
+        if not ((body.webull_app_key or "").strip() and (body.webull_app_secret or "").strip()):
+            raise HTTPException(422, "Webull needs an app key and an app secret")
+        row.update(webull_app_key=body.webull_app_key.strip(), webull_app_secret=body.webull_app_secret.strip())
+    else:
+        raise HTTPException(422, "broker must be tradier or webull")
+    have = await supabase_admin.select_many(
+        "broker_configs", "broker,tradier_env,token_last4,webull_app_key_last4", {"user_id": f"eq.{uid}"})
+    if have is None:
+        raise HTTPException(503, "could not read your brokers — try again shortly")
+    if len(have) >= _MAX_BROKERS:
+        raise HTTPException(422, f"at most {_MAX_BROKERS} brokers per account")
+    last4 = (row.get("tradier_token") or row.get("webull_app_key") or "")[-4:]
+    if any((h.get("broker") or "tradier") == body.broker
+           and (h.get("token_last4") if body.broker == "tradier" else h.get("webull_app_key_last4")) == last4
+           and (body.broker != "tradier" or (h.get("tradier_env") or "production") == body.tradier_env)
+           for h in have):
+        raise HTTPException(409, "that broker key is already saved")
+    if not await supabase_admin.insert_row("broker_configs", row):
+        raise HTTPException(503, "could not save the broker — try again shortly")
+    try:
+        return {"options": await simmer_live.options(uid)}
+    except simmer_live.LiveError as e:
+        raise HTTPException(503, str(e))
+
+
+@router.post("/simmer/live/connect")
+async def connect_live(user: dict = Depends(require_simmer_access)):
+    """SnapTrade's sign-in page for another broker. A broker linked here also shows in
+    Reflex for a user who already has a Reflex link (one SnapTrade user)."""
+    uid = _paper_uid(user)
+    if not simmer_snaptrade.configured():
+        raise HTTPException(503, "Connecting brokers isn't set up on this server yet")
+    try:
+        pu, secret = await simmer_snaptrade.ensure_user(uid)
+        url = await simmer_snaptrade.connect_link(
+            pu, secret, f"{get_settings().simmer_app_url}/performance?tab=brokerage&linked=1")
+    except simmer_snaptrade.SnapTradeError as e:
+        raise HTTPException(502, e.public)
+    return {"url": url}
