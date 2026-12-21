@@ -13,6 +13,7 @@ const opt = (key: string, group: LiveOption['group']): LiveOption => ({
 const state = (over: Partial<LiveState> = {}): LiveState => ({
 	admin: false,
 	live_orders_on: true,
+	rq_only: true,
 	snaptrade: { configured: true, linked: true },
 	options: [],
 	selected: {

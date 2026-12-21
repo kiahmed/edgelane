@@ -5,7 +5,7 @@
 	// is on) — is also placed there for real, 1 contract, and closed when paper closes it.
 	import { getJSON, postJSON, errorMessage } from '$lib/api';
 	import { toast } from '$lib/stores/toast.svelte';
-	import { STRUCTURE_LABEL, usd, type PaperAccount } from '$lib/paper';
+	import { STRUCTURE_LABEL, strikes, usd, type PaperAccount } from '$lib/paper';
 	import {
 		GROUP_LABEL,
 		ORDER_STATUS,
@@ -62,6 +62,8 @@
 		}
 	}
 
+	let rev = $state(0); // bumped when a save fails: the inputs are rebuilt from saved state
+
 	async function pick(key: string | null) {
 		if (!live || busy) return;
 		busy = true;
@@ -70,7 +72,22 @@
 			live = { ...live, selected: res.selected };
 			toast(res.selected ? `${res.selected.label} picked — test the connection` : 'Live trading off');
 		} catch (e) {
-			live = { ...live }; // re-render: the radio goes back to the account still in use
+			rev++; // rebuild the radios from the saved pick (a checked input keeps its own state)
+			toast(errorMessage(e));
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function setRqOnly(on: boolean) {
+		if (!live || busy) return;
+		busy = true;
+		try {
+			const res = await postJSON<{ rq_only: boolean }>('/simmer/live/rq-only', { on });
+			live = { ...live, rq_only: res.rq_only };
+			toast(res.rq_only ? 'Live copies RQ trades only' : 'Live copies every paper trade');
+		} catch (e) {
+			rev++; // rebuild the box from the saved setting
 			toast(errorMessage(e));
 		} finally {
 			busy = false;
@@ -133,8 +150,12 @@
 			: s === 'failed'
 				? 'border-rose-500/50 bg-rose-500/10 text-rose-300'
 				: 'border-amber-500/40 bg-amber-500/10 text-amber-200';
-	const spread = (o: { symbol: string; structure: string; short_strike: number; long_strike: number }) =>
-		`${o.symbol} ${STRUCTURE_LABEL[o.structure] ?? o.structure} ${o.short_strike}/${o.long_strike}`;
+	const spread = (o: {
+		symbol: string;
+		structure: string;
+		short_strike: number | null;
+		long_strike: number;
+	}) => `${o.symbol} ${STRUCTURE_LABEL[o.structure] ?? o.structure} ${strikes(o)}`;
 </script>
 
 <div class="space-y-4">
@@ -162,9 +183,9 @@
 	<div class="card p-4">
 		<h2 class="mb-1 text-[0.7rem] font-bold tracking-wider text-slate-400 uppercase">Live account</h2>
 		<p class="mb-3 text-[0.72rem] text-slate-500">
-			Pick one account, or none. After its connection test turns green, every credit spread your paper
-			account opens is also placed there for real — 1 contract, following your settings (with your market
-			bias when it's on) — and bought back when the paper trade closes, by 3:55 PM at the latest.
+			Pick one account, or none. After its connection test turns green, your paper account's trades are
+			also placed there for real — 1 contract, following your settings (with your market bias when it's
+			on) — and closed when the paper trade closes, by 3:55 PM at the latest.
 		</p>
 
 		{#if liveError && !live}
@@ -196,7 +217,9 @@
 							: 'text-slate-500'}"
 					>
 						{trading(live, account.paper_enabled)
-							? 'Trading live: new paper credit spreads are placed on this account.'
+							? live.rq_only
+								? 'Trading live: new RQ credit spreads are placed on this account.'
+								: 'Trading live: every new paper trade is placed on this account.'
 							: !account.paper_enabled
 								? 'Paused: live copies the paper account, and paper is off. Turn paper on to trade live.'
 								: !live.live_orders_on
@@ -206,6 +229,7 @@
 				</div>
 			{/if}
 
+			{#key rev}
 			<div class="space-y-3">
 				<label class="flex cursor-pointer items-center gap-2 text-[0.8rem] text-slate-300">
 					<input type="radio" name="live" checked={!live.selected} disabled={busy || testing} onchange={() => pick(null)} />
@@ -247,6 +271,25 @@
 					</div>
 				{/each}
 			</div>
+
+			<label class="mt-4 flex cursor-pointer items-start gap-2 text-[0.8rem] text-slate-300">
+				<input
+					type="checkbox"
+					class="mt-0.5"
+					checked={live.rq_only}
+					disabled={busy || testing}
+					onchange={(e) => setRqOnly(e.currentTarget.checked)}
+				/>
+				<span>
+					<span class="font-semibold text-slate-200">RQ tickers only</span>
+					<span class="block text-[0.7rem] text-slate-500">
+						On: live copies only the overnight-mover (RQ) credit spreads. Off: live also copies the watchlist
+						trades, credit or debit (long calls/puts, debit spreads). Paper takes them all
+						either way.
+					</span>
+				</span>
+			</label>
+			{/key}
 
 			<div class="mt-4 flex flex-wrap gap-2">
 				<button type="button" class="btn" disabled={busy} onclick={() => (adding = true)}>

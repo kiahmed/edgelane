@@ -280,6 +280,25 @@ async def place(pu, secret, account_id, legs, qty, limit, effect, client_order_i
     return oid
 
 
+async def place_option(pu, secret, account_id, occ: str, action: str, qty: int,
+                       limit: Optional[float], client_order_id: str = "") -> str:
+    """One option (a long call/put): BUY_TO_OPEN or SELL_TO_CLOSE, LIMIT or MARKET. The
+    same SnapTrade call Reflex uses for its single contracts (place_force_order)."""
+    if action not in ("BUY_TO_OPEN", "SELL_TO_CLOSE"):
+        raise SnapTradeError("That order isn't allowed.", local=True)
+    kw = dict(account_id=account_id, action=action, order_type="Limit" if limit is not None else "Market",
+              time_in_force="Day", symbol=occ_padded(occ), units=float(qty), user_id=pu, user_secret=secret)
+    if limit is not None:
+        kw["price"] = float(limit)
+    if client_order_id:
+        kw["client_order_id"] = client_order_id
+    body = await _call("place", "trading.place_force_order", **kw) or {}
+    oid = str(body.get("brokerage_order_id") or "")
+    if not oid or oid == "None":
+        raise SnapTradeError("The broker didn't return an order id.")
+    return oid
+
+
 def _status(raw) -> str:
     r = str(raw or "").upper()
     if r in _FILLED:
@@ -319,6 +338,11 @@ def _when(v) -> Optional[datetime]:
         return None
 
 
+# E*TRADE's order list spells actions BUY_OPEN / SELL_CLOSE (as Reflex saw, 2026-12-15)
+_ACTION_ALIASES = {"BUY_OPEN": "BUY_TO_OPEN", "SELL_CLOSE": "SELL_TO_CLOSE",
+                   "SELL_OPEN": "SELL_TO_OPEN", "BUY_CLOSE": "BUY_TO_CLOSE"}
+
+
 async def find_by_legs(pu, secret, account_id, legs, since: datetime) -> Optional[str]:
     """The broker order id of an order with exactly these legs (OCC, action) placed at or
     after `since` (the newest), or None if the list (last 24 h) has none. SnapTrade's order
@@ -331,7 +355,15 @@ async def find_by_legs(pu, secret, account_id, legs, since: datetime) -> Optiona
     best, best_at = None, None
     for r in rows or []:
         got = {(str(((lg or {}).get("instrument") or {}).get("symbol") or "").replace(" ", "").upper(),
-                str((lg or {}).get("action") or "").upper()) for lg in (r.get("legs") or [])}
+                _ACTION_ALIASES.get(str((lg or {}).get("action") or "").upper(),
+                                    str((lg or {}).get("action") or "").upper()))
+               for lg in (r.get("legs") or [])}
+        if not got and r.get("option_symbol") and len(want) == 1:   # a single-option order record
+            os_ = r.get("option_symbol") or {}
+            act = str(r.get("action") or "").upper()
+            # option records may say plain BUY / SELL: Simmer only buys to open, sells to close
+            act = {"BUY": "BUY_TO_OPEN", "SELL": "SELL_TO_CLOSE"}.get(act, _ACTION_ALIASES.get(act, act))
+            got = {(str(os_.get("ticker") or os_.get("symbol") or "").replace(" ", "").upper(), act)}
         at = _when(r.get("time_placed"))
         if got == want and at is not None and at >= since and (best_at is None or at > best_at):
             best, best_at = str(r.get("brokerage_order_id") or "") or None, at

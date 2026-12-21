@@ -66,7 +66,12 @@ def db(monkeypatch):
         if table == "simmer_paper_accounts":
             return state["accounts"]
         if table == "simmer_paper_trades":
-            return [t for t in state["trades"] if t["status"] == "open" or t["session_date"] == SESSION]
+            o = f.get("origin", "")
+            mine = (lambda t: t.get("origin", "rq") == o[3:]) if o.startswith("eq.") else \
+                   (lambda t: t.get("origin", "rq") != o[4:]) if o.startswith("neq.") else (lambda t: True)
+            if f.get("status") == "eq.open":
+                return [t for t in state["trades"] if t["status"] == "open" and mine(t)]
+            return [t for t in state["trades"] if (t["status"] == "open" or t["session_date"] == SESSION) and mine(t)]
         if table == "profiles":
             return []
         if table == "simmer_watchlist":
@@ -517,3 +522,130 @@ async def test_a_failed_bias_read_stamps_the_last_good_bias(db):
     db["fail"] = {"simmer_market_bias"}
     await paper.run(Provider(), SESSION, _at(15, 55), True)                  # close, read fails
     assert {t["exit_bias"] for t in rows(db) if t["user_id"] == "u1"} == {"bullish"}
+
+
+# ---- the shared entry point (spec §10.6) ------------------------------------------------------
+@pytest.fixture
+def book(db, monkeypatch):
+    sa = paper.supabase_admin
+
+    async def ensure_account(uid):
+        return next((a for a in db["accounts"] if a["user_id"] == uid), None)
+
+    async def insert_unique(table, row):
+        key = lambda t: (t["user_id"], t["symbol"], t["kind"], t["variant"], t.get("origin", "rq"))
+        if any(key(t) == key(row) and t["status"] == "open" for t in db["trades"]):
+            return False
+        db["trades"].append({"id": f"t{len(db['trades'])}", **row})
+        return True
+
+    async def select_many(table, select="*", filters=None, **kw):
+        f = {k: v[3:] for k, v in (filters or {}).items() if v.startswith("eq.")}
+        return [dict(t) for t in db["trades"] if all(str(t.get(k)) == v for k, v in f.items())]
+
+    monkeypatch.setattr(paper, "ensure_account", ensure_account)
+    monkeypatch.setattr(sa, "insert_unique", insert_unique)
+    monkeypatch.setattr(sa, "select_many", select_many)
+    return db
+
+
+async def test_open_trade_books_a_long_call_from_the_move_catcher(book):
+    t = await paper.open_trade("u1", "nvda", origin="watchlist", structure="buy_call", expiration="2026-12-24",
+                               entry_price=1.234, long_strike=181, spot=180.2, confidence=71.26)
+    assert t["origin"] == "watchlist" and t["kind"] == "debit" and t["short_strike"] is None
+    assert t["symbol"] == "NVDA" and t["entry_credit"] == 1.23 and t["status"] == "open"
+    assert t["source"] == "live" and t["qty"] == 1 and t["entry_conf"] == 71.26
+
+
+async def test_open_trade_refuses_a_second_open_position_for_the_same_origin_only(book):
+    kw = dict(structure="sell_bull_put", expiration="2026-12-24", entry_price=0.4, short_strike=180,
+              long_strike=179)
+    book["trades"].append({"id": "rq1", "user_id": "u1", "symbol": "NVDA", "kind": "credit", "variant": "base",
+                           "origin": "rq", "status": "open"})          # Path B holds the name
+    assert await paper.open_trade("u1", "NVDA", origin="watchlist", **kw)   # its own slot
+    assert await paper.open_trade("u1", "NVDA", origin="watchlist", **kw) is None
+
+
+async def test_open_trade_does_nothing_when_paper_is_off(book):
+    assert await paper.open_trade("u2", "NVDA", origin="watchlist", structure="buy_put", expiration="2026-12-24",
+                                  entry_price=1.0, long_strike=170) is None
+    assert book["trades"] == []
+
+
+@pytest.mark.parametrize("kw", [
+    dict(origin="other", structure="buy_call", long_strike=181),
+    dict(origin="move", structure="buy_call", long_strike=181),
+    dict(origin="rq", structure="buy_call", long_strike=181),               # Path B books its own
+    dict(origin="watchlist", structure="sell_iron_condor", short_strike=1, long_strike=2),
+    dict(origin="watchlist", structure="buy_call", short_strike=180, long_strike=181),
+    dict(origin="watchlist", structure="buy_bull_call", long_strike=181),
+    dict(origin="watchlist", structure="buy_bull_call", short_strike=181, long_strike=181),
+    dict(origin="watchlist", structure="buy_bull_call", short_strike=180, long_strike=181),   # inverted
+    dict(origin="watchlist", structure="sell_bull_put", short_strike=179, long_strike=180),
+    dict(origin="watchlist", structure="sell_bear_call", short_strike=181, long_strike=180),
+    dict(origin="watchlist", structure="buy_bear_put", short_strike=181, long_strike=180),
+    dict(origin="watchlist", structure="buy_call", long_strike=181, entry_price=0),
+])
+async def test_open_trade_refuses_input_it_cannot_book(book, kw):
+    kw = {"entry_price": 1.0, **kw}
+    with pytest.raises(paper.PaperRefused):
+        await paper.open_trade("u1", "NVDA", expiration="2026-12-24", **kw)
+
+
+async def test_close_trade_books_the_pnl_by_kind(book):
+    d = await paper.open_trade("u1", "NVDA", origin="watchlist", structure="buy_call", expiration="2026-12-24",
+                               entry_price=1.20, long_strike=181)
+    c = await paper.open_trade("u1", "AMD", origin="watchlist", structure="sell_bear_call",
+                               expiration="2026-12-24", entry_price=0.50, short_strike=150, long_strike=151)
+    assert await paper.close_trade(d["id"], 1.80, reason="target", spot=183)
+    assert await paper.close_trade(c["id"], 0.20, reason="stop")
+    got = {t["symbol"]: t for t in book["trades"]}
+    assert got["NVDA"]["pnl"] == 60.0 and got["NVDA"]["exit_reason"] == "target"
+    assert got["AMD"]["pnl"] == 30.0 and got["AMD"]["status"] == "closed"
+    assert await paper.close_trade(d["id"], 1.0) is False              # already closed
+
+
+async def test_close_trade_leaves_rq_trades_to_path_b(book):
+    book["trades"].append({"id": "rq1", "status": "open", "origin": "rq", "structure": "sell_bull_put",
+                           "kind": "credit", "entry_credit": 0.4, "qty": 1})
+    with pytest.raises(paper.PaperRefused):
+        await paper.close_trade("rq1", 0.2)
+
+
+def test_single_options_mark_and_settle_without_a_cap():
+    ch = _chain(100.0)
+    assert paper.mark(ch, "buy_call", None, 102) == pytest.approx(1.4)
+    assert paper.intrinsic({"structure": "buy_call", "short_strike": None, "long_strike": 95}, 112) == 17
+    assert paper.intrinsic({"structure": "buy_put", "short_strike": None, "long_strike": 95}, 112) == 0
+
+
+async def test_open_trade_returns_none_rather_than_a_row_without_an_id(book, monkeypatch):
+    async def unread(*a, **k):
+        return None
+    monkeypatch.setattr(paper.supabase_admin, "select_many", unread)
+    assert await paper.open_trade("u1", "NVDA", origin="watchlist", structure="buy_call", expiration="2026-12-24",
+                                  entry_price=1.0, long_strike=101) is None
+
+
+def _other(db, **kw):
+    t = {"id": f"x{len(db['trades'])}", "user_id": "u1", "symbol": "NVDA", "session_date": SESSION,
+         "structure": "buy_call", "kind": "debit", "variant": "base", "origin": "watchlist", "source": "live",
+         "expiration": SESSION, "short_strike": None, "long_strike": 101.0, "qty": 1,
+         "entry_credit": 1.0, "status": "open", **kw}
+    db["trades"].append(t)
+    return t
+
+
+async def test_other_origins_are_closed_at_1555_and_left_alone_before(db):
+    t = _other(db)
+    await paper.run(Provider(), SESSION, _at(14, 0), True)
+    assert t["status"] == "open"
+    await paper.run(Provider(), SESSION, _at(15, 56), True)
+    assert t["status"] == "closed" and t["exit_reason"] == "close"
+    assert t["pnl"] == pytest.approx((paper.mark(_chain(100.0), "buy_call", None, 101) - 1.0) * 100)
+
+
+async def test_an_expired_other_origin_trade_settles_at_its_expiry_close(db):
+    t = _other(db, expiration="2026-12-17", long_strike=95.0)
+    await paper.run(Provider(tradier=FakeTradier(hist=99.0)), SESSION, _at(10, 0), True)
+    assert t["status"] == "closed" and t["exit_reason"] == "expired" and t["exit_debit"] == 4.0

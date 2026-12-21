@@ -1113,7 +1113,7 @@ async def get_paper(user: dict = Depends(require_simmer_access)):
         "id,symbol,session_date,structure,expiration,short_strike,long_strike,qty,"
         "entry_credit,entry_at,entry_conf,entry_spot,exit_debit,exit_at,exit_spot,"
         "exit_reason,exit_call,pnl,status,source,kind,variant,entry_grade,exit_grade,"
-        "entry_bias,exit_bias,bias_mode,bias_source,bias_changes",
+        "entry_bias,exit_bias,bias_mode,bias_source,bias_changes,origin",
         {"user_id": f"eq.{uid}"}, "entry_at.desc,id.desc")
     carried = await simmer_paper.select_all(
         "simmer_paper_carried", "kind,variant,pnl,backtest_pnl,trades,wins",
@@ -1255,7 +1255,8 @@ async def get_live(user: dict = Depends(require_simmer_access)):
         linked = False
     return {"admin": simmer_live.is_admin(uid), "live_orders_on": get_settings().simmer_live_orders,
             "snaptrade": {"configured": simmer_snaptrade.configured(), "linked": linked},
-            "options": opts, "selected": _live_selected(sel, opts), "orders": orders or []}
+            "options": opts, "selected": _live_selected(sel, opts), "orders": orders or [],
+            "rq_only": (sel or {}).get("rq_only") is not False}
 
 
 class LiveSelect(BaseModel):
@@ -1268,6 +1269,21 @@ async def select_live(body: LiveSelect, user: dict = Depends(require_simmer_acce
     uid = _paper_uid(user)
     try:
         return {"selected": _live_selected(await simmer_live.select(uid, body.key))}
+    except simmer_live.LiveError as e:
+        raise HTTPException(422, str(e))
+
+
+class LiveRqOnly(BaseModel):
+    on: bool
+
+
+@router.post("/simmer/live/rq-only")
+async def set_live_rq_only(body: LiveRqOnly, user: dict = Depends(require_simmer_access)):
+    """"RQ tickers only" on: live copies only RQ trades. Off: every trade the paper account
+    takes (Path A2's watchlist trades too), credit or debit."""
+    uid = _paper_uid(user)
+    try:
+        return {"rq_only": await simmer_live.set_rq_only(uid, body.on)}
     except simmer_live.LiveError as e:
         raise HTTPException(422, str(e))
 

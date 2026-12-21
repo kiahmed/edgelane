@@ -51,7 +51,14 @@ SEND_CLOCK_SLACK_SEC = 5        # broker vs our clock, when matching a send by t
 RETEST_EVERY_SEC = 300          # a "waiting" test re-runs at most this often (market open only)
 TEST_SYMBOL = "SPY"
 TARGETS = ("house", "tradier", "webull", "snaptrade")
-_SIDE = {"sell_bull_put": "put", "sell_bear_call": "call"}
+_SIDE = {"sell_bull_put": "put", "sell_bear_call": "call",           # credit verticals
+         "buy_bull_call": "call", "buy_bear_put": "put",           # debit verticals
+         "buy_call": "call", "buy_put": "put"}                     # single long options
+_SINGLE = ("buy_call", "buy_put")
+
+
+def kind_of(structure: str) -> str:
+    return "debit" if structure.startswith("buy_") else "credit"
 _DONE = ("filled", "cancelled", "rejected", "expired")
 
 
@@ -99,6 +106,31 @@ def cents_down(x: float) -> float:
 
 def cents_up(x: float) -> float:
     return math.ceil(round(x * 100, 6)) / 100
+
+
+def _is_debit(o: dict) -> bool:
+    return (o.get("kind") or kind_of(o["structure"])) == "debit"
+
+
+def entry_limit(t: dict) -> float:
+    """1¢ better than paper: a credit asks 1¢ less, a debit bids 1¢ more."""
+    px = float(t["entry_credit"])
+    return cents_up(px + 0.01) if _is_debit(t) else cents_down(px - 0.01)
+
+
+def exit_limit(o: dict, px: float, steps: int = 0) -> float:
+    """The exit LIMIT after `steps` re-prices: a credit position buys back higher each step,
+    a debit position sells lower each step (never under 1¢)."""
+    if _is_debit(o):
+        return cents_down(px - 0.01 - PRICE_STEP * steps)
+    return cents_up(px + 0.01 + PRICE_STEP * steps)
+
+
+def live_pnl(o: dict, open_fill, close_fill) -> Optional[float]:
+    if open_fill is None or close_fill is None:
+        return None
+    per = float(open_fill) - float(close_fill)
+    return round((-per if _is_debit(o) else per) * 100 * int(o.get("qty") or QTY), 2)
 
 
 # ---- a broker handle ---------------------------------------------------------------------
@@ -170,19 +202,42 @@ async def handle_for(uid: str, sel: dict, existing: bool = False) -> Handle:
 
 
 def spread_legs(t: dict, closing: bool) -> list[tuple[str, str]]:
-    """[(occ, action)] for a credit spread, to open or to close."""
+    """[(occ, action)] to open or to close. The first leg is the one that makes the
+    position (the short leg of a credit spread, the long leg of a debit position)."""
     side = _SIDE[t["structure"]]
     exp = str(t["expiration"])[:10]
-    short = occ_symbol(t["symbol"], exp, side, float(t["short_strike"]))
     long_ = occ_symbol(t["symbol"], exp, side, float(t["long_strike"]))
+    if t["structure"] in _SINGLE:
+        return [(long_, "SELL_TO_CLOSE" if closing else "BUY_TO_OPEN")]
+    short = occ_symbol(t["symbol"], exp, side, float(t["short_strike"]))
+    if kind_of(t["structure"]) == "debit":
+        if closing:
+            return [(long_, "SELL_TO_CLOSE"), (short, "BUY_TO_CLOSE")]
+        return [(long_, "BUY_TO_OPEN"), (short, "SELL_TO_OPEN")]
     if closing:
         return [(short, "BUY_TO_CLOSE"), (long_, "SELL_TO_CLOSE")]
     return [(short, "SELL_TO_OPEN"), (long_, "BUY_TO_OPEN")]
 
 
-def _tradier_payload(h: Handle, symbol: str, legs, limit, closing: bool, preview: bool, tag: str) -> dict:
+def pays(kind: str, closing: bool) -> bool:
+    """Is this order a debit (we pay)? Opening a debit position, or closing a credit one."""
+    return (kind == "debit") != closing
+
+
+def _tradier_payload(h: Handle, symbol: str, legs, limit, debit: bool, preview: bool, tag: str) -> dict:
+    if len(legs) == 1:                                 # a single option: Tradier's "option" class
+        occ, act = legs[0]
+        p = {"class": "option", "symbol": symbol.upper(), "option_symbol": occ, "side": act.lower(),
+             "quantity": str(QTY), "type": "market" if limit is None else "limit", "duration": "day"}
+        if limit is not None:
+            p["price"] = f"{float(limit):.2f}"
+        if preview:
+            p["preview"] = "true"
+        if tag:
+            p["tag"] = tag
+        return p
     tl = [Leg(side="call", strike=0.0, action=act.lower(), quantity=QTY, occ_symbol=occ) for occ, act in legs]
-    kind = "market" if limit is None else ("debit" if closing else "credit")
+    kind = "market" if limit is None else ("debit" if debit else "credit")
     return build_tradier_order_payload(account_id=h.account, symbol=symbol, legs=tl, order_type=kind,
                                        limit_price=limit, preview=preview, tag=tag)
 
@@ -196,12 +251,19 @@ def _tradier_errors(resp: dict) -> Optional[str]:
 
 
 async def submit(h: Handle, symbol: str, legs, limit: Optional[float], closing: bool,
-                 send_id: str = "", preview: bool = False) -> str:
-    """Send (or, preview=True, only check) a 2-leg order. Returns the broker's order id
-    ("" for a preview). LiveError with the broker's reason when it says no."""
+                 send_id: str = "", preview: bool = False, kind: str = "credit") -> str:
+    """Send (or, preview=True, only check) an order: a 2-leg spread or a single option.
+    Returns the broker's order id ("" for a preview). LiveError with the broker's reason
+    when it says no."""
+    debit = pays(kind, closing)
     if h.target == "snaptrade":
-        effect = "DEBIT" if closing else "CREDIT"
+        effect = "DEBIT" if debit else "CREDIT"
         try:
+            if len(legs) == 1:
+                if preview:
+                    raise LiveError("A single-option preview isn't available here.")
+                return await snap.place_option(h.pu, h.secret, h.account, legs[0][0], legs[0][1], QTY,
+                                               limit, send_id)
             if preview:
                 await snap.impact(h.pu, h.secret, h.account, legs, QTY, limit, effect)
                 return ""
@@ -210,7 +272,7 @@ async def submit(h: Handle, symbol: str, legs, limit: Optional[float], closing: 
             # no HTTP answer, or a 5xx: SnapTrade may have passed it on (never for a local refusal)
             raise LiveError(e.public, uncertain=not e.local and (not e.status or e.status >= 500)) from None
     try:                                   # built before sending: a bad payload is a definite refusal
-        payload = _tradier_payload(h, symbol, legs, limit, closing, preview,
+        payload = _tradier_payload(h, symbol, legs, limit, debit, preview,
                                    tradier_tag(send_id) if send_id else "")
     except ValueError as e:
         raise LiveError(f"Order not built: {e}") from None
@@ -279,7 +341,8 @@ async def find_sent(h: Handle, o: dict) -> tuple[str, Optional[str]]:
 
 
 def _short_leg(o: dict) -> str:
-    return next(occ for occ, act in spread_legs(o, False) if act == "SELL_TO_OPEN")
+    """The leg whose presence in the account means the position is still on."""
+    return spread_legs(o, False)[0][0]
 
 
 async def held_contracts(h: Handle) -> set[str]:
@@ -402,6 +465,15 @@ async def select(uid: str, key: Optional[str]) -> dict:
     if not await supabase_admin.upsert_row("simmer_live_accounts", row, "user_id"):
         raise LiveError("Couldn't save your live account. Try again.")
     return row
+
+
+async def set_rq_only(uid: str, on: bool) -> bool:
+    """"RQ tickers only": live copies only RQ trades (on, the default) or every origin."""
+    if not await supabase_admin.upsert_row(
+            "simmer_live_accounts", {"user_id": uid, "rq_only": bool(on), "updated_at": _now().isoformat()},
+            "user_id"):
+        raise LiveError("Couldn't save the setting. Try again.")
+    return bool(on)
 
 
 # ---- the connection test ---------------------------------------------------------------------
@@ -560,7 +632,8 @@ async def _send(o: dict, h: Handle, kind: str, limit: Optional[float], reason: s
         return "unsaved"               # send_id → the next holder finds it absent and resolves it
     legs = spread_legs(o, kind == "close")
     try:
-        oid = await submit(h, o["symbol"], legs, limit, closing=kind == "close", send_id=send_id)
+        oid = await submit(h, o["symbol"], legs, limit, closing=kind == "close", send_id=send_id,
+                           kind=o.get("kind") or kind_of(o["structure"]))
     except LiveError as e:
         if e.uncertain:            # may be at the broker: keep the send id; it's looked up next
             await _update(o, {"error": f"no clear answer: {str(e)[:250]}"})
@@ -591,9 +664,10 @@ async def _open(t: dict, sel: dict) -> bool:
     """Place a paper credit spread for real. The row is claimed first (unique per paper
     trade), so a retry never makes a second row."""
     uid = str(t["user_id"])
-    limit = cents_down(float(t["entry_credit"]) - 0.01)
+    limit = entry_limit(t)
     row = {"user_id": uid, "paper_trade_id": t["id"], "session_date": t["session_date"],
            "symbol": t["symbol"], "structure": t["structure"], "expiration": str(t["expiration"])[:10],
+           "kind": t.get("kind") or kind_of(t["structure"]), "origin": t.get("origin") or "rq",
            "short_strike": t["short_strike"], "long_strike": t["long_strike"], "qty": QTY,
            "target": sel["target"], "broker_config_id": sel.get("broker_config_id"),
            "snaptrade_account_id": sel.get("snaptrade_account_id"), "label": sel.get("label") or "",
@@ -643,7 +717,8 @@ async def _exit_price(o: dict, paper: Optional[dict], provider) -> Optional[floa
     try:
         from .simmer_paper import mark
         chain = await provider.chain(o["symbol"], str(o["expiration"])[:10])
-        return mark(chain, o["structure"], float(o["short_strike"]), float(o["long_strike"]))
+        short = o.get("short_strike")
+        return mark(chain, o["structure"], None if short is None else float(short), float(o["long_strike"]))
     except Exception:                                      # noqa: BLE001
         return None
 
@@ -746,7 +821,7 @@ async def _advance(o: dict, paper: Optional[dict], provider, now_et: datetime, c
             if (paper_closed or closing) and not past_close:
                 px = await _exit_price(o, paper, provider)
                 reason = (paper or {}).get("exit_reason") or ("close" if closing else "exit")
-                await _send(o, h, "close", None if (px is None or at_market) else cents_up(px + 0.01), reason)
+                await _send(o, h, "close", None if (px is None or at_market) else exit_limit(o, px), reason)
                 return 1
             return 0
 
@@ -759,7 +834,7 @@ async def _advance(o: dict, paper: Optional[dict], provider, now_et: datetime, c
                 px = await _exit_price(o, paper, provider)
                 steps = int(o.get("close_steps") or 0)
                 market = px is None or steps >= CLOSE_STEPS_LIMIT or at_market
-                await _send(o, h, "close", None if market else cents_up(px + 0.01 + PRICE_STEP * steps),
+                await _send(o, h, "close", None if market else exit_limit(o, px, steps),
                             o.get("close_reason") or "exit")
                 return 1
             st = await order_state(h, o["close_order_id"])
@@ -774,8 +849,7 @@ async def _advance(o: dict, paper: Optional[dict], provider, now_et: datetime, c
                     return 1
             if st and st["status"] == "filled":
                 fill = st["fill"] if st["fill"] is not None else o.get("close_limit")
-                pnl = (round((float(o["open_fill"]) - float(fill)) * 100 * int(o["qty"]), 2)
-                       if fill is not None and o.get("open_fill") is not None else None)
+                pnl = live_pnl(o, o.get("open_fill"), fill)
                 await _update(o, {"status": "closed", "close_fill": fill, "closed_at": now.isoformat(),
                                   "pnl": pnl, "error": None})
                 return 1
@@ -783,7 +857,8 @@ async def _advance(o: dict, paper: Optional[dict], provider, now_et: datetime, c
                 steps = int(o.get("close_steps") or 0) + 1  # re-send one step higher (market at the limit)
                 limit = None
                 if steps < CLOSE_STEPS_LIMIT and o.get("close_limit") is not None and not at_market:
-                    limit = cents_up(float(o["close_limit"]) + PRICE_STEP)
+                    limit = (cents_down(float(o["close_limit"]) - PRICE_STEP) if _is_debit(o)
+                             else cents_up(float(o["close_limit"]) + PRICE_STEP))
                 if await _update(o, {"close_steps": steps, "close_order_id": None}) and not past_close:
                     await _send(o, h, "close", limit, o.get("close_reason") or "exit")
                 return 1
@@ -881,8 +956,20 @@ async def _advance_all(provider, now_et: datetime, closing: bool, market_from: t
     return done
 
 
+def _copies(t: dict, sel: Optional[dict]) -> bool:
+    """Does this user's live setup copy this paper trade? RQ: the credit spread only (the
+    debit twin stays paper). Other origins: credit or debit, unless "RQ tickers only"."""
+    if not sel:
+        return False
+    if (t.get("origin") or "rq") == "rq":
+        return (t.get("kind") or kind_of(t["structure"])) == "credit"
+    return sel.get("rq_only") is False
+
+
 async def _enter(session: str, closing: bool) -> int:
-    """New entries: fresh paper credit opens in the view the user's settings choose."""
+    """New entries from the user's one paper account (spec §10.6): RQ trades as their credit
+    spread in the view the user's settings choose (never the debit twin); with "RQ tickers
+    only" off, also the other origins' trades, credit or debit."""
     done = 0
     if not get_settings().simmer_live_orders or closing:
         return done
@@ -899,21 +986,22 @@ async def _enter(session: str, closing: bool) -> int:
     trades = await supabase_admin.select_many(
         "simmer_paper_trades", "*",
         {"user_id": f"in.({users})", "session_date": f"eq.{session}", "status": "eq.open",
-         "kind": "eq.credit", "source": "eq.live"}, order="entry_at.asc")
+         "source": "eq.live"}, order="entry_at.asc")
+    trades = [t for t in trades or [] if _copies(t, green.get(str(t["user_id"])))]
     if not trades:
         return done
-    from .simmer_watcher import market_biases      # the same reading the paper engine trades on
-    biases = await market_biases(session, set(green))
-    if biases is None:
-        return done
-    bias_on = set(biases)
+    bias_on: Optional[set] = None
+    if any((t.get("origin") or "rq") == "rq" for t in trades):
+        from .simmer_watcher import market_biases  # the same reading the paper engine trades on
+        biases = await market_biases(session, set(green))
+        bias_on = set(biases) if biases is not None else None
     have = await supabase_admin.select_many(
         "simmer_live_orders", "paper_trade_id", {"paper_trade_id": f"in.({','.join(str(t['id']) for t in trades)})"})
     if have is None:
         return done
     placed = {str(x["paper_trade_id"]) for x in have}
     rows = await supabase_admin.select_many(
-        "simmer_live_orders", "user_id,symbol,status,closed_at,updated_at,session_date",
+        "simmer_live_orders", "user_id,symbol,status,closed_at,updated_at,session_date,origin",
         {"user_id": f"in.({users})", "or": f"(status.in.(opening,open,closing),session_date.eq.{session})"})
     if rows is None:
         return done
@@ -922,22 +1010,28 @@ async def _enter(session: str, closing: bool) -> int:
         key = (str(w["user_id"]), str(w["symbol"]).upper())
         if w.get("status") in ("opening", "open", "closing"):
             busy.add(key)
-        else:
+        else:                                       # per origin: only an own flip re-anchors
+            fk = (*key, w.get("origin") or "rq")
             at = _parse(w.get("closed_at") or w.get("updated_at"))
-            if at and (key not in freed or at > freed[key]):
-                freed[key] = at
+            if at and (fk not in freed or at > freed[fk]):
+                freed[fk] = at
     now = _now()
     for t in trades:
         uid = str(t["user_id"])
-        want = "bias" if uid in bias_on else "base"
-        if (t.get("variant") or "base") != want or str(t["id"]) in placed or t["structure"] not in _SIDE:
+        if str(t["id"]) in placed or t["structure"] not in _SIDE:
             continue
+        if (t.get("origin") or "rq") == "rq":
+            if bias_on is None:                    # the view can't be read: RQ waits a tick
+                continue
+            if (t.get("variant") or "base") != ("bias" if uid in bias_on else "base"):
+                continue
         key = (uid, str(t["symbol"]).upper())
         if key in busy:
             continue
-        # fresh, or it waited on the name's previous live spread (a flip): the window runs
-        # from when that one closed
-        entry_at, f = _parse(t.get("entry_at")), freed.get(key)
+        # fresh, or it waited on the name's previous live position of the same origin (a
+        # flip): the window runs from when that one closed. Waiting behind another origin's
+        # position never restarts it — that price would be stale.
+        entry_at, f = _parse(t.get("entry_at")), freed.get((*key, t.get("origin") or "rq"))
         start = f if (f and entry_at and f > entry_at) else entry_at
         if start is None or (now - start).total_seconds() > MIRROR_WINDOW_SEC:
             continue

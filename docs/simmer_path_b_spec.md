@@ -840,6 +840,10 @@ green test.
 
 The broker checks a far out-of-the-money SPY put credit spread (~7% below, next expiry ≥2
 days, 0.05 credit) — Tradier `preview=true`, SnapTrade option impact; nothing is placed.
+The spread is priced from Tradier — the account's own Tradier connection (as Matrix does),
+or the backend's Tradier feed for a SnapTrade account — never from Simmer's sweep data
+(Yahoo in production), which is only the fallback (fixed 2026-12-21: a Yahoo blip failed a
+working Tradier account).
 `ok` → live orders may go. Market closed → `waiting`, re-run by the live pass while the session is open (from
 9:31), at most every 5 min.
 Anything else → `failed` with the broker's reason. A new pick starts `untested`.
@@ -857,3 +861,33 @@ limits, fills, re-pricing steps, P&L = (credit − exit) × 100, errors; kept, n
   touches its own orders and its own spreads; two writers have not been tested together.
 - Webull live orders, partial fills (1 contract), and orders placed while the backend is
   down (an entry whose send timed out is marked `failed`; check the broker).
+
+### 10.6 One account (2026-12-21)
+
+One paper account per user takes every trade, whatever started it; one live setup per
+user copies them. Migration `0056_simmer_one_account.sql`.
+
+- **Origin** (`simmer_paper_trades.origin`): `rq` (Path B overnight movers, every row
+  before 2026-12-21), `watchlist` (Path A2, the redesigned watchlist path; owner, 2026-12-21). The
+  one-open-position index is per origin: (user, symbol, kind, variant, origin). The
+  balance and Performance take every origin; rows show an origin tag when not RQ.
+- **Structures:** the four verticals plus single long options `buy_call` / `buy_put`
+  (`long_strike` only, `short_strike` null; marked at the option's mid, settled at
+  intrinsic with no cap). Exit reasons add `stop`, `target`, `expired`.
+- **Entry point** for the other paths (`app/simmer_paper.py`):
+  `open_trade(user_id, symbol, *, origin, structure, expiration, entry_price,
+  short_strike=None, long_strike=None, spot=None, confidence=None, session_date=None,
+  variant="base") -> row | None` — None when paper is off for the user, the same position
+  is already open for that origin, or the write failed; `PaperRefused` for bad input.
+  `close_trade(trade_id, exit_price, *, reason="exit", spot=None) -> bool` — P&L by kind;
+  RQ trades stay closed by Path B's own pass (`run()` manages `origin=rq` only).
+- **What live copies:** RQ → the credit spread only, in the view the settings choose
+  (the debit twin stays paper — owner's call, 2026-12-21). Other origins → credit or
+  debit, as booked. **"RQ tickers only"** (`simmer_live_accounts.rq_only`, Broker setup
+  checkbox, default **on**): on → RQ only; off → every origin. Still one live position
+  per name across origins.
+- **Debit orders:** entry LIMIT at paper debit **+1¢**; exit sells at paper exit −1¢,
+  stepping **down** 5¢ (never under 1¢), then MARKET, same clock as credit. P&L =
+  (exit − entry) × 100. Single options go as one-leg orders: Tradier `class=option`,
+  SnapTrade `place_force_order` (the call Reflex uses); SnapTrade has no single-option
+  preview, so the connection test stays the SPY spread.

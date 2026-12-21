@@ -24,6 +24,7 @@ the tick; a failed price retries on the next one."""
 from __future__ import annotations
 
 import logging
+from zoneinfo import ZoneInfo
 from datetime import datetime, timezone
 from typing import Any
 
@@ -39,7 +40,11 @@ CLOSE_BEFORE_MIN = 5                   # every open position is bought back 5 mi
 # credit spread → its debit shadow (same direction, spec §9.3); option side per structure
 TWIN = {"sell_bull_put": "buy_bull_call", "sell_bear_call": "buy_bear_put"}
 _SIDE = {"sell_bull_put": "put", "sell_bear_call": "call",
-         "buy_bull_call": "call", "buy_bear_put": "put"}
+         "buy_bull_call": "call", "buy_bear_put": "put",
+         "buy_call": "call", "buy_put": "put"}         # single-leg long options: long_strike only
+SINGLE = ("buy_call", "buy_put")
+ORIGINS = ("rq", "watchlist")
+EXIT_REASONS = ("exit", "flip", "close", "stop", "target", "expired")
 VARIANTS = ("base", "bias")
 SHADOW_WINDOW_SEC = 900                # a debit shadow not priced within 15 min of its credit is skipped
 _closes: dict[str, tuple[int, int]] = {}
@@ -100,9 +105,13 @@ def legs(spot: float, chain: list[dict], structure: str) -> tuple[float, float] 
     return (otm[0], otm[1]) if kind_of(structure) == "credit" else (otm[1], otm[0])
 
 
-def mark(chain: list[dict], structure: str, short: float, long: float) -> float | None:
+def mark(chain: list[dict], structure: str, short: float | None, long: float) -> float | None:
     """What the spread is worth now, per share (> 0 when priced): the credit to open /
-    debit to close a credit spread, the debit to open / value of a debit spread."""
+    debit to close a credit spread, the debit to open / value of a debit spread or of a
+    single long option (short None)."""
+    if structure in SINGLE:
+        m = pt.premium_map(chain, [long], _SIDE[structure]).get(pt.strike_key(long))
+        return round(m, 2) if m is not None else None
     mids = pt.premium_map(chain, [short, long], _SIDE[structure])
     s_, l_ = mids.get(pt.strike_key(short)), mids.get(pt.strike_key(long))
     if s_ is None or l_ is None:
@@ -123,8 +132,12 @@ def pnl(entry: float, exit_: float, qty: int = 1, kind: str = "credit") -> float
 def intrinsic(trade: dict, spot: float) -> float:
     """What the spread is worth at expiry, capped at the width. Settles a position whose
     options expired before it was closed."""
+    st = trade["structure"]
+    if st in SINGLE:                                   # a long option: no cap
+        k = float(trade["long_strike"])
+        return round(max((float(spot) - k) if st == "buy_call" else (k - float(spot)), 0.0), 2)
     short, long_ = float(trade["short_strike"]), float(trade["long_strike"])
-    spot, st = float(spot), trade["structure"]
+    spot = float(spot)
     itm = {"sell_bull_put": short - spot, "sell_bear_call": spot - short,
            "buy_bull_call": spot - long_, "buy_bear_put": long_ - spot}[st]
     return round(min(max(itm, 0.0), abs(short - long_)), 2)
@@ -202,6 +215,106 @@ async def _close(trade: dict, price: float, spot: Any, reason: str, call: str,
                     trade.get("kind") or kind_of(trade["structure"]))})
 
 
+# short vs long strike for each vertical: the bought leg is the one further out for a credit
+# spread, the one nearer the money for a debit spread
+_ORDER = {"sell_bull_put": lambda s, l: s > l, "sell_bear_call": lambda s, l: s < l,
+          "buy_bull_call": lambda s, l: l < s, "buy_bear_put": lambda s, l: l > s}
+
+
+class PaperRefused(ValueError):
+    """open_trade was given something it can't book (bad origin/structure/strikes/price)."""
+
+
+async def open_trade(user_id: str, symbol: str, *, origin: str, structure: str, expiration: str,
+                     entry_price: float, short_strike: float | None = None,
+                     long_strike: float | None = None, spot: float | None = None,
+                     confidence: float | None = None, session_date: str | None = None,
+                     variant: str = "base") -> dict | None:
+    """Book a paper trade in the user's one paper account, for any origin (spec §10.6).
+
+    origin       'watchlist' (Path A2). 'rq' is Path B's own pass and isn't booked here.
+    structure    credit: sell_bull_put | sell_bear_call (short + long strike);
+                 debit:  buy_bull_call | buy_bear_put (short + long strike)
+                         buy_call | buy_put (single long option: long_strike only).
+    entry_price  per share: the credit received or the debit paid (> 0), 1 contract.
+    Returns the new row, or None when it wasn't written (the user's paper account is
+    off, the same position is already open for this origin, or a failed write).
+    Raises PaperRefused for input it can't book. The live copy (if the user has one)
+    follows from the row; close it with close_trade."""
+    if origin not in ORIGINS or origin == "rq":
+        raise PaperRefused("origin must be 'watchlist' (RQ trades are booked by Path B's pass)")
+    if structure not in _SIDE:
+        raise PaperRefused(f"unknown structure {structure!r}")
+    if structure in SINGLE:
+        if long_strike is None or short_strike is not None:
+            raise PaperRefused(f"{structure} takes long_strike only")
+    elif short_strike is None or long_strike is None:
+        raise PaperRefused(f"{structure} needs a short and a long strike")
+    elif not _ORDER[structure](float(short_strike), float(long_strike)):
+        raise PaperRefused(f"{structure}: strikes in the wrong order (short {short_strike}, long {long_strike})")
+    if variant not in VARIANTS:
+        raise PaperRefused(f"variant must be one of {VARIANTS}")
+    try:
+        price = round(float(entry_price), 2)
+    except (TypeError, ValueError):
+        raise PaperRefused("entry_price must be a number") from None
+    if not price > 0:
+        raise PaperRefused("entry_price must be > 0")
+    acct = await ensure_account(str(user_id))
+    if not acct or not acct.get("paper_enabled"):
+        return None
+    sym = str(symbol).upper()
+    row = {"user_id": str(user_id), "symbol": sym,
+           "session_date": session_date or datetime.now(ZoneInfo("America/New_York")).date().isoformat(),
+           "structure": structure, "kind": kind_of(structure), "variant": variant, "origin": origin,
+           "expiration": str(expiration)[:10],
+           "short_strike": None if short_strike is None else float(short_strike),
+           "long_strike": float(long_strike), "qty": 1, "entry_credit": price,
+           "entry_at": datetime.now(timezone.utc).isoformat(),
+           "entry_conf": None if confidence is None else round(float(confidence), 2),
+           "entry_spot": spot, "status": "open", "source": "live"}
+    try:
+        if not await supabase_admin.insert_unique("simmer_paper_trades", row):
+            return None                                    # already open for this origin
+    except supabase_admin.RowRefused as e:
+        log.warning("[paper] %s %s refused: %s", origin, sym, e)
+        return None
+    for _ in range(3):                                     # the booked row, with its id
+        got = await supabase_admin.select_many(
+            "simmer_paper_trades", "*",
+            {"user_id": f"eq.{user_id}", "symbol": f"eq.{sym}", "origin": f"eq.{origin}",
+             "kind": f"eq.{row['kind']}", "variant": f"eq.{variant}", "status": "eq.open"})
+        if got:
+            return got[0]
+    # booked but not read back: the 15:55 sweep still closes it
+    log.warning("[paper] %s %s booked but not read back", origin, sym)
+    return None
+
+
+async def close_trade(trade_id: str, exit_price: float, *, reason: str = "exit",
+                      spot: float | None = None) -> bool:
+    """Close one open paper trade at `exit_price` per share (the debit paid to close a
+    credit spread, or what a debit position sold for). P&L is computed here. True when
+    it closed; False if it was already closed or the write failed. Path B's own RQ
+    trades are closed by its pass — this is for the other origins."""
+    if reason not in EXIT_REASONS:
+        raise PaperRefused(f"reason must be one of {EXIT_REASONS}")
+    try:
+        price = round(float(exit_price), 2)
+    except (TypeError, ValueError):
+        raise PaperRefused("exit_price must be a number") from None
+    if price < 0:
+        raise PaperRefused("exit_price must be >= 0")
+    got = await supabase_admin.select_many("simmer_paper_trades", "*",
+                                           {"id": f"eq.{trade_id}", "status": "eq.open"})
+    if not got:
+        return False
+    t = got[0]
+    if t.get("origin") == "rq":
+        raise PaperRefused("RQ trades are closed by Path B's pass")
+    return bool(await _close(t, price, spot, reason, t["structure"], None))
+
+
 _biases_seen: dict[str, Any] = {"session": None, "biases": {}}
 
 
@@ -215,6 +328,49 @@ def _last_biases(session: str) -> dict:
     return _biases_seen["biases"] if _biases_seen["session"] == session else {}
 
 
+async def wind_down_others(provider, session: str, closing: bool, after_close: bool) -> int:
+    """Path A2's watchlist paper trades open and close through
+    open_trade/close_trade; this is their backstop, same rule as RQ: an expired one settles
+    at its expiry day's close, and every one still open is closed at 15:55 (live closes its
+    copy then too). Returns trades closed."""
+    expired_only = not closing
+    trades = await select_all(
+        "simmer_paper_trades", "*",
+        {"status": "eq.open", "source": "eq.live", "origin": "neq.rq"}, "entry_at.asc,id.asc")
+    if not trades:
+        return 0
+    chains: dict[tuple[str, str], list] = {}
+    spots: dict[str, Any] = {}
+    done = 0
+    for t in trades:
+        sym, exp_day = t["symbol"], str(t["expiration"])[:10]
+        try:
+            if exp_day < session:
+                px = await close_on(provider, sym, exp_day)
+                if px and await _close(t, intrinsic(t, px), px, "expired", t["structure"], None):
+                    done += 1
+                continue
+            if expired_only:
+                continue
+            if (sym, exp_day) not in chains:
+                chains[(sym, exp_day)] = await provider.chain(sym, exp_day) or []
+            if sym not in spots:
+                spots[sym] = (await provider.quote(sym) or {}).get("last")
+            v = mark(chains[(sym, exp_day)], t["structure"],
+                     None if t.get("short_strike") is None else float(t["short_strike"]),
+                     float(t["long_strike"]))
+            if v is None and exp_day == session and after_close and spots[sym]:
+                v = intrinsic(t, float(spots[sym]))
+            if v is None:
+                log.warning("[paper] no quote to close %s %s (%s) — retrying", sym, t["structure"], t.get("origin"))
+                continue
+            if await _close(t, v, spots[sym], "close", t["structure"], None):
+                done += 1
+        except Exception as e:                             # noqa: BLE001 — one name never stops the rest
+            log.warning("[paper] closing %s %s failed: %s", sym, t.get("origin"), e)
+    return done
+
+
 async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
     """One paper-trading pass, right after the alert fan-out. Returns trades opened + closed."""
     from .simmer_watcher import _overnight_alert_action, market_biases   # the alert's own rule
@@ -222,14 +378,15 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
     minute = now_et.hour * 60 + now_et.minute
     after_close = minute >= ch * 60 + cm
     closing = minute >= ch * 60 + cm - CLOSE_BEFORE_MIN
+    others = await wind_down_others(provider, session, closing, after_close)
     accounts = await select_all("simmer_paper_accounts", "user_id,paper_enabled", {}, "user_id.asc")
     trades = await select_all(
         "simmer_paper_trades", "*",
-        {"or": f"(status.eq.open,session_date.eq.{session})", "source": "eq.live"},
+        {"or": f"(status.eq.open,session_date.eq.{session})", "source": "eq.live", "origin": "eq.rq"},
         "entry_at.asc,id.asc")
     if accounts is None or trades is None:
         log.warning("[paper] account/trade read failed — skipping this tick")
-        return 0
+        return others
     users = sorted(str(a["user_id"]) for a in accounts)
     enabled = {str(a["user_id"]) for a in accounts if a.get("paper_enabled")}
     Key = tuple[str, str, str]
@@ -259,7 +416,7 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
             {"symbol": f"in.({','.join(sorted(rows))})", "active": "eq.true"}, "id.asc")
         if watch is None:
             log.warning("[paper] watchlist read failed — skipping this tick")
-            return 0
+            return others
         owners = {(str(w["user_id"]), str(w["symbol"]).upper())
                   for w in watch if supabase_admin.has_rq_overlay(w)}
         # Every Simmer user has an account (seeded, or made on first visit); one who
@@ -329,13 +486,13 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
         if (d and d["structure"] != TWIN.get(c_open)) or shadow_due(k):
             todo.setdefault(k[1], [])
     if not todo:
-        return 0
+        return others
     if not rows:            # closing / settling only: still stamp the bias at exit
         got = await market_biases(session, set(users))
         biases = _remember_biases(session, got) if got is not None else _last_biases(session)
     active = (now_et.hour, now_et.minute) >= combiner.BIAS_FROM
 
-    done = 0
+    done = others
     for sym, jobs in todo.items():
         row = rows.get(sym) or {}
         live = (row.get("verdict") or {}).get("live") or {}

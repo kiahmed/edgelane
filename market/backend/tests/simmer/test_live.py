@@ -42,12 +42,12 @@ class Broker:
         self.refuse: str | None = None
         self.uncertain = False
 
-    async def submit(self, h, symbol, legs, limit, closing, send_id="", preview=False):
+    async def submit(self, h, symbol, legs, limit, closing, send_id="", preview=False, kind="credit"):
         if self.refuse:
             raise live.LiveError(self.refuse, uncertain=self.uncertain)
         oid = "" if preview else f"o{len(self.sent) + 1}"
         self.sent.append({"symbol": symbol, "legs": legs, "limit": limit, "closing": closing,
-                          "preview": preview, "target": h.target, "id": oid, "send_id": send_id})
+                          "preview": preview, "target": h.target, "id": oid, "send_id": send_id, "kind": kind})
         return oid
 
     async def order_state(self, h, oid):
@@ -1023,3 +1023,114 @@ async def test_the_sweep_provider_is_only_the_fallback(env, monkeypatch):
     h = live.Handle("tradier", "T", tradier=object(), account="A")
     t = await live._test_spread_for(h, Provider())
     assert t["symbol"] == "SPY"
+
+
+# ---- one account: origins, RQ-only, debit (spec §10.6) ----------------------------------------
+async def test_the_rq_debit_twin_never_goes_live(env):
+    account(env)
+    paper(env, structure="buy_bull_call", kind="debit")
+    c = paper(env, sym="AMD")
+    await tick(env)
+    assert [o["paper_trade_id"] for o in env["orders"]] == [c["id"]]
+
+
+async def test_rq_only_is_the_default_and_skips_other_origins(env):
+    account(env)                                    # rq_only not set → on
+    paper(env, origin="watchlist", structure="buy_call", kind="debit", short_strike=None)
+    paper(env, origin="watchlist", sym="AMD")
+    await tick(env)
+    assert env["orders"] == []
+
+
+async def test_rq_only_off_copies_every_origin_credit_and_debit(env):
+    account(env)
+    env["accounts"][0]["rq_only"] = False
+    m = paper(env, origin="watchlist", structure="buy_call", kind="debit", short_strike=None, long_strike=181.0,
+              credit=1.20)
+    w = paper(env, origin="watchlist", sym="AMD")
+    await tick(env)
+    assert sorted(o["paper_trade_id"] for o in env["orders"]) == sorted([m["id"], w["id"]])
+    sent = {s["symbol"]: s for s in env["broker"].sent}
+    assert sent["NVDA"]["legs"] == [("NVDA261224C00181000", "BUY_TO_OPEN")]
+    assert sent["NVDA"]["limit"] == 1.21 and sent["NVDA"]["kind"] == "debit"   # bids 1¢ over paper
+    assert {o["origin"] for o in env["orders"]} == {"watchlist"}
+
+
+async def test_one_live_position_per_name_across_origins(env):
+    account(env)
+    env["accounts"][0]["rq_only"] = False
+    paper(env)
+    paper(env, origin="watchlist", structure="buy_put", kind="debit", short_strike=None)
+    await tick(env)
+    assert len(env["orders"]) == 1
+
+
+async def test_a_debit_vertical_opens_long_leg_first_and_exits_by_selling_lower(env):
+    account(env)
+    env["accounts"][0]["rq_only"] = False
+    t = paper(env, origin="watchlist", structure="buy_bull_call", kind="debit", short_strike=182.0,
+              long_strike=181.0, credit=0.50)
+    await tick(env)
+    sent = env["broker"].sent[0]
+    assert sent["legs"] == [("NVDA261224C00181000", "BUY_TO_OPEN"), ("NVDA261224C00182000", "SELL_TO_OPEN")]
+    assert sent["limit"] == 0.51
+    env["broker"].states["o1"] = {"status": "filled", "fill": 0.51}
+    await tick(env)
+    o = env["orders"][0]
+    t.update(status="closed", exit_debit=0.80, exit_reason="target")
+    await tick(env, 11, 0)
+    x = env["broker"].sent[-1]
+    assert x["legs"] == [("NVDA261224C00181000", "SELL_TO_CLOSE"), ("NVDA261224C00182000", "BUY_TO_CLOSE")]
+    assert x["limit"] == 0.79                                         # sells 1¢ under paper
+    limits = [x["limit"]]
+    for _ in range(live.CLOSE_STEPS_LIMIT):
+        o["close_sent_at"] = o["cancel_at"] = _iso(live.CLOSE_STEP_SEC + 1)
+        await tick(env, 11, 5)
+        env["broker"].states[o["close_order_id"]] = {"status": "cancelled", "fill": None}
+        await tick(env, 11, 5)
+        limits.append(env["broker"].sent[-1]["limit"])
+    assert limits == [0.79, 0.74, 0.69, None]                          # −0.05 a step, then market
+    env["broker"].states["o9"] = {"status": "filled", "fill": 0.70}
+    o["close_order_id"] = "o9"
+    await tick(env, 11, 6)
+    assert o["status"] == "closed" and o["pnl"] == 19.0                # (0.70 − 0.51) × 100
+
+
+def test_order_legs_and_prices_for_every_structure():
+    t = {"symbol": "SPY", "expiration": "2026-12-24", "short_strike": None, "long_strike": 600.0,
+         "structure": "buy_put", "kind": "debit"}
+    assert live.spread_legs(t, False) == [("SPY261224P00600000", "BUY_TO_OPEN")]
+    assert live.spread_legs(t, True) == [("SPY261224P00600000", "SELL_TO_CLOSE")]
+    assert live.pays("debit", False) and not live.pays("debit", True)
+    assert live.pays("credit", True) and not live.pays("credit", False)
+    assert live.exit_limit(t, 0.03, 2) == 0.01                         # never under a cent
+    h = live.Handle("tradier", "T", account="A")
+    p = live._tradier_payload(h, "SPY", live.spread_legs(t, False), 1.25, True, False, "simabc")
+    assert p["class"] == "option" and p["side"] == "buy_to_open" and p["price"] == "1.25"
+    assert p["option_symbol"] == "SPY261224P00600000" and p["tag"] == "simabc"
+
+
+async def test_waiting_behind_another_origins_position_never_restarts_the_clock(env):
+    account(env)
+    env["accounts"][0]["rq_only"] = False
+    paper(env)                                                # RQ spread: goes live
+    m = paper(env, origin="watchlist", structure="buy_call", kind="debit", short_strike=None, long_strike=181.0,
+              age=live.MIRROR_WINDOW_SEC + 60)                # booked while the RQ one held the name
+    await tick(env)
+    o = env["orders"][0]
+    o.update(status="closed", closed_at=_iso(5), origin="rq")
+    await tick(env)
+    assert [x["paper_trade_id"] for x in env["orders"]] != [o["paper_trade_id"], m["id"]]
+    assert len(env["orders"]) == 1                            # stale: not chased
+
+
+async def test_snaptrade_finds_a_single_option_by_a_plain_buy(monkeypatch):
+    rec = {"brokerage_order_id": "B1", "status": "OPEN", "action": "BUY", "time_placed": _iso(1),
+           "option_symbol": {"ticker": "NVDA  261224C00181000"}}
+
+    async def call(what, fn, **kw):
+        return [rec]
+    monkeypatch.setattr(snap, "_call", call)
+    got = await snap.find_by_legs("pu", "sec", "acc", [("NVDA261224C00181000", "BUY_TO_OPEN")],
+                                  live._now() - __import__("datetime").timedelta(minutes=5))
+    assert got == "B1"

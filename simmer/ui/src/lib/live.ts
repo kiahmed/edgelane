@@ -1,5 +1,6 @@
 // Live trading (app/simmer_live.py, spec §10): one live account per user, tested
-// before it trades; every credit spread the paper account opens is also placed there.
+// before it trades; it copies the paper account's RQ credit spreads, or (RQ tickers only off)
+// every trade the paper account takes, credit or debit (spec §10.6).
 
 export interface LiveOption {
 	key: string; // bc:<broker config id> | st:<SnapTrade account id> (house: older picks only)
@@ -26,9 +27,11 @@ export interface LiveOrder {
 	symbol: string;
 	structure: string;
 	expiration: string;
-	short_strike: number;
+	short_strike: number | null;
 	long_strike: number;
 	qty: number;
+	kind?: 'credit' | 'debit';
+	origin?: 'rq' | 'watchlist';
 	label: string;
 	status: 'opening' | 'open' | 'closing' | 'closed' | 'not_filled' | 'failed';
 	open_limit: number | null;
@@ -47,6 +50,8 @@ export interface LiveState {
 	options: LiveOption[];
 	selected: LiveSelected | null;
 	orders: LiveOrder[];
+	/** "RQ tickers only": live copies only RQ trades (default on), or every trade of any origin */
+	rq_only: boolean;
 }
 
 export const GROUP_LABEL: Record<LiveOption['group'], string> = {

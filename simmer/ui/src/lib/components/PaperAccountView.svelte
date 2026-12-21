@@ -8,6 +8,8 @@
 		maxLoss,
 		mondayOf,
 		STRUCTURE_LABEL,
+		ORIGIN_LABEL,
+		strikes,
 		summarize,
 		todayET,
 		usd,
@@ -178,10 +180,11 @@
 								<td class="pr-2 font-bold text-slate-100">
 									{t.symbol}
 									{#if t.source === 'backtest'}<span class="tag">backtest</span>{/if}
+									{#if t.origin && t.origin !== 'rq'}<span class="tag">{ORIGIN_LABEL[t.origin] ?? t.origin}</span>{/if}
 								</td>
 								<td class="pr-2 whitespace-nowrap text-slate-300">
 									{STRUCTURE_LABEL[t.structure] ?? t.structure}
-									<span class="font-mono">{t.short_strike}/{t.long_strike}</span>
+									<span class="font-mono">{strikes(t)}</span>
 									<span class="text-slate-500">· exp {exp(t.expiration)} · max loss {usd(maxLoss(t))}</span>
 								</td>
 								<td class="pr-2 text-right whitespace-nowrap">

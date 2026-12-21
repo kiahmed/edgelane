@@ -5,7 +5,9 @@ export interface PaperTrade {
 	id: string;
 	symbol: string;
 	session_date: string; // YYYY-MM-DD, the trading day it was opened
-	structure: 'sell_bull_put' | 'sell_bear_call' | 'buy_bull_call' | 'buy_bear_put';
+	structure: 'sell_bull_put' | 'sell_bear_call' | 'buy_bull_call' | 'buy_bear_put' | 'buy_call' | 'buy_put';
+	/** where it came from: rq (overnight movers, Path B) or watchlist (Path A2) */
+	origin?: 'rq' | 'watchlist';
 	/** credit spread, or its debit shadow (same direction, opened and closed with it) */
 	kind?: 'credit' | 'debit';
 	/** base = the engine's call; bias = with the user's market bias for that day */
@@ -20,7 +22,8 @@ export interface PaperTrade {
 	/** auto: how many times the bias reading changed that day before it opened */
 	bias_changes?: number | null;
 	expiration: string;
-	short_strike: number;
+	/** null for a single long option (buy_call / buy_put) */
+	short_strike: number | null;
 	long_strike: number;
 	qty: number;
 	/** price per share at entry: credit received, or debit paid for a debit spread */
@@ -31,7 +34,7 @@ export interface PaperTrade {
 	exit_debit: number | null;
 	exit_at: string | null;
 	exit_spot: number | null;
-	exit_reason: 'exit' | 'flip' | 'close' | null;
+	exit_reason: 'exit' | 'flip' | 'close' | 'stop' | 'target' | 'expired' | null;
 	exit_call: string | null;
 	pnl: number | null;
 	status: 'open' | 'closed';
@@ -134,7 +137,7 @@ export const maxLoss = (t: PaperTrade): number => {
 	const per =
 		(t.kind ?? 'credit') === 'debit'
 			? t.entry_credit
-			: Math.abs(t.short_strike - t.long_strike) - t.entry_credit;
+			: Math.abs((t.short_strike ?? t.long_strike) - t.long_strike) - t.entry_credit;
 	return Math.round(per * 100 * (t.qty || 1) * 100) / 100;
 };
 
@@ -192,11 +195,25 @@ export const STRUCTURE_LABEL: Record<string, string> = {
 	sell_bull_put: 'Bull put',
 	sell_bear_call: 'Bear call',
 	buy_bull_call: 'Bull call debit',
-	buy_bear_put: 'Bear put debit'
+	buy_bear_put: 'Bear put debit',
+	buy_call: 'Long call',
+	buy_put: 'Long put'
+};
+
+/** "180/179" for a spread, "181" for a single option. */
+export const strikes = (t: { short_strike: number | null; long_strike: number }): string =>
+	t.short_strike == null ? `${t.long_strike}` : `${t.short_strike}/${t.long_strike}`;
+
+export const ORIGIN_LABEL: Record<string, string> = {
+	rq: 'RQ',
+	watchlist: 'Watchlist'
 };
 
 export const EXIT_LABEL: Record<string, string> = {
 	exit: 'Exit alert',
 	flip: 'Call flipped',
-	close: 'End of day'
+	close: 'End of day',
+	stop: 'Stop',
+	target: 'Target',
+	expired: 'Expired'
 };
