@@ -175,3 +175,16 @@ async def test_closed_boot_with_nothing_saved_reads_once(monkeypatch, tmp_path):
         await poller.poll_loop(Cal(boom=True), None, s)
     assert calls == [False]
     assert (tmp_path / "matrix_last_snapshot.json").exists()
+
+
+def test_snapshot_path_with_the_real_settings_view(monkeypatch, tmp_path):
+    """poll_loop gets main._settings_view, which has no db_path_expanded: the
+    path must come from the process settings, not silently be None."""
+    from app import main
+    view = main._settings_view(SimpleNamespace(
+        symbols=["SPX"], poll_interval_sec=20, market_hours_tz="America/New_York",
+        market_open="09:30", market_close="16:00", width_preferences=[], tradier_env="x",
+        level_feed_enabled=True), False, "production")
+    monkeypatch.setattr("app.config.get_settings",
+                        lambda: SimpleNamespace(db_path_expanded=tmp_path / "market.duckdb"))
+    assert poller._last_snapshot_path(view) == tmp_path / "matrix_last_snapshot.json"

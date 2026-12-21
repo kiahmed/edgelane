@@ -150,9 +150,16 @@ def matrix_market_state(session: tuple[time, time] | None, now: datetime) -> tup
 # The chain + quotes are kept too, so /internal/feed still serves the last
 # session off-hours (the level admin's prior-close typo check needs it).
 def _last_snapshot_path(settings):
+    # the poller gets main._settings_view (a SimpleNamespace without the DB
+    # path), so fall back to the process settings — never silently skip
+    base = getattr(settings, "db_path_expanded", None)
     try:
-        return settings.db_path_expanded.with_name("matrix_last_snapshot.json")
-    except Exception:                                            # noqa: BLE001
+        if base is None:
+            from .config import get_settings
+            base = get_settings().db_path_expanded
+        return base.with_name("matrix_last_snapshot.json")
+    except Exception as e:                                       # noqa: BLE001
+        log.warning("no path for the last snapshot: %s", e)
         return None
 
 
