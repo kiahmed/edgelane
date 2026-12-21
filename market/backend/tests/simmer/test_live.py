@@ -157,6 +157,8 @@ def env(monkeypatch):
             return "unknown", None
         return ("found", got[send_id]) if send_id in got else ("absent", None)
     monkeypatch.setattr(live, "find_sent", find_sent)
+    from app import simmer_runner
+    monkeypatch.setattr(simmer_runner, "may_act", lambda: not st.get("no_lease"))
 
     async def held_contracts(h):
         if st.get("positions") == "error":
@@ -933,3 +935,29 @@ async def test_the_snaptrade_account_list_is_cached_briefly(monkeypatch):
     snap.forget_accounts("p")
     await snap.accounts("p", "s")
     assert calls == ["p", "p", "p"]
+
+
+async def test_a_process_without_the_lease_sends_nothing(env):
+    account(env)
+    paper(env)
+    env["no_lease"] = True
+    await tick(env)
+    assert [x for x in env["broker"].sent if not x["preview"]] == []
+    o = env["orders"][0]
+    assert not o.get("send_id") and not o.get("open_order_id")       # nothing in flight
+    o["created_at"] = _iso(live.ENTRY_WAIT_SEC + 5)
+    env["no_lease"] = False
+    await tick(env)
+    assert o["status"] == "failed" and o["error"] == "entry never sent"   # skipped, never sent late
+
+
+async def test_an_exit_waits_for_the_lease(env):
+    t, o = await _opened(env)
+    t.update(status="closed", exit_debit=0.20)
+    env["no_lease"] = True
+    sent = len(env["broker"].sent)
+    await tick(env, 11, 0)
+    assert len(env["broker"].sent) == sent and o["status"] == "open"
+    env["no_lease"] = False
+    await tick(env, 11, 0)
+    assert o["status"] == "closing" and o["close_order_id"]

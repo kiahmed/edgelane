@@ -518,6 +518,10 @@ async def _send(o: dict, h: Handle, kind: str, limit: Optional[float], reason: s
     The send id is saved BEFORE the order goes out (no save → no send). Returns
     "sent" | "refused" | "uncertain" | "unsaved"."""
     import uuid
+    from . import simmer_runner
+    if not simmer_runner.may_act():    # a process that lost the single-runner lease never sends
+        log.warning("[live] %s %s not sent: this process doesn't hold the Simmer lease", o["symbol"], kind)
+        return "unsaved"
     send_id = str(uuid.uuid4())
     now = _now().isoformat()
     pre = {"send_id": send_id, "send_kind": kind, "send_at": now}
