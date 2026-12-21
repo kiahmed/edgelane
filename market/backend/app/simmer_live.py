@@ -529,6 +529,9 @@ async def _send(o: dict, h: Handle, kind: str, limit: Optional[float], reason: s
         pre.update(close_reason=reason, exit_started_at=o.get("exit_started_at") or now)
     if not await _update(o, pre):
         return "unsaved"
+    if not simmer_runner.may_act():    # lost the lease during the save: send nothing. The saved
+        log.warning("[live] %s %s not sent: lost the Simmer lease", o["symbol"], kind)
+        return "unsaved"               # send_id → the next holder finds it absent and resolves it
     legs = spread_legs(o, kind == "close")
     try:
         oid = await submit(h, o["symbol"], legs, limit, closing=kind == "close", send_id=send_id)

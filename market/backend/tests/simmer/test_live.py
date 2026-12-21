@@ -961,3 +961,25 @@ async def test_an_exit_waits_for_the_lease(env):
     env["no_lease"] = False
     await tick(env, 11, 0)
     assert o["status"] == "closing" and o["close_order_id"]
+
+
+async def test_a_lease_lost_during_the_save_sends_nothing(env, monkeypatch):
+    t, o = await _opened(env)
+    t.update(status="closed", exit_debit=0.20)
+    real = live._update
+
+    async def update(row, values):                 # the lease is lost while the send id is saved
+        ok = await real(row, values)
+        if values.get("send_id"):
+            env["no_lease"] = True
+        return ok
+    monkeypatch.setattr(live, "_update", update)
+    sent = len(env["broker"].sent)
+    await tick(env, 11, 0)
+    assert len(env["broker"].sent) == sent and o["send_id"]            # saved, not sent
+    monkeypatch.setattr(live, "_update", real)
+    env["no_lease"] = False
+    o["send_at"] = _iso(live.CLOSE_STEP_SEC + 1)
+    await tick(env, 11, 1)                                             # next holder: absent → cleared
+    await tick(env, 11, 1)                                             # … and sent once
+    assert o["close_order_id"] and len(env["broker"].sent) == sent + 1
