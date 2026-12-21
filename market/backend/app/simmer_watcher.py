@@ -1460,6 +1460,166 @@ async def _email_readiness_alert(user_id: str, env: dict) -> bool:
         return False
 
 
+# ── Ready picks → the user's one paper account (docs/simmer_path_a_spec.md Part I) ──
+# A NEW `ready` alert for a user books the pick's own credit spread into their shared
+# paper account (origin 'watchlist'); the `exit` alert that replaces it closes that
+# trade. Anything still open is closed by simmer_paper's 15:55 backstop
+# (wind_down_others). Never raises.
+# Fill model = Path B's own (simmer_paper.mark): every leg at its bid/ask mid, net,
+# rounded to the cent — entry is the credit to open, exit the debit to close, both
+# off this sweep's book — so watchlist and RQ trades are priced the same way.
+# Never stalls the sweep: each paper job is time-boxed as a whole (PAPER_TIMEOUT_SEC),
+# and the first timeout or failure in a sweep trips a breaker that skips paper for the
+# rest of that sweep with ONE warning (reset at the top of process_alerts). So a slow
+# or down database costs the sweep at most ~one timeout, never N users × timeouts.
+# The paper slot is one OPEN trade per (user, symbol, kind, variant, origin), so a
+# second watchlist credit on the same name (another pinned expiry) is simply not
+# booked — open_trade returns None. Path A2's own watchlist trades are debit-only
+# (the 'debit' slot), so they never collide with these.
+PAPER_TIMEOUT_SEC = 10.0
+# Engine structure → shared-account structure. An iron condor has no equivalent there
+# (and both of its sides would need the single credit slot), so it isn't booked.
+_PAPER_STRUCTURE = {"bull_put": "sell_bull_put", "bear_call": "sell_bear_call"}
+_paper_tripped = False          # per-sweep breaker, see above
+
+
+def _paper_reset() -> None:
+    """Re-arm the paper breaker — once per sweep, at the top of process_alerts."""
+    global _paper_tripped
+    _paper_tripped = False
+
+
+async def _paper_run(what: str, job) -> None:
+    """Run one paper job (a no-arg coroutine function) under the time box + breaker."""
+    global _paper_tripped
+    if _paper_tripped:
+        return
+    try:
+        await asyncio.wait_for(job(), PAPER_TIMEOUT_SEC)
+    except asyncio.CancelledError:
+        raise
+    except simmer_paper.PaperRefused as e:   # this one pick's input — not an outage
+        log.warning("[sweep-paper] %s refused: %s", what, e)
+    except Exception as e:                   # noqa: BLE001 — timeout / database down
+        _paper_tripped = True
+        log.warning("[sweep-paper] %s failed (%s) — paper skipped for the rest of this sweep",
+                    what, e or type(e).__name__)
+
+
+async def _paper_window_open(now_et: datetime | None = None) -> bool:
+    """True inside today's regular session up to the paper backstop: the market open now
+    (state.market_open and ≥ 09:30 ET — never a stale last-session price), and no new
+    trade from 5 minutes before the real close (13:00 on a half day, none on a holiday),
+    since simmer_paper would only buy it straight back. The calendar read is cached per day."""
+    now_et = now_et or datetime.now(_EASTERN)
+    if not state.market_open or (now_et.hour, now_et.minute) < (9, 30):
+        return False
+    ch, cm = await simmer_paper.session_close(state.provider, now_et.date().isoformat())
+    return now_et.hour * 60 + now_et.minute < ch * 60 + cm - simmer_paper.CLOSE_BEFORE_MIN
+
+
+# Ready alerts raised while the paper window was shut (before the open, the last 5 min,
+# a holiday): (user_id, key) → the alert's pick. The alert won't re-fire, and a signal
+# executes as is, so each is booked at the FIRST sweep with the window open — at that
+# sweep's live prices — if the pick is still ready with the same structure; otherwise it
+# is dropped. In memory: a restart drops them (nothing was booked, nothing to close).
+_paper_pending: dict[tuple[str, str], dict] = {}
+
+
+async def _paper_open_pending(results: dict[str, dict]) -> None:
+    """Book the pending picks that are still ready (see `_paper_pending`)."""
+    today = datetime.now(_EASTERN).date().isoformat()
+    for (uid, key), pick in list(_paper_pending.items()):
+        if _paper_tripped:
+            return                                        # breaker open: keep them for the next sweep
+        if key not in state.alert_states or str(pick.get("expiration") or "") < today:
+            _paper_pending.pop((uid, key), None)          # name gone / expired
+            continue
+        env = results.get(key)
+        if env is None:
+            continue                                      # not swept this time — keep it
+        still = ((state.alert_states.get(key) or {}).get("state") == "ready"
+                 and not env.get("veto_reasons") and env.get("structure") == pick["structure"])
+        _paper_pending.pop((uid, key), None)
+        if still:      # re-parks itself if the window is still shut
+            await _paper_open(uid, {**env, "strikes": pick["strikes"]})
+
+
+def _paper_mark(symbol: str, expiration: str | None, structure: str,
+                short: float, long_: float) -> float | None:
+    """Path B's fill price for these legs on this sweep's book (see the fill model above)."""
+    chain = state.chain_by_key.get(_key(symbol, expiration))
+    return simmer_paper.mark(chain, structure, short, long_) if chain else None
+
+
+async def _paper_open(user_id: str, env: dict) -> None:
+    """Book a just-alerted ready pick for one user: the alert's credit spread, 1 contract,
+    at Path B's mid fill. open_trade skips users whose paper account is off."""
+    symbol = str(env.get("symbol") or "").upper()
+    expiration = _iso_date(env.get("expiration"))
+    structure = _PAPER_STRUCTURE.get(env.get("structure"))
+    strikes = env.get("strikes") or {}
+    short, long_ = _num(strikes.get("short")), _num(strikes.get("long"))
+    if structure is None or short is None or long_ is None:
+        return
+    price = _paper_mark(symbol, expiration, structure, short, long_)
+    if price is None:
+        price = _num(env.get("credit_mid"))   # same mid, as the engine read it this sweep
+
+    async def job() -> None:
+        if not await _paper_window_open():    # park it for the first open sweep
+            _paper_pending[(user_id, _key(symbol, expiration))] = {
+                "structure": env.get("structure"), "strikes": {"short": short, "long": long_},
+                "expiration": expiration}
+            return
+        row = await simmer_paper.open_trade(
+            user_id, symbol, origin="watchlist", structure=structure, expiration=expiration,
+            entry_price=price, short_strike=short, long_strike=long_,
+            spot=_num(env.get("spot")), confidence=_num(env.get("score")))
+        if row:
+            log.info("[sweep-paper] opened %s %s for %s at %s", symbol, structure, user_id,
+                     row.get("entry_credit"))
+    await _paper_run(f"open {symbol} for {user_id}", job)
+
+
+async def _paper_close(user_id: str, env: dict, alert_structure: str | None,
+                       alert_strikes: Any) -> None:
+    """Close the user's watchlist paper trade for the pick their `ready` alert showed —
+    matched on its exact legs and expiry, so another watchlist trade on the name is left
+    alone — at Path B's mid debit to close those legs on this sweep's book. No price
+    (legs not on the book) leaves it to the 15:55 backstop."""
+    symbol = str(env.get("symbol") or "").upper()
+    expiration = _iso_date(env.get("expiration"))
+    structure = _PAPER_STRUCTURE.get(alert_structure or "")
+    _paper_pending.pop((user_id, _key(symbol, expiration)), None)   # exited before booking
+    try:
+        short, long_ = float(alert_strikes["short"]), float(alert_strikes["long"])
+    except (KeyError, TypeError, ValueError):
+        return
+    if structure is None:
+        return
+
+    async def job() -> None:
+        trades = await supabase_admin.select_many(
+            "simmer_paper_trades", "id,short_strike,long_strike",
+            {"user_id": f"eq.{user_id}", "symbol": f"eq.{symbol}", "origin": "eq.watchlist",
+             "structure": f"eq.{structure}", "expiration": f"eq.{expiration}",
+             "status": "eq.open"})
+        mine = [t for t in trades or []
+                if _num(t.get("short_strike")) == short and _num(t.get("long_strike")) == long_]
+        if not mine:
+            return
+        cost = _paper_mark(symbol, expiration, structure, short, long_)
+        if cost is None:
+            log.warning("[sweep-paper] no quote to close %s %s for %s — left to the 15:55 close",
+                        symbol, structure, user_id)
+            return
+        for t in mine:
+            await simmer_paper.close_trade(str(t["id"]), max(cost, 0.0), reason="exit",
+                                           spot=_num(env.get("spot")))
+    await _paper_run(f"close {symbol} for {user_id}", job)
+
+
 async def fanout_alert(env: dict, regime: dict | None,
                        done: set[str] | None = None) -> int | None:
     """Write `simmer_alerts` rows via the service-role key (deliberately no RLS
@@ -1531,6 +1691,10 @@ async def fanout_alert(env: dict, regime: dict | None,
             return None
         written += 1 if ok else 0
         done.add(str(uid))
+        # A NEW ready alert is the paper entry too (once per alert: the dedup above
+        # already skipped users who hold one). Best-effort and time-boxed.
+        if ok:
+            await _paper_open(str(uid), env)
         # Opt-in per user (notify_email), best-effort — never let it break fanout.
         # Dedup is inherited from the open-alert guard above: exactly one email per
         # outstanding alert, even if the user never acknowledges.
@@ -1618,7 +1782,7 @@ async def fanout_exit_alert(env: dict, exit_band: float) -> int | None:
     cur_decision = env.get("decision")
     vetoed = bool(env.get("veto_reasons"))
     rows = await supabase_admin.select_many(
-        "simmer_alerts", "id,user_id,structure",
+        "simmer_alerts", "id,user_id,structure,strikes:payload->strikes",   # strikes: paper close
         {"symbol": f"eq.{symbol}", "expiration": f"eq.{expiration}", "state": "eq.ready",
          "replaced_at": "is.null"})
     if rows is None and _db_configured():
@@ -1666,6 +1830,9 @@ async def fanout_exit_alert(env: dict, exit_band: float) -> int | None:
         if ok is None:
             return None
         written += 1 if ok else 0
+        # The exit is the paper exit: close the trade this alert opened. Also when the
+        # exit row was already there (a resumed pass) — closing is idempotent.
+        await _paper_close(str(row.get("user_id")), env, prev_structure, row.get("strikes"))
     if written:
         log.info("[exit] replaced %d ready alert(s) for %s@%s (now %s)",
                  written, symbol, expiration, cur_decision)
@@ -2034,6 +2201,7 @@ async def process_alerts(results: dict[str, dict], regime: dict | None,
     drift = simmer_config.readiness_drift()
     exit_band = threshold - float(drift.get("exit_margin", HYSTERESIS_MARGIN))
     await _finish_marking()
+    _paper_reset()           # paper breaker: re-armed once per sweep
     db_down = False          # first failure stops alert writes for this sweep; the next resumes
     for key, env in results.items():
         try:
@@ -2076,6 +2244,14 @@ async def process_alerts(results: dict[str, dict], regime: dict | None,
     if db_down:
         log.warning("alerts: database unavailable — stopped, resuming on the next sweep")
         return
+    # Paper: book ready picks parked while the paper window was shut (after the exits
+    # above, so a pick that exited is never booked).
+    try:
+        await _paper_open_pending(results)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("pending paper bookings failed")
     # Feature B: refresh the inline erosion chip on every open alert (not an alert).
     try:
         await update_erosion_chips(results)

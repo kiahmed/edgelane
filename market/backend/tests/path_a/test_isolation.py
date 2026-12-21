@@ -4,7 +4,10 @@ Static AST scan of every module under `app/path_a/**`. Fails when a module:
 1. imports Path B code outside the allow-list (C1) —
    allowed: `simmer_premium_tracker.{pick_otm_side, premium_map, volume_map,
    mean_ratio, classify_premium}` (by name, `from … import …` only),
-   `simmer_llm.make_llm`, and the v1 modules Path A owns
+   `simmer_llm.make_llm`, `simmer_paper.{open_trade, close_trade, PaperRefused}`
+   (the shared per-user paper account — owner decision 2026-12-21: Path A books
+   its paper trades there, origin "watchlist"; by name, `from … import …` only,
+   nothing else from that module), and the v1 modules Path A owns
    (`simmer_news`, `simmer_catalysts`, `simmer_calendar`, `simmer_engine`).
    Any other `app.simmer_*` import fails — including `simmer_watcher` — until a
    reviewer adds it to `REVIEWED_SHARED` below;
@@ -12,7 +15,8 @@ Static AST scan of every module under `app/path_a/**`. Fails when a module:
    `simmer_watchlist`, `simmer_live*` — through a supabase_admin write helper,
    a Path B-specific writer, an RPC named for a Path B table, SQL text, or an
    HTTP POST/PATCH/PUT/DELETE (also `.request("POST", …)`) whose URL names a
-   Path B table after any "/";
+   Path B table after any "/" (the allowed `simmer_paper` calls write
+   `simmer_paper_trades` inside that module, not here);
 3. could trade (§13 P0: no trading of any kind): imports broker / order code
    (`simmer_live`, `simmer_snaptrade`, order builders, broker clients, any
    `*place_order*` name), calls any `*place_order*` function, or contains a
@@ -44,6 +48,8 @@ PREMIUM_ALLOWED = frozenset({"pick_otm_side", "premium_map", "volume_map", "mean
                              "classify_premium"})
 LLM_ALLOWED = frozenset({"make_llm"})
 LLM_MODULES = frozenset({"simmer_llm", "simmer_llm.factory"})
+# The shared paper account's booking API — exactly these names, nothing else.
+PAPER_ALLOWED = frozenset({"open_trade", "close_trade", "PaperRefused"})
 # Non-Path-B simmer_* modules a reviewer has cleared for Path A to import. Empty
 # on purpose: add a module here only after checking it is platform code.
 REVIEWED_SHARED: frozenset[str] = frozenset()
@@ -107,6 +113,11 @@ def _check_module(target: str, names: list[str] | None, where: str) -> list[str]
         if names is not None and target == top and set(names) <= PREMIUM_ALLOWED:
             return out
         return out + [f"{where}: simmer_premium_tracker beyond the allow-list "
+                      f"({names or 'module import'})"]
+    if top == "simmer_paper":
+        if names is not None and target == top and set(names) <= PAPER_ALLOWED:
+            return out
+        return out + [f"{where}: simmer_paper beyond open_trade/close_trade/PaperRefused "
                       f"({names or 'module import'})"]
     if top == "simmer_llm":
         if names is not None and target in LLM_MODULES and set(names) <= LLM_ALLOWED:
@@ -303,7 +314,14 @@ def test_no_path_a_module_shadows_a_path_b_name():
     "from app.simmer_watcher import overnight_loop",
     "from ... import simmer_watcher",                       # relative, from app.path_a.lab.x
     "from app.simmer_overnight import run",
-    "from app.simmer_paper import open_trade",
+    "from app.simmer_paper import ensure_account",
+    "from app.simmer_paper import open_trade, run",
+    "from app.simmer_paper import _close",
+    "from app.simmer_paper import select_all",
+    "import app.simmer_paper",
+    "from app import simmer_paper",
+    "from app.simmer_paper.x import open_trade",
+    "import importlib\nimportlib.import_module('app.simmer_paper')",
     "from app.simmer_market_direction import read",
     "from app.simmer_relativeqs import fetch",
     "from app.simmer_live import mirror",
@@ -327,6 +345,8 @@ def test_scanner_flags_forbidden_imports(src):
     "from app.simmer_premium_tracker import mean_ratio, classify_premium",
     "from app.simmer_llm import make_llm",
     "from app.simmer_llm.factory import make_llm",
+    "from app.simmer_paper import open_trade, close_trade, PaperRefused",
+    "async def f():\n    from app.simmer_paper import close_trade",
     "from app.simmer_news import fetch_news",
     "import app.simmer_calendar",
     "from app import simmer_catalysts, simmer_engine",

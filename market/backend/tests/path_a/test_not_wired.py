@@ -1,5 +1,6 @@
-"""P0 is offline: nothing in app/path_a is started by main.py or mounted as a route
-(spec §3 C2 — the one main.py line comes with P1, by the owner's go)."""
+"""Path A is wired in exactly one place (spec §3 C2; P2 "wire"): main.py imports
+`app.path_a.wiring` (the lifespan's single start call) and `app.path_a.api` (the
+router). No route module and no other module outside app/path_a references it."""
 import re
 from pathlib import Path
 
@@ -10,19 +11,31 @@ _REF = re.compile(r"(\bfrom\s+\.{0,2}(app\.)?path_a\b|\bimport\s+(app\.)?path_a\
 
 APP = Path(__file__).resolve().parents[2] / "app"
 
-
-def test_main_and_routes_do_not_reference_path_a():
-    offenders = []
-    for f in [APP / "main.py", *sorted((APP / "routes").glob("*.py"))]:
-        if _REF.search(f.read_text()):
-            offenders.append(f.name)
-    assert offenders == [], f"Path A is wired in before P1: {offenders}"
+# main.py's whole Path A surface, line for line.
+MAIN_ALLOWED = {
+    "from .path_a import wiring as path_a_wiring",
+    "from .path_a import api as path_a_api  # noqa: E402",
+}
 
 
-def test_no_non_path_a_module_imports_path_a():
+def _ref_lines(text: str) -> list[str]:
+    return [ln.strip() for ln in text.splitlines() if _REF.search(ln)]
+
+
+def test_routes_do_not_reference_path_a():
+    offenders = [f.name for f in sorted((APP / "routes").glob("*.py"))
+                 if _REF.search(f.read_text())]
+    assert offenders == [], offenders
+
+
+def test_main_references_path_a_only_through_wiring_and_api():
+    assert set(_ref_lines((APP / "main.py").read_text())) == MAIN_ALLOWED
+
+
+def test_no_other_non_path_a_module_imports_path_a():
     offenders = []
     for f in APP.rglob("*.py"):
-        if "path_a" in f.parts:
+        if "path_a" in f.parts or f == APP / "main.py":
             continue
         if _REF.search(f.read_text()):
             offenders.append(str(f.relative_to(APP)))

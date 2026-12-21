@@ -394,6 +394,8 @@ def _reset_watcher_state():
         sw.state.outcomes_recorded = 0
         sw.state.last_iv_history_date = None
         sw.state.market_open = False
+        sw._paper_pending.clear()          # ready picks parked for paper (sweep → paper)
+        sw._paper_tripped = False          # the per-sweep paper breaker
 
     _reset()
     yield

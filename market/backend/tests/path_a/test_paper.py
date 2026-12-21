@@ -1,5 +1,7 @@
-"""Path A paper account (spec §5A steps 5–7, §5C, §8.3): fills, incremental
-exits (parity with playbook.simulate_exits), P&L, TCA, persistence."""
+"""Path A paper (spec §5A steps 5–7, §5C, §8.3): fills, incremental exits
+(parity with playbook.simulate_exits), booking into the shared per-user paper
+account (one row per watchlist user, closed once at the average exit), P&L, TCA,
+persistence of the exit state."""
 from __future__ import annotations
 
 import random
@@ -9,9 +11,13 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from app.path_a.contracts import Decision, EventType, ExitPlan
-from app.path_a.paper import ExitEngine, PaperAccount, PaperTrade, run_path
-from app.path_a.playbook import simulate_exits
+from app.path_a.paper import (
+    ExitEngine, PaperAccount, PaperTrade, average_exit, run_path, shared_reason, structure_for,
+)
+from app.path_a.playbook import Fill, simulate_exits
 from app.path_a.plays import OptionLeg, PlayIdea
+from app.path_a.store import shape
+from tests.path_a.fake_book import FakeBook, users
 
 ET = ZoneInfo("America/New_York")
 T0 = datetime(2026, 12, 15, 10, 0, tzinfo=ET)
@@ -29,31 +35,25 @@ def idea(ask=2.00, bid=1.96, contracts=2, legs=1, premarket=False) -> PlayIdea:
     if legs == 2:
         ls.append(OptionLeg("NVDA261218C00104000", 104.0, "call", "2026-12-18", "sell", 0.5, 0.52))
     return PlayIdea(ticker="NVDA", play_type="long_call", direction="up", legs=ls,
-                    bid=bid, ask=ask, mid=round((bid + ask) / 2, 4), contracts=contracts,
-                    premarket=premarket, max_spread_pct=0.10)
+                    expiration="2026-12-18", bid=bid, ask=ask, mid=round((bid + ask) / 2, 4),
+                    contracts=contracts, premarket=premarket, max_spread_pct=0.10, spot=100.4)
 
 
 class FakeStore:
-    def __init__(self, fail=False):
-        self.accounts: dict[str, dict] = {}
+    """pa_paper_trades only. `shaped` stores rows as PathAStore does (extra keys
+    under `detail`, JSON-safe)."""
+
+    def __init__(self, fail=False, shaped=False):
         self.trades: dict[str, dict] = {}
         self.writes = 0
         self.fail = fail
-
-    async def upsert_paper_account(self, row):
-        if self.fail:
-            return False
-        self.accounts[row["account_key"]] = dict(row)
-        return True
-
-    async def load_paper_account(self, key):
-        return self.accounts.get(key)
+        self.shaped = shaped
 
     async def upsert_paper_trade(self, row):
         self.writes += 1
         if self.fail:
             return False
-        self.trades[row["trade_id"]] = dict(row)
+        self.trades[row["trade_id"]] = shape("pa_paper_trades", row) if self.shaped else dict(row)
         return True
 
     async def load_open_paper_trades(self, key):
@@ -61,9 +61,9 @@ class FakeStore:
                 if r["account_key"] == key and r["status"] == "open"]
 
 
-def ids():
-    n = iter(range(1, 1000))
-    return lambda: f"t{next(n)}"
+def account(store=None, settings=None, who=("u1",), book=None) -> PaperAccount:
+    return PaperAccount(store, settings=settings, users_for=users(*who),
+                        book=book if book is not None else FakeBook())
 
 
 # ------------------------------------------------------- parity with P0 ----
@@ -110,10 +110,12 @@ def test_engine_matches_simulate_exits_on_random_paths():
         assert simulate_exits(path, entry, plan, **kw) == run_path(path, entry, plan, **kw)
 
 
-async def test_paper_account_matches_simulate_exits_on_the_same_premium_path():
+async def test_paper_account_matches_simulate_exits_and_books_the_ladder_pnl():
     """The live account, fed bid updates, books what simulate_exits says on the
-    bid path (exits are marked on the bid)."""
-    acct = PaperAccount(None, settings=NOFEE, id_factory=ids())
+    bid path (exits are marked on the bid); the shared row is closed once, at the
+    contract-weighted average exit, so its P&L is the ladder's."""
+    book = FakeBook()
+    acct = account(settings=NOFEE, book=book)
     t = await acct.open(idea(), dec(), bid=1.96, ask=2.00, ts=T0, plan=PLAN,
                         session_close=CLOSE)
     assert t is not None
@@ -123,35 +125,57 @@ async def test_paper_account_matches_simulate_exits_on_the_same_premium_path():
         ts = T0 + timedelta(minutes=i + 1)
         await acct.on_premium(t.trade_id, ts=ts, bid=b, ask=b + 0.05, keep_runner=True)
         path.append((i + 1.0, b))
+        if t.is_open:
+            assert book.closes == []                     # partial rungs stay internal
     ref = simulate_exits(path, 2.00, PLAN, keep_runner=True, validate_within_min=5.0,
                          hard_exit_min=(CLOSE - timedelta(minutes=5) - T0).total_seconds() / 60,
-                         contracts=2)
+                         contracts=1)
     assert t.status == "closed" and t.exit_reason == "trail"
+    assert [f.reason for f in t.engine.fills][:2] == ["tp1", "tp2"]
     assert t.engine.fills == ref.fills
     assert (t.realised_pct, t.realised_usd) == (ref.realised_pct, ref.realised_usd)
     assert (t.max_gain_pct, t.captured_ratio) == (ref.max_gain_pct, ref.captured_ratio)
-    assert acct.cash == pytest.approx(25_000 + ref.realised_usd)
+    (c,) = book.closes
+    avg = sum(f.price * f.fraction for f in ref.fills)
+    assert c["trade_id"] == t.trade_id and c["reason"] == "target"
+    assert c["exit_price"] == pytest.approx(avg)
+    assert book.rows[t.trade_id]["pnl"] == pytest.approx(ref.realised_usd, abs=0.5)
+    assert t.shared_closed == {t.trade_id: True}
 
 
 # ----------------------------------------------------------------- open ----
 
-async def test_open_fills_at_the_ask_with_tca():
-    store = FakeStore()
-    acct = PaperAccount(store, id_factory=ids())
+async def test_open_books_one_shared_row_per_watchlist_user_with_tca():
+    store, book = FakeStore(), FakeBook(paper_off={"u2"})
+    acct = account(store, who=("u1", "u2", "u3", "u1"), book=book)
     news = T0 - timedelta(minutes=3)
     t = await acct.open(idea(), dec(), bid=1.96, ask=2.00, ts=T0 + timedelta(seconds=20),
                         plan=PLAN, session_close=CLOSE,
                         tca={"news_at": news, "detected_at": T0 - timedelta(seconds=40)},
                         event_type=EventType.EARNINGS)
+    assert [o["user_id"] for o in book.opens] == ["u1", "u2", "u3"]      # de-duplicated
+    o = book.opens[0]
+    assert (o["symbol"], o["origin"], o["structure"], o["expiration"], o["entry_price"],
+            o["short_strike"], o["long_strike"], o["spot"], o["confidence"],
+            o["session_date"], o["variant"]) == (
+        "NVDA", "watchlist", "buy_call", "2026-12-18", 2.0, None, 100.0, 100.4, 85,
+        "2026-12-15", "base")
+    assert t.shared == {"u1": "s1", "u3": "s2"}            # u2's paper is off
+    assert t.trade_id == "s1" and t.contracts == 1 and t.structure == "buy_call"
     assert t.entry_premium == 2.00 and t.entry_mid == 1.98
     assert t.tca["slippage_vs_mid"] == pytest.approx(0.02 / 1.98, rel=1e-4)
     assert t.tca["news_to_fill_s"] == 200.0 and t.tca["detected_to_fill_s"] == 60.0
     assert t.tca["decided_to_fill_s"] == 20.0
+    assert t.tca["sized_contracts"] == 2 and t.tca["users_booked"] == 2
     assert t.event_type == "earnings" and t.shadow is True
-    assert acct.cash == pytest.approx(25_000 - 400 - 2 * 0.65)
-    assert store.trades["t1"]["status"] == "open"
-    assert store.accounts["path_a"]["open_trades"] == 1
+    assert store.trades["s1"]["status"] == "open" and store.trades["s1"]["shared"] == t.shared
     assert acct.open_count() == 1 and acct.trades_today("NVDA", date(2026, 12, 15)) == 1
+    # closing closes every user's row once, same price and reason
+    await acct.close_all(T0 + timedelta(minutes=2), marks={t.trade_id: (2.4, 2.45)})
+    assert [(c["trade_id"], c["exit_price"], c["reason"]) for c in book.closes] == [
+        ("s1", 2.4, "close"), ("s2", 2.4, "close")]
+    assert {r["status"] for r in book.rows.values()} == {"closed"}
+    assert {r["pnl"] for r in book.rows.values()} == {40.0}
 
 
 @pytest.mark.parametrize("bid,ask,ts,why", [
@@ -163,33 +187,69 @@ async def test_open_fills_at_the_ask_with_tca():
     (1.96, 2.0, datetime(2026, 12, 15, 9, 20, tzinfo=ET), "09:30"),
 ])
 async def test_open_rejects_untradable_quotes(bid, ask, ts, why):
-    acct = PaperAccount(None)
+    book = FakeBook()
+    acct = account(book=book)
     d = dec(ts=min(ts, T0))
     assert await acct.open(idea(), d, bid=bid, ask=ask, ts=ts, plan=PLAN,
                            session_close=CLOSE) is None
-    assert why in acct.last_reject
+    assert why in acct.last_reject and book.opens == []
 
 
-async def test_open_rejects_skipped_ideas_second_trade_and_short_cash():
-    acct = PaperAccount(None, settings={"starting_cash": 300.0})
+async def test_open_rejects_skipped_ideas_second_trade_and_nobody_to_book_for():
+    acct = account()
     i = idea()
     i.skip_reason = "OI"
     assert await acct.open(i, dec(), bid=1.96, ask=2.0, ts=T0, plan=PLAN,
                            session_close=CLOSE) is None
     assert "skipped" in acct.last_reject
     assert await acct.open(idea(), dec(), bid=1.96, ask=2.0, ts=T0, plan=PLAN,
-                           session_close=CLOSE) is None
-    assert "cash" in acct.last_reject
-    acct = PaperAccount(None)
-    assert await acct.open(idea(), dec(), bid=1.96, ask=2.0, ts=T0, plan=PLAN,
                            session_close=CLOSE)
     assert await acct.open(idea(), dec(), bid=1.96, ask=2.0, ts=T0, plan=PLAN,
                            session_close=CLOSE) is None
     assert "already" in acct.last_reject
+    # nobody holds it / no user list wired / the user list fails
+    for a in (account(who=()), PaperAccount(None, book=FakeBook())):
+        assert await a.open(idea(), dec(), bid=1.96, ask=2.0, ts=T0, plan=PLAN,
+                            session_close=CLOSE) is None
+        assert "no watchlist user" in a.last_reject and a.trades == {}
+
+    async def boom(ticker):
+        raise RuntimeError("db down")
+    a = PaperAccount(None, users_for=boom, book=FakeBook())
+    assert await a.open(idea(), dec(), bid=1.96, ask=2.0, ts=T0, plan=PLAN,
+                        session_close=CLOSE) is None
+    assert "no watchlist user" in a.last_reject
+
+
+async def test_nothing_booked_means_no_position():
+    """Paper off / slot taken / write failing for every user → no Path A trade."""
+    book = FakeBook(paper_off={"u1"}, fail_open={"u2"})
+    acct = account(who=("u1", "u2"), book=book)
+    assert await acct.open(idea(), dec(), bid=1.96, ask=2.0, ts=T0, plan=PLAN,
+                           session_close=CLOSE) is None
+    assert "no shared paper row" in acct.last_reject
+    assert acct.trades == {} and acct.book_errors == 1
+    # an explicit user list overrides users_for
+    t = await acct.open(idea(), dec(), bid=1.96, ask=2.0, ts=T0, plan=PLAN,
+                        session_close=CLOSE, users=["u9"])
+    assert t is not None and t.shared == {"u9": "s1"}
+
+
+async def test_shared_refusal_is_a_reject_not_a_crash():
+    book = FakeBook()
+    acct = account(who=("u1", "u2"), book=book)
+    i = idea(legs=2)
+    i.play_type = "debit_call_vertical"
+    i.legs[1].strike = 96.0                       # sold leg below the bought one: wrong order
+    i.max_spread_pct = 0.20
+    assert await acct.open(i, dec(), bid=1.40, ask=1.50, ts=T0, plan=PLAN,
+                           session_close=CLOSE) is None
+    assert "refused" in acct.last_reject and len(book.opens) == 1   # stops at the first
+    assert acct.trades == {}
 
 
 async def test_premarket_idea_fills_at_the_first_0930_quote():
-    acct = PaperAccount(None)
+    acct = account()
     d = dec(ts=datetime(2026, 12, 15, 8, 5, tzinfo=ET))
     first = datetime(2026, 12, 15, 9, 30, 5, tzinfo=ET)
     t = await acct.open(idea(ask=2.6, bid=2.5, premarket=True), d, bid=2.5, ask=2.6,
@@ -197,22 +257,72 @@ async def test_premarket_idea_fills_at_the_first_0930_quote():
     assert t is not None and t.entry_premium == 2.6   # no chase cap vs a stale idea mid
 
 
+async def test_entry_is_booked_to_the_cent():
+    book = FakeBook()
+    acct = account(book=book, settings=NOFEE)
+    t = await acct.open(idea(ask=2.004, bid=1.97), dec(), bid=1.97, ask=2.004, ts=T0,
+                        plan=PLAN, session_close=CLOSE)
+    assert t.entry_premium == 2.0 == book.opens[0]["entry_price"]
+
+
+# ------------------------------------------------------------ structures ----
+
+def _leg(strike, side, action):
+    return OptionLeg(f"X{strike}{side}", strike, side, "2026-12-18", action, 1.0, 1.1)
+
+
+@pytest.mark.parametrize("play_type,legs,want", [
+    ("long_call", [_leg(100, "call", "buy")], ("buy_call", None, 100.0)),
+    ("long_put", [_leg(100, "put", "buy")], ("buy_put", None, 100.0)),
+    ("debit_call_vertical", [_leg(100, "call", "buy"), _leg(104, "call", "sell")],
+     ("buy_bull_call", 104.0, 100.0)),
+    ("debit_put_vertical", [_leg(100, "put", "buy"), _leg(96, "put", "sell")],
+     ("buy_bear_put", 96.0, 100.0)),
+    (None, [_leg(100, "put", "buy")], ("buy_put", None, 100.0)),           # inferred
+    (None, [_leg(100, "call", "buy"), _leg(105, "call", "sell")], ("buy_bull_call", 105.0, 100.0)),
+    ("long_call", [_leg(100, "put", "buy")], None),                         # side mismatch
+    ("long_call", [_leg(100, "call", "buy"), _leg(104, "call", "sell")], None),
+    ("debit_call_vertical", [_leg(100, "call", "buy")], None),
+    ("long_call", [_leg(100, "call", "sell")], None),                       # nothing bought
+])
+def test_structure_for(play_type, legs, want):
+    i = PlayIdea(ticker="X", play_type=play_type, direction="up", legs=legs)
+    assert structure_for(i) == want
+
+
+@pytest.mark.parametrize("reason,want", [
+    ("stop", "stop"), ("tp1", "target"), ("tp3", "target"), ("trail", "target"),
+    ("no_runner", "target"), ("hard_exit", "close"), ("fade", "exit"),
+    ("not_validated", "exit"), ("max_hold", "exit"), ("manual", "exit"), (None, "exit"),
+])
+def test_shared_reason(reason, want):
+    assert shared_reason(reason) == want
+
+
+def test_average_exit_is_contract_weighted():
+    fills = [Fill(1, 3.0, 0.5, "tp1"), Fill(2, 4.0, 0.25, "tp2"), Fill(5, 2.0, 0.25, "trail")]
+    assert average_exit(fills) == pytest.approx(3.0)
+    assert average_exit([]) is None
+
+
 # ---------------------------------------------------------------- exits ----
 
-async def _opened(settings=None, plan=PLAN, close=CLOSE):
-    acct = PaperAccount(None, settings={**NOFEE, **(settings or {})}, id_factory=ids())
+async def _opened(settings=None, plan=PLAN, close=CLOSE, book=None):
+    acct = account(settings={**NOFEE, **(settings or {})}, book=book)
     t = await acct.open(idea(ask=2.0, bid=1.96, contracts=4), dec(), bid=1.96, ask=2.0,
                         ts=T0, plan=plan, session_close=close)
     return acct, t
 
 
 async def test_not_validated_cut():
-    acct, t = await _opened()
+    book = FakeBook()
+    acct, t = await _opened(book=book)
     for i, b in enumerate([1.9, 1.92, 1.95, 1.97, 1.99, 1.98]):
         await acct.on_premium(t.trade_id, ts=T0 + timedelta(minutes=i + 1), bid=b,
                               ask=b + 0.04, keep_runner=False)
     assert t.status == "closed" and t.exit_reason == "not_validated"
     assert t.realised_pct < 0
+    assert book.closes[0]["reason"] == "exit" and book.rows[t.trade_id]["pnl"] < 0
 
 
 async def test_runner_cut_when_projection_is_not_trend_day():
@@ -232,6 +342,16 @@ async def test_fade_hook_exits_whats_left():
                           keep_runner=True, fading=True)
     assert t.exit_reason == "fade" and t.status == "closed"
     assert t.realised_pct == pytest.approx(0.5 * 0.5 + 0.5 * 0.5)
+
+
+async def test_stop_closes_the_shared_row_as_a_stop():
+    book = FakeBook()
+    acct, t = await _opened(book=book)
+    await acct.on_premium(t.trade_id, ts=T0 + timedelta(minutes=1), bid=1.2, ask=1.25,
+                          keep_runner=True)
+    assert t.exit_reason == "stop"
+    assert book.closes == [{"trade_id": t.trade_id, "exit_price": 1.2, "reason": "stop"}]
+    assert book.rows[t.trade_id]["pnl"] == pytest.approx(t.realised_usd) == -80.0
 
 
 async def test_hard_exit_at_half_day_close_minus_five():
@@ -255,7 +375,7 @@ async def test_max_hold_per_plan():
 
 
 async def test_close_all_and_pnl_today_with_fees():
-    acct = PaperAccount(None, id_factory=ids())
+    acct = account()
     t = await acct.open(idea(contracts=1), dec(), bid=1.96, ask=2.0, ts=T0, plan=PLAN,
                         session_close=CLOSE)
     await acct.on_premium(t.trade_id, ts=T0 + timedelta(minutes=1), bid=2.2, ask=2.25,
@@ -267,12 +387,27 @@ async def test_close_all_and_pnl_today_with_fees():
     assert t.realised_usd == pytest.approx(40.0)
     assert t.fees_usd == 1.3 and t.net_usd == pytest.approx(38.7)
     assert acct.pnl_today(day) == pytest.approx(38.7)
-    assert acct.cash == pytest.approx(25_000 + 38.7)
-    assert acct.realised_pnl == pytest.approx(38.7)
+
+
+async def test_shared_row_already_closed_by_the_backstop_is_fine():
+    book = FakeBook()
+    acct, t = await _opened(book=book)
+    book.rows[t.trade_id]["status"] = "closed"            # Path B's 15:55 got there first
+    await acct.close(t.trade_id, T0 + timedelta(minutes=3), bid=2.1, ask=2.15)
+    assert t.status == "closed" and t.shared_closed == {t.trade_id: False}
+    failing = FakeBook()
+
+    async def boom(*a, **k):
+        raise RuntimeError("write failed")
+    acct2, t2 = await _opened(book=failing)
+    failing.close_trade = boom
+    await acct2.close(t2.trade_id, T0 + timedelta(minutes=3), bid=2.1, ask=2.15)
+    assert t2.status == "closed" and acct2.book_errors == 1
 
 
 async def test_after_exit_updates_only_track_max_available():
-    acct, t = await _opened()
+    book = FakeBook()
+    acct, t = await _opened(book=book)
     await acct.on_premium(t.trade_id, ts=T0 + timedelta(minutes=1), bid=1.2, ask=1.25,
                           keep_runner=True)
     assert t.exit_reason == "stop"
@@ -280,46 +415,55 @@ async def test_after_exit_updates_only_track_max_available():
                           keep_runner=True)
     assert len(t.engine.fills) == 1 and t.max_gain_pct == 0.0
     assert t.max_available_pct == pytest.approx(1.5)
+    assert len(book.closes) == 1                          # closed once only
 
 
 async def test_vertical_net_quote_trade():
-    acct = PaperAccount(None, settings=NOFEE, id_factory=ids())
+    book = FakeBook()
+    acct = account(settings=NOFEE, book=book)
     i = idea(ask=1.50, bid=1.40, legs=2)
     i.play_type, i.max_spread_pct = "debit_call_vertical", 0.20
     t = await acct.open(i, dec(), bid=1.40, ask=1.50, ts=T0, plan=PLAN, session_close=CLOSE)
-    assert t is not None and len(t.legs) == 2
-    assert acct.cash == pytest.approx(25_000 - 300)
+    assert t is not None and len(t.legs) == 2 and t.structure == "buy_bull_call"
+    o = book.opens[0]
+    assert (o["structure"], o["short_strike"], o["long_strike"], o["entry_price"]) == (
+        "buy_bull_call", 104.0, 100.0, 1.5)
 
 
 # ---------------------------------------------------------- persistence ----
 
-async def test_restart_restores_open_trade_and_continues_identically():
-    store = FakeStore()
-    a1 = PaperAccount(store, settings=NOFEE, id_factory=ids())
+@pytest.mark.parametrize("shaped", [False, True])
+async def test_restart_restores_open_trade_and_continues_identically(shaped):
+    store, book = FakeStore(shaped=shaped), FakeBook()
+    a1 = account(store, settings=NOFEE, who=("u1", "u2"), book=book)
     t = await a1.open(idea(), dec(), bid=1.96, ask=2.0, ts=T0, plan=PLAN, session_close=CLOSE)
     seq = [2.2, 3.1, 4.1, 4.4, 3.0]
     await a1.on_premium(t.trade_id, ts=T0 + timedelta(minutes=1), bid=seq[0], ask=9,
                         keep_runner=True)
     await a1.on_premium(t.trade_id, ts=T0 + timedelta(minutes=2), bid=seq[1], ask=9,
                         keep_runner=True)          # tp1 → persisted
-    a2 = PaperAccount(store, settings=NOFEE)
+    assert book.closes == []
+    a2 = PaperAccount(store, settings=NOFEE, book=book)       # no users_for needed to resume
     await a2.load()
     t2 = a2.get(t.trade_id)
     assert isinstance(t2, PaperTrade) and t2.is_open
     assert [f.reason for f in t2.engine.fills] == ["tp1"]
-    assert a2.cash == pytest.approx(a1.cash)
+    assert t2.shared == {"u1": "s1", "u2": "s2"} and t2.structure == "buy_call"
+    assert t2.direction == "up" and t2.entry_bid == 1.96
     for k, b in enumerate(seq[2:], start=3):
-        for acct in (a1, a2):
-            await acct.on_premium(t.trade_id, ts=T0 + timedelta(minutes=k), bid=b, ask=9,
-                                  keep_runner=True)
-    assert t2.engine.fills == t.engine.fills and t2.realised_usd == t.realised_usd
+        await a2.on_premium(t.trade_id, ts=T0 + timedelta(minutes=k), bid=b, ask=9,
+                            keep_runner=True)
+    for k, b in enumerate(seq[2:], start=3):       # the old process, for the reference
+        t.engine.step(t.minute(T0 + timedelta(minutes=k)), b, keep_runner=True)
+    assert t2.engine.fills == t.engine.fills and t2.status == "closed"
+    assert [c["trade_id"] for c in book.closes] == ["s1", "s2"]
     assert store.trades[t.trade_id]["status"] == "closed"
     assert store.trades[t.trade_id]["exit_state"]["left"] <= 1e-9
 
 
 async def test_premium_path_writes_are_throttled_and_store_failure_counted():
     store = FakeStore()
-    acct = PaperAccount(store, id_factory=ids())
+    acct = account(store)
     t = await acct.open(idea(), dec(), bid=1.96, ask=2.0, ts=T0, plan=PLAN, session_close=CLOSE)
     w0 = store.writes
     for s in range(1, 60, 5):
@@ -330,9 +474,9 @@ async def test_premium_path_writes_are_throttled_and_store_failure_counted():
                           keep_runner=True)
     assert store.writes == w0 + 1
     assert len(store.trades[t.trade_id]["premium_path"]) == 13
-    bad = PaperAccount(FakeStore(fail=True))
+    bad = account(FakeStore(fail=True))
     await bad.open(idea(), dec(), bid=1.96, ask=2.0, ts=T0, plan=PLAN, session_close=CLOSE)
-    assert bad.store_errors == 2
+    assert bad.store_errors == 1
 
 
 def test_engine_state_round_trip():
@@ -341,3 +485,8 @@ def test_engine_state_round_trip():
     e2 = ExitEngine.from_state(e.to_state(), 2.0, PLAN, 2)
     assert (e2.filled, e2.left, e2.best, e2.fills, e2.last) == (
         e.filled, e.left, e.best, e.fills, e.last)
+
+
+def test_default_book_is_the_shared_simmer_account():
+    from app.path_a.paper import SharedBook
+    assert isinstance(PaperAccount(None).book, SharedBook)

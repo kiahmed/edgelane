@@ -424,6 +424,19 @@ class Settings(BaseModel):
     # Master switch for real orders from Simmer; off = selections and tests only.
     simmer_live_orders: bool = Field(default=False)   # real-money orders: off unless the config says on
 
+    # Path A (app/path_a, docs/simmer_path_a_spec.md Part I). All optional, all off
+    # by default; secrets are repr=False and never logged.
+    #   PATH_A_WEBHOOK_SECRETS  "source:SECRET,other:SECRET2" — HMAC per webhook source
+    #   PATH_A_STREAM_SOURCE    off (webhook-only, default) | reflex_relay | tradier
+    #   PATH_A_TRADIER_STREAM_TOKEN + PATH_A_STREAM_SEPARATE_ACCOUNT=true — the
+    #     dedicated stream token, on a Tradier user separate from Reflex's/EdgeLane's
+    path_a_webhook_secrets: str = Field(default="", repr=False)
+    path_a_stream_source: str = Field(default="off")
+    path_a_relay_url: str = Field(default="")
+    path_a_relay_key: str = Field(default="", repr=False)
+    path_a_tradier_stream_token: str = Field(default="", repr=False)
+    path_a_stream_separate_account: bool = Field(default=False)
+
     # GEX weighting for the Tradier fallback walls (no external feed):
     #   "oi"     -> gamma × open_interest  (resting positioning; default)
     #   "volume" -> gamma × volume         (today's traded gamma; closer to the
@@ -733,6 +746,15 @@ def _coerce(raw: dict[str, str]) -> dict[str, Any]:
             out[_k.lower()] = raw[_k].strip()
     if "SIMMER_LIVE_ORDERS" in raw:
         out["simmer_live_orders"] = raw["SIMMER_LIVE_ORDERS"].strip().lower() in ("true", "1", "yes", "on")
+    for _k in ("PATH_A_WEBHOOK_SECRETS", "PATH_A_RELAY_URL", "PATH_A_RELAY_KEY",
+               "PATH_A_TRADIER_STREAM_TOKEN"):
+        if _k in raw:
+            out[_k.lower()] = raw[_k].strip()
+    if "PATH_A_STREAM_SOURCE" in raw:
+        v = raw["PATH_A_STREAM_SOURCE"].strip().lower()
+        out["path_a_stream_source"] = v if v in ("off", "reflex_relay", "tradier") else "off"
+    if "PATH_A_STREAM_SEPARATE_ACCOUNT" in raw:
+        out["path_a_stream_separate_account"] = raw["PATH_A_STREAM_SEPARATE_ACCOUNT"].strip().lower() in ("true", "1", "yes", "on")
 
     if "GEX_SOURCE" in raw:
         v = raw["GEX_SOURCE"].strip().lower()

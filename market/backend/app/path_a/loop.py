@@ -1152,7 +1152,8 @@ class PathALoop:
         except Exception:                                         # noqa: BLE001
             spent = None
         try:
-            feed = dict(self.d.stream.health() or {}) if self.d.stream is not None else None
+            # no stream wired = webhook-only mode (PATH_A_STREAM_SOURCE=off): never a feed fault
+            feed = dict(self.d.stream.health() or {}) if self.d.stream is not None else "off"
         except Exception:                                         # noqa: BLE001
             feed = {"error": "health() failed"}
         tickers = {}

@@ -85,7 +85,7 @@ async def lifespan(app: FastAPI):
         if not _lv.levels_mode(settings):
             raise RuntimeError("EDGELANE_ROLE=simmer needs MATRIX_DECISION_SOURCE=levels "
                                "(engine mode keeps Matrix's bias in the core process)")
-    poll_task = eval_task = simmer_task = None
+    poll_task = eval_task = simmer_task = path_a_task = None
     ticker_setup_task = simmer_setup_task = guardian_task = None
     log.info("  symbols=%s  poll=%ss  env=%s",
              settings.symbols, settings.poll_interval_sec, settings.tradier_env)
@@ -235,13 +235,21 @@ async def lifespan(app: FastAPI):
         )
         app.state.simmer_task = simmer_task
 
+        # Path A (app/path_a): the simmer container only, and its loop runs only
+        # while this process holds the same Simmer lease (stops the moment it doesn't).
+        from .path_a import wiring as path_a_wiring
+        from . import simmer_market_direction
+        path_a_task = path_a_wiring.start_task(
+            ROLE, app.state, settings, client, may_act=simmer_runner.may_act,
+            direction_settled=simmer_market_direction.settled)
+
     try:
         yield
     finally:
         log.info("EdgeLane MARKET shutting down")
-        for t in [x for x in (poll_task, eval_task, simmer_task, ticker_setup_task, simmer_setup_task, guardian_task) if x]:
+        for t in [x for x in (poll_task, eval_task, simmer_task, ticker_setup_task, simmer_setup_task, guardian_task, path_a_task) if x]:
             t.cancel()
-        for t in [x for x in (poll_task, eval_task, simmer_task, ticker_setup_task, simmer_setup_task, guardian_task) if x]:
+        for t in [x for x in (poll_task, eval_task, simmer_task, ticker_setup_task, simmer_setup_task, guardian_task, path_a_task) if x]:
             try:
                 await t
             except (asyncio.CancelledError, Exception):
@@ -298,6 +306,7 @@ from .routes import (  # noqa: E402
     status, symbols, snapshot, accuracy, diag, orders, torque, session, broker, contact,
     strike_profiles, simmer, auth_proxy, matrix, internal_feed, levels_proxy,
 )
+from .path_a import api as path_a_api  # noqa: E402
 
 @app.get("/healthz", include_in_schema=False)
 async def healthz():
@@ -323,6 +332,7 @@ def mount_routers(target: FastAPI, role: str) -> None:
         target.include_router(torque.router)
     if _role.runs_simmer(role):
         target.include_router(simmer.router)
+        target.include_router(path_a_api.router)       # /simmer/path-a/* (503 until wired)
     if role == "simmer":
         # `make db-prune ENGINE=simmer` must run inside the process that owns
         # Simmer's DuckDB file. Same handler, same token + loopback-only rule;

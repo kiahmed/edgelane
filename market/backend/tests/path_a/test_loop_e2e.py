@@ -22,6 +22,7 @@ from app.path_a.loop import Deps, PathALoop, TradingCalendar
 from app.path_a.paper import PaperAccount
 from app.path_a.research import FakeBackend, PageTime, Researcher
 from app.path_a.settings import LoadResult, parse_settings
+from tests.path_a.fake_book import FakeBook, users
 from tests.path_a.test_loop import (
     ET, Clock, FakeCalendarClient, FakeMarket, FakeStore, et,
 )
@@ -103,7 +104,7 @@ def build(clock: Clock, *, shadow=True, paper_enabled=True):
     store = FakeStore()
     market = FakeMarket(spot=100.0, chain=[])
     market.clock = clock
-    paper = PaperAccount(store)
+    paper = PaperAccount(store, users_for=users("u1"), book=FakeBook())
     deps = Deps(may_act=lambda: True, researcher=researcher,
                 calendar=TradingCalendar(FakeCalendarClient()), settings_loader=loader,
                 market=market, paper=paper, store=store, pick_play=plays.pick_play,

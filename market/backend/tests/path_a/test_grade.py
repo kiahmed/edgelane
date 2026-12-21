@@ -13,6 +13,7 @@ from app.path_a.grade import (
 )
 from app.path_a.paper import PaperAccount
 from app.path_a.plays import OptionLeg, PlayIdea
+from tests.path_a.fake_book import FakeBook, users
 
 ET = ZoneInfo("America/New_York")
 T0 = datetime(2026, 12, 15, 10, 0, tzinfo=ET)
@@ -108,7 +109,8 @@ def test_no_look_ahead_bars_after_the_horizon_are_ignored():
 
 
 async def test_trade_grade_from_a_paper_trade():
-    acct = PaperAccount(None, settings={"fee_per_contract_usd": 0.0})
+    acct = PaperAccount(None, settings={"fee_per_contract_usd": 0.0},
+                        users_for=users("u1"), book=FakeBook())
     i = PlayIdea(ticker="NVDA", play_type="long_call", direction="up",
                  legs=[OptionLeg("X", 100.0, "call", "2026-12-18", "buy", 1.96, 2.0)],
                  bid=1.96, ask=2.0, mid=1.98, contracts=2, max_spread_pct=0.1)
