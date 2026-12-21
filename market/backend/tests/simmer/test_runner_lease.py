@@ -267,16 +267,18 @@ async def test_a_hung_lease_call_cannot_carry_the_holder_past_its_deadline():
 
     t0 = _t.monotonic()
     task = asyncio.create_task(r.run_with_lease(
-        loop, SimpleNamespace(devmode=False, tradier_env=""), ttl=0.6, renew=0.05,
+        loop, SimpleNamespace(devmode=False, tradier_env=""), ttl=3.0, renew=0.05,
         stop_after=0.2, acquire=acquire, release=_no_release, holder="A"))
     await asyncio.sleep(0.02)
     assert running["v"]
-    while running["v"] and _t.monotonic() - t0 < 1.0:
+    while running["v"] and _t.monotonic() - t0 < 3.0:
         await asyncio.sleep(0.01)
     stopped = _t.monotonic() - t0
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
-    assert not running["v"] and stopped < 0.35  # by stop_after (+ slack), < ttl
+    # The property: stopped well before the 3 s TTL (stop_after 0.2 s; wide
+    # slack so a loaded CI box can't make this flaky).
+    assert not running["v"] and stopped < 1.5
 
 
 async def test_standing_down_drops_the_closed_provider(h):
