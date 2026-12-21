@@ -160,6 +160,19 @@ def env(monkeypatch):
     from app import simmer_runner
     monkeypatch.setattr(simmer_runner, "may_act", lambda: not st.get("no_lease"))
 
+    class NoNetworkTradier:                   # the backend's Tradier feed: never real in tests
+        def __init__(self, *a, **k):
+            pass
+
+        def __getattr__(self, name):
+            async def fail(*a, **k):
+                raise RuntimeError("no network in tests")
+            return fail
+
+        async def close(self):
+            pass
+    monkeypatch.setattr(live, "TradierClient", NoNetworkTradier)
+
     async def held_contracts(h):
         if st.get("positions") == "error":
             raise live.LiveError("Couldn't read the account's positions")
@@ -983,3 +996,30 @@ async def test_a_lease_lost_during_the_save_sends_nothing(env, monkeypatch):
     await tick(env, 11, 1)                                             # next holder: absent → cleared
     await tick(env, 11, 1)                                             # … and sent once
     assert o["close_order_id"] and len(env["broker"].sent) == sent + 1
+
+
+async def test_a_tradier_test_is_priced_from_the_accounts_own_connection(env, monkeypatch):
+    """The sweep provider (Yahoo in production) returning nothing must not fail a
+    Tradier account's test: its strikes come from the account's own Tradier client."""
+    class Empty(Provider):
+        async def chain(self, symbol, exp):
+            return []
+    seen = []
+
+    def as_provider(client):
+        seen.append(client)
+        return Provider()
+    monkeypatch.setattr("app.simmer_data_provider.as_provider", as_provider)
+    h = live.Handle("tradier", "Tradier ····9610", tradier=object(), account="6YA09610")
+    t = await live._test_spread_for(h, Empty())
+    assert seen == [h.tradier] and t["short_strike"] > t["long_strike"]
+
+
+async def test_the_sweep_provider_is_only_the_fallback(env, monkeypatch):
+    class Broken(Provider):
+        async def chain(self, symbol, exp):
+            raise RuntimeError("tradier down")
+    monkeypatch.setattr("app.simmer_data_provider.as_provider", lambda c: Broken())
+    h = live.Handle("tradier", "T", tradier=object(), account="A")
+    t = await live._test_spread_for(h, Provider())
+    assert t["symbol"] == "SPY"

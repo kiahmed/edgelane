@@ -436,6 +436,32 @@ def test_cooldown(uid: str) -> int:
     return 0
 
 
+async def _test_spread_for(h: Handle, provider) -> dict:
+    """The test spread, priced from Tradier: the account's own connection for a Tradier
+    account (as Matrix does), else the backend's Tradier feed. Simmer's sweep provider
+    (which may be Yahoo) is only the fallback — a broker test must not hinge on it."""
+    from .simmer_data_provider import as_provider
+    own = None
+    try:
+        if h.tradier is not None:
+            data = as_provider(h.tradier)
+        else:
+            s = get_settings()
+            if not s.active_tradier_token:
+                return await _test_spread(provider)
+            own = TradierClient(base_url=s.tradier_base_url, token=s.active_tradier_token,
+                                timeout=EXECUTION_HTTP_TIMEOUT_SEC)
+            data = as_provider(own)
+        try:
+            return await _test_spread(data)
+        except Exception as e:                             # noqa: BLE001
+            log.info("[live] test spread from Tradier failed (%s) — trying the sweep provider", e)
+            return await _test_spread(provider)
+    finally:
+        if own is not None:
+            await own.close()
+
+
 async def test(uid: str, provider, now_et: Optional[datetime] = None) -> dict:
     """Check the selected account can take a spread order (broker preview — nothing is
     placed). ok = live orders may go; waiting = connection fine, market closed (re-run at
@@ -455,7 +481,7 @@ async def test(uid: str, provider, now_et: Optional[datetime] = None) -> dict:
                 raise LiveError("That connection can't trade: " + (
                     "it needs reconnecting — press Reconnect next to it." if acct["disabled"]
                     else "it's view only."))
-        t = await _test_spread(provider)
+        t = await _test_spread_for(h, provider)
         try:
             await submit(h, t["symbol"], spread_legs(t, False), 0.05, closing=False, preview=True)
             status, detail = "ok", f"Ready: the broker accepted a test spread check ({h.label or h.target})."
