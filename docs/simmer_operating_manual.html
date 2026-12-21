@@ -932,18 +932,24 @@ python3 tools/supabase_admin.py update simmer_engine_settings \
         <code>/status</code>, CORS, and the auth path.</li>
     </ol>
     <h3 id="simmer-engine">Simmer as its own container (<code>facades-simmer-engine</code>)</h3>
-    <p>Simmer can run in its own container next to the backend: same image, same config file, same
-    database. The backend then runs Matrix and Torque only (<code>EDGELANE_BACKEND_ROLE=core</code> in
-    <code>deploy/.env</code>), and the Simmer container runs Simmer's loops and <code>/simmer/*</code>
-    with its own DuckDB file. Until the cutover is done the backend runs everything, as before.</p>
+    <p><strong>Live since 2026-12-20.</strong> Simmer runs in its own container,
+    <code>facades-simmer-engine</code>, next to the backend: same image, same config file. The backend runs
+    Matrix and Torque only (<code>EDGELANE_BACKEND_ROLE=core</code> in <code>deploy/.env</code>; its
+    <code>/healthz</code> says <code>"role":"core"</code> and it answers 404 on <code>/simmer/*</code>). The
+    Simmer container runs Simmer's loops and serves <code>/simmer/*</code> with its own DuckDB file. The
+    Cloudflare tunnel sends <code>edge.facades.trade/simmer/*</code> to it, and everything else still goes
+    to the backend. Simmer reads Matrix's bias from <code>facades-levels-engine</code>, container to
+    container.</p>
     <ol class="body">
-      <li><strong>Cut over</strong> (after the close, never 07:00–16:30 ET): put
+      <li><strong>Cut over</strong> (done 2026-12-20; only needed again after a rollback; never
+        07:00–16:30 ET on a weekday): put
         <code>EDGELANE_BACKEND_ROLE=core</code> in <code>deploy/.env</code>, run
         <code>make deploy-simmer-engine</code>. It copies Simmer's data once, starts both containers and
         routes <code>edge.facades.trade/simmer/*</code> to the new one. Needs
         <code>MATRIX_DECISION_SOURCE=levels</code>.</li>
-      <li><strong>Check</strong>: <code>make simmer-engine-status</code>, then open Simmer and confirm the
-        watchlist and Performance tab load.</li>
+      <li><strong>Check</strong>: <code>make simmer-engine-status</code> should show the container
+        <code>healthy</code> and <code>"simmer_lease":{"lease":"held"}</code>. Then open Simmer and confirm
+        the watchlist and Performance tab load.</li>
       <li><strong>Later updates</strong>: <code>make deploy-be</code> updates both containers;
         <code>make simmer-engine-restart</code> only Simmer, <code>make deploy-be-restart</code> only the backend.
         Logs: <code>make simmer-engine-logs</code>. If the Simmer container stopped (crash, reboot,
