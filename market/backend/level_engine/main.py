@@ -29,12 +29,13 @@ import os
 import signal
 import sys
 import threading
+from datetime import datetime
 from typing import Any, Callable
 
 import uvicorn
 
 from .admin import create_admin_app
-from .clock import now_utc, today_et
+from .clock import ET, now_utc, today_et
 from .config import load_config
 from .feed import FeedClient
 from .read_api import create_read_app
@@ -43,6 +44,14 @@ from .store import MemoryStore
 from .tick import TickRunner
 
 log = logging.getLogger("level_engine.main")
+
+IDLE_FEED_SEC = 60.0        # feed retry off-hours while the backend has no snapshot
+
+
+def _in_session(cfg, now_et: datetime) -> bool:
+    """Weekday and inside the configured SESSION window (ET). Holidays read as
+    in-session here — harmless: the backend serves the last snapshot then."""
+    return now_et.weekday() < 5 and cfg.session_open <= now_et.time() < cfg.session_close
 
 MEMORY_ENV = "LEVEL_ENGINE_MEMORY_STORE"
 FETCH_DIVISOR = 4
@@ -197,6 +206,7 @@ async def amain() -> int:
         if not was:
             log.info("writer lock acquired — this replica now ticks")
             runner.warm_start(today_et())
+        feed.quiet = not _in_session(cfg, datetime.now(ET))
         doc = feed.fetch()
         runner.set_feed_status(feed.status)
         if doc is not None and feed.is_new(doc):
@@ -204,6 +214,14 @@ async def amain() -> int:
             runner.set_feed_status(feed.status)
             return out
         return runner.maybe_close(doc, now_utc())
+
+    def _wait_sec(status: dict) -> float:
+        # Off-hours the backend may have no snapshot yet (503 "not_ready"): back
+        # off to IDLE_FEED_SEC instead of hammering it every few seconds. In the
+        # session a 503 (backend booting) is retried at the normal cadence.
+        if status.get("error") == "not_ready" and not _in_session(cfg, datetime.now(ET)):
+            return max(fetch_sec, IDLE_FEED_SEC)
+        return fetch_sec
 
     async def tick_loop():
         last_state = None
@@ -219,13 +237,14 @@ async def amain() -> int:
                 log.exception("tick step failed — continuing")
             st = runner.feed_status.get("state")
             if st != last_state:
-                (log.info if st == "ok" else log.warning)(
+                # off-hours "stale" / "down" is the normal state, not an alarm
+                (log.info if st == "ok" or feed.quiet else log.warning)(
                     "feed %s (%s)%s", st, feed.url,
                     f" error={runner.feed_status.get('error')}" if runner.feed_status.get("error")
                     else "")
                 last_state = st
             with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(stop.wait(), timeout=fetch_sec)
+                await asyncio.wait_for(stop.wait(), timeout=_wait_sec(runner.feed_status))
 
     log.info("level engine up: read :%d, admin :%d, feed %s every %.1fs",
              cfg.read_port, cfg.admin_port, feed.url, fetch_sec)

@@ -607,6 +607,14 @@ async def poll_loop(tradier_client, db, settings) -> None:
                             seeded = True
                             if load_last_snapshots(settings):
                                 log.info("market closed (%s) — showing the last session's snapshot", reason)
+                            elif not state.latest_by_symbol:
+                                # nothing saved yet (first boot / new volume): ONE
+                                # display-only read per boot so the UI and the
+                                # level feed (admin prior-close check) aren't empty
+                                # until the open; saved, so a later restart loads it
+                                log.info("market closed (%s), no saved snapshot — one display-only read", reason)
+                                await _poll_all(symbols, tradier_client, db, settings, persist=False)
+                                save_last_snapshots(settings)
                         await asyncio.sleep(60)
                     continue
 

@@ -146,3 +146,32 @@ async def test_closed_loop_fetches_nothing_and_seeds_the_ui(monkeypatch, tmp_pat
     assert polled == []
     assert poller.state.latest_by_symbol["SPX"] == {"spot": 1.0}
     assert poller.state.market_reason == "weekend (Sunday)"
+
+
+async def test_closed_boot_with_nothing_saved_reads_once(monkeypatch, tmp_path):
+    """No saved snapshot (first boot / new volume): exactly ONE display-only
+    read per boot, persist=False, then saved; never again while closed."""
+    s = SimpleNamespace(db_path_expanded=tmp_path / "market.duckdb", symbols=["SPX"],
+                        poll_interval_sec=20, market_hours_tz="America/New_York",
+                        should_poll_when_market_closed=False, display_when_closed=True,
+                        tradier_mode="production")
+    calls = []
+
+    async def _poll_all(symbols, tc, db, settings, persist=True):
+        calls.append(persist)
+        poller.state.latest_by_symbol["SPX"] = {"spot": 2.0}
+
+    sleeps = []
+
+    async def _sleep(sec):
+        sleeps.append(sec)
+        if len(sleeps) >= 4:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(poller, "_poll_all", _poll_all)
+    monkeypatch.setattr(poller, "matrix_market_state", lambda *a, **k: (False, "weekend (Sunday)"))
+    monkeypatch.setattr(poller.asyncio, "sleep", _sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await poller.poll_loop(Cal(boom=True), None, s)
+    assert calls == [False]
+    assert (tmp_path / "matrix_last_snapshot.json").exists()

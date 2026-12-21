@@ -70,6 +70,9 @@ class FeedClient:
         self.last_ok_at: datetime | None = None     # last successful fetch
         self.last_new_at: datetime | None = None    # last time ts advanced
         self.last_ts: datetime | None = None        # last accepted feed ts
+        # set by the live loop: outside the session a feed problem is logged at
+        # INFO, not WARNING (no false alarms off-hours; owner 2026-12-20)
+        self.quiet = False
 
     def close(self) -> None:
         self._client.close()
@@ -101,7 +104,7 @@ class FeedClient:
 
     def _fail(self, reason: str, detail: str) -> None:
         if self.last_error != reason:
-            log.warning("feed %s: %s (%s)", self.url, reason, detail)
+            (log.info if self.quiet else log.warning)("feed %s: %s (%s)", self.url, reason, detail)
         self.last_error = reason
         return None
 
