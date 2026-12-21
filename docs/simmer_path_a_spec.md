@@ -1294,7 +1294,7 @@ not covered by the gitignore patterns.
 ## Database-held ticker and engine setup
 
 **Status: built** (migration `0022_simmer_setup.sql`, refreshed by `simmer_config.setup_loop`). The design: Simmer works the way Torque
-now does (see `docs/torque.md` → *Per-ticker strike config*): every setting that
+now does (see `docs/torque_spec.md` → *Per-ticker strike config*): every setting that
 is data rather than algorithm lives in Supabase, every backend container reads
 the same rows, an edit applies without a redeploy, and nothing per-ticker is
 hardcoded in code or read from a JSON file.
@@ -1431,7 +1431,7 @@ here changes *what* Simmer decides to post; it changes *how an event travels*
 from the engine to the poster.
 
 Matrix made this exact move on 2026-09-29 and it is live — see
-`docs/matrix_events_update.md` › "The ledger — engine records, poster reads".
+`docs/matrix_spec.md` Part IV › "The ledger — engine records, poster reads".
 This doc is the Simmer version of that change, adjusted for the one thing
 Simmer has that Matrix doesn't (an exactly-once publish guarantee, §3).
 
@@ -1659,7 +1659,7 @@ Do this **after** cutover, not with it, so there is a rollback path.
 > is untouched. See §"What this repo would need" for the design.
 
 **Written for the Postiz integration, not a change request against Simmer's
-own product** — same posture as `docs/matrix_events_update.md`. Nothing here
+own product** — same posture as `docs/matrix_spec.md` Part IV (Postiz events). Nothing here
 needs to ship immediately; it documents the flag Postiz's poster now honors,
 so whenever this is built the two sides agree on the contract.
 
@@ -1683,7 +1683,7 @@ The poster **never decides this itself** — it has no news feed to judge "is
 this a real catalyst" from. It only ever honors a flag EdgeLane's own engine
 sets. No flag on an off-hours event → silently skipped, same as it would be
 with no exception at all. This is intentionally identical in spirit to how
-`matrix_events_update.md` §3 describes `win_rate_notable`: the engine is the
+`docs/matrix_spec.md` Part IV §3 describes `win_rate_notable`: the engine is the
 only thing that can make this call.
 
 ### What this repo would need, if built

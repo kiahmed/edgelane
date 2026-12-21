@@ -23,7 +23,7 @@ _BG = "#07090d"
 def _fmt_as_of(ts: Any) -> str:
     """`env["computed_at"]` (simmer_watcher.py's `_utc_iso()`) -> 'Sep 28,
     9:31 AM ET'. Same helper as matrix_snap.py's (fork, not shared — see
-    docs/matrix_events_update.md's §GCP plan rationale for why these two
+    docs/matrix_spec.md Part IV (Postiz events) GCP plan rationale for why these two
     stay independent files): the card showed `exp <date>` but never WHEN the
     readiness snapshot was actually computed."""
     if not ts:
