@@ -5,7 +5,7 @@ A SEPARATE surface from the browser API: bearer-token auth via `MATRIX_API_TOKEN
 poller and the grader already decided and never writes, never recomputes.
 
 Mirrors `routes/simmer.py`'s own integration surface one-for-one
-(docs/matrix_events_update.md §4/§5), including the reason the snap endpoint
+(docs/matrix_spec.md (Part IV, Postiz events) §4/§5), including the reason the snap endpoint
 exists at all: matrix.facades.trade is behind a user login, so a headless browser
 screenshotting the SPA captures the sign-in dialog and nothing else. The poster
 hits these instead.

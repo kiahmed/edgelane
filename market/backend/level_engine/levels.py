@@ -1,6 +1,6 @@
 """Levels: SPY→SPX conversion (§6), clustering (§7.0), strike mapping.
 
-Spec: docs/level_engine.md §6, §7.0. Pure functions, stdlib only, no I/O.
+Spec: docs/matrix_spec.md (Level Engine) §6, §7.0. Pure functions, stdlib only, no I/O.
 
 Input rows are `lvl_levels` dicts as returned by `store.list_levels` (keys:
 id, symbol, price, name, kind, source, ...). Rows with `source='converted'` are

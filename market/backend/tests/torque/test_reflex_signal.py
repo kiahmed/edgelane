@@ -1,6 +1,6 @@
 """Torque news-signal ingestion (facades-news-reactor webhook).
 
-See docs/torque.md 'News-signal ingestion' and the sibling repo's
+See docs/torque_spec.md 'News-signal ingestion' and the sibling repo's
 docs/torque-integration-proposal.md.
 """
 from __future__ import annotations

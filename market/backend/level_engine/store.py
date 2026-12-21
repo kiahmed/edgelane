@@ -1,6 +1,6 @@
 """Level Engine persistence — the ONE storage contract every component codes against.
 
-Spec: docs/level_engine.md §5 (tables), §5.1 (roles), §14 (replay).
+Spec: docs/matrix_spec.md (Level Engine) §5 (tables), §5.1 (roles), §14 (replay).
 
 Two implementations:
   * MemoryStore — hermetic: tests, and replay dry-runs with no DB.

@@ -1,4 +1,4 @@
-"""Matrix ↔ level-engine wiring tests (docs/level_engine.md §3.3, §3.4).
+"""Matrix ↔ level-engine wiring tests (docs/matrix_spec.md (Level Engine) §3.3, §3.4).
 
 Hermetic: no network (the level engine is faked at `level_pick._http_get` or
 `level_pick.fetch_decision`), safe default settings, poller cache and the

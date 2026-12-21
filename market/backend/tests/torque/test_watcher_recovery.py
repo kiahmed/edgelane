@@ -1,6 +1,6 @@
 """Torque watcher restart recovery (Supabase torque_watchers).
 
-See docs/torque.md "Multi-user order persistence". Covers the safety-critical
+See docs/torque_spec.md "Multi-user order persistence". Covers the safety-critical
 behavior: never blindly resubmitting a stop-exit order that might already be
 resting on the broker's book after a restart — ground truth is always
 resolved first, exactly like an in-process stall.

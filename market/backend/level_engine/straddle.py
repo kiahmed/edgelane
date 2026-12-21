@@ -1,6 +1,6 @@
 """Long-vol / single-leg scorers for the level engine's strategy agent (§8.4).
 
-Spec: docs/level_engine.md §8.4 ("New: a small score_straddle_strangle producing
+Spec: docs/matrix_spec.md (Level Engine) §8.4 ("New: a small score_straddle_strangle producing
 the same fields … so composite_score works"). The existing scorers in
 `app/strategy_engine.py` are reused UNCHANGED for verticals / flies / condors;
 this module only adds the structures they don't cover:

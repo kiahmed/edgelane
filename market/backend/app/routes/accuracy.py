@@ -9,7 +9,7 @@ Reads from:
 Returns a single JSON blob the UI polls every 10s. The bias-trust fields
 (`state`, `win_rate`, `graded`, `wins_to_resume`, `display_text`,
 `bias_confidence`, `show_hint`, `hint_text`) are a pinned contract the frontend
-renders verbatim — see docs/spread_outcome_eval.md. Legacy fields are kept for
+renders verbatim — see docs/matrix_spec.md (Part II, spread-outcome eval). Legacy fields are kept for
 back-compat.
 """
 from __future__ import annotations

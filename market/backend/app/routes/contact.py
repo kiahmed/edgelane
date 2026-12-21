@@ -1,6 +1,6 @@
 """Contact / support ticket intake.
 
-POST /contact (multipart/form-data) — see docs/contact_tickets.md.
+POST /contact (multipart/form-data) — see docs/backend_platform_spec.md (Part II, contact tickets).
 
 Flow: validate fields → (optional) store attachment in the private
 contact-attachments Storage bucket → insert a contact_tickets row → email

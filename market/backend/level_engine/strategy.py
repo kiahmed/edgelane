@@ -1,6 +1,6 @@
 """Strategy agent (§8.4) + Risk/Reward agent (§8.3) — level-anchored picks.
 
-Spec: docs/level_engine.md §2, §8.3, §8.4, §11. Pure (no I/O); the brain calls it
+Spec: docs/matrix_spec.md (Level Engine) §2, §8.3, §8.4, §11. Pure (no I/O); the brain calls it
 once per tick and returns the pick in BrainOutput.pick.
 
 A THIN ADAPTER over the existing scorers: strikes come from levels, scoring is

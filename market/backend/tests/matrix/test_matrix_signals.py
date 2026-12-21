@@ -1,5 +1,5 @@
 """Matrix transition detection — each of the six states fires once, on a real
-change, and never on a repeat poll (docs/matrix_events_update.md §2/§3)."""
+change, and never on a repeat poll (docs/matrix_spec.md (Part IV, Postiz events) §2/§3)."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone

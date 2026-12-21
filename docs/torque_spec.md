@@ -1105,7 +1105,7 @@ manual uses the same lockup. Muted label colors were brightened (`--dim #aab7c5`
 
 ## Files
 
-- `docs/torque.md` — this file: the technical/implementation spec.
+- `docs/torque_spec.md` — this file: the technical/implementation spec.
 - `docs/torque_operating_manual.html` — the user-facing manual: every control,
   every reading, every label and threshold on screen.
 - `market/backend/ui/torque.html` — the page (React + Babel-standalone, single file).

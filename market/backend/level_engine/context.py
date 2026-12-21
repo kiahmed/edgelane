@@ -1,6 +1,6 @@
 """The seam between the tick loop (runtime) and the brain (agents + manager).
 
-Spec: docs/level_engine.md §8 (tick order), §12 (grading).
+Spec: docs/matrix_spec.md (Level Engine) §8 (tick order), §12 (grading).
 
 The runtime (tick.py) owns: feed → ratio → levels/clusters → state machine →
 scenario → persisting the tick + level-state transitions. It then builds a

@@ -3,7 +3,7 @@
 Mirrors `app/simmer_events.py` but on Matrix's OWN topic `facades.matrix-events`
 (env `MATRIX_EVENTS_TOPIC`) — an explicit design decision on the Postiz side, not
 Simmer's `facades.ticker-events`. Consumed by the soljet-postiz pipeline
-(docs/matrix_events_update.md). Needs `roles/pubsub.publisher` on that topic.
+(docs/matrix_spec.md). Needs `roles/pubsub.publisher` on that topic.
 
 Posture matches `emailer.py` / `simmer_events.py`: sending is best-effort and
 NEVER raises. Disabled (`matrix_events_enabled=False`, the default), topic/project
@@ -17,7 +17,7 @@ local dedupe table needed.
 Message shape (attributes only; body empty):
     product   "matrix"
     symbol    e.g. "NVDA"
-    state     one of the 6 in docs/matrix_events_update.md §2
+    state     one of the 6 in docs/matrix_spec.md (Part IV, Postiz events) §2
     expiry    option expiration (YYYY-MM-DD), or "" when unknown
     event_id  MTX-<SYM>-<YYMMDD>-<state>[-<disc>]  (deterministic; the optional
               discriminator lets a state that can recur — a new pick, a second

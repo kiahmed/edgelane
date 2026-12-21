@@ -1,4 +1,4 @@
-"""Matrix read-only API + snap surface (docs/matrix_events_update.md §4/§5).
+"""Matrix read-only API + snap surface (docs/matrix_spec.md (Part IV, Postiz events) §4/§5).
 
 The bearer gate and the "dark until provisioned" default matter as much as the
 payloads: this surface carries no user JWT, so an unset token must close it

@@ -101,7 +101,7 @@ services:
     networks:
       - edgelane-network
 
-  # Level Engine (docs/level_engine.md) — deterministic level-based SPX
+  # Level Engine (docs/matrix_spec.md) — deterministic level-based SPX
   # decision engine beside Matrix's engine. Same image as the backend, own
   # entrypoint. It never calls Tradier: it reads the backend's cached data via
   # GET http://edgelane-backend:8789/internal/feed/SPX (X-Internal-Token).

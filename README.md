@@ -18,7 +18,7 @@ This repo ships as three products under the **Facades** brand
 |---|---|---|
 | **Matrix** | this optimizer — `market/ui/` | `matrix.facades.trade` |
 | **Simmer** | earnings / premium-watch engine — `simmer/`, `market/backend/app/simmer_*.py` | `simmer.facades.trade` |
-| **Torque** | standalone order builder — `docs/torque.md` | *not public yet — admin-only, no multi-user login* |
+| **Torque** | standalone order builder — `docs/torque_spec.md` | *not public yet — admin-only, no multi-user login* |
 
 The old internal names stay as they are in the code; the table above is the
 whole mapping. The parent portal — the landing page plus the DNS and hosting
@@ -31,10 +31,12 @@ to Cloudflare Pages; see its `docs/hosting.md` before touching the domains.
 |---|---|
 | **Set it up, run + deploy the stack** | [deployment.md](./deployment.md) |
 | **Sign up, connect a broker, use Matrix** | [docs/matrix_operating_manual.html](./docs/matrix_operating_manual.html) |
+| **Matrix design spec (incl. the Level Engine)** | [docs/matrix_spec.md](./docs/matrix_spec.md) |
+| **Shared backend spec (auth, contact tickets, Tradier history)** | [docs/backend_platform_spec.md](./docs/backend_platform_spec.md) |
 | **Run the Python tests** | `tests/` — `tradier_smoke.py`, `tradier_execute_ticket.py` |
 | **Understand Simmer's readiness scoring** | [docs/simmer_operating_manual.html](./docs/simmer_operating_manual.html) |
 | **Simmer design specs** | [docs/simmer_path_a_spec.md](./docs/simmer_path_a_spec.md) (platform + Path A) · [docs/simmer_path_b_spec.md](./docs/simmer_path_b_spec.md) (Path B: overnight movers, paper, live) |
-| **Place multi-leg orders fast (Torque)** | [docs/torque.md](./docs/torque.md) — `cd market/backend && make run-dev`, open `:8789/torque` |
+| **Place multi-leg orders fast (Torque)** | [docs/torque_spec.md](./docs/torque_spec.md) — `cd market/backend && make run-dev`, open `:8789/torque` |
 | **Understand Torque's controls, readings, and labels** | [docs/torque_operating_manual.html](./docs/torque_operating_manual.html) |
 | **Positions & realized P&L CLI (`tp`)** | [tools/tp_operating_manual.html](./tools/tp_operating_manual.html) |
 

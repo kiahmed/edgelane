@@ -76,7 +76,7 @@ class OrderRequest(BaseModel):
     account_id: str | None = None
     order_type: str | None = None
     confirm: bool = False
-    # Level-engine pick (docs/level_engine.md §3.4): the Matrix tile sends the
+    # Level-engine pick (docs/matrix_spec.md (Level Engine) §3.4): the Matrix tile sends the
     # pick_id it shows (and source="levels"); resolved from the level engine,
     # never from the legacy strategies.
     pick_id: str | None = None
@@ -147,7 +147,7 @@ async def _resolve_candidate(req: OrderRequest) -> tuple[dict, dict]:
         return await _lookup_level_candidate(req)
     if (getattr(get_settings(), "matrix_decision_source", "engine") == "levels"
             and req.symbol.upper() == "SPX"):
-        # Levels mode shows nothing legacy (docs/level_engine.md §3.4) — an SPX
+        # Levels mode shows nothing legacy (docs/matrix_spec.md (Level Engine) §3.4) — an SPX
         # order must name the level pick / card it came from.
         raise HTTPException(409, f"levels mode: SPX orders need the level pick_id — {_STALE_LEVEL_PICK}")
     return _lookup_candidate(req.symbol, req.strategy, req.candidate_label)

@@ -1,4 +1,4 @@
-# Level Engine — copy to facades_levels_engine.config (gitignored). See docs/level_engine.md §4.
+# Level Engine — copy to facades_levels_engine.config (gitignored). See docs/matrix_spec.md (Level Engine) §4.
 BACKEND_FEED_URL=http://edgelane-backend:8789/internal/feed
 INTERNAL_FEED_TOKEN=
 SYMBOL=SPX

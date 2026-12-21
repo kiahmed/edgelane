@@ -1,4 +1,4 @@
-"""Level Engine Management — the admin listener (docs/level_engine.md §3.1, §10, §17).
+"""Level Engine Management — the admin listener (docs/matrix_spec.md (Level Engine) §3.1, §10, §17).
 
 Served on its own ASGI app: container 0.0.0.0:8790, published to the host as
 127.0.0.1:8790 only — never proxied, never on the tunnel. No user auth; instead:

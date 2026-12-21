@@ -1,4 +1,4 @@
-"""Levels switch — the levels view of Matrix (docs/level_engine.md §3.4, revised
+"""Levels switch — the levels view of Matrix (docs/matrix_spec.md (Level Engine) §3.4, revised
 2026-11-23; contract C1–C3). Hermetic: the level engine is faked at
 `level_pick.fetch_decision` / `level_pick._http_get`, safe default settings,
 poller cache + level-pick cache saved/restored around every test.

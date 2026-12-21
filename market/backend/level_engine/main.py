@@ -115,7 +115,7 @@ def _make_stores(cfg) -> tuple[Any, Any, Any]:
     if not cfg.lvl_db_url:
         raise StartupError(
             "LVL_DB_URL is empty in facades_levels_engine.config — the level engine needs the "
-            "facades_levels_engine_rw Postgres DSN (docs/level_engine.md §5.1). For local dev "
+            "facades_levels_engine_rw Postgres DSN (docs/matrix_spec.md (Level Engine) §5.1). For local dev "
             f"without a DB set {MEMORY_ENV}=1.")
     from .store import PgStore
 

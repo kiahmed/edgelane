@@ -7,7 +7,7 @@ raise — an events outage must not stall a poll or the grading sweep, which is 
 same posture `emailer.py` and `simmer_events.py` hold.
 
 Two entry points, matching where each signal's truth already lives
-(docs/matrix_events_update.md §2). Deliberately NOT a separate watcher loop: a
+(docs/matrix_spec.md (Part IV, Postiz events) §2). Deliberately NOT a separate watcher loop: a
 third clock would re-derive the same state a moment later and drift out of sync
 with the logic that owns it.
 
@@ -301,7 +301,7 @@ def _pick_block_reason(sym: str, pick: dict) -> str | None:
     pick_selected is not a raw signal feed. It exists to show the tool is
     sharp, so a structurally-new pick is not automatically a postable one: a
     re-strike of a losing idea is still a losing idea (see the 2026-09-17
-    incident in docs/matrix_events_update.md)."""
+    incident in docs/matrix_spec.md (Part IV, Postiz events))."""
     health = str(pick.get("health") or "").strip().lower().replace(" ", "_")
     if health in _UNPOSTABLE_HEALTH:
         return f"health={health}"
@@ -734,7 +734,7 @@ async def on_evaluation(db: Any, poller_state: Any, settings: Any) -> list[str]:
 
     The sweep is the one place that already holds the before/after of the regime
     counters, so it can tell "did this just change" without re-deriving it
-    (docs/matrix_events_update.md §3). Never raises.
+    (docs/matrix_spec.md (Part IV, Postiz events) §3). Never raises.
 
     Levels mode (MATRIX_DECISION_SOURCE=levels): the record is the level
     engine's binary leg grades — see `_on_evaluation_levels`."""
@@ -809,7 +809,7 @@ async def on_evaluation(db: Any, poller_state: Any, settings: Any) -> list[str]:
     return published
 
 
-# ── levels mode (docs/level_engine.md §3.4, §12) ────────────────────────────
+# ── levels mode (docs/matrix_spec.md (Level Engine) §3.4, §12) ────────────────────────────
 
 async def _level_view_snap(settings: Any, snap: dict) -> dict:
     """The level-view copy of a poller snapshot (pick + grid from the level

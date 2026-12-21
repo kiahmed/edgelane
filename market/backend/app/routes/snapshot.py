@@ -4,7 +4,7 @@ Gated by `require_teaser_session`: anonymous visitors with a valid teaser
 session see only the teaser chips (spot / bias / walls); logged-in users (and
 admin/dev) get the full payload including strategies + engine_pick.
 
-MATRIX_DECISION_SOURCE=levels (docs/level_engine.md §3.4, revised 2026-11-23)
+MATRIX_DECISION_SOURCE=levels (docs/matrix_spec.md (Level Engine) §3.4, revised 2026-11-23)
 — for SPX and the full identity only (teasers never see level data), the
 payload is `level_view.level_snapshot(...)`: everything Matrix shows as a
 DECISION comes from the level engine, the legacy engine is a data service only.

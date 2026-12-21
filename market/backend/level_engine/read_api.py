@@ -1,4 +1,4 @@
-"""Read listener (docs/level_engine.md §3.1, §3.3) — container 0.0.0.0:8791,
+"""Read listener (docs/matrix_spec.md (Level Engine) §3.1, §3.3) — container 0.0.0.0:8791,
 compose network only (never published); the backend's `/levels/*` allow-list
 proxy forwards exactly these four GETs:
 

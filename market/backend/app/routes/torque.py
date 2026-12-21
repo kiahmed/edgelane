@@ -201,7 +201,7 @@ _WATCHER_ROW_FIELDS = (
 
 def _checkpoint_watcher(w: dict) -> None:
     """Fire-and-forget persistence of a watcher's current state (Supabase
-    torque_watchers — see docs/torque.md "Multi-user order persistence").
+    torque_watchers — see docs/torque_spec.md "Multi-user order persistence").
     Never awaited by the caller: a slow or unreachable Supabase must never
     delay or break the actual trading logic, which stays driven entirely by
     the in-memory `w` dict. Skipped for a non-per-user (dev/admin/house)
@@ -731,7 +731,7 @@ async def _reflex_trade_cap(account_key: str, row: dict | None = None) -> float 
     return await _global_reflex_cap()
 
 
-# ── Reflex strength sizing (docs/torque.md "Strength sizing…", step 1) ────────
+# ── Reflex strength sizing (docs/torque_spec.md "Strength sizing…", step 1) ────────
 # Fails SMALL: an unreadable global falls back to the last good value, else
 # strong sizing is off for that entry (normal size) — a read failure can only
 # make Torque trade smaller, never bigger.
@@ -1768,7 +1768,7 @@ async def torque_place(req: PlaceRequest, request: Request,
             "uid": user.get("id"),
             # Everything below is otherwise-static context needed to fully
             # reconstruct this watcher after a restart (see
-            # _checkpoint_watcher / docs/torque.md "Multi-user order
+            # _checkpoint_watcher / docs/torque_spec.md "Multi-user order
             # persistence") — not used by the live in-memory watcher itself.
             "per_user": per_user, "account_id": account_id, "legs": legs,
             "is_single": is_single, "entry_type": entry_type, "quantity": req.quantity,
@@ -1799,7 +1799,7 @@ async def torque_place(req: PlaceRequest, request: Request,
 
 # ── Reflex ingestion (facades-news-reactor) ────────────────────────────
 class ReflexSignalPayload(BaseModel):
-    """See ../../docs/torque.md 'Reflex signal ingestion' and the sibling repo's
+    """See ../../docs/torque_spec.md 'Reflex signal ingestion' and the sibling repo's
     docs/torque-integration-proposal.md — this mirrors that payload exactly.
 
     `state`/`cancels_event_id` are the CANCEL extension: a normal directional
@@ -2842,7 +2842,7 @@ async def reflex_signal(payload: ReflexSignalPayload, request: Request):
     allowlist; granting/revoking takes effect on the very next signal, no
     restart), also entitled to `torque`, and has an active broker connection.
     A webhook has no browser session to bind to, so this DB query is the only
-    way to know which accounts should react — see docs/torque.md. Every
+    way to know which accounts should react — see docs/torque_spec.md. Every
     account is checked and acted on independently; one account having no
     broker connected doesn't block another that does.
 

@@ -111,7 +111,7 @@ class Settings(BaseModel):
     eval_window_min: int = Field(default=3)
     eval_rolling_window: int = Field(default=20)
     # Minimum graded outcomes before the bias-trust state leaves "calibrating"
-    # and a win-rate is published (see docs/spread_outcome_eval.md).
+    # and a win-rate is published (see docs/matrix_spec.md (Part II, spread-outcome eval)).
     eval_min_graded: int = Field(default=10)
     # How long the engine's top pick must HOLD before it counts as a real call.
     # The pick flickers — it can change and change back inside a minute — so a
@@ -252,7 +252,7 @@ class Settings(BaseModel):
     simmer_events_enabled: bool = Field(default=False)
     facades_events_topic: str = Field(default="facades.ticker-events")
     gcp_project: str = Field(default="")
-    # Matrix → postiz integration (docs/matrix_events_update.md). Its OWN topic
+    # Matrix → postiz integration (docs/matrix_spec.md). Its OWN topic
     # and token, separate from Simmer's. Same best-effort/dark-by-default posture.
     matrix_events_enabled: bool = Field(default=False)
     matrix_events_topic: str = Field(default="facades.matrix-events")
@@ -260,7 +260,7 @@ class Settings(BaseModel):
     # Manager `matrix-api-token`). Blank ⇒ those endpoints stay CLOSED (401).
     matrix_api_token: str = Field(default="")
 
-    # --- Level Engine data feed (docs/level_engine.md §3.2) ---
+    # --- Level Engine data feed (docs/matrix_spec.md (Level Engine) §3.2) ---
     # LEVEL_FEED_ENABLED: the poller also caches the normalised SPX chain and
     # rides SPY on the SPX quote call (one batched `markets/quotes`, no extra
     # request). Off ⇒ the poller behaves exactly as before.
@@ -270,7 +270,7 @@ class Settings(BaseModel):
     # for every request (fail closed). Secret — never logged or echoed.
     internal_feed_token: str = Field(default="", repr=False)
 
-    # --- Matrix decision source (docs/level_engine.md §3.4) ---
+    # --- Matrix decision source (docs/matrix_spec.md (Level Engine) §3.4) ---
     # MATRIX_DECISION_SOURCE: `engine` (default) = today, byte-identical.
     # `levels` = EVERY decision Matrix shows or emits follows the level engine
     # (SPX only; revised §3.4): only SPX is polled; /snapshot's engine_pick and
@@ -319,7 +319,7 @@ class Settings(BaseModel):
     simmer_earnings_provider: str = Field(default="off")
 
     # Torque Reflex ingestion (facades-news-reactor webhook). Off by
-    # default — see docs/torque.md "Reflex signal ingestion". The endpoint always
+    # default — see docs/torque_spec.md "Reflex signal ingestion". The endpoint always
     # accepts the POST regardless of this flag (so the sender doesn't need to
     # know Torque's mode); when false it logs-and-drops instead of executing.
     accept_reflex_signals: bool = Field(default=False)
@@ -372,7 +372,7 @@ class Settings(BaseModel):
     # a broker account can override it (torque_account_settings). Pushed to
     # app_config by make db-push and read from there first.
     torque_reflex_max_trade_usd: float = Field(default=500.0)
-    # Reflex strength sizing (docs/torque.md "Strength sizing…" step 1). Global
+    # Reflex strength sizing (docs/torque_spec.md "Strength sizing…" step 1). Global
     # defaults, mirrored to app_config by make db-push; per-account overrides in
     # torque_account_settings. qty_strong None = strong entries get the normal size.
     reflex_qty_strong: int | None = Field(default=None, ge=1, le=20)

@@ -1,4 +1,4 @@
-"""Levels-mode self-eval tests (docs/level_engine.md §3.4, §12; contract C3).
+"""Levels-mode self-eval tests (docs/matrix_spec.md (Level Engine) §3.4, §12; contract C3).
 
 Hermetic: the level engine's read API is faked at `level_pick.get_upstream`
 (no network), settings start from safe defaults (events off, no keys), the

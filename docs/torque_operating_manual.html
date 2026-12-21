@@ -82,7 +82,7 @@
 <p style="color: var(--text-dim); font-size: 14px;">
   What every control does and what every reading on screen means, in plain
   language. This is the <em>user-facing</em> guide — for how Torque is built,
-  deployed, or configured, see <code>docs/torque.md</code> instead.
+  deployed, or configured, see <code>docs/torque_spec.md</code> instead.
 </p>
 
 <div class="card tip">
@@ -629,7 +629,7 @@ lean yet to check, or time to have held one.</p>
   no name, no %, no fill, no mid — just this caution line, until real premium
   returns to at least one side. The floor is set <strong>per ticker</strong>
   (<code>richness_floor</code> in the backend's ticker setup — see
-  <a href="torque.md#per-ticker-strike-config">Per-ticker strike config</a>) because
+  <a href="torque_spec.md#per-ticker-strike-config">Per-ticker strike config</a>) because
   one flat number is wrong in both directions: NDX/SPX/RUT trade in bigger dollar
   increments (default floor $0.05) than SPY/QQQ, where a $0.50 mid is still a real,
   meaningful price (default floor $0.02).
@@ -1159,7 +1159,7 @@ Torque keeps only short-lived working records:</p>
 
 <div class="footer">
   <p>Torque — a fast, auto-filling order builder. This manual covers only what you see and how to
-  read it; for build/deploy/config, see <code>docs/torque.md</code>.</p>
+  read it; for build/deploy/config, see <code>docs/torque_spec.md</code>.</p>
 </div>
 
 </div>

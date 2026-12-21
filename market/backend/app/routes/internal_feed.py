@@ -1,4 +1,4 @@
-"""Level Engine data feed — `GET /internal/feed/{symbol}` (docs/level_engine.md §3.2).
+"""Level Engine data feed — `GET /internal/feed/{symbol}` (docs/matrix_spec.md (Level Engine) §3.2).
 
 The level-engine container never calls Tradier; it reads what this backend's
 poller already fetched. Port 8789 is what the Cloudflare tunnel serves (and is

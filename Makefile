@@ -327,7 +327,7 @@ deploy-data-restore: ## Restore that tarball into the volume on a new host
 	@echo ">>> restored $(DATA_VOLUME) from $(DATA_DUMP)"
 
 # ---- Level Engine ----
-# Levels for the level engine (docs/level_engine.md §10) — backup / automation
+# Levels for the level engine (docs/matrix_spec.md (Level Engine) §10) — backup / automation
 # path to the admin page. The CLI talks to the admin listener over HTTP
 # (127.0.0.1:8790, override with LEVEL_ADMIN_URL), so it needs no DB
 # credentials. Uses the backend venv's python when it exists, else $(PY).

@@ -2,7 +2,7 @@
 
 The Level Engine container: a deterministic, level-based decision engine for
 SPX that runs beside Matrix's existing engine. Design:
-[`docs/level_engine.md`](../../../docs/level_engine.md).
+[`docs/matrix_spec.md (Level Engine)`](../../../docs/matrix_spec.md (Level Engine)).
 
 Config: `facades_levels_engine.config` (gitignored; template `facades_levels_engine.config.example`;
 excluded from the image by `market/backend/.dockerignore`).

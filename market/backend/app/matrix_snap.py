@@ -1,7 +1,7 @@
 """Server-rendered Matrix cards as standalone HTML — the SNAPSHOT surface.
 
 Launched with the lesson Simmer's first snap implementation learned the hard way
-(docs/matrix_events_update.md §5): screenshotting the live SPA silently captured
+(docs/matrix_spec.md (Part IV, Postiz events) §5): screenshotting the live SPA silently captured
 nothing but the sign-in dialog, because matrix.facades.trade sits behind a user
 session a headless browser does not have. So the poster screenshots THIS instead
 — self-contained, inline-CSS, bearer-gated (`MATRIX_API_TOKEN`), no SPA, no user

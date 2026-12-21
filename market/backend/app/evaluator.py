@@ -6,7 +6,7 @@ Started by main.py lifespan as a background asyncio task. Every 30s it sweeps
   - Carry a saved engine pick (pick_legs IS NOT NULL)
   - Have no matching `outcomes` row yet
 
-Grading is spread-outcome based (see docs/spread_outcome_eval.md), NOT spot
+Grading is spread-outcome based (see docs/matrix_spec.md (Part II, spread-outcome eval)), NOT spot
 direction. For each pending decision:
   1. Re-price the SAME saved pick legs against the current cached snapshot
      (poller_state.latest_by_symbol[symbol]["_quote_by_symbol"]).
@@ -341,11 +341,11 @@ async def evaluate_pending(db, poller_state, settings) -> int:
 
     Grades each ripe decision that carries a saved engine pick by re-pricing the
     SAME legs against the current cached snapshot (spread-outcome eval — see
-    docs/spread_outcome_eval.md). Decisions with no pick never reach here
+    docs/matrix_spec.md (Part II, spread-outcome eval)). Decisions with no pick never reach here
     (filtered out by fetch_pending_evaluations). Spot move is kept only as
     context metadata; it no longer decides win/loss.
 
-    Levels mode (MATRIX_DECISION_SOURCE=levels, docs/level_engine.md §3.4/§12):
+    Levels mode (MATRIX_DECISION_SOURCE=levels, docs/matrix_spec.md (Level Engine) §3.4/§12):
     grading belongs to the level engine — nothing is graded here (no silent
     shadow grading); see `levels_pass`.
     """
@@ -449,7 +449,7 @@ async def evaluate_pending(db, poller_state, settings) -> int:
     # relationship flipping, a win rate that was earned, the end-of-day recap.
     # Deliberately inside this sweep rather than a watcher of its own — this is
     # the only place holding the before/after of the regime counters
-    # (docs/matrix_events_update.md §3). Runs even when n == 0 so a day rollover
+    # (docs/matrix_spec.md (Part IV, Postiz events) §3). Runs even when n == 0 so a day rollover
     # still recaps on a quiet sweep. Best-effort: on_evaluation never raises.
     from . import matrix_signals
     await matrix_signals.on_evaluation(db, poller_state, settings)

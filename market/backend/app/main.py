@@ -59,7 +59,7 @@ def _settings_view(settings, should_poll_when_closed: bool, tradier_mode: str):
         should_poll_when_closed=bool(should_poll_when_closed),
         tradier_env=settings.tradier_env,
         tradier_mode=tradier_mode,
-        # Level Engine feed (docs/level_engine.md §3.2): poller caches the chain
+        # Level Engine feed (docs/matrix_spec.md (Level Engine) §3.2): poller caches the chain
         # + SPY quote only when on. The token is NOT copied here — the feed route
         # reads it from get_settings() directly.
         level_feed_enabled=bool(settings.level_feed_enabled),
@@ -151,7 +151,7 @@ async def lifespan(app: FastAPI):
             takeover_sec=settings.guardian_takeover_sec)
 
     # Resume any Torque watcher that was still in-flight when this process
-    # last stopped (see docs/torque.md "Multi-user order persistence"). Named
+    # last stopped (see docs/torque_spec.md "Multi-user order persistence"). Named
     # late-bound reference to routes.torque — that module is imported further
     # down this file, but by the time this coroutine actually runs (well
     # after module load completes) the name is already resolvable.
@@ -173,7 +173,7 @@ async def lifespan(app: FastAPI):
     # an active pause / loss streak and the win-rate gets republished mid-meltdown.
     # Levels mode: the legacy evaluator does not grade, so there is no legacy
     # streak to restore — the regime is replayed from level legs on read
-    # (app/level_accuracy.py, docs/level_engine.md §3.4).
+    # (app/level_accuracy.py, docs/matrix_spec.md (Level Engine) §3.4).
     from . import level_view as _level_view
     if _level_view.levels_mode(settings):
         log.info("  regime rehydrate skipped: MATRIX_DECISION_SOURCE=levels (level engine grades)")

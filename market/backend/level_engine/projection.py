@@ -1,6 +1,6 @@
 """Black-Scholes projection — Python port of the Matrix Lookup grid (§8.3).
 
-Spec: docs/level_engine.md §2 ("the one real port"), §8.3, §11.
+Spec: docs/matrix_spec.md (Level Engine) §2 ("the one real port"), §8.3, §11.
 Source: `market/ui/index.html` — `_normCdf`, `_bsPrice`, `_priceSpreadAtSpot`,
 `_ceil15MinET`, `_buildProjectionGrid`. Pure, stdlib only.
 

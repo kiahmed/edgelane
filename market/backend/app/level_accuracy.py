@@ -1,4 +1,4 @@
-"""Matrix self-eval from LEVEL grading (docs/level_engine.md §3.4, §12; contract C3).
+"""Matrix self-eval from LEVEL grading (docs/matrix_spec.md (Level Engine) §3.4, §12; contract C3).
 
 With `MATRIX_DECISION_SOURCE=levels` the legacy evaluator does not grade. Every
 surface that shows or posts a track record — `/accuracy/SPX`, the

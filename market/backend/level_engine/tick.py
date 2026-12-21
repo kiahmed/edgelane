@@ -1,4 +1,4 @@
-"""The tick loop's single step (docs/level_engine.md §3.2, §6, §7, §8, §9, §13, §14).
+"""The tick loop's single step (docs/matrix_spec.md (Level Engine) §3.2, §6, §7, §8, §9, §13, §14).
 
 `TickRunner.process(feed)` = one tick, deterministic given (feed, the level
 rows the level source returns, prior runner state):

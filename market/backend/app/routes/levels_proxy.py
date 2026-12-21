@@ -1,5 +1,5 @@
 """`/levels/*` allow-list proxy to the level engine's READ listener
-(docs/level_engine.md §3.3, §17 "Exposure").
+(docs/matrix_spec.md (Level Engine) §3.3, §17 "Exposure").
 
 Exactly four GETs are forwarded, each to a FIXED upstream template on
 LEVEL_ENGINE_READ_URL (never the admin port, never a client-built path):

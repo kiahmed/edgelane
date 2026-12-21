@@ -123,12 +123,16 @@ same trade pick, and no LLM is in the decision path. Torque itself does
 | `tests/tradier_smoke.py` | Tradier API sanity check. | ✓ |
 | `tests/tradier_execute_ticket.py` | Parses a copy-button ticket, posts via Tradier. | ✓ |
 | `tests/utils.py` | Shared test helpers (config loader, etc.). | ✓ |
-| `docs/` | Implementation notes (`torque.md`, `torque_operating_manual.html`, `tradier_implementation.md`, etc.). | ✓ |
+| `docs/` | One spec + one operating manual per product (`matrix_spec.md`, `torque_spec.md`, `simmer_path_a_spec.md` / `simmer_path_b_spec.md`, `*_operating_manual.html`), the shared `backend_platform_spec.md`, `shared_*` docs for other repos, and `open_items.md`. | ✓ |
 | `docs/matrix_operating_manual.html` | Matrix: onboarding, badges, scores, decision rules. | ✓ |
 | `docs/torque_operating_manual.html` | Torque: controls, readings, labels. | ✓ |
 | `docs/simmer_operating_manual.html` | Simmer: readiness scoring + operations. | ✓ |
 | `docs/simmer_path_a_spec.md` | Simmer spec: shared platform + Path A (research engine). | ✓ |
 | `docs/simmer_path_b_spec.md` | Simmer spec: Path B (overnight movers, paper, live trading). | ✓ |
+| `docs/matrix_spec.md` | Matrix spec, incl. the Level Engine (Part I). | ✓ |
+| `docs/torque_spec.md` | Torque spec. | ✓ |
+| `docs/backend_platform_spec.md` | Shared backend: auth, contact tickets, Tradier integration history. | ✓ |
+| `docs/shared_facades_portal_auth_fallback.md` | For the facades-portal repo: auth links that fall back to the portal. | ✓ |
 | `deployment.md` | This file. | ✓ |
 
 ### Deploy / production
@@ -214,7 +218,7 @@ docker compose, never by the running app.
 |---|---|---|
 | `DEVMODE` | `true` / `false` | `true` → sandbox token + `sandbox.tradier.com` + sandbox DB, and the poller runs regardless of market hours. `false` → production token, market-hours gated. Also selects which token the Python CLI tools (`tp`, `tradier_smoke.py`) use. |
 | `AUTH_ENABLED` | `true` / `false` | Supabase JWT enforcement + rate limiting. `false` for local dev. |
-| `EMAIL_PROVIDER` | `auto` / `smtp` / `brevo` | Contact-form transport. See [contact tickets](./docs/contact_tickets.md). |
+| `EMAIL_PROVIDER` | `auto` / `smtp` / `brevo` | Contact-form transport. See [contact tickets](./docs/backend_platform_spec.md). |
 | `FORCE_POLL_WHEN_CLOSED` | `true` / `false` | Override the off-hours polling policy. |
 
 The `make` targets manage `DEVMODE` for you: `make run-dev` rewrites it to `true`,
@@ -338,7 +342,7 @@ mismatch, the strikes on screen may not exist on their account.
 
 FastAPI service in `market/backend/` that polls Tradier, runs the bias/strategy
 math (parity-tested vs the JSX), and serves **Torque** (`/torque`), the standalone
-multi-leg order builder. Technical detail: `docs/torque.md`; what every control and
+multi-leg order builder. Technical detail: `docs/torque_spec.md`; what every control and
 reading on screen means: `docs/torque_operating_manual.html`.
 
 ```bash

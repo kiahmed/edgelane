@@ -425,7 +425,7 @@ async def upsert_row(table: str, row: dict, on_conflict: str) -> bool:
         return False
 
 
-# ── Torque Reflex persistence (see docs/torque.md) ─────────────────────
+# ── Torque Reflex persistence (see docs/torque_spec.md) ─────────────────────
 
 async def claim_reflex_signal(source_event_id: str, row: Optional[dict] = None) -> bool:
     """Atomically claim a source_event_id for POST /webhook/news_signal —
@@ -728,7 +728,7 @@ async def get_open_reflex_orders(uid: str) -> Optional[list[dict]]:
 
 
 async def upsert_torque_watcher(row: dict) -> bool:
-    """Checkpoint a watcher's current state (see docs/torque.md 'Multi-user
+    """Checkpoint a watcher's current state (see docs/torque_spec.md 'Multi-user
     order persistence'). Called at state TRANSITIONS, not every price tick —
     the in-memory watcher stays authoritative for a running process; this is
     the recovery path for when that process didn't stay running."""

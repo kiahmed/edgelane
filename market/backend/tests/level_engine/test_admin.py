@@ -1,4 +1,4 @@
-"""Level Engine admin listener (docs/level_engine.md §10, §17) — hermetic."""
+"""Level Engine admin listener (docs/matrix_spec.md (Level Engine) §10, §17) — hermetic."""
 from __future__ import annotations
 
 from datetime import date, datetime, timezone

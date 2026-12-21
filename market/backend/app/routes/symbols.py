@@ -1,7 +1,7 @@
 """Configured symbol list (populates the UI dropdown).
 
 MATRIX_DECISION_SOURCE=levels advertises only SPX (the only symbol polled —
-docs/level_engine.md §3.4); `engine` returns SYMBOLS unchanged. Same shape."""
+docs/matrix_spec.md (Level Engine) §3.4); `engine` returns SYMBOLS unchanged. Same shape."""
 from __future__ import annotations
 from fastapi import APIRouter, Request
 

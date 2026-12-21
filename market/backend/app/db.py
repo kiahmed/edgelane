@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS bias_decisions (
     call_wall_strength    VARCHAR,
     call_wall_net_gex     DOUBLE,
     recommended_strategies VARCHAR,
-    -- Engine-pick capture for spread-outcome eval (see docs/spread_outcome_eval.md).
+    -- Engine-pick capture for spread-outcome eval (see docs/matrix_spec.md (Part II, spread-outcome eval)).
     -- NULL when the poll produced no pick → the row is never graded.
     pick_legs             VARCHAR,    -- JSON: the pick's legs (strike/side/long_short/symbol)
     pick_entry_mid        DOUBLE,     -- the pick's mid net premium at decision

@@ -34,7 +34,7 @@ COPY ui ./ui
 # docker-execs). Not packaged — run by path with `app` importable via the
 # editable install below.
 COPY tools ./tools
-# Level Engine (docs/level_engine.md) — same image, own entrypoint
+# Level Engine (docs/matrix_spec.md) — same image, own entrypoint
 # (`python -m level_engine.main`, the facades-levels-engine compose service).
 # Its config (facades_levels_engine.config, gitignored) is bind-mounted at runtime.
 COPY level_engine ./level_engine

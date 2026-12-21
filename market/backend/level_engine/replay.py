@@ -1,4 +1,4 @@
-"""Replay harness (docs/level_engine.md §14).
+"""Replay harness (docs/matrix_spec.md (Level Engine) §14).
 
     python -m level_engine.replay --date YYYY-MM-DD [--config PATH] [--config-b PATH]
                                   [--memory] [--label TEXT] [--no-audit-levels]
@@ -228,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
     dsn = cfg_a.lvl_replay_db_url
     if not dsn:
         print("LVL_REPLAY_DB_URL is empty — replay needs the facades_levels_engine_replay DSN "
-              "(docs/level_engine.md §5.1, §14).", file=sys.stderr)
+              "(docs/matrix_spec.md (Level Engine) §5.1, §14).", file=sys.stderr)
         return 2
     from .store import PgStore
     source = PgStore(dsn)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Provision the Level Engine's Postgres roles + secrets (docs/level_engine.md §5.1).
+"""Provision the Level Engine's Postgres roles + secrets (docs/matrix_spec.md (Level Engine) §5.1).
 
 Run by tools/db_push.py after the migrations apply. Migration 0035 creates the
 login roles `facades_levels_engine_rw` / `facades_levels_engine_replay` (only
@@ -380,7 +380,7 @@ def provision(ref: str = "", token: str = "", *, dry_run: bool = False,
             mode = 0o600
         write_config(market_path, update_kv(
             mk_text, {FEED_KEY: market_write},
-            append_comment="# Level Engine feed secret — written by tools/db_push.py (docs/level_engine.md §3.2)"),
+            append_comment="# Level Engine feed secret — written by tools/db_push.py (docs/matrix_spec.md (Level Engine) §3.2)"),
             mode)
         out(f"    wrote {market_path.name} ({FEED_KEY} only)")
     if not updates and market_write is None:

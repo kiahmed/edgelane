@@ -1,6 +1,6 @@
 """Level Engine config — `facades_levels_engine.config` (KEY=VALUE, `#` comments).
 
-Spec: docs/level_engine.md §4. Every key has the spec default; the loader
+Spec: docs/matrix_spec.md (Level Engine) §4. Every key has the spec default; the loader
 validates the inter-key constraints the state machine relies on (§4, §7):
   TEST_PTS > BUFFER_PTS, KNIFE_PTS >= 2*BUFFER_PTS, CLUSTER_PTS >= 2*BUFFER_PTS.
 """

@@ -48,7 +48,7 @@ class PollerState:
         self.last_tradier_success_at: str | None = None
         self.last_tradier_error: str | None = None
         self.last_tradier_error_at: str | None = None
-        # Level Engine feed (docs/level_engine.md §3.2) — populated ONLY when
+        # Level Engine feed (docs/matrix_spec.md (Level Engine) §3.2) — populated ONLY when
         # LEVEL_FEED_ENABLED, and written in _poll_all in the same step as
         # latest_by_symbol so they always match that snapshot's `ts`.
         self.latest_contracts_by_symbol: dict[str, list[dict]] = {}
@@ -372,7 +372,7 @@ async def poll_symbol(symbol: str, tradier_client, db, settings, persist: bool =
     spy_quote: dict | None = None
 
     # 1. spot quote. Level Engine feed on + SPX: SPY rides the SAME request
-    # (one batched `markets/quotes`, docs/level_engine.md §3.2). A client
+    # (one batched `markets/quotes`, docs/matrix_spec.md (Level Engine) §3.2). A client
     # without stock_quotes falls back to the single quote (no SPY) rather than
     # spending a second request.
     batched = getattr(tradier_client, "stock_quotes", None) if feed_on else None
@@ -447,7 +447,7 @@ async def poll_symbol(symbol: str, tradier_client, db, settings, persist: bool =
     # block the asyncio loop on disk I/O. Skipped for display-only polls.
     output["market_open"] = state.market_open
     output["evaluation_active"] = persist
-    # MATRIX_DECISION_SOURCE=levels (docs/level_engine.md §3.4): the legacy
+    # MATRIX_DECISION_SOURCE=levels (docs/matrix_spec.md (Level Engine) §3.4): the legacy
     # engine is a data service only. Nothing reads its bias_decisions rows in
     # levels mode (grading, outcomes, coverage and the email all come from the
     # level engine), so none are written — no DuckDB growth in levels mode.
@@ -550,7 +550,7 @@ async def poll_loop(tradier_client, db, settings) -> None:
     tz_name = getattr(settings, "market_hours_tz", "America/New_York")
     interval = max(5, int(getattr(settings, "poll_interval_sec", 20)))
     symbols: list[str] = list(getattr(settings, "symbols", []) or [])
-    # MATRIX_DECISION_SOURCE=levels polls SPX only (docs/level_engine.md §3.4).
+    # MATRIX_DECISION_SOURCE=levels polls SPX only (docs/matrix_spec.md (Level Engine) §3.4).
     symbols = level_view.level_symbols(settings, symbols)
     # Prefer the new name, fall back to the legacy name for older settings views.
     poll_when_closed = bool(getattr(settings, "should_poll_when_market_closed",
@@ -580,7 +580,7 @@ async def poll_loop(tradier_client, db, settings) -> None:
                 # edge, rather than a second standalone scheduler — this loop
                 # already runs independent of any browser being open, and
                 # already recomputes market state every cycle. See
-                # docs/torque.md "Multi-user order persistence".
+                # docs/torque_spec.md "Multi-user order persistence".
                 if prev_open is True and open_ is False:
                     save_last_snapshots(settings)      # the session's last read, for the UI
                     try:

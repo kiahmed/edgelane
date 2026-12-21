@@ -848,7 +848,7 @@
     iron_condor: 'Iron Condor', iron_butterfly: 'Iron Fly',
     bull_call: 'Bull Call', bear_put: 'Bear Put',
     call_butterfly: 'Call Fly', put_butterfly: 'Put Fly',
-    // Level-engine-only structures (docs/level_engine.md §8.4).
+    // Level-engine-only structures (docs/matrix_spec.md (Level Engine) §8.4).
     long_call: 'Long Call', long_put: 'Long Put',
     straddle: 'Straddle', strangle: 'Strangle',
   };
@@ -1162,7 +1162,7 @@
       `);
     } else if (snap.level_decision) {
       // Level mode with no pick (wait / done / no tick yet / engine unreachable):
-      // show the level state — never a legacy pick (docs/level_engine.md §3.4).
+      // show the level state — never a legacy pick (docs/matrix_spec.md (Level Engine) §3.4).
       const ld = snap.level_decision;
       const done = ld.call === 'done' || ld.status === 'session_close';
       const down = ld.status === 'unavailable';
@@ -1217,7 +1217,7 @@
     });
   }
 
-  // Level-engine extras on the engine-pick tile (docs/level_engine.md §3.4, §11).
+  // Level-engine extras on the engine-pick tile (docs/matrix_spec.md (Level Engine) §3.4, §11).
   // Only present when the backend runs MATRIX_DECISION_SOURCE=levels; in engine
   // mode every element here stays hidden and the tile is unchanged.
   function _lvlPrice(lv) {
@@ -1227,7 +1227,7 @@
   }
   // Level mode = the backend is in MATRIX_DECISION_SOURCE=levels (pick tagged
   // source:"levels", or any level_decision — including status "unavailable",
-  // where the backend shows nothing legacy, docs/level_engine.md §3.4).
+  // where the backend shows nothing legacy, docs/matrix_spec.md (Level Engine) §3.4).
   function _levelMode(snap) {
     if (!snap) return false;
     if (snap.engine_pick && snap.engine_pick.source === 'levels') return true;

@@ -176,7 +176,7 @@ USE_EXTERNAL_GEX=true
 EXTERNAL_GEX_TIMEOUT_SEC=30
 EXTENSION_POLICY_VERSION=1
 
-# ── Level Engine data feed (docs/level_engine.md §3.2) ──
+# ── Level Engine data feed (docs/matrix_spec.md (Level Engine) §3.2) ──
 # The level-engine container never calls Tradier; it reads GET /internal/feed/SPX
 # from this backend over the compose network. LEVEL_FEED_ENABLED=true makes the
 # poller cache the normalised SPX chain and fetch SPY on the SAME quote call
@@ -188,7 +188,7 @@ EXTENSION_POLICY_VERSION=1
 # LEVEL_FEED_ENABLED=false
 # INTERNAL_FEED_TOKEN=
 
-# ── Matrix decision source (docs/level_engine.md §3.4) ──
+# ── Matrix decision source (docs/matrix_spec.md (Level Engine) §3.4) ──
 # engine (default) = today, unchanged. levels = EVERYTHING Matrix shows or emits
 # follows the level engine (SPX only): only SPX is polled (NDX / other SYMBOLS
 # dropped); the engine-pick tile and the strategy grid are the level pick / grid,
@@ -209,7 +209,7 @@ EXTENSION_POLICY_VERSION=1
 # here) is checked independently and acted on if also qualified: "torque"
 # entitled too, plus its own active broker connection — missing any one of
 # those is a silent drop for THAT account only, never an error, and never
-# blocks another qualified account. See docs/torque.md "Reflex signal
+# blocks another qualified account. See docs/torque_spec.md "Reflex signal
 # ingestion".
 ACCEPT_REFLEX_SIGNALS=false
 # Contracts per normal Reflex entry. Pushed to app_config by make db-push — live

@@ -1,4 +1,4 @@
-"""Tiny client for the level engine's READ listener (docs/level_engine.md §3.1,
+"""Tiny client for the level engine's READ listener (docs/matrix_spec.md (Level Engine) §3.1,
 §3.3, §3.4).
 
 The level engine is a separate container; its read API serves exactly

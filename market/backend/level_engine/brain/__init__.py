@@ -1,6 +1,6 @@
 """The Level Engine brain (phase 2): agents + manager + traces + grading.
 
-Spec: docs/level_engine.md §8 (agents, board), §8.5 (manager), §9 (acceptance),
+Spec: docs/matrix_spec.md (Level Engine) §8 (agents, board), §8.5 (manager), §9 (acceptance),
 §11 (pick), §12 (grading), §13 (end of day).
 
     brain = create_brain(cfg)

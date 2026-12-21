@@ -5,7 +5,7 @@ session since 2026-11-16 (plus the Reflex and portal sessions where they touch t
 **Rule:** any future work left undone goes here, under its product. Strike a line through when it ships (reviewed); delete it later.
 
 ## Matrix
-- **Fly breakeven + profit-taking:** show breakevens in bright white on the engine-pick targets line, and add fly exit rules. Spec: [be_and_tp_butteryflys.md](be_and_tp_butteryflys.md).
+- **Fly breakeven + profit-taking:** show breakevens in bright white on the engine-pick targets line, and add fly exit rules. Spec: [matrix_spec.md](matrix_spec.md), Part V.
 - **OTM strike fix, live check:** strikes stay out of the money is unit-tested only (range day at deploy); confirm on the next up/down call.
 - **Lookup grid IV ~100× too small:** projections come out near intrinsic; found during the level build, not fixed.
 - ~~**Bias chip is wall-only on 0DTE:** score = side of spot vs the put wall × strength × reach, so it's ±45 and flips on every cross. It read "mild bullish" about 20 times in the Nov 25 AM sell-off. Replace with the combined bias (Levels Engine).~~ ✅ done 2026-12-03 (reviewed)

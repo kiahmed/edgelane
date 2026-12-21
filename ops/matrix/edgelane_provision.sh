@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# EdgeLane side of the Matrix→Postiz pipeline (docs/matrix_events_update.md).
+# EdgeLane side of the Matrix→Postiz pipeline (docs/matrix_spec.md).
 # Mirror of ops/simmer/edgelane_provision.sh, on Matrix's OWN topic + token:
 #
 #   Pub/Sub topic        facades.matrix-events      (Matrix-specific, not shared)

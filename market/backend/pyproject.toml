@@ -28,7 +28,7 @@ dependencies = [
     # missing client only disables events — it never breaks the sweep.
     "google-cloud-pubsub>=2.18",
     # Level Engine container (level_engine/store.py PgStore): Postgres via a
-    # least-privilege role DSN (docs/level_engine.md §5.1). Imported lazily —
+    # least-privilege role DSN (docs/matrix_spec.md (Level Engine) §5.1). Imported lazily —
     # the backend app never loads it.
     "psycopg[binary]>=3.1",
     "tzdata; sys_platform == 'win32'",

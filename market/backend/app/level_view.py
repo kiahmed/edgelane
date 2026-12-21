@@ -1,4 +1,4 @@
-"""The "levels view" of Matrix (docs/level_engine.md §3.4, revised 2026-11-23).
+"""The "levels view" of Matrix (docs/matrix_spec.md (Level Engine) §3.4, revised 2026-11-23).
 
 With `MATRIX_DECISION_SOURCE=levels` EVERY decision Matrix shows or emits comes
 from the level engine; the legacy engine is a data service only (spot / bias /
