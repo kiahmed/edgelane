@@ -34,6 +34,8 @@ create trigger simmer_runner_lease_set_updated_at
     for each row execute function public.set_updated_at();
 
 alter table public.simmer_runner_lease enable row level security;
+-- Backend-only: no table privileges for the browser roles at all.
+revoke all on table public.simmer_runner_lease from anon, authenticated;
 
 -- Take or renew `p_name` for `p_holder` for `p_ttl_sec` seconds. True only if
 -- p_holder now holds it: a new row, its own row, or an expired one. Expiry is

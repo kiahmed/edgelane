@@ -29,6 +29,7 @@ fi
 # file is the live one, so it comes up as `all`.
 copied=0
 on_fail() {
+  trap - ERR INT TERM HUP
   if [ "$copied" = 1 ]; then
     echo "simmer engine rollback: FAILED after the copy — starting the backend as role all" >&2
     $COMPOSE rm -sf facades-simmer-engine >/dev/null 2>&1 || true
@@ -39,8 +40,10 @@ on_fail() {
     EDGELANE_BACKEND_ROLE=core $COMPOSE up -d --no-build edgelane-backend facades-simmer-engine
     echo "simmer engine rollback: still split; put EDGELANE_BACKEND_ROLE=core back in $ENV_FILE until it is fixed" >&2
   fi
+  exit 1
 }
-trap on_fail ERR
+# ERR does not fire on Ctrl-C or a dropped SSH session: those are handled too.
+trap on_fail ERR INT TERM HUP
 
 echo "simmer engine rollback: stopping the engine and the backend"
 $COMPOSE stop facades-simmer-engine edgelane-backend
@@ -54,5 +57,5 @@ python3 tools/simmer_tunnel_route.py remove --apply
 
 $COMPOSE rm -sf facades-simmer-engine
 $COMPOSE up -d --no-build edgelane-backend
-trap - ERR
+trap - ERR INT TERM HUP
 echo "simmer engine rollback: done — the backend runs everything again"

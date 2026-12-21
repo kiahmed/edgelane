@@ -51,24 +51,37 @@ echo "simmer engine cutover: stopping the backend and any running engine"
 # down: bring the backend back running EVERYTHING (shell env beats deploy/.env
 # in compose interpolation) and say so.
 restore() {
-  echo "simmer engine cutover: FAILED — restarting edgelane-backend as role all (Simmer included)" >&2
+  trap - ERR INT TERM HUP
+  echo "simmer engine cutover: FAILED or interrupted — restoring" >&2
   EDGELANE_BACKEND_ROLE=all $COMPOSE stop facades-simmer-engine >/dev/null 2>&1 || true
   EDGELANE_BACKEND_ROLE=all $COMPOSE stop edgelane-backend >/dev/null 2>&1 || true
   # The backend runs Simmer again on its own file. If the engine already ran, it
   # may have written rows: copy them back. Otherwise retire the seeded copy.
   # Either way the split marker goes, so a later cutover copies afresh.
+  back=ok
   if [ "$engine_started" = 1 ]; then
-    EDGELANE_BACKEND_ROLE=all $COMPOSE run --rm --no-deps -T edgelane-backend python tools/simmer_engine_db.py copy-back || true
+    EDGELANE_BACKEND_ROLE=all $COMPOSE run --rm --no-deps -T edgelane-backend python tools/simmer_engine_db.py copy-back || back=failed
   else
     EDGELANE_BACKEND_ROLE=all $COMPOSE run --rm --no-deps -T edgelane-backend python tools/simmer_engine_db.py retire || true
+  fi
+  if [ "$back" = failed ]; then
+    # Never run Simmer on stale tables (same rule as the rollback): Matrix,
+    # Torque and the stop guardian come back as core; Simmer stays stopped with
+    # its rows safe in its own file (split marker kept).
+    echo "simmer engine cutover: !!! copy-back FAILED — Simmer is NOT running. Its data is safe in market-simmer-*.duckdb." >&2
+    EDGELANE_BACKEND_ROLE=core $COMPOSE up -d --no-build edgelane-backend
+    echo "simmer engine cutover: backend is up as core (Matrix, Torque, guardian). Fix, then: make simmer-engine-start (stay split) or make simmer-engine-rollback" >&2
+    exit 1
   fi
   EDGELANE_BACKEND_ROLE=all $COMPOSE rm -sf facades-simmer-engine >/dev/null 2>&1 || true
   EDGELANE_BACKEND_ROLE=all $COMPOSE up -d --no-build edgelane-backend
   python3 tools/simmer_tunnel_route.py remove --apply || echo "simmer engine cutover: could not check the tunnel rule — run: python3 tools/simmer_tunnel_route.py remove --apply" >&2
   echo "simmer engine cutover: backend is up as role all; remove EDGELANE_BACKEND_ROLE from $ENV_FILE before the next \`make deploy-be\`" >&2
+  exit 1
 }
 engine_started=0
-trap restore ERR
+# ERR does not fire on Ctrl-C or a dropped SSH session: those restore too.
+trap restore ERR INT TERM HUP
 $COMPOSE stop edgelane-backend facades-simmer-engine
 
 echo "simmer engine cutover: seeding Simmer's DuckDB file"
@@ -88,7 +101,20 @@ done
 [ "$(docker inspect -f '{{.State.Health.Status}}' facades-simmer-engine 2>/dev/null)" = healthy ] \
   || { echo "simmer engine cutover: facades-simmer-engine not healthy after 2 min" >&2; false; }
 
+# Healthy is not enough: the engine must actually RUN Simmer (hold the lease),
+# not stand by because another process holds it.
+echo "simmer engine cutover: waiting for facades-simmer-engine to hold the Simmer lease"
+lease=""
+for _ in $(seq 1 30); do
+  lease=$(docker exec facades-simmer-engine curl -sf http://localhost:8789/healthz 2>/dev/null \
+    | python3 -c 'import json,sys; print((json.load(sys.stdin).get("simmer_lease") or {}).get("lease") or "")' 2>/dev/null || true)
+  [ "$lease" = held ] && break
+  sleep 3
+done
+[ "$lease" = held ] \
+  || { echo "simmer engine cutover: engine does not hold the Simmer lease (now: '${lease:-unknown}') — another process runs Simmer, or 0054/Supabase is unreachable" >&2; false; }
+
 echo "simmer engine cutover: routing edge.facades.trade/simmer/* to facades-simmer-engine"
 python3 tools/simmer_tunnel_route.py add --apply
-trap - ERR
+trap - ERR INT TERM HUP
 echo "simmer engine cutover: done — check \`make simmer-engine-status\` and open Simmer"

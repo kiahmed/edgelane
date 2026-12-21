@@ -331,3 +331,45 @@ def test_the_migration_judges_expiry_by_the_database_clock():
     body = sql[sql.index("create or replace function public.simmer_take_lease"):]
     assert "l.expires_at < now()" in body and "now() + make_interval" in body
     assert "grant execute on function public.simmer_take_lease" in body
+
+
+async def test_a_stuck_loop_blocks_a_second_loop_and_keeps_the_lease(monkeypatch):
+    """Teardown overruns: no second simmer_loop in this process, and the lease
+    is not handed back on shutdown while the stuck one may still act."""
+    monkeypatch.setattr(r, "TEARDOWN_SEC", 0.05)
+    t = {"now": 0.0}
+    calls = {"n": 0}
+    starts = []
+    released = []
+    gate = asyncio.Event()
+
+    async def acquire(name, holder, ttl):
+        calls["n"] += 1
+        return calls["n"] not in (2, 3, 4)       # lose it for 3 passes, then regain
+
+    async def release(name, holder):
+        released.append(holder)
+
+    async def loop():
+        starts.append(t["now"])
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await gate.wait()                     # teardown hangs until the gate opens
+
+    async def sleep(d):
+        t["now"] += 20.0
+        await asyncio.sleep(0)
+
+    runner = asyncio.create_task(r.run_with_lease(
+        loop, SimpleNamespace(devmode=False, tradier_env=""), ttl=TTL, renew=RENEW,
+        stop_after=STOP_AFTER, sleep=sleep, clock=lambda: t["now"],
+        acquire=acquire, release=release, holder="A"))
+    for _ in range(40):
+        await asyncio.sleep(0.01)
+    assert len(starts) == 1                       # lease regained, but no second loop
+    runner.cancel()
+    await asyncio.gather(runner, return_exceptions=True)
+    assert released == []                         # stuck loop → no hand-back
+    gate.set()
+    await asyncio.sleep(0)

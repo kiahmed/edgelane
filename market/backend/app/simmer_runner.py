@@ -79,16 +79,19 @@ async def run_with_lease(start_loop: Callable[[], Awaitable[None]], settings, *,
     acquire = acquire or supabase_admin.acquire_simmer_lease
     STATUS.update(name=name)
     task: asyncio.Task | None = None
+    stuck: asyncio.Task | None = None     # a cancelled loop whose teardown overran
     last_ok: float | None = None          # clock() taken BEFORE the last successful call
 
     def left() -> float | None:
         return None if (task is None or last_ok is None) else last_ok + stop_after - clock()
 
     async def stop(reason: str) -> None:
-        nonlocal task
+        nonlocal task, stuck
         _HELD_UNTIL["t"] = 0.0
         if not await _cancel(task):
+            # Keep it: no new loop starts in this process until it is really gone.
             log.error("simmer_loop did not stop within %ss of losing the lease", TEARDOWN_SEC)
+            stuck = task
         task = None
         _drop_provider()
         STATUS.update(lease="standby", since=time.time())
@@ -103,6 +106,8 @@ async def run_with_lease(start_loop: Callable[[], Awaitable[None]], settings, *,
                 log.error("simmer_loop exited (%r) — restarting under the lease", exc)
                 task = None
                 _drop_provider()
+            if stuck is not None and stuck.done():
+                stuck = None
             started = clock()
             budget = left()
             try:
@@ -115,7 +120,7 @@ async def run_with_lease(start_loop: Callable[[], Awaitable[None]], settings, *,
             if ok:
                 last_ok = started
                 _HELD_UNTIL.update(t=started + stop_after, clock=clock)
-                if task is None:
+                if task is None and stuck is None:
                     task = asyncio.create_task(start_loop(), name="edgelane.simmer_loop")
                     STATUS.update(lease="held", since=time.time())
                     txn("simmer lease taken", lease=name, holder=holder)
@@ -135,9 +140,12 @@ async def run_with_lease(start_loop: Callable[[], Awaitable[None]], settings, *,
         # back so the next process takes over at once, not after the TTL.
         _HELD_UNTIL["t"] = 0.0
         held = task is not None
+        clean = stuck is None or stuck.done()
         if held:
-            await _cancel(task)
-        if held or last_ok is not None:
+            clean = await _cancel(task) and clean
+        # Hand back only if nothing of ours can still act (a loop whose teardown
+        # overran may have a thread mid broker call): otherwise let the TTL run out.
+        if clean and (held or last_ok is not None):
             release = release or supabase_admin.release_simmer_lease
             try:
                 await asyncio.wait_for(release(name, holder), timeout=5)
