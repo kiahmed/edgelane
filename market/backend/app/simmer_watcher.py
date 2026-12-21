@@ -83,6 +83,34 @@ from .walls import find_gex_walls_bilateral
 
 log = logging.getLogger("edgelane.simmer.watcher")
 
+
+class DataGap(RuntimeError):
+    """The data provider had nothing to price this ticker with (no spot / empty chain) —
+    normal before the open or on a provider blip. The sweep skips the ticker quietly:
+    one warning per ticker per day, no traceback, no alarm."""
+
+
+_gap_warned: set[tuple[str, str]] = set()     # (day, symbol) already warned
+_all_gap_days: set[str] = set()               # days the "no data for any ticker" error fired
+
+
+def _all_gaps_check(gaps: int, swept: int, market_open: bool, now_et: datetime | None = None) -> bool:
+    """A quiet skip per ticker is right for a blip — but if the provider gave nothing for
+    EVERY ticker in the regular session, that is an outage: one ERROR per day, and
+    state.last_error so /status shows it. Returns True when it fired."""
+    now_et = now_et or datetime.now(ZoneInfo("America/New_York"))
+    if not (market_open and swept and gaps == swept):
+        return False
+    if (now_et.hour, now_et.minute) < (9, 35):
+        return False
+    day = now_et.date().isoformat()
+    if day in _all_gap_days:
+        return False
+    _all_gap_days.add(day)
+    log.error("simmer sweep: the data provider returned no data for all %d tickers — provider outage?", swept)
+    state.last_error = f"provider returned no data for all {swept} tickers"
+    return True
+
 # ── Alert hysteresis + slow-loop cadence (module-level so tests can shrink) ──
 HYSTERESIS_MARGIN = 5.0        # re-arm requires score < threshold − this ...
 READY_DWELL_SEC = 900.0        # ... sustained for this long (dwell in cooling)
@@ -1015,12 +1043,12 @@ async def analyze_symbol(tradier, db, symbol: str, expiration: str | None = None
     quote = await provider.quote(symbol)
     spot = _first_price(quote)
     if not spot:
-        raise RuntimeError(f"no spot price for {symbol}")
+        raise DataGap(f"no spot price for {symbol}")
     exps = await provider.expirations(symbol)
     chosen_exp = choose_expiration(exps, expiration, cfg["gates"])
     contracts = await provider.chain(symbol, chosen_exp)
     if not contracts:
-        raise RuntimeError(f"empty chain for {symbol}@{chosen_exp}")
+        raise DataGap(f"empty chain for {symbol}@{chosen_exp}")
     if persist:
         # Keep this sweep's live book around so the erosion pass can reprice open
         # alerts' frozen legs (transient; cleared at the top of every sweep).
@@ -2514,6 +2542,7 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
 
     results: dict[str, dict] = {}
     state.chain_by_key.clear()   # transient per-sweep books for the erosion pass
+    gaps = 0
     for sym, exp in pairs:
         try:
             # Market-closed freeze: everything stays exactly as it was at the
@@ -2544,11 +2573,21 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
             await _writeback_flow(db, sym, research_by_sym.get(sym) or {}, env)
         except asyncio.CancelledError:
             raise
+        except DataGap as e:
+            gaps += 1
+            day = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+            if (day, sym) not in _gap_warned:
+                if len(_gap_warned) > 5000:
+                    _gap_warned.clear()
+                _gap_warned.add((day, sym))
+                log.warning("simmer sweep skipped %s: %s (provider had no data; retried next sweep)", sym, e)
+            state.last_error_by_symbol[sym] = f"DataGap: {e}"
         except Exception as e:
             log.exception("simmer evaluation failed for %s@%s", sym, exp)
             msg = f"{type(e).__name__}: {e}"
             state.last_error_by_symbol[sym] = msg
             state.last_error = f"{sym}: {msg}"
+    _all_gaps_check(gaps, len(pairs), state.market_open)
 
     # Daily IV-history append (first sweep of a session; idempotent per day).
     try:
