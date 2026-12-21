@@ -118,7 +118,7 @@ FastAPI + DuckDB service that continuously polls Tradier, runs the math (origina
 | `engine.py` | Main orchestrator (calls bias_engine + strategy_engine) |
 | `bias_engine.py` | Dealer GEX aggregation, wall detection, confidence (ported from JSX) |
 | `strategy_engine.py` | Candidate generation + composite scoring (ported from JSX) |
-| `strike_profiles.py` | Per-ticker OTM-OTM debit strike picker + DB-backed profiles (backend-only; see `docs/strike_profiles.md`) |
+| `strike_profiles.py` | Per-ticker OTM-OTM debit strike picker + DB-backed profiles (backend-only; see `docs/matrix_spec.md` Part III) |
 | `walls.py` | Bilateral wall finder + strength + penalty |
 | `tradier_client.py` | Async httpx Tradier client (structured errors, rate-limit capture) |
 | `mock_tradier.py` | Synthetic SPX chain for dev/demo (no credentials needed) |
@@ -138,7 +138,7 @@ price steps, strike offsets, fees, exit defaults) live in the Supabase table
 container; edit a row with `make torque-ticker`), never hardcoded in code or the page.
 Reflex entries take their stop/TP from the same row. Trading window + extended-hours
 tickers: `TORQUE_TRADING_HOURS` / `TORQUE_EXTENDED_HOURS_TICKERS`, pushed to `app_config` by `make db-push`. Run via `make run-dev` (sandbox) and open `:8789/torque`. Full doc:
-`docs/torque.md`.
+`docs/torque_spec.md`.
 
 ### Data Providers
 
