@@ -225,9 +225,13 @@ async def lifespan(app: FastAPI):
         )
         app.state.simmer_setup_task = simmer_setup_task
 
+        # Single runner per environment (app/simmer_runner.py, migration 0054):
+        # simmer_loop places real orders, so it runs only while this process
+        # holds the Simmer lease; a second process stands by.
+        from . import simmer_runner
         simmer_task = asyncio.create_task(
-            simmer_loop(client, db, runtime_settings),
-            name="edgelane.simmer_loop",
+            simmer_runner.run_with_lease(lambda: simmer_loop(client, db, runtime_settings), settings),
+            name="edgelane.simmer_runner",
         )
         app.state.simmer_task = simmer_task
 
@@ -297,8 +301,13 @@ from .routes import (  # noqa: E402
 
 @app.get("/healthz", include_in_schema=False)
 async def healthz():
-    """Liveness for any role (the Simmer container has no /status)."""
-    return {"ok": True, "role": ROLE}
+    """Liveness for any role (the Simmer container has no /status). Shows the
+    Simmer lease where Simmer runs: `missing_table` = migration 0054 not applied."""
+    out = {"ok": True, "role": ROLE}
+    if _role.runs_simmer(ROLE):
+        from . import simmer_runner
+        out["simmer_lease"] = simmer_runner.public_status()
+    return out
 
 
 def mount_routers(target: FastAPI, role: str) -> None:

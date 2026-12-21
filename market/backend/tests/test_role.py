@@ -146,6 +146,7 @@ def boot(monkeypatch, tmp_path):
     monkeypatch.setattr(main.scfg, "refresh_setup", _true)
     monkeypatch.setattr(main.scfg, "setup_loop", loop("simmer_setup"))
     monkeypatch.setattr(main.torque, "resume_active_torque_watchers", _zero)
+    monkeypatch.setattr(main.supabase_admin, "acquire_simmer_lease", _true)
 
     async def _boot(r: str) -> set[str]:
         started.clear()

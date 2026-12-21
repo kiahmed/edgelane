@@ -43,6 +43,8 @@ BUILDX_BUILDER=$BUILDER $COMPOSE build edgelane-backend
 # no failure path below can touch that file.
 $COMPOSE run --rm --no-deps -T edgelane-backend python tools/simmer_engine_db.py check \
   || die "already split — see the line above"
+$COMPOSE run --rm --no-deps -T edgelane-backend python tools/simmer_engine_db.py lease-check \
+  || die "Simmer's lease table is missing — make db-push, then re-run"
 
 echo "simmer engine cutover: stopping the backend and any running engine"
 # From here on, a failure must never leave Matrix, Torque and the stop guardian

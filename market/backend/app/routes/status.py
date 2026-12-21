@@ -40,6 +40,11 @@ def _latest_poll_symbol() -> str | None:
     return max(poller_state.last_poll_at.items(), key=lambda kv: kv[1])[0]
 
 
+def _simmer_lease():
+    from .. import role, simmer_runner
+    return simmer_runner.public_status() if role.runs_simmer(role.current()) else None
+
+
 @router.get("/status")
 async def status(request: Request):
     s = request.app.state.settings
@@ -70,6 +75,9 @@ async def status(request: Request):
         "tradier_last_error": poller_state.last_tradier_error,
         "tradier_last_error_at": poller_state.last_tradier_error_at,
         "polling": poller_state.is_polling,
+        # Simmer single-runner lease (migration 0054) when this process runs
+        # Simmer: held | standby, missing_table = 0054 not applied. No host names.
+        "simmer_lease": _simmer_lease(),
         "poller_market_open": poller_state.market_open,
         "poller_market_reason": poller_state.market_reason,
         # Off-hours polling policy — the UI mirrors this so it doesn't hammer

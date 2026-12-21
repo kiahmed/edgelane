@@ -693,6 +693,46 @@ async def acquire_guardian_lease(name: str, holder: str, ttl_sec: float) -> bool
     True only if `holder` now holds `name` — a fresh row, its own row, or an
     expired one. False when someone else holds it, or on any error: fail
     closed, a guardian that can't prove it's the only one doesn't act."""
+    return await _acquire_lease("torque_guardian_lease", name, holder, ttl_sec)
+
+
+# Set when the last lease call found migration 0054 not applied (shown on /status).
+SIMMER_LEASE: dict = {"missing": False}
+
+
+async def acquire_simmer_lease(name: str, holder: str, ttl_sec: float) -> bool:
+    """Take or renew Simmer's single-runner lease (migration 0054). One atomic
+    call, expiry judged by the database clock (rpc simmer_take_lease). True only
+    if `holder` now holds `name`; False otherwise or on any error (fail closed);
+    SIMMER_LEASE_MISSING (falsy-handled by callers) when 0054 isn't applied."""
+    settings = get_settings()
+    if not (settings.supabase_url and settings.supabase_service_key):
+        return False
+    base, headers = _rest(settings)
+    try:
+        async with httpx.AsyncClient(timeout=10) as c:
+            r = await c.post(f"{base}/rpc/simmer_take_lease",
+                             headers={**headers, "Content-Type": "application/json"},
+                             json={"p_name": name, "p_holder": holder, "p_ttl_sec": float(ttl_sec)})
+        if r.status_code == 404 or (r.status_code >= 400 and "simmer_take_lease" in r.text):
+            if not SIMMER_LEASE["missing"]:
+                log.error("[supabase] simmer lease: rpc simmer_take_lease missing — "
+                          "apply migration 0054 (make db-push). Simmer is NOT running.")
+            SIMMER_LEASE["missing"] = True
+            return False
+        SIMMER_LEASE["missing"] = False
+        return bool(r.status_code < 300 and r.json() is True)
+    except Exception as exc:
+        log.warning("[supabase] simmer lease %s error: %s", name, exc)
+        return False
+
+
+async def release_simmer_lease(name: str, holder: str) -> bool:
+    """Hand Simmer's lease back on a clean shutdown (only our own row)."""
+    return await delete_rows("simmer_runner_lease", {"name": f"eq.{name}", "holder": f"eq.{holder}"})
+
+
+async def _acquire_lease(table: str, name: str, holder: str, ttl_sec: float) -> bool:
     settings = get_settings()
     if not (settings.supabase_url and settings.supabase_service_key):
         return False
@@ -704,19 +744,19 @@ async def acquire_guardian_lease(name: str, holder: str, ttl_sec: float) -> bool
     headers = {**headers, "Content-Type": "application/json"}
     try:
         async with httpx.AsyncClient(timeout=10) as c:
-            r = await c.post(f"{base}/torque_guardian_lease",
+            r = await c.post(f"{base}/{table}",
                              headers={**headers, "Prefer": "return=representation,resolution=ignore-duplicates"},
                              params={"on_conflict": "name"}, json=row)
             if r.status_code < 300 and r.json():
                 return True
-            r = await c.patch(f"{base}/torque_guardian_lease",
+            r = await c.patch(f"{base}/{table}",
                               headers={**headers, "Prefer": "return=representation"},
                               params={"name": f"eq.{name}",
                                       "or": f"(holder.eq.{holder},expires_at.lt.{iso(now)})"},
                               json={"holder": holder, "expires_at": row["expires_at"]})
             return r.status_code < 300 and bool(r.json())
     except Exception as exc:
-        log.warning("[supabase] guardian lease %s error: %s", name, exc)
+        log.warning("[supabase] %s %s error: %s", table, name, exc)
         return False
 
 

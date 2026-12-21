@@ -4,6 +4,7 @@ Runs inside the image while BOTH backend containers are stopped (DuckDB allows
 one writing process per file):
 
   python tools/simmer_engine_db.py check      cutover pre-check: refuse if already split
+  python tools/simmer_engine_db.py lease-check cutover pre-check: lease table (0054) applied
   python tools/simmer_engine_db.py seed       cutover: copy the backend's file to
                                               Simmer's own file (a stale one is retired)
   python tools/simmer_engine_db.py retire     failed cutover: retire the seeded file
@@ -162,7 +163,19 @@ def main(argv: list[str]) -> int:
             raise SystemExit(f"{s.name} is LIVE (split marker present) — Simmer is already split. "
                              "Its container is down: make simmer-engine-start. To undo: make simmer-engine-rollback")
         return "ok     not split"
-    actions = {"check": check, "seed": lambda c, s: seed(c, s), "retire": lambda c, s: retire(s),
+    def lease(c, s):
+        # Simmer runs only while it holds its lease (migration 0054); without the
+        # table no process holds it and Simmer stops. Probe a separate row.
+        import asyncio
+        from app import supabase_admin
+        async def probe():
+            ok = await supabase_admin.acquire_simmer_lease("simmer:probe", "deploy-check", 5)
+            await supabase_admin.release_simmer_lease("simmer:probe", "deploy-check")
+            return ok
+        if not asyncio.run(probe()):
+            raise SystemExit("Simmer lease table unreachable — apply migration 0054 first (make db-push)")
+        return "ok     simmer lease table reachable"
+    actions = {"check": check, "lease-check": lease, "seed": lambda c, s: seed(c, s), "retire": lambda c, s: retire(s),
                "copy-back": lambda c, s: copy_back(c, s)}
     if len(argv) != 2 or argv[1] not in actions:
         print(__doc__)

@@ -591,6 +591,24 @@ the URL Path B's Matrix-bias read already uses) — nothing leaves the host. Wha
 - **Updates:** `make deploy-be` rebuilds and recreates both containers (same image);
   `make deploy-be-restart` the backend only; `make simmer-engine-restart` the engine only.
   Engine stopped (crash, `deploy-down`, reboot) while split → `make simmer-engine-start`.
+- **Single runner (migration 0054, `app/simmer_runner.py`):** `simmer_loop` (sweep, Path B
+  overnight + live orders) runs only in the process holding the Supabase lease
+  `simmer` — ONE name for every environment, because DEVMODE shares the Supabase project
+  and live trading's rows (TTL 90 s, renewed every 20 s; released on a clean shutdown,
+  so a deploy hands over at once). Any other process —
+  a stray `docker compose up`, a local `make run` on the production config, a second
+  container — stands by. Take-or-renew is one atomic Postgres call (`rpc
+  simmer_take_lease`) judged by the database clock, so a host with a wrong clock can't
+  steal it. A holder that can't renew stops its loop 50 s after its last good call
+  started (every wait is cut to that deadline, so a hung call can't overrun), always
+  before the 90 s expiry; its teardown is capped at 15 s. `simmer_runner.may_act()` says
+  whether this process still provably holds the lease (for a check right before a
+  broker send). Never gives up: it restarts `simmer_loop` on its own after an
+  outage, a lost lease or a crash. Fails closed: no Supabase, no Simmer loops. State on
+  `/status` and `/healthz` (`simmer_lease`: held | standby, `missing_table`).
+  **0054 must be applied (`make db-push`) before this code is deployed**: `deploy-be`,
+  `deploy-be-restart`, `simmer-engine-restart` and the cutover all refuse without it.
+  Known, pre-existing: the Torque guardian lease (0025) still compares client clocks.
 - **Split marker:** the seed writes `market-simmer-<env>.duckdb.split` next to the file; it
   means "Simmer's file is live" even while its container is down. The cutover refuses to
   run (checked before anything stops) while it exists; rollback and failed-cutover cleanup

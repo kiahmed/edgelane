@@ -289,6 +289,10 @@ deploy_backend_local_container() {
   local _compose=$COMPOSE
   docker ps -q -f name='^facades-simmer-engine$' 2>/dev/null | grep -q . && _compose="$COMPOSE --profile simmer"
   run $_compose build
+  # Simmer runs only while it holds its Supabase lease (migration 0054): without
+  # it, this image would leave Simmer — live exits included — stopped.
+  run $COMPOSE run --rm --no-deps -T edgelane-backend python tools/simmer_engine_db.py lease-check \
+    || die "Simmer's lease (migration 0054) is not in Supabase — run the DB push first (make db-push), then redeploy"
   run $_compose up -d
   ok "backend stack up — API on http://127.0.0.1:${EDGELANE_PORT:-8789}, public via the Cloudflare tunnel"
 }
