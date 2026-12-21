@@ -602,3 +602,12 @@ async def test_openai_backend_parses_output_and_citations():
     n = await o.grounded("p")
     assert n.text == "note" and n.grounding == [("https://o.test/1", "t")] and n.searches == 1
     assert n.tokens == {"in": 1000, "out": 200, "think": 100}
+
+
+def test_call_log_is_bounded():
+    from app.path_a import research as _r
+    r = _r.Researcher({})
+    assert r.calls.maxlen == _r.CALL_LOG_MAX
+    for i in range(_r.CALL_LOG_MAX + 50):
+        r.calls.append({"i": i})
+    assert len(r.calls) == _r.CALL_LOG_MAX and r.calls[0]["i"] == 50

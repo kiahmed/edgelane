@@ -27,6 +27,7 @@ Path A's own prompts and schema; nothing from Path B is imported. Never raises o
 """
 from __future__ import annotations
 
+from collections import deque
 import asyncio
 import ipaddress
 import json
@@ -1340,6 +1341,9 @@ def openai_window_blocked(start: datetime, duration_s: float) -> bool:
 WALL_CLOCK_TOLERANCE_S = 60.0
 
 
+CALL_LOG_MAX = 1000   # Researcher.calls keeps the newest N entries
+
+
 class Researcher:
     """Owns Path A's research budget: cost ledger, concurrency limit, back-off (C4).
 
@@ -1360,7 +1364,8 @@ class Researcher:
         self.default_cooldown_s = default_cooldown_s
         self._sem: Optional[asyncio.Semaphore] = None
         self._cooldown_until: dict[str, float] = {}
-        self.calls: list[dict] = []          # per-call log (→ pa_llm_calls later)
+        # per-call log (→ pa_llm_calls); bounded so a long-running loop can't grow it forever
+        self.calls: deque[dict] = deque(maxlen=CALL_LOG_MAX)
 
     def _semaphore(self) -> asyncio.Semaphore:
         if self._sem is None:
@@ -1426,13 +1431,16 @@ class Researcher:
 
         ctx = ExplainCtx(ticker=ticker, move_desc=move_desc, window_start=window_start, now=now)
         cost = 0.0
-        # Until the call ends cleanly the real cost is unknowable (a crash or a
-        # cancellation mid-call may have been billed) → book the reservation.
-        booked: Optional[float] = est
+        # Once a request may have been sent, the real cost is unknowable until the
+        # call ends cleanly (a crash, or a cancellation from the caller's
+        # asyncio.wait_for, may have been billed) → book the reservation. Cancelled
+        # while still queued on the semaphore = nothing sent → release it.
+        booked: Optional[float] = None
         used = {"in": 0, "out": 0, "think": 0}
         searches = 0
         try:
             async with self._semaphore():
+                booked = est                     # from here a request may be sent
                 try:
                     note = await be.grounded(spec.grounded(ctx))
                     cost += call_cost_usd(be.model, note.tokens, searches=note.searches,
@@ -1457,6 +1465,13 @@ class Researcher:
                     self._log(ticker, spec.version, be, booked if booked is not None else cost,
                               time.monotonic() - t0, e.kind)
                     return fail(e.kind, booked if booked is not None else cost, flags)
+                except asyncio.CancelledError:
+                    # CancelledError is a BaseException: the branches above don't see
+                    # it. Book the estimate, log it, and let the cancellation through.
+                    booked = max(cost, est)
+                    self._log(ticker, spec.version, be, booked, time.monotonic() - t0,
+                              "cancelled", ["cost_booked_at_estimate"])
+                    raise
                 except Exception as e:  # defensive: a backend bug must not crash the loop
                     booked = max(cost, est)              # crashed mid-call: may be billed
                     return fail(f"backend_crash: {type(e).__name__}", booked,
@@ -1495,10 +1510,12 @@ class Researcher:
             nothing_found=nothing, error=None, dropped_sources=dropped, flags=flags)
 
     def _log(self, ticker: str, version: str, be: ExplainBackend, cost: float,
-             latency: float, error: Optional[str]) -> None:
+             latency: float, error: Optional[str],
+             flags: Sequence[str] = ()) -> None:
         self.calls.append({"ticker": ticker, "prompt_version": version, "backend": be.name,
                            "model": be.model, "cost_usd": round(cost, 6),
-                           "latency_s": round(latency, 3), "error": error})
+                           "latency_s": round(latency, 3), "error": error,
+                           "flags": list(flags)})
 
 
 def _degraded(ticker: str, now: datetime, version: str, backend: str, err: str,

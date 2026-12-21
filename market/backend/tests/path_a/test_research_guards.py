@@ -475,3 +475,42 @@ async def test_connect_failure_is_not_sent_so_not_billed():
     with pytest.raises(BackendError) as ei:
         await post_json("https://api.test", {}, {}, timeout=1, post=read_fail, sleep=nosleep)
     assert ei.value.kind == "network" and ei.value.maybe_billed
+
+
+async def test_wait_for_timeout_after_send_keeps_estimate():
+    """The loop wraps explain in asyncio.wait_for (P1 review): a timeout after the
+    request went out must keep the reservation, flag it, and re-raise."""
+    class SentThenSlow(FakeBackend):
+        async def grounded(self, prompt):
+            self.sent = True                              # "sent", now waiting on it
+            await asyncio.sleep(10)
+    be = SentThenSlow(payload={}, model="gemini-3.8-flash",
+                      tokens={"in": 1000, "out": 200}, searches=2)
+    be.search_usd = 0.014
+    est = upper_bound_usd(be.model, be.bounds, be.search_usd)
+    r = Researcher({"fake": be}, fetch=None, clock=lambda: NOW)
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(r.explain("XYZ", "m", WS, "fake", now=NOW), 0.01)
+    assert be.sent and r.ledger.spent(NOW) == pytest.approx(est)
+    last = r.calls[-1]
+    assert last["error"] == "cancelled" and "cost_booked_at_estimate" in last["flags"]
+    assert last["cost_usd"] == pytest.approx(est)
+
+
+async def test_cancel_while_queued_on_semaphore_releases_reservation():
+    class Slow(FakeBackend):
+        async def grounded(self, prompt):
+            await asyncio.sleep(0.05)
+            return await super().grounded(prompt)
+    be = Slow(payload={"nothing_found": True, "cause": "", "sources": []},
+              model="gemini-3.8-flash", tokens={"in": 1000, "out": 200}, searches=2)
+    be.search_usd = 0.014
+    est = upper_bound_usd(be.model, be.bounds, be.search_usd)
+    r = Researcher({"fake": be}, fetch=None, clock=lambda: NOW, max_concurrent=1)
+    first = asyncio.create_task(r.explain("XYZ", "m", WS, "fake", now=NOW))
+    await asyncio.sleep(0)
+    with pytest.raises(asyncio.TimeoutError):                     # never got the slot
+        await asyncio.wait_for(r.explain("XYZ", "m", WS, "fake", now=NOW), 0.01)
+    e = await first
+    assert e.error is None
+    assert r.ledger.spent(NOW) == pytest.approx(e.cost_usd) and e.cost_usd <= est
