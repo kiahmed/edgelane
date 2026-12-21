@@ -545,11 +545,16 @@ timeline, the ideas (debit first, credit on the side), the track record. Overnig
 where they are; the route table in the operating manual tags each `/simmer/*` route as
 *platform*, *Path A* or *Path B* — documentation, not a code move.
 
-**Separate Simmer service — recommended, as its own step before Path A v2 P1.** Same repo,
-same image, same Supabase; a second container started with a role switch
-(`EDGELANE_ROLE=simmer` vs `core`): `main.py` starts only that role's loops and mounts only
-that role's routers; Cloudflare routes `/simmer/*` to the Simmer container. Matrix, Torque
-and the Levels Engine keep the current container. What it needs (checked 2026-12-20):
+**Separate Simmer service — decided (owner, 2026-12-20): built FIRST, before any Path A v2
+code.** Same repo, same image, same Supabase, same config file; a new compose service and
+container **`facades-simmer-engine`** (named like `facades-levels-engine`) started with a
+role switch (`EDGELANE_ROLE=simmer`; the existing `edgelane-backend` runs `core`):
+`main.py` starts only that role's loops and mounts only that role's routers; Cloudflare
+routes `/simmer/*` to the Simmer container. Matrix, Torque and the Levels Engine keep their
+containers. Both run **on the same machine** on the compose network (`edgelane-network`),
+so every call between them is **container to container** (e.g. `http://facades-levels-engine:8791`,
+the URL Path B's Matrix-bias read already uses) — nothing leaves the host. What it needs
+(checked 2026-12-20):
 1. **DuckDB is single-writer per file** — the Simmer tables in `db.py` (`simmer_*`) move to
    their own DuckDB file (one-time copy); Matrix's tables stay. Blocking item.
 2. **Matrix bias** — Path B reads it from the Levels Engine over HTTP in production
@@ -564,7 +569,8 @@ and the Levels Engine keep the current container. What it needs (checked 2026-12
    Path B session in the loop.
 
 ## 13. Phases (each ends with tests + review + the owner's go)
-Re-ordered for the narrow core (§5A first):
+**Step 0 — separate Simmer service** (§12.5), its own review + one-day before/after
+check, then Path A v2 phases. Re-ordered for the narrow core (§5A first):
 - **P0 Lab** — golden set of past 3–5 %+ news moves on liquid names, tape-engine replay on
   recorded trades, prompt versions + scorecard; then 2 weeks of forward shadow.
 - **P1 Move catcher** — tape engine (§5B), detector, fast "why did it move" call, decision,
