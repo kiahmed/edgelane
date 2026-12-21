@@ -32,6 +32,10 @@ from .mock_tradier import MockTradierClient
 from . import torque_config as tcfg
 from . import simmer_config as scfg
 from . import supabase_admin
+from . import role as _role
+
+# What this process runs: all (default) | core | simmer — see app/role.py.
+ROLE = _role.current()
 
 
 # Module-level handles exposed for routes (avoid import cycles).
@@ -69,8 +73,20 @@ def _settings_view(settings, should_poll_when_closed: bool, tradier_mode: str):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
-    log.info("EdgeLane MARKET starting up")
-    txn("backend starting", log_level=_LOG_LEVEL, devmode=settings.devmode)
+    log.info("EdgeLane MARKET starting up  role=%s", ROLE)
+    txn("backend starting", log_level=_LOG_LEVEL, devmode=settings.devmode, role=ROLE)
+    core, simmer_on = _role.runs_core(ROLE), _role.runs_simmer(ROLE)
+    if ROLE == "simmer":
+        # Path B's market-direction reading gets Matrix's SPX bias from the
+        # Levels Engine (HTTP) in levels mode, but from the poller's memory in
+        # engine mode — and this container runs no poller. Refuse rather than
+        # silently lose that input.
+        from . import level_view as _lv
+        if not _lv.levels_mode(settings):
+            raise RuntimeError("EDGELANE_ROLE=simmer needs MATRIX_DECISION_SOURCE=levels "
+                               "(engine mode keeps Matrix's bias in the core process)")
+    poll_task = eval_task = simmer_task = None
+    ticker_setup_task = simmer_setup_task = guardian_task = None
     log.info("  symbols=%s  poll=%ss  env=%s",
              settings.symbols, settings.poll_interval_sec, settings.tradier_env)
     log.info("  db=%s", settings.db_path_expanded)
@@ -118,98 +134,102 @@ async def lifespan(app: FastAPI):
         log.info("  tradier_account_id=%s  (from config)", _tradier_account_id)
     app.state.tradier_account_id = _tradier_account_id
 
-    # Seed operator entitlements from config (NOT hardcoded in the SQL migration):
-    # grant the configured operator uid(s) the full toolset so they can use the
-    # market + Torque tools from a normal signed-in session. Idempotent union;
-    # no-op when unconfigured or when Supabase isn't wired.
-    for _uid in tcfg.operator_uids():
+    # ── Matrix + Torque (roles: all, core) ─────────────────────────────────
+    if core:
+        # Seed operator entitlements from config (NOT hardcoded in the SQL migration):
+        # grant the configured operator uid(s) the full toolset so they can use the
+        # market + Torque tools from a normal signed-in session. Idempotent union;
+        # no-op when unconfigured or when Supabase isn't wired.
+        for _uid in tcfg.operator_uids():
+            try:
+                if await supabase_admin.grant_user_tools(_uid, ["market", "torque", "simmer"]):
+                    log.info("  operator entitlements ensured for uid=%s", _uid)
+            except Exception as e:
+                log.warning("  operator seed failed for uid=%s: %s", _uid, e)
+
+        # Torque's per-ticker setup (public.torque_tickers_setup) — loaded before
+        # anything quotes or trades (Simmer's spot-quote symbols come from it too),
+        # then refreshed in the background so every container picks up table edits
+        # without a restart. Fails closed: no setup, no Torque tickers.
+        if await tcfg.refresh_ticker_setup():
+            txn("torque ticker setup loaded", tickers=",".join(tcfg.tickers()))
+        else:
+            log.warning("  torque ticker setup unavailable — Torque has no tickers until it loads")
+        ticker_setup_task = asyncio.create_task(
+            tcfg.ticker_setup_loop(settings.torque_tickers_refresh_sec),
+            name="edgelane.torque_ticker_setup",
+        )
+        # Stop guardian: stop-loss on every open position in Torque tickers,
+        # whoever placed it (see app/torque_guardian.py). One container only.
+        from . import torque_guardian
+        guardian_task = (asyncio.create_task(torque_guardian.guardian_loop(app), name="edgelane.stop_guardian")
+                         if settings.guardian_enabled else None)
+        if guardian_task:
+            txn("stop guardian started", interval_sec=settings.guardian_interval_sec,
+                takeover_sec=settings.guardian_takeover_sec)
+
+        # Resume any Torque watcher that was still in-flight when this process
+        # last stopped (see docs/torque_spec.md "Multi-user order persistence"). Named
+        # late-bound reference to routes.torque — that module is imported further
+        # down this file, but by the time this coroutine actually runs (well
+        # after module load completes) the name is already resolvable.
         try:
-            if await supabase_admin.grant_user_tools(_uid, ["market", "torque", "simmer"]):
-                log.info("  operator entitlements ensured for uid=%s", _uid)
+            _resumed = await torque.resume_active_torque_watchers()
+            if _resumed:
+                log.info("  resumed %d in-flight Torque watcher(s) from Supabase", _resumed)
         except Exception as e:
-            log.warning("  operator seed failed for uid=%s: %s", _uid, e)
+            log.warning("  torque watcher resume failed: %s", e)
 
-    # Torque's per-ticker setup (public.torque_tickers_setup) — loaded before
-    # anything quotes or trades (Simmer's spot-quote symbols come from it too),
-    # then refreshed in the background so every container picks up table edits
-    # without a restart. Fails closed: no setup, no Torque tickers.
-    if await tcfg.refresh_ticker_setup():
-        txn("torque ticker setup loaded", tickers=",".join(tcfg.tickers()))
-    else:
-        log.warning("  torque ticker setup unavailable — Torque has no tickers until it loads")
-    ticker_setup_task = asyncio.create_task(
-        tcfg.ticker_setup_loop(settings.torque_tickers_refresh_sec),
-        name="edgelane.torque_ticker_setup",
-    )
-    # Stop guardian: stop-loss on every open position in Torque tickers,
-    # whoever placed it (see app/torque_guardian.py). One container only.
-    from . import torque_guardian
-    guardian_task = (asyncio.create_task(torque_guardian.guardian_loop(app), name="edgelane.stop_guardian")
-                     if settings.guardian_enabled else None)
-    if guardian_task:
-        txn("stop guardian started", interval_sec=settings.guardian_interval_sec,
-            takeover_sec=settings.guardian_takeover_sec)
+        poll_task = asyncio.create_task(
+            poll_loop(client, db, runtime_settings),
+            name="edgelane.poll_loop",
+        )
+        app.state.poll_task = poll_task
 
-    # Resume any Torque watcher that was still in-flight when this process
-    # last stopped (see docs/torque_spec.md "Multi-user order persistence"). Named
-    # late-bound reference to routes.torque — that module is imported further
-    # down this file, but by the time this coroutine actually runs (well
-    # after module load completes) the name is already resolvable.
-    try:
-        _resumed = await torque.resume_active_torque_watchers()
-        if _resumed:
-            log.info("  resumed %d in-flight Torque watcher(s) from Supabase", _resumed)
-    except Exception as e:
-        log.warning("  torque watcher resume failed: %s", e)
+        # Restore per-symbol regime counters (consec loss/win + pause flag) from the
+        # outcomes table BEFORE the evaluator loop starts — otherwise a restart wipes
+        # an active pause / loss streak and the win-rate gets republished mid-meltdown.
+        # Levels mode: the legacy evaluator does not grade, so there is no legacy
+        # streak to restore — the regime is replayed from level legs on read
+        # (app/level_accuracy.py, docs/matrix_spec.md (Level Engine) §3.4).
+        from . import level_view as _level_view
+        if _level_view.levels_mode(settings):
+            log.info("  regime rehydrate skipped: MATRIX_DECISION_SOURCE=levels (level engine grades)")
+        else:
+            try:
+                await asyncio.to_thread(evaluator_rehydrate_regime, db, settings)
+            except Exception as e:
+                log.warning("  regime rehydrate skipped: %s", e)
 
-    poll_task = asyncio.create_task(
-        poll_loop(client, db, runtime_settings),
-        name="edgelane.poll_loop",
-    )
-    app.state.poll_task = poll_task
+        eval_task = asyncio.create_task(
+            evaluator_loop(db, poller_state, settings),
+            name="edgelane.evaluator_loop",
+        )
+        app.state.eval_task = eval_task
 
-    # Restore per-symbol regime counters (consec loss/win + pause flag) from the
-    # outcomes table BEFORE the evaluator loop starts — otherwise a restart wipes
-    # an active pause / loss streak and the win-rate gets republished mid-meltdown.
-    # Levels mode: the legacy evaluator does not grade, so there is no legacy
-    # streak to restore — the regime is replayed from level legs on read
-    # (app/level_accuracy.py, docs/matrix_spec.md (Level Engine) §3.4).
-    from . import level_view as _level_view
-    if _level_view.levels_mode(settings):
-        log.info("  regime rehydrate skipped: MATRIX_DECISION_SOURCE=levels (level engine grades)")
-    else:
-        try:
-            await asyncio.to_thread(evaluator_rehydrate_regime, db, settings)
-        except Exception as e:
-            log.warning("  regime rehydrate skipped: %s", e)
+    # ── Simmer (roles: all, simmer) ────────────────────────────────────────
+    if simmer_on:
+        # Simmer's ticker + engine setup (public.simmer_tickers_setup +
+        # simmer_engine_settings) — same pattern as Torque: load before the sweep,
+        # then refresh in the background so every container converges on table edits
+        # without a restart. Fails closed: until it loads, the sweep scores nothing
+        # (the code defaults differ from production, so a silent fallback would
+        # change verdicts).
+        if await scfg.refresh_setup():
+            txn("simmer setup loaded", tickers=",".join(scfg.tickers()))
+        else:
+            log.warning("  simmer setup unavailable — Simmer sweeps skip until it loads")
+        simmer_setup_task = asyncio.create_task(
+            scfg.setup_loop(settings.simmer_setup_refresh_sec),
+            name="edgelane.simmer_setup",
+        )
+        app.state.simmer_setup_task = simmer_setup_task
 
-    eval_task = asyncio.create_task(
-        evaluator_loop(db, poller_state, settings),
-        name="edgelane.evaluator_loop",
-    )
-    app.state.eval_task = eval_task
-
-    # Simmer's ticker + engine setup (public.simmer_tickers_setup +
-    # simmer_engine_settings) — same pattern as Torque: load before the sweep,
-    # then refresh in the background so every container converges on table edits
-    # without a restart. Fails closed: until it loads, the sweep scores nothing
-    # (the code defaults differ from production, so a silent fallback would
-    # change verdicts).
-    if await scfg.refresh_setup():
-        txn("simmer setup loaded", tickers=",".join(scfg.tickers()))
-    else:
-        log.warning("  simmer setup unavailable — Simmer sweeps skip until it loads")
-    simmer_setup_task = asyncio.create_task(
-        scfg.setup_loop(settings.simmer_setup_refresh_sec),
-        name="edgelane.simmer_setup",
-    )
-    app.state.simmer_setup_task = simmer_setup_task
-
-    simmer_task = asyncio.create_task(
-        simmer_loop(client, db, runtime_settings),
-        name="edgelane.simmer_loop",
-    )
-    app.state.simmer_task = simmer_task
+        simmer_task = asyncio.create_task(
+            simmer_loop(client, db, runtime_settings),
+            name="edgelane.simmer_loop",
+        )
+        app.state.simmer_task = simmer_task
 
     try:
         yield
@@ -228,11 +248,12 @@ async def lifespan(app: FastAPI):
         # message is harmless (the deterministic event_id means the next
         # transition re-fires cleanly), but losing one on every deploy restart
         # is avoidable.
-        try:
-            from . import matrix_signals
-            await matrix_signals.drain(timeout=5.0)
-        except Exception:
-            pass
+        if core:
+            try:
+                from . import matrix_signals
+                await matrix_signals.drain(timeout=5.0)
+            except Exception:
+                pass
         try:
             await client.close()
         except Exception:
@@ -274,25 +295,46 @@ from .routes import (  # noqa: E402
     strike_profiles, simmer, auth_proxy, matrix, internal_feed, levels_proxy,
 )
 
-app.include_router(status.router)
-app.include_router(symbols.router)
-app.include_router(snapshot.router)
-app.include_router(accuracy.router)
-app.include_router(diag.router)
-app.include_router(orders.router)
-app.include_router(torque.router)
-app.include_router(simmer.router)
-app.include_router(matrix.router)
-app.include_router(internal_feed.router)   # level-engine feed; token-gated, not in OpenAPI
-app.include_router(levels_proxy.router)    # /levels/* allow-list proxy → level-engine read API
-app.include_router(auth_proxy.router)
-app.include_router(session.router)
-app.include_router(broker.router)
-app.include_router(contact.router)
-# page route first so /strike-profiles/admin matches the HTML page (no JSON gate)
-# before the API router's /strike-profiles/{symbol} parameterized route.
-app.include_router(strike_profiles.page_router)
-app.include_router(strike_profiles.router)
+@app.get("/healthz", include_in_schema=False)
+async def healthz():
+    """Liveness for any role (the Simmer container has no /status)."""
+    return {"ok": True, "role": ROLE}
+
+
+def mount_routers(target: FastAPI, role: str) -> None:
+    """Mount the routes this role serves. `/simmer/*` belongs to the Simmer
+    service; everything else to core. Role `all` gets both, as before."""
+    if _role.runs_core(role):
+        target.include_router(status.router)
+        target.include_router(symbols.router)
+        target.include_router(snapshot.router)
+        target.include_router(accuracy.router)
+        target.include_router(diag.router)
+        target.include_router(orders.router)
+        target.include_router(torque.router)
+    if _role.runs_simmer(role):
+        target.include_router(simmer.router)
+    if role == "simmer":
+        # `make db-prune ENGINE=simmer` must run inside the process that owns
+        # Simmer's DuckDB file. Same handler, same token + loopback-only rule;
+        # the tunnel only sends /simmer/* here, so it is not public.
+        target.add_api_route("/internal/prune", internal_feed.internal_prune,
+                             methods=["POST"], include_in_schema=False)
+    if _role.runs_core(role):
+        target.include_router(matrix.router)
+        target.include_router(internal_feed.router)   # level-engine feed; token-gated, not in OpenAPI
+        target.include_router(levels_proxy.router)    # /levels/* allow-list proxy → level-engine read API
+        target.include_router(auth_proxy.router)
+        target.include_router(session.router)
+        target.include_router(broker.router)
+        target.include_router(contact.router)
+        # page route first so /strike-profiles/admin matches the HTML page (no JSON gate)
+        # before the API router's /strike-profiles/{symbol} parameterized route.
+        target.include_router(strike_profiles.page_router)
+        target.include_router(strike_profiles.router)
+
+
+mount_routers(app, ROLE)
 
 
 # --- Broker error → clean HTTP response (so CORS headers are attached) --------

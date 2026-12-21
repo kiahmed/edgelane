@@ -44,6 +44,7 @@ from level_engine import retention                            # noqa: E402
 MARKET_CONFIG = ROOT / "edgelane_market.config"
 LEVELS_CONFIG = ROOT / "market" / "backend" / "level_engine" / "facades_levels_engine.config"
 BACKEND_CONTAINER = "edgelane-backend"
+SIMMER_CONTAINER = "facades-simmer-engine"
 BACKEND_PORT = 8789
 FREE_TIER_MB = 500
 REPLAY_RETAIN_DAYS = 7
@@ -67,6 +68,25 @@ def today_et() -> date:
 
 
 # ---- DuckDB (legacy / simmer), inside the backend ---------------------------
+def _duckdb_container(engine: str) -> str:
+    """The container that owns the engine's DuckDB file: Simmer's own container
+    once split (deploy/.env EDGELANE_BACKEND_ROLE=core — docs/simmer_path_a_spec.md
+    §12.5), else the backend. Split but the engine down → fail, never prune the
+    backend's frozen copy instead."""
+    if engine != "simmer":
+        return BACKEND_CONTAINER
+    r = subprocess.run(["bash", "-c", ". ops/simmer_lib.sh; simmer_container deploy/.env"],
+                       cwd=ROOT, capture_output=True, text=True)
+    name = (r.stdout or "").strip() or BACKEND_CONTAINER
+    if name == SIMMER_CONTAINER:
+        up = subprocess.run(["docker", "ps", "-q", "-f", f"name=^{SIMMER_CONTAINER}$"],
+                            capture_output=True, text=True).stdout.strip()
+        if not up:
+            raise SystemExit(f"ERROR Simmer is split but {SIMMER_CONTAINER} is not running — "
+                             "start it (make simmer-engine-start) and prune again")
+    return name
+
+
 def prune_duckdb(engine: str, days: int | None, skip: list[str], dry: bool,
                  all_rows: bool = False) -> dict:
     token = _kv(MARKET_CONFIG).get("INTERNAL_FEED_TOKEN", "")
@@ -76,7 +96,7 @@ def prune_duckdb(engine: str, days: int | None, skip: list[str], dry: bool,
                        "all": all_rows})
     # The token travels in the environment (`-e NAME` copies it from ours), so it
     # never appears in argv / `ps`, and is never echoed.
-    cmd = ["docker", "exec", "-i", "-e", "PRUNE_TOKEN", BACKEND_CONTAINER, "sh", "-c",
+    cmd = ["docker", "exec", "-i", "-e", "PRUNE_TOKEN", _duckdb_container(engine), "sh", "-c",
            f'curl -s -m 300 -X POST -H "Content-Type: application/json" '
            f'-H "X-Internal-Token: $PRUNE_TOKEN" --data-binary @- '
            f'http://127.0.0.1:{BACKEND_PORT}/internal/prune']

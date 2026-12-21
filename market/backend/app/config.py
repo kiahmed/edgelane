@@ -476,6 +476,12 @@ class Settings(BaseModel):
         you're actually polling. No manual pre-seeding required.
         """
         base = Path(os.path.expanduser(self.db_path))
+        # The Simmer service (EDGELANE_ROLE=simmer) keeps its DuckDB tables in
+        # its own file — DuckDB allows one writing process per file. `all` and
+        # `core` keep the original name (docs/simmer_path_a_spec.md §12.5).
+        from .role import current as _role
+        if _role() == "simmer":
+            base = base.with_name(f"{base.stem}-simmer{base.suffix}")
         env_tag = {
             'mock':         'mock',
             'live':         'prod',

@@ -560,13 +560,62 @@ the URL Path B's Matrix-bias read already uses) — nothing leaves the host. Wha
 2. **Matrix bias** — Path B reads it from the Levels Engine over HTTP in production
    (`MATRIX_DECISION_SOURCE=levels`), so no in-process coupling; only the in-memory
    fallback (`engine` mode) would not work across containers — documented, not changed.
-3. **Tradier budget** — two processes means two rate limiters on one token; give each a
-   share (e.g. core 60 %, Simmer 40 % of the 120/min) so together they can't exceed it.
+3. **Tradier budget** — checked: the code has no shared rate limiter today (each caller
+   just backs off on a 429), so two processes make exactly the calls one did. A shared
+   budget becomes necessary only when Path A v2's fan-out adds load (§11).
 4. Shared helpers (`tradier_client`, `config`, `auth`, `supabase_admin`, the market-hours
    helper) stay shared Python modules — imported, not copied.
 5. Behaviour-preserving: no Path B logic changes; the full test suite must stay green and
    one full trading day must match before/after. Deployed outside market hours, with the
    Path B session in the loop.
+
+**As built (2026-12-20; not cut over yet):**
+- `app/role.py` — `EDGELANE_ROLE` = `all` (default: one process runs everything, exactly as
+  before) | `core` | `simmer`; an unknown value stops the boot. It comes from the
+  environment because both containers mount the same config file.
+- `main.py` — loops and routers are gated by role: `core` = Matrix poller + evaluator,
+  Torque setup/guardian/watchers and every non-Simmer route; `simmer` = Simmer setup +
+  `simmer_loop` (which owns Path B's `overnight_loop` and `live_loop`) and `/simmer/*`,
+  plus the loopback-only `/internal/prune` for its own DuckDB file. `/healthz` on any role.
+- `config.db_path_expanded` — role `simmer` uses `market-simmer-<env>.duckdb` on the same
+  volume; `all`/`core` keep `market-<env>.duckdb`.
+- `deploy/docker-compose.yml` — service `facades-simmer-engine` (profile `simmer`, host
+  port 8792); the backend's role is `${EDGELANE_BACKEND_ROLE:-all}` from `deploy/.env`.
+- **Cutover (one command, outside 07:00–16:30 ET):** set `EDGELANE_BACKEND_ROLE=core` in
+  `deploy/.env` → `make deploy-simmer-engine`: build → stop backend → copy the DuckDB file
+  once (`tools/simmer_engine_db.py seed`, never over an existing file) → start backend
+  (core) + engine → wait for the engine to be healthy → add the Cloudflare tunnel rule
+  `edge.facades.trade ^/simmer/ → http://facades-simmer-engine:8789` (before the host's
+  catch-all; every other rule sent back unchanged — `tools/simmer_tunnel_route.py`). Any
+  failure after the stop brings the backend back as role `all` (Simmer included).
+- **Updates:** `make deploy-be` rebuilds and recreates both containers (same image);
+  `make deploy-be-restart` the backend only; `make simmer-engine-restart` the engine only.
+  Engine stopped (crash, `deploy-down`, reboot) while split → `make simmer-engine-start`.
+- **Split marker:** the seed writes `market-simmer-<env>.duckdb.split` next to the file; it
+  means "Simmer's file is live" even while its container is down. The cutover refuses to
+  run (checked before anything stops) while it exists; rollback and failed-cutover cleanup
+  remove it. Ops tools pick the container from the role in `deploy/.env` (one shared
+  parser, `ops/simmer_lib.sh`), so a stopped engine fails loudly instead of acting on the
+  backend's frozen copy.
+- **Rollback:** remove the `.env` line → `make simmer-engine-rollback`: tunnel rule off →
+  stop both → copy every `simmer_*` table back into the backend's file (one transaction)
+  and rename Simmer's file `*.rolledback-<stamp>` (a later cutover copies afresh) → start
+  the backend as `all`. No Simmer row written after the cutover is lost.
+- **Guards:** the engine refuses to start unless `MATRIX_DECISION_SOURCE=levels` (in
+  engine mode Matrix's bias lives only in the core process). Every backend deploy/restart
+  refuses `all` while the engine runs (Simmer twice — paper and live orders included) and
+  `core` while it doesn't (Simmer nowhere) — `ops/simmer_role_guard.sh`.
+- Ops tools follow the container: `make db-prune ENGINE=simmer` and `make
+  simmer-fire-event` use `facades-simmer-engine` when it is running. Also:
+  `make simmer-engine-status | -logs | -restart | -down`.
+- Tests: `tests/test_role.py` (role parsing, per-role DuckDB file, routes — `all` serves
+  exactly what it did, `core` + `simmer` = `all` — loops per role, the levels-mode guard,
+  tunnel rule, DuckDB seed and copy-back).
+- Known, pre-existing: `make simmer-fire-event` opens the live DuckDB file from a second
+  process (`docker exec`), which DuckDB's single-writer lock can refuse — true before the
+  split too; to move behind an internal HTTP route like `/internal/prune`.
+- Left for later: after the copy each file still holds the other side's old rows
+  (harmless; ~50 MB) — trim once the split has run for a few days.
 
 ## 13. Phases (each ends with tests + review + the owner's go)
 **Step 0 — separate Simmer service** (§12.5), its own review + one-day before/after

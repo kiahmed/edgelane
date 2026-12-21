@@ -33,6 +33,11 @@ services:
       - "127.0.0.1:${EDGELANE_PORT:-8789}:8789"
     environment:
       EDGELANE_MARKET_CONFIG: /config/edgelane_market.config
+      # What this container runs (app/role.py): `all` = everything, as always.
+      # Set EDGELANE_BACKEND_ROLE=core in deploy/.env ONLY together with running
+      # facades-simmer-engine below (make deploy-simmer-engine) — with `all` here
+      # AND that container up, Simmer's loops would run twice.
+      EDGELANE_ROLE: ${EDGELANE_BACKEND_ROLE:-all}
       # Torque stop guardian runs ONLY here (production); the shared config file
       # keeps it off so a local dev backend never runs a second one. A Supabase
       # lease (torque_guardian_lease) still lets only one container act.
@@ -143,6 +148,42 @@ services:
     depends_on:
       edgelane-backend:
         condition: service_started
+    networks:
+      - edgelane-network
+
+  # Simmer as its own service (docs/simmer_path_a_spec.md §12.5) — same image,
+  # same config file, same Supabase; runs ONLY Simmer's loops and /simmer/*
+  # (EDGELANE_ROLE=simmer). Its DuckDB tables live in their own file on the same
+  # volume (market-simmer-<env>.duckdb; DuckDB allows one writing process per
+  # file). Behind profile `simmer`, so plain `compose up` never starts it:
+  # deploy with `make deploy-simmer-engine`, which also requires
+  # EDGELANE_BACKEND_ROLE=core so the loops never run in both containers.
+  # Reaches the Levels Engine container-to-container (LEVEL_ENGINE_READ_URL).
+  # Public traffic: edge.facades.trade/simmer/* → http://facades-simmer-engine:8789.
+  facades-simmer-engine:
+    profiles: ["simmer"]
+    build:
+      context: ../market/backend
+      dockerfile: Dockerfile
+    image: ${EDGELANE_IMAGE:-edgelane-backend:latest}
+    container_name: facades-simmer-engine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${SIMMER_ENGINE_PORT:-8792}:8789"
+    environment:
+      EDGELANE_MARKET_CONFIG: /config/edgelane_market.config
+      EDGELANE_ROLE: simmer
+      GOOGLE_APPLICATION_CREDENTIALS: ${GOOGLE_APPLICATION_CREDENTIALS:+/config/gcp-sa-key.json}
+    volumes:
+      - ../edgelane_market.config:/config/edgelane_market.config:ro
+      - ${GOOGLE_APPLICATION_CREDENTIALS:-/dev/null}:/config/gcp-sa-key.json:ro
+      - edgelane-data:/root/.edgelane
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8789/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     networks:
       - edgelane-network
 

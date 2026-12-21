@@ -931,6 +931,31 @@ python3 tools/supabase_admin.py update simmer_engine_settings \
       <li><strong>Always finish</strong> → <code>make check-tunnel</code> — container health, tunnel
         <code>/status</code>, CORS, and the auth path.</li>
     </ol>
+    <h3 id="simmer-engine">Simmer as its own container (<code>facades-simmer-engine</code>)</h3>
+    <p>Simmer can run in its own container next to the backend: same image, same config file, same
+    database. The backend then runs Matrix and Torque only (<code>EDGELANE_BACKEND_ROLE=core</code> in
+    <code>deploy/.env</code>), and the Simmer container runs Simmer's loops and <code>/simmer/*</code>
+    with its own DuckDB file. Until the cutover is done the backend runs everything, as before.</p>
+    <ol class="body">
+      <li><strong>Cut over</strong> (after the close, never 07:00–16:30 ET): put
+        <code>EDGELANE_BACKEND_ROLE=core</code> in <code>deploy/.env</code>, run
+        <code>make deploy-simmer-engine</code>. It copies Simmer's data once, starts both containers and
+        routes <code>edge.facades.trade/simmer/*</code> to the new one. Needs
+        <code>MATRIX_DECISION_SOURCE=levels</code>.</li>
+      <li><strong>Check</strong>: <code>make simmer-engine-status</code>, then open Simmer and confirm the
+        watchlist and Performance tab load.</li>
+      <li><strong>Later updates</strong>: <code>make deploy-be</code> updates both containers;
+        <code>make simmer-engine-restart</code> only Simmer, <code>make deploy-be-restart</code> only the backend.
+        Logs: <code>make simmer-engine-logs</code>. If the Simmer container stopped (crash, reboot,
+        <code>make deploy-down</code>): <code>make simmer-engine-start</code> — never re-run the cutover
+        (it refuses: Simmer's data lives in its own file).</li>
+      <li><strong>Roll back</strong>: remove the line from <code>deploy/.env</code>, then
+        <code>make simmer-engine-rollback</code>: the route goes back, Simmer's data is copied back, and the
+        backend runs everything again.</li>
+    </ol>
+    <p><strong>Never</strong> start the Simmer container while the backend still runs everything: Simmer's
+    loops, paper and live orders included, would run twice. Every deploy command refuses that, and also
+    refuses the opposite (backend set to <code>core</code> with no Simmer container: Simmer would not run).</p>
     <h3>One-time setup</h3>
     <p><code>make frontend-setup</code> links both Vercel projects and syncs the Supabase auth allow-list.
     Run <code>vercel login</code> first (setup reads that session). Separately, create the Cloudflare named
