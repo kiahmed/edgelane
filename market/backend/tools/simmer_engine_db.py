@@ -7,6 +7,7 @@ one writing process per file):
   python tools/simmer_engine_db.py lease-check cutover pre-check: lease table (0054) applied
   python tools/simmer_engine_db.py seed       cutover: copy the backend's file to
                                               Simmer's own file (a stale one is retired)
+  python tools/simmer_engine_db.py trim-core  once split: empty the backend's stale simmer_* rows
   python tools/simmer_engine_db.py retire     failed cutover: retire the seeded file
   python tools/simmer_engine_db.py copy-back  rollback: put Simmer's tables back into
                                               the backend's file, then retire Simmer's
@@ -157,6 +158,34 @@ def copy_back(core: Path, simmer: Path, now: datetime | None = None, migrate: bo
     return f"copied back {len(todo)} tables ({rows} rows) -> {core.name}; {simmer.name} retired"
 
 
+def trim_core(core: Path, simmer: Path) -> str:
+    """Once split, the backend's simmer_* rows are a frozen pre-cutover copy that
+    nothing reads: empty them. Tables stay (the shared schema recreates them on
+    boot anyway; rollback copies Simmer's rows back into them). Refuses unless the
+    split marker says Simmer's own file is the live one."""
+    import duckdb
+    if not marker(simmer).exists() or not simmer.exists():
+        raise SystemExit(f"not split ({marker(simmer).name} missing) — refusing to empty the backend's Simmer tables")
+    if not core.exists():
+        return f"none   {core.name} missing"
+    con = duckdb.connect(str(core))
+    try:
+        main_db = con.execute("SELECT current_database()").fetchone()[0]
+        todo = sorted(r[0] for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_catalog = ? "
+            "AND table_type = 'BASE TABLE' AND table_name LIKE ?", [main_db, PREFIX + "%"]).fetchall())
+        con.execute("BEGIN")
+        rows = 0
+        for t in todo:
+            rows += con.execute(f'SELECT count(*) FROM main."{t}"').fetchone()[0]
+            con.execute(f'DELETE FROM main."{t}"')
+        con.execute("COMMIT")
+        con.execute("CHECKPOINT")
+    finally:
+        con.close()
+    return f"emptied {len(todo)} simmer_* tables ({rows} stale rows) in {core.name}"
+
+
 def main(argv: list[str]) -> int:
     def check(c, s):
         if marker(s).exists():
@@ -175,7 +204,7 @@ def main(argv: list[str]) -> int:
         if not asyncio.run(probe()):
             raise SystemExit("Simmer lease table unreachable — apply migration 0054 first (make db-push)")
         return "ok     simmer lease table reachable"
-    actions = {"check": check, "lease-check": lease, "seed": lambda c, s: seed(c, s), "retire": lambda c, s: retire(s),
+    actions = {"check": check, "lease-check": lease, "trim-core": lambda c, s: trim_core(c, s), "seed": lambda c, s: seed(c, s), "retire": lambda c, s: retire(s),
                "copy-back": lambda c, s: copy_back(c, s)}
     if len(argv) != 2 or argv[1] not in actions:
         print(__doc__)

@@ -383,3 +383,22 @@ def test_copy_back_on_the_real_schema_keeps_ids_unique(tmp_path):
     n = con.execute("SELECT count(*) FROM simmer_readiness").fetchone()[0]
     con.close()
     assert new_id > max(ids) and n == 51
+
+
+def test_trim_core_empties_only_simmer_tables_and_only_when_split(tmp_path):
+    import duckdb
+    t = _db_tool()
+    core, sm = tmp_path / "market-prod.duckdb", tmp_path / "market-simmer-prod.duckdb"
+    _mkdb(core, [(1, "a"), (2, "b")], [1])
+    con = duckdb.connect(str(core)); con.execute("CREATE TABLE gex_snapshots (id INTEGER)")
+    con.execute("INSERT INTO gex_snapshots VALUES (9)"); con.close()
+    with pytest.raises(SystemExit, match="not split"):
+        t.trim_core(core, sm)                       # no marker → refuses
+    assert _rows(core, "simmer_news") == [(1, "a"), (2, "b")]
+    t.seed(core, sm)                                # split: Simmer's file is live
+    msg = t.trim_core(core, sm)
+    assert msg.startswith("emptied") and _rows(core, "simmer_news") == []
+    assert _rows(sm, "simmer_news") == [(1, "a"), (2, "b")]          # Simmer's copy untouched
+    con = duckdb.connect(str(core))
+    assert con.execute("SELECT count(*) FROM gex_snapshots").fetchone()[0] == 1   # Matrix untouched
+    con.close()
