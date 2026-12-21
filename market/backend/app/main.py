@@ -316,6 +316,13 @@ async def healthz():
     if _role.runs_simmer(ROLE):
         from . import simmer_runner
         out["simmer_lease"] = simmer_runner.public_status()
+        # Path A2 at a glance — booleans/labels only, no signals or settings values.
+        pa_loop = getattr(app.state, "path_a_loop", None)
+        out["path_a"] = {
+            "wired": getattr(app.state, "path_a_intake", None) is not None,
+            "running": bool(pa_loop is not None and getattr(pa_loop, "_running", False)),
+            "feed": getattr(app.state, "path_a_feed", None),
+        }
     return out
 
 

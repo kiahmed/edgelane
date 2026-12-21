@@ -743,6 +743,21 @@ check, then Path A v2 phases. Re-ordered for the narrow core (§5A first):
 - **D6** Path A paper/live: who can use it (admin only first, proposed).
 - **Answered by the Path B session (2026-12-20):** import allow-list (C1), shared limits and
   off-limits tables (C4, C7), real latency/tokens (§7.1, §11), prompt lessons (§7.5).
+- **Owner decisions 2026-12-21 (supersede the proposals above where they differ):**
+  - One system: one paper account per user takes every trade; origins are only `rq` and
+    `watchlist` (Path A2 incl. the readiness sweep). No "Path A/B" in the UI.
+  - A Path A signal executes as is — no extra execution-level guard.
+  - **D4 replaced:** watchlist trades exit on a per-user **stop loss / take profit** (default
+    SL 25 %, TP 40 % of the entry premium), set by the user in the UI and stored per user
+    (per-ticker override allowed); anything still open closes at 15:55 the same day, the way
+    RQ trades close. No overnight holds.
+  - **D6 replaced:** analysis runs once per ticker and is shown to every user who watches the
+    ticker (RQ tickers are an overlay on everyone). Not admin-only.
+  - Data: Simmer's provider moves from Yahoo to Tradier (pre-market / extended hours); Path
+    A2 pulls 1-min bars plus regular option-chain snapshots per ticker, once per ticker.
+  - Retention: all Simmer pruning hangs off one scheduled Simmer pruner (07:00 ET).
+- **Open (later):** per-user, per-ticker toggle "don't close the same day" (overnight hold)
+  for watchlist trades — needs Path B's 15:55 backstop and live exits to honour it.
 
 ## 17. Risks
 - **Web search lag.** Google may index a post minutes to hours late; the golden set measures
