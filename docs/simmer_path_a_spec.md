@@ -365,9 +365,19 @@ agreed with OpenAI on all 33 names. **OpenAI web search** is the second opinion 
 2. **Code verifies** each cited URL: fetch the page (polite, 3 s timeout, size-capped), read
    its published time (`article:published_time`, JSON-LD `datePublished`, `<time>`); X post
    time from the post id.
-3. Source outside the window → dropped. Time unknown → kept as **unverified**: shown, but it
+3. **Page time when readable, otherwise the provider feed** (measured in P0, 2026-12-20: most
+   news sites answer an honest fetcher with 403, and LLMs sometimes cite a dead or made-up
+   URL). First, a readable page time verifies the source or drops it as stale or future. A
+   source still unverified counts as verified when it matches a headline whose time the
+   *provider* stamped (Alpaca, Finnhub, webhook), by URL or shared words. When nothing cited
+   verifies, a provider headline may be **added** as a verified source (`feed_match`) only if
+   it names the ticker, points the same way as the explanation and is inside the window — so
+   a loose word match can never lift conviction past the C6 cap. 404/410 links and bare
+   homepages are dropped; a time after "now" is dropped (look-ahead). The fetcher only
+   reaches public addresses (resolved, every IP global, pinned, ports 80/443).
+4. Source outside the window → dropped. Time unknown → kept as **unverified**: shown, but it
    can never raise conviction (C6).
-4. "Nothing new" is a valid, expected answer — the prompt says so explicitly, and a
+5. "Nothing new" is a valid, expected answer — the prompt says so explicitly, and a
    "nothing material" result is not an error.
 
 ### 7.4 Prompt mastery — golden dataset first (owner's choice over paid feeds)
@@ -483,8 +493,18 @@ Rough, per ticker per trading day (to be measured in shadow): ~6–10 grounded c
 Gemini. For scale, Path B's OpenAI reads average ~28K input + ~1.2K output tokens each and
 ~24 s (p90 35 s); Path B records tokens, not dollars, and stores no citation dates — Path A
 records both.
-- `path_a.daily_cost_cap_usd` (default 10): past 80 % the low-value probes slow down;
-  at 100 % only S1/S5/S6 and the breaking-news path run. The cap is per day and resets at 04:00.
+- `path_a.daily_cost_cap_usd` (default 10) is a **hard** ceiling, nothing overspends it. Headroom
+  inside it is reserved for breaking news: low-priority calls (movers probes) are refused at
+  ≥ 70 %, normal calls (digest, web brief) at ≥ 90 %, the breaking-news path (the fast
+  "why did it move" call) up to 100 % and refused beyond; S1/S5/S6 are code and always run.
+  Thresholds are settings. Each call reserves its upper-bound cost before it runs, then settles
+  to the real cost (a call that may already have been billed — timeout or error after sending —
+  settles at the reserved estimate), so concurrent calls can't overshoot. Hard for OpenAI
+  (output tokens and tool calls capped per call); for Gemini, hard up to the *assumed* search and
+  thinking caps, which the API can't enforce: an overrun is booked and blocks further calls, but
+  can exceed the cap by one call's overrun. The day and the OpenAI 09:20–09:45 blackout run on the wall clock (ET); the
+  cap resets at 04:00. **For now the ledger is in memory, so the cap is per process** — it is
+  persisted in P1, before Path A runs live.
 - Separate concurrency limits from Path B (C4); a 429 from any provider backs Path A off
   first.
 - Every LLM/search call logged with tokens, searches, cost, latency (`pa_llm_calls`).
