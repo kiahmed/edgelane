@@ -956,6 +956,23 @@ python3 tools/supabase_admin.py update simmer_engine_settings \
     <p><strong>Never</strong> start the Simmer container while the backend still runs everything: Simmer's
     loops, paper and live orders included, would run twice. Every deploy command refuses that, and also
     refuses the opposite (backend set to <code>core</code> with no Simmer container: Simmer would not run).</p>
+    <p><strong>Where Simmer's data lives.</strong> Both containers mount the same Docker volume,
+    <code>edgelane-data</code> (at <code>/root/.edgelane</code>), but each writes its own file: the backend
+    <code>market-&lt;env&gt;.duckdb</code>, Simmer <code>market-simmer-&lt;env&gt;.duckdb</code>. The volume
+    lives outside the containers, so restarting, rebuilding, recreating or deleting a container loses
+    nothing, exactly as for the backend so far. Only deleting the volume itself would
+    (<code>docker volume rm</code> or <code>docker compose down -v</code>, which no make target runs). Paper
+    and live trades, accounts and settings are in Supabase anyway. Next to Simmer's file a small
+    <code>.split</code> marker means "this file is live". After a rollback the file is kept, renamed
+    <code>.rolledback-&lt;time&gt;</code>.</p>
+    <p><strong>Only one Simmer at a time.</strong> Simmer runs only in the one process holding its lock in
+    Supabase (<code>simmer_runner_lease</code>, migration 0054). Any other process that starts it (a second
+    container, a local <code>make run</code> or <code>make run-dev</code> on the same Supabase) waits, and
+    each live order is checked against the lock again just before it is sent, so an order can never go out
+    twice. If Supabase is unreachable for ~50 s, Simmer pauses and resumes by itself when it comes back; a
+    deploy hands over at once. See it on <code>/status</code> or <code>make simmer-engine-status</code>:
+    <code>simmer_lease</code> = <code>held</code> | <code>standby</code>; <code>missing_table: true</code>
+    means 0054 isn't applied (<code>make db-push</code>). Every backend deploy refuses while it is missing.</p>
     <h3>One-time setup</h3>
     <p><code>make frontend-setup</code> links both Vercel projects and syncs the Supabase auth allow-list.
     Run <code>vercel login</code> first (setup reads that session). Separately, create the Cloudflare named
