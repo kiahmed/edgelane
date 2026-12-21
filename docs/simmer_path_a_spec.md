@@ -632,8 +632,12 @@ the URL Path B's Matrix-bias read already uses) — nothing leaves the host. Wha
 - Known, pre-existing: `make simmer-fire-event` opens the live DuckDB file from a second
   process (`docker exec`), which DuckDB's single-writer lock can refuse — true before the
   split too; to move behind an internal HTTP route like `/internal/prune`.
-- Left for later: after the copy each file still holds the other side's old rows
-  (harmless; ~50 MB) — trim once the split has run for a few days.
+- **Cut over 2026-12-20 21:35 ET.** The same evening the backend's stale `simmer_*` rows
+  were emptied (`simmer_engine_db.py trim-core`: 9 tables, 100,412 rows; backup
+  `market-prod.duckdb.pretrim-202612202140` in the volume). The tables stay, empty, because the
+  shared schema recreates them on boot and rollback copies into them.
+- Left for later: Simmer's file still holds a frozen pre-cutover copy of the Matrix tables
+  (harmless, nothing reads it), and the backend's file doesn't shrink until it's rewritten.
 
 ## 13. Phases (each ends with tests + review + the owner's go)
 **Step 0 — separate Simmer service** (§12.5), its own review + one-day before/after
