@@ -16,11 +16,12 @@ HEARD = T0 + timedelta(minutes=30, seconds=20)
 
 
 def series_with_move(direction: str = "up") -> list:
-    bs = bars_flat(T0, 30)
+    # Real-sized volumes: the stock_only floors (≥ 50k shares, ≥ $2M) must be met.
+    bs = bars_flat(T0, 30, vol=20_000)
     step = 1 if direction == "up" else -1
-    return bs + [bar(T0 + timedelta(minutes=30), 100 + 0.3 * step, 4000),
-                 bar(T0 + timedelta(minutes=31), 100 + 0.8 * step, 3500),
-                 bar(T0 + timedelta(minutes=32), 100 + 1.0 * step, 3000)]
+    return bs + [bar(T0 + timedelta(minutes=30), 100 + 0.3 * step, 150_000),
+                 bar(T0 + timedelta(minutes=31), 100 + 0.8 * step, 120_000),
+                 bar(T0 + timedelta(minutes=32), 100 + 1.0 * step, 100_000)]
 
 
 def make(llm, *, tape=None, options=None, clock=None, settings=DEFAULTS, regular=True):
@@ -74,7 +75,9 @@ async def test_full_flow_would_trade():
     assert llm.calls == ["judge", "verdict"]
     assert store.saved[-1]["outcome"] == "would_trade" and len(store.saved) >= 5
     assert a.story.lines[0].gist == "Tesla wins $5B robotaxi contract"   # paid read refines it
-    assert clock.slept and abs(sum(clock.slept) - DEFAULTS.confirm_after_s) < 1
+    assert not clock.slept                       # early fire: the move is already there
+    assert dec["tier"] == "strong" and dec["confirm_s"] == 0
+    assert f.step("stock").data["checks"] == 1
     assert f.cost_usd > 0
 
 
@@ -99,7 +102,11 @@ async def test_options_closed_outside_regular_hours():
     a, _, _ = make(llm, tape=FakeTape({"TSLA": series_with_move()}), options=FakeOptions(),
                    regular=False)
     f = await run_one(a, news("Tesla wins contract", HEARD, published=HEARD))
-    assert f.outcome == "unconfirmed" and "closed" in f.step("options").reason
+    # A big stock move (+1.0% ≥ 2× 0.4%) fires stock_only while options are shut.
+    assert f.step("options").ok is None and "closed" in f.step("options").reason
+    dec = f.step("decision")
+    assert f.outcome == "would_trade" and dec.data["tier"] == "stock_only"
+    assert dec.data["entry_note"] == "options open 09:33 ET"
 
 
 async def test_no_baseline_takes_snapshot_when_heard():
@@ -198,12 +205,13 @@ async def test_tape_item_explained_by_live_story():
 
 async def test_queue_keeps_moving_while_confirming():
     llm = FakeLLM(verdict(), verdict())
-    a, _, clock = make(llm, tape=FakeTape({"TSLA": series_with_move()}),
+    a, _, clock = make(llm, tape=FakeTape({"TSLA": bars_flat(T0, 40)}),
                        options=confirming_options())
     gate = asyncio.Event()
 
     async def slow_sleep(s):
         await gate.wait()
+        await clock.sleep(s)
     a.d.sleep = slow_sleep
     a.start()
     a.submit(news("Tesla wins contract", HEARD, published=HEARD))

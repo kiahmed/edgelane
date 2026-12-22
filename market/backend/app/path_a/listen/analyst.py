@@ -2,8 +2,8 @@
 
 ``TickerAnalyst`` owns one asyncio.Queue and one task: items are processed one at a
 time per ticker (the day story stays consistent), tickers run concurrently. The
-confirm half of an item (it waits ``confirm_after_s``) runs as a child task so the
-queue keeps moving.
+confirm half of an item (early fire: it watches up to ``confirm_window_s``) runs as a
+child task so the queue keeps moving.
 
 Steps, each a ``models.Step`` on the item's ``FlowItem``, saved after every step:
 
@@ -18,13 +18,42 @@ Steps, each a ``models.Step`` on the item's ``FlowItem``, saved after every step
 3. **verdict** (paid tier) — only after the judge passed; same rule; fail → ``weak``.
    *Tape items* skip 1-judge/2-verdict: a grounded ``why`` replaces them — no dated
    reason → ``dropped`` ("could be a fund"), else continue with that verdict.
-4. **stock** — after ``confirm_after_s``: ``tape.stock_confirms``.
-5. **options** — the pre-news baseline (``options.baseline(before=published/heard)``)
-   vs a fresh snapshot; with no baseline, a snapshot is taken when the confirm task
-   starts and compared with the one after ``confirm_after_s``. Outside regular hours
-   the options market is closed → the step fails with that reason.
-6. **decision** — stock ∧ options → ``would_trade`` (a text "play" only — Stage 1
-   never trades; nothing here imports plays / paper / a broker); else ``unconfirmed``.
+4. **stock** + 5. **options** — early fire (owner, 2026-12-22; review batch 4 HIGH 1):
+   checked right after the verdict, then every ``confirm_every_s`` until
+   ``confirm_window_s`` after the item was heard. EVERY pass re-reads the stock and —
+   once the stock confirms, in regular hours — the options (``snapshot_shared``: one
+   Tradier read per ticker per minute at most), and the watch ends at the first pass
+   that reaches a tier or at the deadline (a weak first pass no longer ends it). An
+   options contradiction is re-checked on the next pass before it is final.
+   ``data.confirm_s`` = seconds from heard to the deciding pass; ``data.passes`` = the
+   last passes, compact. Options: the pre-news baseline
+   (``options.baseline(before=published/heard)``) vs a fresh snapshot (no baseline →
+   the one taken when the item passed the verdict, or on the first regular pass).
+   Outside regular hours the options market is closed → neutral (``ok`` None).
+6. **decision** — tiers (``data.tier``), outcome ``would_trade`` / ``unconfirmed``:
+   ``strong`` = stock ∧ options confirm; ``stock_only`` = a *big* stock confirm
+   (``tape.big_confirm``: volume AND move on finished bars, holding on a second bar,
+   share + dollar floors, same-session baseline, stricter premarket thresholds) with
+   options neutral / closed / unavailable — options then only pick the entry;
+   ``flow_lead`` = an options-first item whose stock then broke its way. Options
+   contradicting (twice) or a weak stock confirm with neutral options →
+   ``unconfirmed``. A second would-trade for the same ticker + direction within
+   ``same_move_min`` → outcome ``repeat``, linked (``data.same_move_of``). Text only —
+   Stage 1 never trades; nothing here imports plays / paper / a broker.
+
+**Off-hours hold** ("pending_open"): an item that passes its verdict while the 1-min
+bars don't exist (20:00–04:00 ET, weekends, holidays — ``hours.MarketHours``) waits
+for the next session start (04:00 ET); its stock window then runs ``HELD_WINDOW_S``
+against the last close before the item (the tape's last price when it was heard),
+with the premarket big thresholds (options are closed at 04:00). Its story line stays
+live (carried over the ET day roll, not spent while the market is shut). Freshness
+was judged when it was heard. Grading follows from the release.
+
+*Options items* (the reverse ear, ``listeners/options_flow``) start like tape items with
+a grounded ``why`` (its own small daily budget, ``flow_why_daily``); with no public
+reason — or not searched (budget / cost cap / LLM error, recorded as such) — they are
+still watched for ``confirm_window_s`` — a stock break in the flow's direction →
+``flow_lead``.
 
 Momentum window (§18.4): a story line stays live while 1-min volume stays above the
 pre-story baseline; ``momentum_quiet_min`` minutes back at/below it → spent.
@@ -44,13 +73,18 @@ from typing import Any, Awaitable, Callable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from app.path_a.listen.grading import Grader
+from app.path_a.listen.hours import DEFAULT_HOURS, options_gate
 from app.path_a.listen.listeners.base import utcnow
-from app.path_a.listen.listeners.tape import baseline_volume, stock_confirms
-from app.path_a.listen.market import is_regular_hours, options_confirms
+from app.path_a.listen.listeners.tape import (ET as TAPE_ET, REG_CLOSE_T, REG_OPEN_T,
+                                              big_confirm,
+                                              is_regular_bar, session_baseline,
+                                              stock_confirms)
+from app.path_a.listen.market import (is_regular_hours, options_confirms, options_contradicts,
+                                      pick_entry)
 from app.path_a.listen.models import (FlowItem, RawItem, Step, StoryLine, Verdict, flow_id,
                                       item_row)
 from app.path_a.listen.ports import JudgeLLM, OptionSnap, OptionsSource, TapeSource
-from app.path_a.listen.settings import ListenSettings
+from app.path_a.listen.settings import ListenSettings, big_thresholds
 from app.simmer_news import jaccard, normalize_headline, shingles
 
 log = logging.getLogger("edgelane.path_a.listen.analyst")
@@ -61,6 +95,12 @@ KEEP_ITEMS = 200
 QUEUE_MAX = 500
 RELATED_MAX = 10
 TAPE_WHY_LOOKBACK_MIN = 30
+QUIET_X = 1.5                       # momentum: bars below this × baseline = quiet
+HELD_WINDOW_S = 1800.0              # an off-hours item is watched this long from 04:00
+PASSES_KEPT = 12
+#: Items that come from the tape / the options-first ear (no text to judge): a grounded
+#: "why" replaces judge + verdict.
+MARKET_ITEMS = frozenset({"tape", "options"})
 
 
 def et_day(t: datetime) -> date:
@@ -92,6 +132,7 @@ class _Line:
     weight: int = 1
     baseline_vol: Optional[float] = None
     quiet_since: Optional[datetime] = None
+    baseline_regular: Optional[bool] = None       # the session the baseline came from
 
 
 class DayStory:
@@ -127,9 +168,11 @@ class DayStory:
         if sh:
             self._seen.append((sh, item_id))
 
-    def add_line(self, line: StoryLine, baseline_vol: Optional[float]) -> None:
+    def add_line(self, line: StoryLine, baseline_vol: Optional[float],
+                 baseline_regular: Optional[bool] = None) -> None:
         if self.line_for(line.item_id) is None:
-            self._lines.append(_Line(line, baseline_vol=baseline_vol))
+            self._lines.append(_Line(line, baseline_vol=baseline_vol,
+                                     baseline_regular=baseline_regular))
 
     def bump(self, item_id: str) -> Optional[_Line]:
         x = self.line_for(item_id)
@@ -137,25 +180,59 @@ class DayStory:
             x.weight += 1
         return x
 
-    def live_lines(self, direction: Optional[str] = None) -> list[StoryLine]:
+    def live_lines(self, direction: Optional[str] = None,
+                   min_materiality: float = 0.0) -> list[StoryLine]:
         return [x.line for x in self._lines if x.line.live
-                and (direction is None or x.line.direction == direction)]
+                and (direction is None or x.line.direction == direction)
+                and x.line.materiality >= min_materiality]
 
-    def update_momentum(self, bars: Sequence[Any], now: datetime, quiet_min: float) -> None:
+    def carry(self, old: "DayStory", ids: set) -> None:
+        """Carry the lines (and seen headlines) of ``ids`` over from yesterday's story —
+        the off-hours items still waiting for the open."""
+        for x in old._lines:
+            if x.line.item_id in ids and self.line_for(x.line.item_id) is None:
+                self._lines.append(x)
+        self._seen.extend((sh, iid) for sh, iid in old._seen if iid in ids)
+
+    def update_momentum(self, bars: Sequence[Any], now: datetime, quiet_min: float,
+                        exempt: frozenset = frozenset()) -> None:
         """A live line is spent once every 1-min bar of the last ``quiet_min`` minutes
-        is at/below its pre-story baseline (no bars in that time counts as quiet)."""
+        is below ``QUIET_X`` × its pre-story baseline — the surge is over (no bars in
+        that time counts as quiet). Not "at/below the baseline": ordinary minute-to-
+        minute noise sits above a median half the time, and a line then never ended
+        (E2E sim, 2026-12-22).
+        Each bar is judged against a baseline of ITS OWN session: a line heard
+        premarket is not kept alive all day just because regular-hours volume is
+        always far above a premarket median (replay of 2025-06-05: a 07:13 line
+        hid the 12:02 surge on Trump's remarks). A regular bar under a line whose
+        baseline is premarket uses the regular session's own median from before the
+        quiet window (not judged — stays live — until there are enough regular bars).
+        ``exempt`` lines (held for the open) are never spent here."""
+        start = now - timedelta(minutes=quiet_min)
+        own: dict[bool, Optional[float]] = {}
+
+        def session_base(regular: bool) -> Optional[float]:
+            if regular not in own:
+                own[regular] = session_baseline(bars, regular, start)[0]
+            return own[regular]
         for x in self._lines:
-            if not x.line.live:
+            if not x.line.live or x.line.item_id in exempt:
                 continue
             if now - x.line.at < timedelta(minutes=quiet_min):
                 continue
-            base = x.baseline_vol
-            recent = [b for b in bars if b.ts >= now - timedelta(minutes=quiet_min)
+            recent = [b for b in bars if b.ts >= start
                       and b.ts >= x.line.at - timedelta(minutes=1)]
-            if base is None:
+            if x.baseline_vol is None and x.baseline_regular is None:
                 quiet = not recent
             else:
-                quiet = all(b.volume <= base for b in recent)
+                quiet = True
+                for b in recent:
+                    reg = is_regular_bar(b)
+                    base = (x.baseline_vol if x.baseline_regular in (None, reg)
+                            else session_base(reg))
+                    if base is None or b.volume >= QUIET_X * base:
+                        quiet = False
+                        break
             if quiet:
                 x.line.live = False
 
@@ -180,6 +257,32 @@ class AnalystDeps:
     grader: Optional[Grader] = None
     is_regular: Callable[[datetime], bool] = is_regular_hours
     on_update: Optional[Callable[[FlowItem], None]] = None
+    in_session: Callable[[datetime], bool] = DEFAULT_HOURS.in_session
+    next_open: Callable[[datetime], datetime] = DEFAULT_HOURS.next_open
+    flow_whys: Optional["DailyBudget"] = None     # shared across analysts
+
+
+class DailyBudget:
+    """A per-ET-day counter shared by every analyst (the options items' grounded
+    searches, LOW 8). ``take(now)`` → True and counts, or False when used up."""
+
+    def __init__(self, limit: Callable[[], float]):
+        self._limit = limit
+        self._day: Optional[date] = None
+        self.used = 0
+
+    def take(self, now: datetime) -> bool:
+        d = et_day(now)
+        if d != self._day:
+            self._day, self.used = d, 0
+        try:
+            lim = int(self._limit())
+        except Exception:                                         # noqa: BLE001
+            lim = 0
+        if self.used >= lim:
+            return False
+        self.used += 1
+        return True
 
 
 class TickerAnalyst:
@@ -195,6 +298,8 @@ class TickerAnalyst:
         self.dropped_full = 0
         self._task: Optional[asyncio.Task] = None
         self._children: set[asyncio.Task] = set()
+        self._held: dict[str, datetime] = {}          # item id → release time (04:00 ET)
+        self._fires: deque[tuple[datetime, str, str, str]] = deque(maxlen=50)
 
     # ------------------------------------------------------------ lifecycle --
 
@@ -250,13 +355,16 @@ class TickerAnalyst:
         await self.queue.join()
         while self._children:
             await asyncio.gather(*list(self._children), return_exceptions=True)
+            await asyncio.sleep(0)          # let done-callbacks drop finished children
 
     # ----------------------------------------------------------------- steps --
 
     def _roll(self, now: datetime) -> None:
         d = et_day(now)
         if d != self.story.day:
-            self.story = DayStory(d)
+            old, self.story = self.story, DayStory(d)
+            if self._held:
+                self.story.carry(old, set(self._held))
             self.counters = {}
 
     async def _saved_today(self, fid: str, now: datetime) -> bool:
@@ -317,11 +425,24 @@ class TickerAnalyst:
                 await self._save(f)
                 return f
             await self._save(f)
-            if self.d.grader is not None:
+            open_now = self._in_session(now)
+            if self.d.grader is not None and open_now:
                 self.d.grader.track(f)
-            if item.platform == "tape":
+            flow_lead = False
+            if item.platform in MARKET_ITEMS:
                 current = "verdict"
-                v = await self._why(f, now)
+                v = await self._why(f, now, drop=item.platform == "tape")
+                if v is None and item.platform == "options":
+                    d = (item.meta or {}).get("direction")
+                    if d not in ("up", "down"):
+                        self._finish(f, "dropped")
+                        await self._save(f)
+                        return f
+                    flow_lead = True
+                    v = Verdict(relevant=True, is_new=True, direction=d, sentiment=0.0,
+                                materiality=0.0, gist=item.headline[:120],
+                                event_type="other", model="options_flow", tier="fake")
+                    f.direction = d
             else:
                 current = "judge"
                 v = await self._judge(f, now, s)
@@ -331,12 +452,29 @@ class TickerAnalyst:
             await self._save(f)
             if v is None:
                 return f
-            f.verdict, f.direction = v, v.direction
+            if not flow_lead:
+                f.verdict, f.direction = v, v.direction
+            if not open_now:
+                current = "stock"
+                until = self.d.next_open(now)
+                ref = self.d.tape.last_price(self.ticker)
+                self._step(f, "stock", None,
+                           "pending_open: the market is shut — the stock window opens "
+                           f"{until.astimezone(ET).strftime('%a %b %d %H:%M')} ET",
+                           {"pending_open": until.isoformat(), "ref_close": ref})
+                self._held[f.id] = until
+                await self._save(f)
+                self._spawn(self._hold(f, v, until, ref, flow_lead),
+                            f"pa.hold.{self.ticker}")
+                return f
             pre: Optional[OptionSnap] = None
             since = item.published_at or item.heard_at
-            if self.d.options.baseline(self.ticker, since) is None and self.d.is_regular(now):
-                pre = await self.d.options.snapshot(self.ticker)
-            self._spawn(self._confirm(f, v, pre), f"pa.confirm.{self.ticker}")
+            if self.d.options.baseline(self.ticker, since) is None and self._options_live(now):
+                shared = getattr(self.d.options, "snapshot_shared", None)
+                pre = await (shared(self.ticker) if shared is not None
+                             else self.d.options.snapshot(self.ticker))
+            self._spawn(self._confirm(f, v, pre, flow_lead=flow_lead),
+                        f"pa.confirm.{self.ticker}")
         except asyncio.CancelledError:
             raise
         except Exception as e:                                    # noqa: BLE001
@@ -344,6 +482,30 @@ class TickerAnalyst:
             self._finish(f, "error")
             await self._save(f)
         return f
+
+    def _in_session(self, now: datetime) -> bool:
+        try:
+            return bool(self.d.in_session(now))
+        except Exception:                                         # noqa: BLE001
+            return True
+
+    async def _hold(self, f: FlowItem, v: Verdict, until: datetime, ref: Optional[float],
+                    flow_lead: bool) -> None:
+        """The off-hours hold: sleep to the next session start, then watch."""
+        try:
+            while True:
+                wait = (until - self.d.clock()).total_seconds()
+                if wait <= 0:
+                    break
+                await self.d.sleep(min(wait, 3600.0))
+            self._roll(self.d.clock())          # the new day's story keeps this line
+            f.steps = [x for x in f.steps
+                       if not (x.name == "stock" and (x.data or {}).get("pending_open"))]
+            if self.d.grader is not None:
+                self.d.grader.track(f, start=until)
+            await self._confirm(f, v, None, flow_lead=flow_lead, start=until, ref_close=ref)
+        finally:
+            self._held.pop(f.id, None)
 
     def _filter(self, f: FlowItem, now: datetime, s: ListenSettings) -> bool:
         it = f.item
@@ -361,9 +523,11 @@ class TickerAnalyst:
             self._finish(f, "dropped")
             self.story.remember(it.headline, f.id)
             return False
-        if it.platform == "tape":
+        if it.platform in MARKET_ITEMS:
             direction = (it.meta or {}).get("direction")
-            live = self.story.live_lines(direction)
+            # only a MATERIAL live line explains a move — "Tesla makes great cars"
+            # (weak) must not hide the next real surge (E2E sim, 2026-12-22)
+            live = self.story.live_lines(direction, min_materiality=s.min_materiality)
             if live:
                 self.story.bump(live[-1].item_id)
                 self._step(f, "filter", False,
@@ -371,6 +535,18 @@ class TickerAnalyst:
                 self._finish(f, "repeat")
                 return False
         else:
+            if it.platform == "x" and not (it.meta or {}).get("desk"):
+                # the desk's substance filter for X posts (one-emoji replies, "True",
+                # links only) — an active account posts 100+ a day and every one
+                # would spend a free-tier judge call (replay, 2026-12-22)
+                from app.path_a.listen.desk import prefilter
+                hot = any(x.platform == "x" for x in
+                          self.story.live_lines(min_materiality=s.min_materiality))
+                keep, why = prefilter(it, (), s.desk, hot=hot)
+                if not keep:
+                    self._step(f, "filter", False, why, data)
+                    self._finish(f, "dropped")
+                    return False
             dup = self.story.duplicate_of(it.headline)
             if dup is not None:
                 line = self.story.bump(dup)
@@ -386,10 +562,11 @@ class TickerAnalyst:
     def _add_line(self, f: FlowItem, v: Verdict, now: datetime) -> None:
         bars = self.d.tape.bars(self.ticker)
         since = f.item.published_at or f.item.heard_at
+        regular = REG_OPEN_T <= since.astimezone(TAPE_ET).time() < REG_CLOSE_T
+        base, _ = session_baseline(bars, regular, since.replace(second=0, microsecond=0))
         self.story.add_line(StoryLine(at=since, platform=f.item.platform, gist=v.gist,
                                       direction=v.direction, materiality=v.materiality,
-                                      item_id=f.id),
-                            baseline_volume(bars, since.replace(second=0, microsecond=0)))
+                                      item_id=f.id), base, regular)
 
     async def _judge(self, f: FlowItem, now: datetime, s: ListenSettings) -> Optional[Verdict]:
         v, st = await self.d.llm.judge(self.ticker, self.company, f.item, self.story.lines, now)
@@ -435,20 +612,38 @@ class TickerAnalyst:
             line.line.materiality = v.materiality
         return v
 
-    async def _why(self, f: FlowItem, now: datetime) -> Optional[Verdict]:
+    async def _why(self, f: FlowItem, now: datetime, drop: bool = True) -> Optional[Verdict]:
         since = (f.item.published_at or f.item.heard_at) - timedelta(minutes=TAPE_WHY_LOOKBACK_MIN)
+        if not drop and self.d.flow_whys is not None and not self.d.flow_whys.take(now):
+            # options items: their own small daily search budget (LOW 8)
+            self._step(f, "verdict", None, "not searched (daily options-search budget used) "
+                       "— watching the stock (options lead)",
+                       {"why": True, "searched": False, "sources": []})
+            return None
         res = await self.d.llm.why(self.ticker, self.company, f.item.headline, since, now)
         st = res.step
         st.name = "verdict"
-        st.data = {**(st.data or {}), "why": True, "sources": list(res.sources)[:5]}
+        reason = str(st.reason or "")
+        # searched and found nothing ≠ not searched (cost cap, no LLM, an error) — LOW 8
+        searched = st.ok is True or reason.startswith("no reason found") \
+            or reason.startswith("bad llm output")
+        st.data = {**(st.data or {}), "why": True, "searched": searched,
+                   "sources": list(res.sources)[:5]}
         f.steps.append(st)
         f.cost_usd += st.cost_usd or 0.0
         v = res.verdict
         if v is None or v.direction not in ("up", "down"):
-            detail = st.reason if st.ok is False and st.reason else ""
+            detail = reason if st.ok is False and reason and not reason.startswith(
+                "no reason found") else ""
             st.ok = False
-            st.reason = "no reason found (could be a fund)" + (f" — {detail}" if detail else "")
-            self._finish(f, "dropped")
+            if drop:
+                st.reason = ("no reason found (could be a fund)" if searched
+                             else "not searched") + (f" — {detail}" if detail else "")
+                self._finish(f, "dropped")
+            else:
+                st.ok = None                      # not a fail: the flow item goes on
+                st.reason = ("no public reason yet" if searched else "not searched") \
+                    + " — watching the stock (options lead)" + (f" — {detail}" if detail else "")
             return None
         st.ok = True
         st.reason = f"reason: {v.gist}"
@@ -456,51 +651,179 @@ class TickerAnalyst:
         self._add_line(f, v, now)
         return v
 
-    async def _confirm(self, f: FlowItem, v: Verdict, pre: Optional[OptionSnap]) -> None:
+    def _options_open(self) -> str:
+        return self.d.settings().options_open
+
+    def _options_live(self, now: datetime) -> bool:
+        """Option data counts — the one gate (``hours.options_gate``): the regular
+        session from ``settings.options_open`` (09:33 ET, owner 2026-12-22). Before
+        it the options read is "closed" and the stock_only rules apply."""
+        return options_gate(now, self.d.is_regular(now), self._options_open())
+
+    async def _snap(self) -> Optional[OptionSnap]:
+        shared = getattr(self.d.options, "snapshot_shared", None)
+        return await (shared(self.ticker) if shared is not None
+                      else self.d.options.snapshot(self.ticker))
+
+    async def _options_read(self, v: Verdict, since: datetime, pre: Optional[OptionSnap],
+                            now: datetime, need: bool
+                            ) -> tuple[Optional[bool], str, dict, bool, Optional[OptionSnap]]:
+        """One options read for a confirm pass. → (ok, reason, data, contradicts, snap).
+        Read only in regular hours and only once the stock confirms (no tier is
+        possible before — saves Tradier calls)."""
+        if not self._options_live(now):
+            return (None, f"options market closed — options open {self._options_open()} ET",
+                    {}, False, None)
+        if not need:
+            return None, "not read yet (stock not confirmed)", {}, False, None
+        base = self.d.options.baseline(self.ticker, since) or pre
+        snap_now = await self._snap()
+        if snap_now is None:
+            return None, "no option snapshot (neutral)", {}, False, None
+        if base is None:
+            return (None, "no option baseline before the item — taken now (neutral)",
+                    {"baseline": "taken now"}, False, snap_now)
+        ok_o, why_o, data_o = options_confirms(base, snap_now, v.direction)
+        contradict, cdata = options_contradicts(base, snap_now, v.direction)
+        if contradict:
+            ok_o = False
+            why_o = (f"options contradict: {cdata.get('side')} mid "
+                     f"{cdata.get('mid_change_pct'):+}% on volume +{cdata.get('side_vol_delta')}")
+            data_o = {**data_o, "contradict": cdata}
+        elif not ok_o:
+            ok_o = None                                   # not confirming ≠ against
+            why_o = f"neutral: {why_o}"
+        if base is pre and pre is not None:
+            data_o = {**data_o, "baseline": "taken when heard"}
+        return ok_o, why_o, data_o, contradict, snap_now
+
+    @staticmethod
+    def _tier(ok_s: bool, ok_o: Optional[bool], contradict: bool, big: bool,
+              flow_lead: bool) -> Optional[str]:
+        if not ok_s or contradict:
+            return None
+        if flow_lead:
+            return "flow_lead"
+        if ok_o:
+            return "strong"
+        if big:
+            return "stock_only"
+        return None
+
+    def _same_move(self, direction: str, now: datetime, s: ListenSettings
+                   ) -> Optional[tuple[str, str]]:
+        """An earlier would-trade for this ticker + direction within ``same_move_min``
+        → (its item id, its gist)."""
+        win = timedelta(minutes=float(s.same_move_min))
+        for at, d, fid, gist in reversed(self._fires):
+            if d == direction and now - at < win:
+                return fid, gist
+        return None
+
+    async def _confirm(self, f: FlowItem, v: Verdict, pre: Optional[OptionSnap], *,
+                       flow_lead: bool = False, start: Optional[datetime] = None,
+                       ref_close: Optional[float] = None) -> None:
         s = self.d.settings()
         current = "stock"
         try:
-            due = f.item.heard_at + timedelta(seconds=s.confirm_after_s)
-            wait = (due - self.d.clock()).total_seconds()
-            if wait > 0:
-                await self.d.sleep(wait)
-            since = f.item.published_at or f.item.heard_at
-            bars = self.d.tape.bars(self.ticker)
-            ok_s, why_s, data_s = stock_confirms(bars, since, v.direction, s.volume_surge_x,
-                                                 s.move_min_pct)
+            held = start is not None
+            since = start if held else (f.item.published_at or f.item.heard_at)
+            t0 = start if held else f.item.heard_at
+            window = max(s.confirm_window_s, HELD_WINDOW_S) if held else s.confirm_window_s
+            deadline = t0 + timedelta(seconds=window)
+            big_x, big_m = big_thresholds(s)
+            pre_x, pre_m = big_thresholds(s, premarket=True)
+            big_kw = dict(volume_x=big_x, move_pct=big_m, pre_volume_x=pre_x,
+                          pre_move_pct=pre_m, min_shares=s.big_min_shares,
+                          min_dollars=s.big_min_dollars, min_regular=int(s.min_regular_bars))
+            checks = contradicted = 0
+            passes: list[dict] = []
+            while True:
+                checks += 1
+                current = "stock"
+                now = self.d.clock()
+                bars = self.d.tape.bars(self.ticker)
+                if held:                     # off-hours hold: only a big gap move counts
+                    ok_s, why_s, data_s = big_confirm(bars, since, v.direction, now,
+                                                      ref_close=ref_close, **big_kw)
+                    big = ok_s
+                else:
+                    ok_s, why_s, data_s = stock_confirms(bars, since, v.direction,
+                                                         s.volume_surge_x, s.move_min_pct,
+                                                         min_regular=int(s.min_regular_bars))
+                    big = False
+                    if ok_s and data_s.get("baseline") != "open":
+                        big, big_why, _bd = big_confirm(bars, since, v.direction, now,
+                                                        **big_kw)
+                        data_s = {**data_s, "big_check": big_why[:160]}
+                current = "options"
+                ok_o, why_o, data_o, contradict, snap_now = await self._options_read(
+                    v, since, pre, now, ok_s)
+                if pre is None and data_o.get("baseline") == "taken now":
+                    pre = snap_now
+                tier = self._tier(ok_s, ok_o, contradict, big, flow_lead)
+                passes.append({"s": round((now - t0).total_seconds()), "stock": ok_s,
+                               "big": big, "options": ok_o, "contra": contradict,
+                               "move": data_s.get("move_pct"), "x": data_s.get("surge_x")})
+                if contradict:
+                    contradicted += 1
+                    if contradicted >= 2:
+                        break                 # re-checked once: final
+                else:
+                    contradicted = 0
+                    if tier is not None:
+                        break
+                if now >= deadline:
+                    break
+                await self.d.sleep(max(1.0, min(s.confirm_every_s,
+                                                (deadline - now).total_seconds())))
+            current = "stock"
+            data_s = {**data_s, "checks": checks, "big": big,
+                      "confirm_s": round((now - t0).total_seconds(), 1),
+                      "passes": passes[-PASSES_KEPT:]}
+            if held:
+                data_s["held_from"] = t0.isoformat()
+            if not ok_s:
+                why_s = f"{why_s} (window {window:g} s)"
             self._step(f, "stock", ok_s, why_s, data_s)
-            self.story.update_momentum(bars, self.d.clock(), s.momentum_quiet_min)
+            self.story.update_momentum(bars, now, s.momentum_quiet_min,
+                                       frozenset(self._held) - {f.id})
             await self._save(f)
 
             current = "options"
-            now = self.d.clock()
-            snap_now: Optional[OptionSnap] = None
-            if not self.d.is_regular(now):
-                ok_o, why_o, data_o = False, "options market closed (outside 09:30–16:00 ET)", {}
-            else:
-                base = self.d.options.baseline(self.ticker, since) or pre
-                snap_now = await self.d.options.snapshot(self.ticker)
-                ok_o, why_o, data_o = options_confirms(base, snap_now, v.direction)
-                if base is pre and pre is not None:
-                    data_o = {**data_o, "baseline": "taken when heard"}
             self._step(f, "options", ok_o, why_o, data_o)
             await self._save(f)
 
             current = "decision"
-            if ok_s and ok_o:
+            if tier is not None:
                 play = "long call" if v.direction == "up" else "long put"
-                data: dict = {"play": play, "note": "Stage 1 — listen only, not traded"}
-                if snap_now is not None:
-                    legs = snap_now.calls if v.direction == "up" else snap_now.puts
-                    if legs:
-                        atm = min(legs, key=lambda x: abs(x.strike - snap_now.spot))
-                        data.update({"expiration": snap_now.expiration, "strike": atm.strike,
-                                     "symbol": atm.symbol, "mid": round(atm.mid, 2)})
-                self._step(f, "decision", True, f"would trade: {play}", data)
-                self._finish(f, "would_trade")
+                data: dict = {"play": play, "tier": tier,
+                              "note": "Stage 1 — listen only, not traded",
+                              "confirm_s": data_s["confirm_s"]}
+                entry = pick_entry(snap_now, v.direction)
+                if entry:
+                    data.update(entry)
+                elif not self._options_live(now):
+                    data["entry_note"] = f"options open {self._options_open()} ET"
+                prior = self._same_move(v.direction, now, s)
+                if prior is not None:
+                    data["same_move_of"] = prior[0]
+                    self._step(f, "decision", True,
+                               f"same move as an earlier would-trade ({prior[1][:80]}) — "
+                               "not counted again", data)
+                    self._finish(f, "repeat")
+                else:
+                    self._fires.append((now, v.direction, f.id, v.gist or f.item.headline))
+                    self._step(f, "decision", True, f"would trade ({tier}): {play}", data)
+                    self._finish(f, "would_trade")
             else:
-                fails = [x for x, ok in (("stock", ok_s), ("options", ok_o)) if not ok]
-                self._step(f, "decision", False, "not confirmed by " + " and ".join(fails))
+                if ok_s and contradict:
+                    why = "options contradict the stock move (checked twice)"
+                elif not ok_s:
+                    why = "stock did not confirm"
+                else:
+                    why = "stock confirm too small without options backing"
+                self._step(f, "decision", False, f"not confirmed: {why}", {"tier": None})
                 self._finish(f, "unconfirmed")
             await self._save(f)
         except asyncio.CancelledError:
@@ -517,7 +840,17 @@ class TickerAnalyst:
         now = self.d.clock()
         self._roll(now)
         self.story.update_momentum(self.d.tape.bars(self.ticker), now,
-                                   self.d.settings().momentum_quiet_min)
+                                   self.d.settings().momentum_quiet_min, frozenset(self._held))
+
+    def has_news_today(self) -> bool:
+        """News (not the tape / options ears) past the filter today, or a live story
+        line — the options-first ear's focus (LOW 4)."""
+        today = et_day(self.d.clock())
+        if self.story.day == today and self.story.live_lines():
+            return True
+        return any(x.day == today and x.item.platform not in MARKET_ITEMS
+                   and x.outcome not in ("dropped",) and x.step("filter") is not None
+                   and x.step("filter").ok for x in self.items)
 
     def snapshot(self, limit: int = KEEP_ITEMS) -> dict:
         items = list(self.items)[-limit:]
@@ -525,4 +858,5 @@ class TickerAnalyst:
                 "day": self.story.day.isoformat(), "story": self.story.public(),
                 "items": [item_row(x) for x in reversed(items)],
                 "counters": dict(self.counters), "queue": self.queue.qsize(),
-                "dropped_full": self.dropped_full, "confirming": len(self._children)}
+                "dropped_full": self.dropped_full, "confirming": len(self._children),
+                "held": len(self._held)}

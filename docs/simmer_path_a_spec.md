@@ -865,6 +865,42 @@ Tape-only path (the tape moves with no item):
 - The paid LLM runs a grounded "why?" search.
 - If it finds no reason, there is **no trade** (it could be a fund buying).
 
+**Confirm gate — early fire and tiers (owner, 2026-12-22).** Options are not a hard gate:
+volume often leads, and waiting for the chain can be too late.
+- The stock is checked right after the verdict, then every `confirm_every_s` (30 s) until
+  `confirm_window_s` (300 s) after the item was heard. The first pass wins; the time to
+  confirm is recorded.
+- Tiers (`decision.data.tier`):
+  - `strong` — stock and options both confirm.
+  - `stock_only` — a *big* stock confirm (volume ≥ `big_volume_x`, default 2 × the surge
+    threshold, or move ≥ `big_move_pct`, default 2 × the move threshold) while options are
+    neutral, unavailable or closed. The chain then only picks the entry contract (tightest
+    near-the-money spread). Pre-market / after-hours can fire this; the play notes
+    "options open 09:30 ET".
+  - `flow_lead` — see the options-first path below.
+  - Not confirmed: options *contradict* (the opposite side's premium and volume surge), or a
+    small stock confirm with neutral options.
+
+Options-first path — the reverse analysis (`listeners/options_flow.py`, toggle
+`listeners.options_flow`, on by default):
+- 09:30–16:00 ET only. Every `flow_poll_s` (180 s) it reads at most `flow_max_tickers` (20)
+  tickers, rotating, one request chain at a time. Snapshots are shared with the baseline
+  watcher (a ticker is never read twice within 60 s) and kept as baselines.
+- Unusual activity on one side, versus the previous snapshot: volume delta (scaled to one
+  interval) ≥ `flow_volume_x` (5) × the median of that side's earlier deltas today (floor
+  `flow_min_contracts`, 200; at least two earlier deltas), average mid up ≥
+  `flow_premium_pct` (15 %), the stock has not yet moved `move_min_pct`, and the other side
+  did not spike too. At most one item per ticker per `flow_cooldown_min` (20).
+- The item (platform `options`) first gets the grounded "why?". A reason → the normal gate.
+  No reason → the stock is still watched for `confirm_window_s`; a break in the flow's
+  direction → would trade, tier `flow_lead`; else not confirmed.
+
+ETFs (`etfs.py`): the market desk maps market-wide news to SPY/QQQ and sectors to their ETFs
+(semis → SMH/SOXX, tech → XLK/QQQ, banks → XLF/KRE, energy → XLE, …; at most 3 per post,
+after the single names) and starts on-demand ETF analysts when the Tradier symbol check
+passes. ETFs are never taken from the watchlist and never routed by name alias. SPX, NDX,
+RUT, DJX, VIX and VIX3M are never listened to.
+
 ### 18.6 LLM routing — OpenRouter
 - **One client** for all calls: OpenRouter's OpenAI-compatible chat endpoint, with one key.
   A credit limit is set on the key in OpenRouter, and our CostLedger cap applies on top.
@@ -1023,6 +1059,89 @@ directly. Use it as a prompt to look, then confirm independently. A failed publi
 design: it is logged and recorded on the item's decision step, and the message is not sent
 later.
 Listen only: the desk never places, books or sizes a trade.
+
+### 18.12 Gate rules after review batch 4 and the replay (2026-12-22)
+
+These rules refine §18.4, §18.5 and §18.11.
+
+**Confirm loop**
+- Each pass re-reads the stock. Once the stock confirms in regular hours, it also re-reads the
+  options (shared snapshot).
+- The loop stops at the first tier or at the deadline.
+- One options contradiction is re-checked on the next pass. Two contradicting passes are final.
+- The stock step records `passes`.
+
+**`stock_only` (`tape.big_confirm`)**
+- Uses finished bars only, and needs at least 2 bars after the item.
+- The surge bar must reach `big_volume_x` × its same-session baseline, and also at least
+  `big_min_shares` (50k) and `big_min_dollars` ($2M).
+- The move must reach `big_move_pct` on the last two finished bars.
+- A regular-session surge needs at least 5 regular bars before the item.
+- Pre-market thresholds are doubled.
+
+**Baselines**
+- A bar is compared only with bars of its own session.
+- The baseline is the lower of two medians: the last 20 bars, or the session so far.
+  News that lands inside a move already under way is then not judged against the move's
+  own inflated volume.
+- With fewer than 5 regular bars, volume is not judged and the move must be twice the
+  threshold (`baseline="open"`).
+
+**Tape items**
+- `published_at` is the first bar of the move window, so the surge confirms itself.
+  A volume-led move is never measured only after the fact.
+
+**Momentum (§18.4)**
+- A line is spent when every bar in the last `momentum_quiet_min` is below 1.5 × the
+  baseline of that bar's own session.
+- Only material lines (≥ `min_materiality`) can explain a market move away as "repeat".
+
+**Same move**
+- One would_trade per ticker and direction per `same_move_min` (25).
+- Later ones become "repeat", with `data.same_move_of` pointing to the first.
+
+**Off-hours hold**
+- Outside `in_session` (04:00 to close + 4 h, trading days), a material item records stock
+  "pending_open…".
+- It is released at the next 04:00 ET. It is then judged by `big_confirm` against the last
+  price heard, over a 30-minute window.
+- Its story line carries over the day roll. Grading is anchored at the release.
+
+**Tradier budget (`budget.py`)**
+- One bucket of `tradier_calls_per_min` (45) is shared by every call.
+- "flow" calls skip below 50 % of the bucket, and "baseline" calls below 25 %. Core calls wait.
+- A low `X-Ratelimit-Available` or a 429 backs everyone off.
+- Expirations are cached per ticker per day.
+
+**Options open at 09:33 ET** (owner, 2026-12-22 — the same rule as Path B and the readiness
+sweep)
+- Setting `options_open`, default "09:33". It must be an ET HH:MM from 09:30 to 11:00.
+- `hours.options_gate` / `MarketHours.options_live` is the one gate. The options watcher, the
+  options-flow ear and the analyst's options read all use it.
+- Before 09:33 the options read is "closed", so the `stock_only` rules apply and the play says
+  "options open 09:33 ET".
+- After 09:33, chain rows whose `bid_date` or `ask_date` is older than today's 09:33 are left
+  out, so the first readings are never last night's quotes.
+
+**Options snapshots**
+- Snapshots keep 6 strikes on each side, so strikes still overlap after a 3–5 % move.
+- A mid below $0.20, or a change inside the spread, is not a premium move.
+
+**Desk**
+- A near-duplicate of today's material posts (Jaccard ≥ 0.7) is "repeat", with no triage.
+- Triage sees today's earlier material posts and can answer `repeat_of_earlier`.
+- An author with a material post in the last `hot_window_min` (120) passes short posts down
+  to `hot_text_chars` (8). In a burst, "Kill Bill" carries the story.
+- The publish payload carries derived ETFs in their own `etfs` field.
+- `PROMPT_VERSION` is "listen-v3". Both the judge and the desk say that a public clash between a CEO and the government is business risk for that CEO's companies, not political chatter (replay of 2025-06-05: every feud post was rated "political commentary").
+- Direct X items get the same substance filter before the judge.
+
+**Verification**
+- `tests/path_a/listen/test_e2e_sim.py` drives the real service with simulated Tradier, X and
+  LLM: a Trump chip-ban post that drags NVDA, AMD, SMH and QQQ, plus TSLA options flow ahead of
+  the stock.
+- `tools/path_a_replay.py` replays real days (Elon's X posts and 1-min bars) with the live
+  LLM. There is no options history, so only `stock_only` can fire there.
 
 ---
 

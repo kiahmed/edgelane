@@ -90,14 +90,21 @@ def price_before(bars: Sequence[Bar], at: datetime) -> Optional[float]:
 
 
 def fill(grading: dict, f: FlowItem, bars: Sequence[Bar], now: datetime, minute: Optional[int],
-         last_price: Optional[float], s: ListenSettings) -> dict:
-    """Update ``grading`` in place for a follow-up at ``minute`` (None = the initial fill)."""
+         last_price: Optional[float], s: ListenSettings,
+         anchor: Optional[datetime] = None) -> dict:
+    """Update ``grading`` in place for a follow-up at ``minute`` (None = the initial fill).
+    ``anchor`` (default heard_at) is where the follow-ups count from — an off-hours
+    item held for the open is graded from its release (``held_from``)."""
     it = f.item
+    anchor = anchor or it.heard_at
     direction = f.direction if f.direction in ("up", "down") else None
     if direction is None:
         grading["dir_assumed"] = "up"
+    if anchor != it.heard_at:
+        grading["held_from"] = anchor.isoformat()
     if grading.get("px0") is None:
-        grading["px0"] = price_before(bars, it.heard_at) or last_price
+        grading["px0"] = (price_before(bars, anchor) if anchor == it.heard_at
+                          else (last_price or price_before(bars, anchor))) or last_price
     if it.published_at is not None:
         grading["lead_s"] = round((it.heard_at - it.published_at).total_seconds(), 1)
     fm = first_move_at(bars, it.published_at or it.heard_at, s.volume_surge_x, s.move_min_pct)
@@ -109,7 +116,7 @@ def fill(grading: dict, f: FlowItem, bars: Sequence[Bar], now: datetime, minute:
     grading.setdefault("px", {})[str(minute)] = last_price
     px0 = grading.get("px0")
     if px0:
-        fav, adv = excursions(bars, it.heard_at, now, float(px0), direction)
+        fav, adv = excursions(bars, anchor, now, float(px0), direction)
         grading.setdefault("fav_pct", {})[str(minute)] = fav
         grading.setdefault("adv_pct", {})[str(minute)] = adv
         favs = [v for v in grading["fav_pct"].values() if v is not None]
@@ -134,8 +141,8 @@ class Grader:
         self._tasks: set[asyncio.Task] = set()
         self._open: dict[asyncio.Task, FlowItem] = {}
 
-    def track(self, f: FlowItem) -> asyncio.Task:
-        t = asyncio.create_task(self.follow(f), name=f"pa.grade.{f.ticker}")
+    def track(self, f: FlowItem, start: Optional[datetime] = None) -> asyncio.Task:
+        t = asyncio.create_task(self.follow(f, start), name=f"pa.grade.{f.ticker}")
         self._tasks.add(t)
         self._open[t] = f
         t.add_done_callback(self._tasks.discard)
@@ -148,19 +155,20 @@ class Grader:
         except Exception as e:                                    # noqa: BLE001
             log.warning("path_a.listen grading: save failed: %s", type(e).__name__)
 
-    async def follow(self, f: FlowItem) -> None:
+    async def follow(self, f: FlowItem, start: Optional[datetime] = None) -> None:
+        anchor = start or f.item.heard_at
         try:
             bars = self.tape.bars(f.ticker)
             fill(f.grading, f, bars, self._clock(), None, self.tape.last_price(f.ticker),
-                 self._settings())
+                 self._settings(), anchor)
             await self._save(f)
             for m in self.follow_ups:
-                due = f.item.heard_at + timedelta(minutes=m)
+                due = anchor + timedelta(minutes=m)
                 wait = (due - self._clock()).total_seconds()
                 if wait > 0:
                     await self._sleep(wait)
                 fill(f.grading, f, self.tape.bars(f.ticker), self._clock(), m,
-                     self.tape.last_price(f.ticker), self._settings())
+                     self.tape.last_price(f.ticker), self._settings(), anchor)
                 await self._save(f)
         except asyncio.CancelledError:
             raise

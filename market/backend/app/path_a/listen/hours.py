@@ -1,0 +1,154 @@
+"""Market hours for the listeners — Tradier's calendar, read through the loop's
+``TradingCalendar`` (review batch 4, LOW 6): half days (Dec 24 closes 13:00) and
+holidays (Dec 25) are honoured; a failed read falls back to weekday 09:30–16:00.
+
+The listeners ask synchronously (``is_regular(now)`` inside hot loops), so sessions
+are cached per ET day and read ahead by ``prefetch`` (the service calls it once per
+refresh, ~every minute; a cached day costs nothing — the calendar is read once per
+month-day). A day not in the cache yet uses the fallback.
+
+- regular session: open → close (09:30–16:00, or the half-day close);
+- listening session ("extended"): 04:00 → close + 4 h (20:00; 17:00 on a half day)
+  — the hours Tradier's 1-min bars exist;
+- ``next_open(now)`` — the next extended-session start (04:00 ET of the next trading
+  day, or today's when ``now`` is before 04:00 on one). The off-hours hold waits for it;
+- options session: ``options_open`` (09:33, owner 2026-12-22 — the same rule as Path B
+  and the readiness sweep) → close. ``options_live`` / ``options_gate`` are the ONE
+  place that rule lives; the options watcher, the options-flow ear and the analyst's
+  options read all ask it. ``options_cutoff`` is the stamp before which an option
+  quote is last night's (``fresh_quote``).
+"""
+from __future__ import annotations
+
+import logging
+from datetime import date, datetime, time, timedelta
+from typing import Any, Optional
+from zoneinfo import ZoneInfo
+
+log = logging.getLogger("edgelane.path_a.listen.hours")
+ET = ZoneInfo("America/New_York")
+
+EXT_START = time(4, 0)
+REG_OPEN = time(9, 30)
+REG_CLOSE = time(16, 0)
+POST_HOURS = timedelta(hours=4)
+OPTIONS_OPEN = "09:33"                   # the default; the live value is settings.options_open
+LOOKAHEAD_DAYS = 7
+
+
+class _Day:
+    __slots__ = ("trading", "ext_start", "open", "close", "ext_end")
+
+    def __init__(self, day: date, trading: bool, open_: Optional[datetime] = None,
+                 close: Optional[datetime] = None):
+        self.trading = trading
+        self.open = open_ or datetime.combine(day, REG_OPEN, tzinfo=ET)
+        self.close = close or datetime.combine(day, REG_CLOSE, tzinfo=ET)
+        self.ext_start = datetime.combine(day, EXT_START, tzinfo=ET)
+        self.ext_end = self.close + POST_HOURS
+
+
+def parse_hhmm(v: Any) -> Optional[time]:
+    """ "HH:MM" → time, else None."""
+    if not isinstance(v, str):
+        return None
+    try:
+        h, m = v.strip().split(":")
+        return time(int(h), int(m))
+    except (ValueError, TypeError):
+        return None
+
+
+def options_open_time(hhmm: Any = OPTIONS_OPEN) -> time:
+    return parse_hhmm(hhmm) or parse_hhmm(OPTIONS_OPEN)
+
+
+def options_gate(now: datetime, regular: bool, hhmm: Any = OPTIONS_OPEN) -> bool:
+    """Option data counts: inside the regular session AND at/after ``hhmm`` ET."""
+    return bool(regular) and now.astimezone(ET).time() >= options_open_time(hhmm)
+
+
+def options_cutoff(now: datetime, hhmm: Any = OPTIONS_OPEN) -> datetime:
+    """Today's options open (aware ET): a quote stamped before it is not today's."""
+    et = now.astimezone(ET)
+    return datetime.combine(et.date(), options_open_time(hhmm), tzinfo=ET)
+
+
+def fresh_quote(row: dict, cutoff: datetime) -> bool:
+    """An option row's bid AND ask stamps (Tradier ``bid_date`` / ``ask_date``, epoch
+    ms) are both at/after ``cutoff``. A row with no stamps passes (nothing to judge)."""
+    cut = cutoff.timestamp() * 1000.0
+    for k in ("bid_date", "ask_date"):
+        v = row.get(k)
+        if v in (None, "", 0):
+            continue
+        try:
+            if float(v) < cut:
+                return False
+        except (TypeError, ValueError):
+            continue
+    return True
+
+
+def fallback_day(day: date) -> _Day:
+    return _Day(day, day.weekday() < 5)
+
+
+class MarketHours:
+    def __init__(self, calendar: Any = None):
+        self._cal = calendar                     # loop.TradingCalendar (or None)
+        self._days: dict[date, _Day] = {}
+
+    def _day(self, d: date) -> _Day:
+        return self._days.get(d) or fallback_day(d)
+
+    async def prefetch(self, now: datetime, days: int = LOOKAHEAD_DAYS) -> None:
+        """Read today's and the next ``days`` sessions into the cache. Never raises."""
+        if self._cal is None:
+            return
+        from app.path_a.settings import DEFAULTS as PA_DEFAULTS
+        start = now.astimezone(ET).date()
+        for i in range(days + 1):
+            d = start + timedelta(days=i)
+            if d in self._days:
+                continue
+            try:
+                sess = await self._cal.session(d, PA_DEFAULTS)
+            except Exception as e:                                # noqa: BLE001
+                log.warning("listen hours: calendar read failed: %s", type(e).__name__)
+                return
+            if getattr(sess, "source", "") == "fallback":
+                continue                          # don't cache a fallback — retry later
+            self._days[d] = _Day(d, bool(sess.trading), getattr(sess, "open", None),
+                                 getattr(sess, "close", None))
+        for d in [d for d in self._days if d < start - timedelta(days=3)]:
+            self._days.pop(d, None)
+
+    def is_regular(self, now: datetime) -> bool:
+        et = now.astimezone(ET)
+        x = self._day(et.date())
+        return x.trading and x.open <= et < x.close
+
+    def options_live(self, now: datetime, hhmm: Any = OPTIONS_OPEN) -> bool:
+        """Option data counts now: a trading day, ``hhmm`` (and the open) → close."""
+        return options_gate(now, self.is_regular(now), hhmm)
+
+    def in_session(self, now: datetime) -> bool:
+        """Inside 04:00 → close + 4 h of a trading day (the 1-min bars exist)."""
+        et = now.astimezone(ET)
+        x = self._day(et.date())
+        return x.trading and x.ext_start <= et < x.ext_end
+
+    def next_open(self, now: datetime) -> datetime:
+        """The next extended-session start after ``now`` (aware ET)."""
+        et = now.astimezone(ET)
+        for i in range(0, 15):
+            d = et.date() + timedelta(days=i)
+            x = self._day(d)
+            if x.trading and x.ext_start > et:
+                return x.ext_start
+        return datetime.combine(et.date() + timedelta(days=1), EXT_START, tzinfo=ET)
+
+
+#: Calendar-less defaults (tests, and parts built without a client).
+DEFAULT_HOURS = MarketHours()

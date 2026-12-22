@@ -47,14 +47,16 @@ from zoneinfo import ZoneInfo
 
 from app.path_a.listen import settings as listen_settings
 from app.path_a.listen.models import DESK, RawItem, SourceRow, Targets
+from app.path_a.listen.etfs import BROAD_ETFS, INDEX_SYMBOLS, is_etf
 from app.path_a.listen.settings import FAIL_CLOSED, LISTENERS, ListenSettings
 
 log = logging.getLogger("edgelane.path_a.listen.service")
 ET = ZoneInfo("America/New_York")
 
 TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
-#: Index / data-only symbols are never watched by the listeners.
-NOT_WATCHED = frozenset({"SPY", "QQQ", "VIX", "VIX3M", "SPX", "NDX", "RUT", "DJX", "IWM", "DIA"})
+#: Index / data-only symbols are never watched by the listeners from the watchlist;
+#: ETFs (SPY, QQQ, SMH …) may still get an on-demand analyst from the desk.
+NOT_WATCHED = INDEX_SYMBOLS | BROAD_ETFS
 MAX_TICKERS = 60
 RESTART_BACKOFF_S = (5.0, 15.0, 30.0, 60.0, 120.0)
 
@@ -64,6 +66,12 @@ def _utcnow() -> datetime:
 
 
 async def _maybe(v: Any) -> Any:
+    """Await a coroutine a duck-typed part returned; never a Task / Future. A real
+    ``TickerAnalyst.start()`` / ``MarketDesk.start()`` returns its RUN task — awaiting
+    that hung the supervisor at the first analyst start, so no listener ever started
+    (found by the end-to-end sim, 2026-12-22; the unit fakes returned None)."""
+    if isinstance(v, asyncio.Future):
+        return v
     return await v if inspect.isawaitable(v) else v
 
 
@@ -157,7 +165,8 @@ def company_for(ticker: str, movers: Any = None) -> str:
 class Parts:
     """The concrete parts, duck-typed. Every field is optional except ``router``.
 
-    listeners        settings key ("benzinga" | "x" | "edgar" | "wires" | "tape") →
+    listeners        settings key ("benzinga" | "x" | "edgar" | "wires" | "tape" |
+                     "options_flow") →
                      a base.Listener (``set_targets``, ``run(emit)``, ``health()``)
     router           ``set_targets(targets)``; ``route(item) -> list[str]`` (sync or async)
     make_analyst     ``(ticker, company) -> analyst``. An analyst has ``submit(item)``
@@ -179,6 +188,8 @@ class Parts:
     publisher        ``state()`` / ``health()`` (the market-movers publisher)
     x_verify         ``split(sources) -> (usable, pending)``;
                      ``verify(rows, aliases_for, keep_going) -> awaitable dict``
+    budget           the shared Tradier budget (``health()``)
+    hours            market hours (``prefetch(now)``, awaited once per refresh)
 
     Analysts also get ``tick()`` (sync or async) once per refresh while running:
     day roll + momentum upkeep.
@@ -195,6 +206,8 @@ class Parts:
     desk: Any = None
     publisher: Any = None
     x_verify: Any = None
+    budget: Any = None                # budget.TradierBudget (health only)
+    hours: Any = None                 # hours.MarketHours (``prefetch`` each refresh)
 
 
 SelectMany = Callable[..., Awaitable[Optional[list]]]
@@ -236,6 +249,7 @@ class ListenService:
         self.analysts: dict[str, Any] = {}
         self.dropped_unrouted = 0
         self.dropped_unknown = 0
+        self.dropped_etf = 0
         self.emitted = 0
         self.errors: dict[str, int] = {}
         self._tasks: dict[str, asyncio.Task] = {}      # "listener:x" / "bg:options"
@@ -250,6 +264,7 @@ class ListenService:
         self._movers_cache: Any = None
         self._od_started: dict[date, int] = {}
         self.tickers_company_od: dict[str, str] = {}
+        self.rq_tickers: set[str] = set()      # watchlist rows Path B imported (source rq)
 
     # ------------------------------------------------------------ helpers --
 
@@ -288,7 +303,7 @@ class ListenService:
         if self._select_many is None:
             return None
         try:
-            rows = await self._select_many("simmer_watchlist", "symbol,active",
+            rows = await self._select_many("simmer_watchlist", "symbol,active,source",
                                            {"active": "eq.true"})
         except Exception as e:                                    # noqa: BLE001
             self._err("watchlist", e)
@@ -296,12 +311,16 @@ class ListenService:
         if not isinstance(rows, list):
             return None
         out: set[str] = set()
+        rq: set[str] = set()
         for r in rows:
             if not isinstance(r, dict):
                 continue
             sym = str(r.get("symbol") or "").strip().upper()
             if TICKER_RE.match(sym) and sym not in NOT_WATCHED:
                 out.add(sym)
+                if str(r.get("source") or "") == "rq":
+                    rq.add(sym)
+        self.rq_tickers = rq
         ordered = sorted(out)
         dropped = ordered[MAX_TICKERS:]
         if dropped and dropped != self.dropped_tickers:
@@ -453,7 +472,7 @@ class ListenService:
         isn't watched). Capped by ``desk.max_on_demand_daily`` and the 60-ticker
         budget. → (analyst | None, reason)."""
         t = str(ticker or "").strip().upper()
-        if not TICKER_RE.match(t) or t in NOT_WATCHED or t == DESK:
+        if not TICKER_RE.match(t) or t in INDEX_SYMBOLS or t == DESK:
             return None, "not a listenable symbol"
         a = self.analysts.get(t)
         if a is not None:
@@ -490,6 +509,22 @@ class ListenService:
             self.push_targets()                # tape + options start on it now
             log.info("path_a.listen: on-demand analyst for %s (desk)", t)
             return a, "on demand"
+
+    def flow_focus(self) -> list[str]:
+        """The options-first ear's tickers (LOW 4): those with news or a live story
+        today first, then the RQ tickers; at most ``flow_max_tickers``. ETFs (on
+        demand, desk-only) are left out."""
+        news: list[str] = []
+        for t, a in sorted(self.analysts.items()):
+            fn = getattr(a, "has_news_today", None)
+            try:
+                if fn is not None and fn():
+                    news.append(t)
+            except Exception:                                     # noqa: BLE001
+                continue
+        rq = sorted(t for t in self.rq_tickers if t in self.analysts)
+        out = [t for t in dict.fromkeys(news + rq) if not is_etf(t)]
+        return out[:max(1, int(self.settings.flow_max_tickers))]
 
     def _od_started_today(self) -> int:
         today = self._today_et()
@@ -581,6 +616,11 @@ class ListenService:
             if a is None:
                 self.dropped_unknown += 1
                 continue
+            if t in self.on_demand and is_etf(t):
+                # An on-demand ETF analyst takes desk items only (LOW 7): a Benzinga
+                # tag or a tape surge on SPY is not news for it.
+                self.dropped_etf += 1
+                continue
             try:
                 await _maybe(a.submit(item))
             except Exception as e:                                # noqa: BLE001
@@ -670,6 +710,7 @@ class ListenService:
             if self.held and (self._refreshed_at is None
                               or now - self._refreshed_at >= self.refresh_s):
                 self._refreshed_at = now
+                await self._prefetch_hours()
                 await self.refresh_settings()
                 await self.refresh_registry()
                 await self._sync_analysts()
@@ -687,6 +728,15 @@ class ListenService:
                     or now - self._source_map_at >= self.source_map_s):
                 if self._spawn_once("once:source_map", self.run_source_map):
                     self._source_map_at = now
+
+    async def _prefetch_hours(self) -> None:
+        h = self.parts.hours
+        if h is None:
+            return
+        try:
+            await h.prefetch(self.clock())
+        except Exception as e:                                    # noqa: BLE001
+            self._err("hours", e)
 
     async def run(self) -> None:
         """The supervisor loop. Never raises (except cancellation)."""
@@ -761,11 +811,21 @@ class ListenService:
                 "llm": llm, "tickers": tickers,
                 "dropped_unrouted": self.dropped_unrouted,
                 "dropped_unknown": self.dropped_unknown, "emitted": self.emitted,
+                "dropped_etf": self.dropped_etf, "tradier": self._budget_health(),
                 "dropped_tickers": list(self.dropped_tickers),
                 "dropped_handles": list(self.dropped_handles),
                 "x_checks": self._x_checks(),
                 "desk": self.desk_snapshot(),
                 "errors": dict(self.errors)}
+
+    def _budget_health(self) -> Optional[dict]:
+        b = self.parts.budget
+        if b is None:
+            return None
+        try:
+            return dict(b.health())
+        except Exception:                                         # noqa: BLE001
+            return {"state": "unknown"}
 
     def _x_checks(self) -> dict:
         v = self.parts.x_verify
@@ -880,16 +940,27 @@ def build_wires(app_settings: Any) -> Any:
     return WiresListener(app_settings)
 
 
-def build_tape(client: Any, get_settings: Callable[[], ListenSettings]) -> Any:
+def build_options_flow(options: Any, get_settings: Callable[[], ListenSettings],
+                       hours: Any = None, focus: Any = None) -> Any:
+    from app.path_a.listen.listeners.options_flow import OptionsFlowListener
+    kw = {"is_regular": hours.is_regular} if hours is not None else {}
+    return OptionsFlowListener(options, settings=get_settings, focus=focus, **kw)
+
+
+def build_tape(client: Any, get_settings: Callable[[], ListenSettings],
+               calendar: Any = None) -> Any:
     from app.path_a.listen.listeners.tape import TapePoller, timesales_fetcher
-    from app.path_a.loop import TradingCalendar
-    return TapePoller(timesales_fetcher(client), settings=get_settings,
-                      calendar=TradingCalendar(client))
+    if calendar is None:
+        from app.path_a.loop import TradingCalendar
+        calendar = TradingCalendar(client)
+    return TapePoller(timesales_fetcher(client), settings=get_settings, calendar=calendar)
 
 
-def build_options(client: Any, get_settings: Callable[[], ListenSettings]) -> Any:
+def build_options(client: Any, get_settings: Callable[[], ListenSettings],
+                  hours: Any = None) -> Any:
     from app.path_a.listen.market import OptionsWatch
-    return OptionsWatch(client, settings=get_settings)
+    kw = {"is_regular": hours.is_regular} if hours is not None else {}
+    return OptionsWatch(client, settings=get_settings, **kw)
 
 
 def build_llm(app_settings: Any, get_settings: Callable[[], ListenSettings],
@@ -991,8 +1062,17 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
         svc = holder.get("svc")
         return svc.settings if svc is not None else FAIL_CLOSED
 
-    tape = _try("tape", lambda: build_tape(client, get_settings))
-    options = _try("options", lambda: build_options(client, get_settings))
+    # One Tradier budget for every listener call (review batch 4, MED 3).
+    from app.path_a.listen.budget import BudgetedClient, TradierBudget
+    budget = TradierBudget(lambda: get_settings().tradier_calls_per_min)
+    client = BudgetedClient(client, budget)
+    # Tradier's calendar (half days, holidays — LOW 6), shared by every part.
+    from app.path_a.listen.hours import MarketHours
+    from app.path_a.loop import TradingCalendar
+    calendar = TradingCalendar(client)
+    hours = MarketHours(calendar)
+    tape = _try("tape", lambda: build_tape(client, get_settings, calendar))
+    options = _try("options", lambda: build_options(client, get_settings, hours))
 
     async def listen_spend(now: datetime) -> Optional[float]:
         # today's listen_* spend, so a restart never resets the daily cap (MED 3)
@@ -1012,12 +1092,22 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
             listeners[key] = lst
     if tape is not None:
         listeners["tape"] = tape
+    if options is not None:
+        def focus() -> list[str]:
+            svc = holder.get("svc")
+            return svc.flow_focus() if svc is not None else []
+        flow = _try("options_flow", lambda: build_options_flow(options, get_settings, hours,
+                                                               focus))
+        if flow is not None:
+            listeners["options_flow"] = flow
 
     make_analyst = None
     if llm is not None and tape is not None and options is not None:
-        from app.path_a.listen.analyst import AnalystDeps, TickerAnalyst
+        from app.path_a.listen.analyst import AnalystDeps, DailyBudget, TickerAnalyst
         deps = AnalystDeps(settings=get_settings, llm=llm, tape=tape, options=options,
-                           store=store, grader=grader)
+                           store=store, grader=grader, is_regular=hours.is_regular,
+                           in_session=hours.in_session, next_open=hours.next_open,
+                           flow_whys=DailyBudget(lambda: get_settings().flow_why_daily))
 
         def make_analyst(ticker: str, company: str) -> Any:
             return TickerAnalyst(ticker, company, deps)
@@ -1083,7 +1173,8 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
                   background=background,
                   target_sinks=[p for p in (options,) if p is not None],
                   source_map_tick=source_map_tick, summarize=summarize, stoppers=stoppers,
-                  desk=desk, publisher=publisher, x_verify=x_verify)
+                  desk=desk, publisher=publisher, x_verify=x_verify, budget=budget,
+                  hours=hours)
     select_many = getattr(supabase, "select_many", None)
 
     async def fetch_settings() -> Optional[list]:

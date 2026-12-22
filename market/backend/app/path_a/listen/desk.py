@@ -35,11 +35,12 @@ import re
 import unicodedata
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Iterable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from app.path_a.listen import prompts
+from app.path_a.listen.etfs import INDEX_SYMBOLS, etfs_for
 from app.path_a.listen.models import DESK, FlowItem, RawItem, Step, flow_id, item_row
 from app.path_a.listen.publish import build_message
 from app.path_a.listen.settings import DeskSettings, ListenSettings
@@ -48,8 +49,10 @@ log = logging.getLogger("edgelane.path_a.listen.desk")
 ET = ZoneInfo("America/New_York")
 
 TICKER_RE = re.compile(r"^[A-Z]{1,5}(?:[.\-][A-Z]{1,2})?$")
-NOT_TICKERS = frozenset({"SPY", "QQQ", "VIX", "VIX3M", "SPX", "NDX", "RUT", "DJX", "IWM", "DIA",
-                         "SPACEX", "XAI", "OPENAI"})
+#: Cash / volatility indexes and private companies are never tickers; ETFs are allowed
+#: (a sector or the whole market maps to them — ``etfs.etfs_for``).
+MAX_ETFS_PER_POST = 3
+NOT_TICKERS = INDEX_SYMBOLS | frozenset({"SPACEX", "XAI", "OPENAI"})
 CASHTAG = re.compile(r"\$[A-Za-z]{1,5}\b")
 URL = re.compile(r"https?://\S+")
 MENTION = re.compile(r"@[A-Za-z0-9_]{1,15}")
@@ -117,12 +120,18 @@ def has_keyword(text: str) -> bool:
     return any(w in KEYWORDS for w in words)
 
 
-def prefilter(item: RawItem, global_handles: Iterable[str], d: DeskSettings) -> tuple[bool, str]:
-    """→ (keep, reason). Pure."""
+def prefilter(item: RawItem, global_handles: Iterable[str], d: DeskSettings,
+              hot: bool = False) -> tuple[bool, str]:
+    """→ (keep, reason). Pure. ``hot``: the author made a material post in the last
+    ``hot_window_min`` — in a burst ("Kill Bill", "Such ingratitude" on 2025-06-05)
+    short posts and short replies carry the story, so both floors drop to
+    ``hot_text_chars`` (emoji / "💯" / one word stay out)."""
     raw = item.text or item.headline or ""
     clean = clean_text(raw)
     tagged = bool(CASHTAG.search(raw)) or has_keyword(clean)
-    if len(clean) < d.min_text_chars and not tagged:
+    min_text = min(d.min_text_chars, d.hot_text_chars) if hot else d.min_text_chars
+    min_reply = min(d.min_reply_chars, d.hot_text_chars) if hot else d.min_reply_chars
+    if len(clean) < min_text and not tagged:
         return False, f"too short ({len(clean)} chars, no cashtag/keyword)"
     is_reply = bool((item.meta or {}).get("is_reply"))
     m = LEADING_MENTIONS.match(raw)
@@ -130,9 +139,10 @@ def prefilter(item: RawItem, global_handles: Iterable[str], d: DeskSettings) -> 
         g = {h.lower() for h in global_handles}
         lead = [h[1:].lower() for h in MENTION.findall(m.group(0))] if m else []
         to_global = any(h in g for h in lead)
-        if not to_global and len(clean) < d.min_reply_chars and not CASHTAG.search(raw):
+        if not to_global and len(clean) < min_reply and not CASHTAG.search(raw):
             return False, f"reply to a non-global account ({len(clean)} chars)"
-    return True, "substantial post" + (" (cashtag/keyword)" if tagged else "")
+    return True, "substantial post" + (" (cashtag/keyword)" if tagged else "") + (
+        " (author in a burst)" if hot and len(clean) < d.min_text_chars else "")
 
 
 # ------------------------------------------------------------------ triage --
@@ -143,6 +153,7 @@ class TickerCall:
     direction: str
     confidence: float
     why: str
+    derived: bool = False          # an ETF the code mapped from a sector (not the model's)
 
 
 @dataclass
@@ -156,6 +167,7 @@ class Triage:
     tickers: list[TickerCall] = field(default_factory=list)
     model: str = ""
     tier: str = "free"
+    repeat: bool = False           # the model: adds nothing beyond an earlier post today
 
 
 def parse_triage(raw: Any, *, max_tickers: int = 6) -> Optional[Triage]:
@@ -187,7 +199,8 @@ def parse_triage(raw: Any, *, max_tickers: int = 6) -> Optional[Triage]:
     return Triage(relevant=rel, market_wide=raw.get("market_wide") is True,
                   market_direction=_dir(raw.get("market_direction")),
                   materiality=_clamp(raw.get("materiality"), 0.0, 1.0),
-                  gist=_words(raw.get("gist"), 20)[:200], sectors=sectors[:8], tickers=tickers)
+                  gist=_words(raw.get("gist"), 20)[:200], sectors=sectors[:8], tickers=tickers,
+                  repeat=raw.get("repeat_of_earlier") is True)
 
 
 # -------------------------------------------------------------------- desk --
@@ -224,6 +237,10 @@ class MarketDesk:
         self.published = 0
         self.errors = 0
         self._seen: set[str] = set()
+        # today's material posts: (shingles, item id, at, author, gist) — a repost is
+        # never triaged twice nor published twice (E2E sim, 2026-12-22)
+        self._material: list[tuple[frozenset, str, datetime, str, str]] = []
+        self.repeats = 0
 
     # ------------------------------------------------------------ surface --
 
@@ -280,6 +297,7 @@ class MarketDesk:
             self._by_author = {}
             self.triage_calls = 0
             self._seen = set()
+            self._material = []
 
     def _step(self, f: FlowItem, name: str, ok: Optional[bool], reason: str,
               data: Optional[dict] = None, cost: float = 0.0,
@@ -330,7 +348,17 @@ class MarketDesk:
             f.outcome = "dropped"
             await self._save(f)
             return f
-        keep, why = prefilter(item, self.d.global_handles(), d)
+        keep, why = prefilter(item, self.d.global_handles(), d,
+                              hot=self._hot(str(item.author or ""), now, d))
+        dup = self._near_duplicate(item) if keep else None
+        if dup is not None:
+            self._seen.add(item.item_key)
+            self._step(f, "filter", False, f"repeat of an earlier post today: {dup[1]}",
+                       {"repeat_of": dup[0]})
+            f.outcome = "repeat"
+            self.repeats += 1
+            await self._save(f)
+            return f
         if keep and self.triage_calls >= d.total_daily:
             keep, why = False, f"daily triage cap ({d.total_daily}) reached"
         if keep and self._by_author.get(author, 0) >= d.per_author_daily:
@@ -345,7 +373,8 @@ class MarketDesk:
         self.triage_calls += 1
 
         # 2. judge (triage)
-        system, user = prompts.desk_prompt(item, now)
+        system, user = prompts.desk_prompt(
+            item, now, [(at, a, g) for _sh, _id, at, a, g in self._material])
         loop = asyncio.get_running_loop()
         t0 = loop.time()
         try:
@@ -364,6 +393,7 @@ class MarketDesk:
         tri.model, tri.tier = model, tier
         f.direction = tri.market_direction  # type: ignore[assignment]
         tdata = {"model": model, "tier": tier, "relevant": tri.relevant,
+                 "repeat_of_earlier": tri.repeat,
                  "market_wide": tri.market_wide, "market_direction": tri.market_direction,
                  "materiality": tri.materiality, "gist": tri.gist, "sectors": tri.sectors,
                  "tickers": [vars(t) for t in tri.tickers],
@@ -371,11 +401,21 @@ class MarketDesk:
         material = tri.relevant and tri.materiality >= s.min_materiality
         reason = (f"m={tri.materiality:.2f} {'market-wide ' if tri.market_wide else ''}{tri.gist}"
                   if tri.relevant else f"not market-moving: {tri.gist}")
+        if material and tri.repeat and self._material:
+            # the model: nothing new beyond an earlier post today → no routing, no
+            # second publish (the analysts would only mark it a repeat anyway)
+            self._step(f, "judge", False, f"repeat of an earlier post today: {tri.gist}",
+                       tdata, cost, lat)
+            f.outcome = "repeat"
+            self.repeats += 1
+            await self._save(f)
+            return f
         self._step(f, "judge", material, reason, tdata, cost, lat)
         if not material:
             f.outcome = "weak"
             await self._save(f)
             return f
+        self._remember(item, f.id, tri.gist)
 
         # 3. decision — route tickers, start on-demand analysts, publish
         routed = await self._route(f, item, tri, d, already)
@@ -392,9 +432,43 @@ class MarketDesk:
         await self._save(f)
         return f
 
+    def _near_duplicate(self, item: RawItem) -> Optional[tuple[str, str]]:
+        """(item id, gist) of an earlier material post today this one repeats
+        (normalized-text 3-shingle Jaccard ≥ the analysts' ``DUP_JACCARD``)."""
+        from app.path_a.listen.analyst import DUP_JACCARD
+        from app.simmer_news import jaccard, normalize_headline, shingles
+        sh = shingles(normalize_headline(clean_text(item.text or item.headline or "")))
+        if not sh:
+            return None
+        best = max(((jaccard(sh, other), iid, g) for other, iid, _at, _a, g
+                    in self._material), default=(0.0, "", ""))
+        return (best[1], best[2]) if best[0] >= DUP_JACCARD else None
+
+    def _hot(self, author: str, now: datetime, d: DeskSettings) -> bool:
+        """The author made a material post in the last ``hot_window_min`` minutes."""
+        if not author or d.hot_window_min <= 0:
+            return False
+        cut = now - timedelta(minutes=d.hot_window_min)
+        return any(a.lower() == author.lower() and at >= cut
+                   for _sh, _id, at, a, _g in self._material)
+
+    def _remember(self, item: RawItem, fid: str, gist: str) -> None:
+        from app.simmer_news import normalize_headline, shingles
+        sh = shingles(normalize_headline(clean_text(item.text or item.headline or "")))
+        self._material.append((frozenset(sh or ()), fid, item.published_at or item.heard_at,
+                               str(item.author or ""), gist))
+
     async def _route(self, f: FlowItem, item: RawItem, tri: Triage, d: DeskSettings,
                      already: frozenset) -> list[dict]:
         calls = [t for t in tri.tickers if t.confidence >= d.min_ticker_confidence]
+        # Market-wide / sector news also reaches the sector's ETFs (single names first,
+        # so they win the per-post on-demand cap).
+        if tri.materiality >= d.min_ticker_confidence:
+            have = {t.ticker for t in calls}
+            for etf, direction, why in etfs_for(tri.sectors, tri.market_wide,
+                                                tri.market_direction, limit=MAX_ETFS_PER_POST):
+                if etf not in have:
+                    calls.append(TickerCall(etf, direction, tri.materiality, why, derived=True))
         out: list[dict] = []
         unknown = [t.ticker for t in calls
                    if t.ticker not in already and self.d.analyst_for(t.ticker) is None]
@@ -410,6 +484,8 @@ class MarketDesk:
             rec = {"ticker": t.ticker, "direction": t.direction,
                    "confidence": round(t.confidence, 2), "why": t.why,
                    "on_demand": False, "routed": False, "reason": ""}
+            if t.derived:
+                rec["derived"] = True
             out.append(rec)
             if t.ticker in already:
                 rec.update(routed=True, reason="already routed (watched source)")
@@ -460,15 +536,20 @@ class MarketDesk:
         pub = self.d.publisher
         if pub is None:
             return {"sent": False, "reason": "no publisher"}
+        # The model's tickers (with its confidence) vs the ETFs the code derived from a
+        # sector / market-wide call — their own field, never dressed up as model
+        # confidence (review batch 4, LOW 10).
         tickers = [{k: r[k] for k in ("ticker", "direction", "confidence", "why")}
-                   for r in routed] or [{"ticker": t.ticker, "direction": t.direction,
-                                         "confidence": round(t.confidence, 2), "why": t.why}
-                                        for t in tri.tickers]
+                   for r in routed if not r.get("derived")] or [
+            {"ticker": t.ticker, "direction": t.direction,
+             "confidence": round(t.confidence, 2), "why": t.why} for t in tri.tickers]
+        etfs = [{"ticker": r["ticker"], "direction": r["direction"], "why": r["why"],
+                 "derived": True} for r in routed if r.get("derived")]
         msg = build_message(
             item_id=f.id, at=(item.published_at or item.heard_at).isoformat(),
             author=item.author, url=item.url, headline=item.headline, gist=tri.gist,
             market_wide=tri.market_wide, market_direction=tri.market_direction,
-            materiality=tri.materiality, sectors=tri.sectors, tickers=tickers)
+            materiality=tri.materiality, sectors=tri.sectors, tickers=tickers, etfs=etfs)
         try:
             sent, reason = await pub.publish(msg)
         except Exception as e:                                    # noqa: BLE001
@@ -488,4 +569,5 @@ class MarketDesk:
         return {"items": items,
                 "counts": {"items_today": len(items), "triage_calls_today": self.triage_calls,
                            "routed": self.routed, "published": self.published,
+                           "repeats": self.repeats,
                            "dropped_full": self.dropped_full, "errors": self.errors}}

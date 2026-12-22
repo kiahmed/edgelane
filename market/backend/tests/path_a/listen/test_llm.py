@@ -355,3 +355,43 @@ async def test_reasoning_model_out_of_tokens_is_failed_step():
     v, step = await llm.judge("RKLB", "R", item(), [], NOW)
     assert v is None and step.ok is False and "free tier error: parse" in step.reason
     assert len(post.bodies) == 2                    # each free chunk tried once
+
+
+# ---------------------- the replay of 2026-12-22: no OpenRouter credits on the account --
+
+NO_CREDITS = (402, {"error": {"code": 402, "message": "Insufficient credits. This account "
+                                                      "never purchased credits."}})
+
+
+def _gem(payload):
+    gem = research.FakeBackend(payload=None, tokens={"in": 100, "out": 50})
+
+    async def extract(prompt, schema):
+        return research.Extract(data=json.dumps(payload), tokens={"in": 100, "out": 50})
+    gem.extract = extract
+    return gem
+
+
+async def test_paid_tier_refused_for_the_account_falls_back_to_gemini():
+    llm, post, _ = make([(429, "rate"), (429, "rate"), NO_CREDITS, NO_CREDITS],
+                        gemini=_gem(GOOD))
+    v, step = await llm.judge("RKLB", "Rocket Lab", item(), [], NOW)
+    assert v and v.tier == "gemini" and step.ok, step.reason
+    v2, step2 = await llm.verdict("RKLB", "Rocket Lab", item(), [], [], NOW)
+    assert v2 and v2.tier == "gemini" and step2.ok, step2.reason
+
+
+async def test_paid_tier_refused_without_gemini_stays_a_failed_step():
+    llm, post, _ = make([NO_CREDITS])
+    v, step = await llm.verdict("RKLB", "Rocket Lab", item(), [], [], NOW)
+    assert v is None and not step.ok and "(auth)" in step.reason
+
+
+async def test_desk_gemini_fallback_decodes_json_text():
+    tri = {"relevant": True, "market_wide": False, "market_direction": "none",
+           "materiality": 0.8, "gist": "g", "sectors": [], "tickers": []}
+    llm, post, _ = make([(429, {"error": {"code": 429,
+                                          "message": "Rate limit exceeded: free-models-per-day"}})],
+                        gemini=_gem(tri))
+    data, err, model, tier, cost = await llm.desk_json("*", "sys", "user", {}, stage="listen_desk")
+    assert err is None and tier == "gemini" and data["materiality"] == 0.8

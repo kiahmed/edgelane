@@ -30,6 +30,7 @@ from typing import Any, Awaitable, Callable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from app.path_a.contracts import Bar
+from app.path_a.listen.budget import BudgetSkipped
 from app.path_a.listen.listeners.base import Emit, Health, utcnow
 from app.path_a.listen.models import RawItem, Targets
 from app.path_a.listen.settings import DEFAULTS as LISTEN_DEFAULTS, ListenSettings
@@ -55,8 +56,42 @@ FetchBars = Callable[[str, date], Awaitable[list[Bar]]]
 
 # ------------------------------------------------------------------ pure math --
 
+REG_OPEN_T = time(9, 30)
+REG_CLOSE_T = time(16, 0)
+MIN_REGULAR_BARS = 5               # from 09:30 a baseline needs this many regular bars
+HOLD_BARS = 2                      # a stock_only move must still hold on a second bar
+
+
 def bar_end(b: Bar) -> datetime:
     return b.ts + timedelta(minutes=1)
+
+
+def is_regular_bar(b: Bar) -> bool:
+    """The bar's minute is inside 09:30–16:00 ET (half days: the tail after an early
+    close has almost no volume, so the plain clock is good enough here)."""
+    t = b.ts.astimezone(ET).time()
+    return REG_OPEN_T <= t < REG_CLOSE_T
+
+
+def session_baseline(pre: Sequence[Bar], regular: bool, before: datetime,
+                     min_regular: int = MIN_REGULAR_BARS) -> tuple[Optional[float], str]:
+    """The volume baseline for a bar of the given session class (review batch 4,
+    MED 2): a regular-session bar is never compared with premarket bars. →
+    (median volume or None, "regular" | "extended" | "too few regular bars")."""
+    day = before.astimezone(ET).date()
+    same = [b for b in pre if b.ts < before and b.ts.astimezone(ET).date() == day
+            and is_regular_bar(b) == regular]
+    if regular and len(same) < min_regular:
+        return None, "too few regular bars"
+    local = baseline_volume(same, before)
+    if local is None:
+        return None, "regular" if regular else "extended"
+    # the lower of the recent median and the session's median so far: news landing
+    # inside a move that is already running (a feud escalating post by post) is
+    # judged against the session, not against the move's own inflated volume
+    # (replay 2025-06-05: "Without me…" at 12:46 read 2.2× of a 40-minute selloff)
+    whole = statistics.median([b.volume for b in same])
+    return min(local, float(whole)), "regular" if regular else "extended"
 
 
 def finished_bars(bars: Sequence[Bar], now: datetime) -> list[Bar]:
@@ -82,7 +117,8 @@ def detect_surge(bars: Sequence[Bar], surge_x: float, move_min_pct: float) -> Op
     if len(bars) < MOVE_BARS + 1:
         return None
     last = bars[-1]
-    base = baseline_volume(bars[:-1], last.ts + timedelta(seconds=1))
+    base, _kind = session_baseline(bars[:-1], is_regular_bar(last),
+                                   last.ts + timedelta(seconds=1))
     if base is None:
         return None
     rel = last.volume / max(base, 1.0)
@@ -93,34 +129,52 @@ def detect_surge(bars: Sequence[Bar], surge_x: float, move_min_pct: float) -> Op
     if rel < surge_x or abs(ret) < move_min_pct:
         return None
     return {"direction": "up" if ret > 0 else "down", "ret_pct": round(ret, 3),
-            "rel_volume": round(rel, 2), "bar": last}
+            "rel_volume": round(rel, 2), "bar": last, "move_from": bars[-MOVE_BARS].ts}
 
 
 def stock_confirms(bars: Sequence[Bar], since: datetime, direction: Optional[str],
-                   surge_x: float, move_min_pct: float) -> tuple[bool, str, dict]:
+                   surge_x: float, move_min_pct: float, *,
+                   min_regular: int = MIN_REGULAR_BARS) -> tuple[bool, str, dict]:
     """§18.5 step 4. Bars from the minute containing ``since`` onward vs the bars
     before: the biggest 1-min volume ≥ ``surge_x`` × the pre-item baseline AND the
     latest close moved ≥ ``move_min_pct`` in ``direction`` vs the last close before
-    the item. → (ok, reason, data)."""
+    the item. → (ok, reason, data).
+
+    The baseline is the surge bar's own session (``session_baseline``). A regular
+    surge bar with fewer than ``min_regular`` regular bars before the item (news
+    just before / after 09:30) has no fair volume baseline — the opening bar dwarfs
+    any premarket one — so the volume test is not judged and the move must be twice
+    ``move_min_pct`` (``data.baseline = "open"``); stock_only never fires on that."""
     if direction not in ("up", "down"):
         return False, "no direction to confirm", {}
     floor = since.replace(second=0, microsecond=0)
     pre = [b for b in bars if b.ts < floor]
     post = [b for b in bars if b.ts >= floor]
-    base = baseline_volume(pre, floor)
-    if base is None:
+    if len(pre) < 1 or baseline_volume(pre, floor) is None:
         return False, "not enough bars before the item", {"pre_bars": len(pre)}
     if not post:
-        return False, "no bars since the item", {"baseline_vol": base}
+        return False, "no bars since the item", {"pre_bars": len(pre)}
+    top = max(post, key=lambda b: b.volume)
+    base, kind = session_baseline(pre, is_regular_bar(top), floor, min_regular)
     ref = pre[-1].close
-    max_vol = max(b.volume for b in post)
-    surge = max_vol / max(base, 1.0)
+    max_vol = top.volume
     move = (post[-1].close / ref - 1.0) * 100.0 if ref > 0 else 0.0
     signed = move if direction == "up" else -move
-    data = {"baseline_vol": round(base, 1), "max_vol": max_vol, "surge_x": round(surge, 2),
-            "ref_close": ref, "last_close": post[-1].close, "move_pct": round(move, 3),
-            "post_bars": len(post)}
+    data = {"max_vol": max_vol, "ref_close": ref, "last_close": post[-1].close,
+            "move_pct": round(move, 3), "post_bars": len(post)}
     fails = []
+    if base is None:
+        data["baseline"] = "open"
+        need = 2.0 * move_min_pct
+        if signed < need:
+            fails.append(f"move {move:+.2f}% not ≥ {need:g}% {direction} "
+                         f"(no regular-session volume baseline yet)")
+        if fails:
+            return False, "; ".join(fails), data
+        return True, f"move {move:+.2f}% (volume not judged: no regular baseline)", data
+    surge = max_vol / max(base, 1.0)
+    data.update({"baseline_vol": round(base, 1), "surge_x": round(surge, 2),
+                 "baseline": kind})
     if surge < surge_x:
         fails.append(f"volume {surge:.1f}× < {surge_x:g}×")
     if signed < move_min_pct:
@@ -128,6 +182,69 @@ def stock_confirms(bars: Sequence[Bar], since: datetime, direction: Optional[str
     if fails:
         return False, "; ".join(fails), data
     return True, f"volume {surge:.1f}×, move {move:+.2f}%", data
+
+
+def big_confirm(bars: Sequence[Bar], since: datetime, direction: Optional[str],
+                now: datetime, *, volume_x: float, move_pct: float, pre_volume_x: float,
+                pre_move_pct: float, min_shares: float, min_dollars: float,
+                min_regular: int = MIN_REGULAR_BARS,
+                ref_close: Optional[float] = None) -> tuple[bool, str, dict]:
+    """The stock_only gate (review batch 4, MED 2) — a move big enough to fire
+    without the options read. All must hold, on FINISHED bars only:
+
+    - at least ``HOLD_BARS`` finished bars since the item;
+    - the biggest-volume one (the surge bar) has volume ≥ ``volume_x`` × its own
+      session's baseline (``session_baseline``; a regular bar needs ``min_regular``
+      regular bars before the item) AND ≥ ``min_shares`` shares AND ≥
+      ``min_dollars`` in dollar volume;
+    - the move vs the last close before the item is ≥ ``move_pct`` in ``direction``
+      on the last finished bar AND on the one before it (still holding);
+    - a premarket / after-hours surge bar uses ``pre_volume_x`` / ``pre_move_pct``.
+
+    ``ref_close`` overrides the reference close (the off-hours hold: the last close
+    before the item, when today's bars hold none). With it, a missing baseline
+    skips the volume ratio (the floors still apply). → (ok, reason, data)."""
+    if direction not in ("up", "down"):
+        return False, "no direction", {}
+    floor = since.replace(second=0, microsecond=0)
+    done = finished_bars(bars, now)
+    pre = [b for b in done if b.ts < floor]
+    post = [b for b in done if b.ts >= floor]
+    if len(post) < HOLD_BARS:
+        return False, "waiting for finished bars", {"post_bars": len(post)}
+    ref = ref_close if ref_close else (pre[-1].close if pre else None)
+    if not ref or ref <= 0:
+        return False, "no close before the item", {}
+    top = max(post, key=lambda b: b.volume)
+    regular = is_regular_bar(top)
+    vx, mp = (volume_x, move_pct) if regular else (pre_volume_x, pre_move_pct)
+    base, kind = session_baseline(pre, regular, floor, min_regular)
+    k = 1.0 if direction == "up" else -1.0
+    m_last = (post[-1].close / ref - 1.0) * 100.0
+    m_prev = (post[-2].close / ref - 1.0) * 100.0
+    dollars = top.volume * top.close
+    data = {"surge_vol": top.volume, "surge_dollars": round(dollars), "ref_close": ref,
+            "move_pct": round(m_last, 3), "prev_move_pct": round(m_prev, 3),
+            "session": "regular" if regular else "extended", "need_x": vx, "need_pct": mp}
+    fails = []
+    if base is None:
+        if ref_close is None or kind == "too few regular bars":
+            return False, f"no {'regular-session ' if regular else ''}volume baseline", data
+    else:
+        x = top.volume / max(base, 1.0)
+        data.update({"baseline_vol": round(base, 1), "surge_x": round(x, 2)})
+        if x < vx:
+            fails.append(f"volume {x:.1f}× < {vx:g}×")
+    if top.volume < min_shares:
+        fails.append(f"{top.volume:,} shares < {min_shares:,.0f}")
+    if dollars < min_dollars:
+        fails.append(f"${dollars:,.0f} < ${min_dollars:,.0f}")
+    if k * m_last < mp or k * m_prev < mp:
+        fails.append(f"move {m_prev:+.2f}% → {m_last:+.2f}% not holding ≥ {mp:g}% {direction}")
+    if fails:
+        return False, "; ".join(fails), data
+    return True, (f"big: {data.get('surge_x', '–')}× on {top.volume:,} shares, "
+                  f"move {m_last:+.2f}% holding"), data
 
 
 # ------------------------------------------------------------------ Tradier adapter --
@@ -292,6 +409,8 @@ class TapePoller:
             self._backoff_s = BACKOFF_START_S
         except asyncio.CancelledError:
             raise
+        except BudgetSkipped:
+            return                               # the shared budget said not now
         except Exception as e:                                    # noqa: BLE001
             ra = _is_rate_limit(e)
             if ra is not None:
@@ -326,10 +445,15 @@ class TapePoller:
         item = RawItem(
             platform="tape", item_key=key,
             headline=f"{sym} {hit['ret_pct']:+.1f}% on {hit['rel_volume']:.1f}× volume",
-            heard_at=now, published_at=bar_end(bar).astimezone(timezone.utc),
+            # "published" = where the move STARTED (the first bar of the move window):
+            # the gate then measures the surge itself, not only what follows it — a
+            # volume-led move is confirmed by its own bars (replay 2025-06-05: TSLA
+            # −1 % on 6× at 12:02 was "+0.02 % since", i.e. measured after the fact)
+            heard_at=now, published_at=hit["move_from"].astimezone(timezone.utc),
             symbols=(sym,),
             meta={"direction": hit["direction"], "ret_pct": hit["ret_pct"],
-                  "rel_volume": hit["rel_volume"], "bar_ts": bar.ts.isoformat()})
+                  "rel_volume": hit["rel_volume"], "bar_ts": bar.ts.isoformat(),
+                  "surge_end": bar_end(bar).astimezone(timezone.utc).isoformat()})
         self._health.item(now)
         try:
             await emit(item)

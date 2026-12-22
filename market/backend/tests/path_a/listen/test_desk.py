@@ -21,6 +21,13 @@ NOW = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)          # 10:00 ET
 ON = replace(DEFAULTS, enabled=True)
 LONG = ("Tesla will start producing the new Model 2 at Giga Texas next quarter, "
         "with deliveries early next year.")
+#: distinct substantial posts (identical text is now a repeat — never triaged twice)
+OTHER = ("The Federal Reserve will hold an unscheduled meeting on Friday to discuss "
+         "bank liquidity and the discount window.",
+         "Starship flight nine is cleared by the FAA for launch next Tuesday from "
+         "Starbase in south Texas.",
+         "New tariffs of 25 percent on imported steel and aluminum take effect at "
+         "midnight, the Commerce Department said.")
 
 
 def post(text=LONG, *, author="elonmusk", key="x-1", reply=False) -> RawItem:
@@ -123,7 +130,7 @@ def test_parse_triage_validates_in_code():
                       "sectors": [{"name": "EV", "direction": "up"}, {"name": ""}, "junk"],
                       "tickers": [{"ticker": "$tsla", "confidence": 2},
                                   {"ticker": "TSLA"}, {"ticker": "SPACEX"},
-                                  {"ticker": "SPY"}, {"ticker": "not a ticker"},
+                                  {"ticker": "SPX"}, {"ticker": "not a ticker"},
                                   {"ticker": "BRK.B", "direction": "down", "confidence": 0.7}]},
                      max_tickers=6)
     assert t.market_wide is False and t.materiality == 1.0 and t.market_direction == "none"
@@ -166,7 +173,7 @@ async def test_low_confidence_and_weak_posts_route_nothing():
     d, _ = desk(llm=FakeLLM(triage(tickers=[{"ticker": "TSLA", "confidence": 0.5}]),
                             triage(materiality=0.2)), analysts={"TSLA": tsla})
     f1 = await d.process(post(key="x-1"))
-    f2 = await d.process(post(key="x-2"))
+    f2 = await d.process(post(OTHER[0], key="x-2"))
     assert tsla.items == [] and f1.outcome == "weak" and f2.outcome == "weak"
 
 
@@ -209,10 +216,12 @@ async def test_prefilter_and_caps_save_triage_calls():
     d, _ = desk(llm=llm, s=s)
     assert (await d.process(post("🚀", key="a"))).outcome == "dropped"
     for i in range(3):
-        await d.process(post(key=f"e{i}"))
+        await d.process(post(OTHER[i], key=f"e{i}"))
     f = await d.process(post(author="whitehouse", key="w1"))
     assert len(llm.calls) == 3                       # 2 elon + 1 whitehouse
-    f2 = await d.process(post(author="whitehouse", key="w2"))
+    f2 = await d.process(post("The President signs an executive order on drug pricing for "
+                              "Medicare, effective in thirty days.", author="whitehouse",
+                              key="w2"))
     assert "daily triage cap" in f2.steps[0].reason and f.outcome != "dropped"
 
 
@@ -245,7 +254,8 @@ async def test_market_wide_news_is_published_once():
     assert len(pub.msgs) == 1 and f.steps[-1].data["publish"]["sent"] is True
     m = pub.msgs[0]
     assert set(m) == {"id", "at", "source", "author", "url", "headline", "gist", "market_wide",
-                      "market_direction", "materiality", "sectors", "tickers", "version"}
+                      "market_direction", "materiality", "sectors", "tickers", "etfs",
+                      "version"}
     assert m["id"] == f.id and m["source"] == "x" and m["version"] == "1"
     d2, _ = desk(llm=FakeLLM(triage(materiality=0.9)), pub=pub)       # single-stock news
     await d2.process(post(key="x-2"))
@@ -462,7 +472,7 @@ async def test_service_on_demand_caps_and_next_day_roll():
     assert (await sv.ensure_analyst("TSLA"))[1] == "watched"
     await sv.ensure_analyst("AMD")
     assert (await sv.ensure_analyst("INTC")) == (None, "on-demand cap (2/day) reached")
-    assert (await sv.ensure_analyst("SPY"))[0] is None
+    assert (await sv.ensure_analyst("SPX"))[0] is None
     snap = sv.snapshot()
     assert snap["tickers"]["NVDA"]["on_demand"] is True and snap["tickers"]["TSLA"]["on_demand"] is False
     assert snap["desk"]["on_demand_tickers"] == ["AMD", "NVDA"]

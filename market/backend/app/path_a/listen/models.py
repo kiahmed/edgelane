@@ -18,9 +18,11 @@ from typing import Any, Literal, Optional
 from app.path_a.contracts import Direction
 
 #: The platforms a source / item can come from (matches pa_sources.platform).
-Platform = Literal["x", "benzinga", "edgar", "wire", "ir", "rss", "stocktwits", "web", "tape"]
+Platform = Literal["x", "benzinga", "edgar", "wire", "ir", "rss", "stocktwits", "web", "tape",
+                   "options"]
+#: "tape" and "options" are item-only platforms (the market itself — no pa_sources rows).
 PLATFORMS: tuple[str, ...] = ("x", "benzinga", "edgar", "wire", "ir", "rss", "stocktwits", "web",
-                              "tape")
+                              "tape", "options")
 
 #: The steps of §18.5, in order.
 StepName = Literal["filter", "judge", "verdict", "stock", "options", "decision"]

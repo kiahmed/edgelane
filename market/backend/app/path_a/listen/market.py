@@ -4,8 +4,12 @@
 (``stock_quotes``, ``option_expirations``, ``options_chain``):
 
 - ``snapshot(ticker)`` — a fresh near-the-money read now: the expiration picked by
-  ``pick_expiration`` and ``STRIKES_EACH_SIDE`` strikes either side of spot, calls and
-  puts → ``OptionSnap``. Taken on demand at any hour (the analyst asks for one per
+  ``pick_expiration`` and ``KEEP_STRIKES_EACH_SIDE`` strikes either side of spot, calls
+  and puts → ``OptionSnap``. Six a side (not two): after a 3–5 % move the two nearest
+  strikes of the confirm snapshot no longer overlap the baseline's, and the confirm
+  could only say "no matching strikes" exactly when it matters (E2E sim, 2026-12-22).
+  The chain is one call either way. The entry still picks among the
+  ``STRIKES_EACH_SIDE`` nearest. Taken on demand at any hour (the analyst asks for one per
   item — light), but outside 09:30–16:00 ET quotes are stale, so the analyst treats
   the options step as "market closed" there.
 - ``run()`` — periodic baselines every ``options_snapshot_s`` per watched ticker,
@@ -30,6 +34,8 @@ from datetime import date, datetime, time
 from typing import Any, Awaitable, Callable, Iterable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
+from app.path_a.listen.hours import fresh_quote, options_cutoff, options_gate
+from app.path_a.listen.budget import BudgetSkipped, priority
 from app.path_a.listen.listeners.base import Health, utcnow
 from app.path_a.listen.models import Targets
 from app.path_a.listen.ports import OptionLeg, OptionSnap
@@ -38,7 +44,8 @@ from app.path_a.listen.settings import DEFAULTS as LISTEN_DEFAULTS, ListenSettin
 log = logging.getLogger("edgelane.path_a.listen.market")
 ET = ZoneInfo("America/New_York")
 
-STRIKES_EACH_SIDE = 2
+STRIKES_EACH_SIDE = 2              # the entry picks among these nearest strikes
+KEEP_STRIKES_EACH_SIDE = 6         # a snapshot keeps this many (overlap after big moves)
 MAX_DTE = 7
 KEEP = 6
 REGULAR_OPEN = time(9, 30)
@@ -48,6 +55,18 @@ IDLE_SLEEP_S = 60.0
 # Confirm rule (§18.5 step 5)
 MID_MIN_CHANGE_PCT = 10.0        # matching side's average mid must rise this much
 VOLUME_RATIO = 1.5               # matching side's volume increase vs the opposite side's
+MIN_MID = 0.20                   # a leg's premium % change counts only from this mid (LOW 5)
+
+
+def mid_change_pct(old: OptionLeg, new: OptionLeg) -> Optional[float]:
+    """A leg's mid change in %, for the premium tests (review batch 4, LOW 5): None
+    below ``MIN_MID`` (a $0.05 → $0.10 tick is not +100 %), 0 when the change is
+    inside the old bid/ask spread (quote noise), else the change."""
+    if old.mid < MIN_MID:
+        return None
+    if abs(new.mid - old.mid) <= max(0.0, old.ask - old.bid):
+        return 0.0
+    return (new.mid / old.mid - 1.0) * 100.0
 
 
 def is_regular_hours(now: datetime) -> bool:
@@ -89,11 +108,16 @@ def near_strikes(strikes: Iterable[float], spot: float, n: int = STRIKES_EACH_SI
 
 
 def snap_from_chain(ticker: str, at: datetime, spot: float, expiration: str,
-                    rows: Sequence[dict]) -> Optional[OptionSnap]:
-    """Tradier chain rows → OptionSnap of the near-the-money strikes (None if empty)."""
+                    rows: Sequence[dict],
+                    fresh_after: Optional[datetime] = None) -> Optional[OptionSnap]:
+    """Tradier chain rows → OptionSnap of the near-the-money strikes (None if empty).
+    ``fresh_after``: rows whose bid/ask stamps are older (last night's quotes before
+    today's options open) are left out."""
     legs: dict[str, dict[float, OptionLeg]] = {"call": {}, "put": {}}
     for r in rows or ():
         if not isinstance(r, dict):
+            continue
+        if fresh_after is not None and not fresh_quote(r, fresh_after):
             continue
         kind = str(r.get("option_type") or "").lower()
         k, bid, ask = _f(r.get("strike")), _f(r.get("bid")), _f(r.get("ask"))
@@ -104,7 +128,7 @@ def snap_from_chain(ticker: str, at: datetime, spot: float, expiration: str,
         vol = int(_f(r.get("volume")) or 0)
         legs[kind][k] = OptionLeg(strike=k, bid=bid, ask=ask, volume=vol,
                                   symbol=str(r.get("symbol") or ""))
-    ks = near_strikes(set(legs["call"]) | set(legs["put"]), spot)
+    ks = near_strikes(set(legs["call"]) | set(legs["put"]), spot, KEEP_STRIKES_EACH_SIDE)
     calls = tuple(legs["call"][k] for k in ks if k in legs["call"])
     puts = tuple(legs["put"][k] for k in ks if k in legs["put"])
     if not calls and not puts:
@@ -135,8 +159,9 @@ def options_confirms(base: Optional[OptionSnap], now: Optional[OptionSnap],
             if old is None:
                 continue
             n += 1
-            if old.mid > 0:
-                changes.append((leg.mid / old.mid - 1.0) * 100.0)
+            chg = mid_change_pct(old, leg)
+            if chg is not None:
+                changes.append(chg)
             dv += max(0, leg.volume - (old.volume if same_day else 0))
         return changes, dv, n
 
@@ -164,6 +189,37 @@ def options_confirms(base: Optional[OptionSnap], now: Optional[OptionSnap],
     return True, f"{label} mid {avg:+.1f}%, volume +{m_dv} vs +{o_dv}", data
 
 
+def options_contradicts(base: Optional[OptionSnap], now: Optional[OptionSnap],
+                        direction: Optional[str]) -> tuple[bool, dict]:
+    """The OPPOSITE side confirms (its premium and volume surge) → the options
+    market disagrees with ``direction``. → (contradicts, data)."""
+    if direction not in ("up", "down"):
+        return False, {}
+    opp = "down" if direction == "up" else "up"
+    ok, _why, data = options_confirms(base, now, opp)
+    return ok, data
+
+
+def pick_entry(snap: Optional[OptionSnap], direction: Optional[str]) -> Optional[dict]:
+    """The contract a long-premium entry would use: the matching side's near-the-money
+    leg with the tightest spread (% of mid), ties → more volume, then nearer spot.
+    Text only — Stage 1 never trades."""
+    if snap is None or direction not in ("up", "down"):
+        return None
+    side = snap.calls if direction == "up" else snap.puts
+    near = set(near_strikes([x.strike for x in side], snap.spot))
+    legs = [x for x in side if x.mid > 0 and x.strike in near]
+    if not legs:
+        return None
+
+    def key(x: OptionLeg) -> tuple:
+        return (round((x.ask - x.bid) / x.mid, 4), -x.volume, abs(x.strike - snap.spot))
+    best = min(legs, key=key)
+    return {"expiration": snap.expiration, "strike": best.strike, "symbol": best.symbol,
+            "mid": round(best.mid, 2), "spread_pct": round((best.ask - best.bid) / best.mid * 100, 1),
+            "volume": best.volume}
+
+
 class OptionsWatch:
     def __init__(self, client: Any, *,
                  settings: Callable[[], ListenSettings] = lambda: LISTEN_DEFAULTS,
@@ -181,16 +237,24 @@ class OptionsWatch:
         self._keep = keep
         self._symbols: tuple[str, ...] = ()
         self._snaps: dict[str, deque[OptionSnap]] = {}
+        self._latest: dict[str, tuple[float, OptionSnap]] = {}   # sym → (monotonic, snap)
         self._lock = asyncio.Lock()                      # concurrency 1
+        self._expirations: dict[str, tuple[date, Optional[str]]] = {}   # sym → (ET day, exp)
         self.calls = 0
+        self.skipped = 0
         self._health = Health()
 
     def set_targets(self, targets: Targets) -> None:
         self._symbols = tuple(sorted(targets.symbols))
 
+    def options_live(self, now: datetime) -> bool:
+        """Option data counts (regular session, from ``settings.options_open``)."""
+        return options_gate(now, self._is_regular(now), self._settings().options_open)
+
     def health(self) -> dict:
         d = self._health.as_dict()
         d.update({"tickers": len(self._symbols), "calls": self.calls,
+                  "skipped": self.skipped,
                   "baselines": sum(len(v) for v in self._snaps.values())})
         return d
 
@@ -198,15 +262,34 @@ class OptionsWatch:
         sym = ticker.upper()
         try:
             async with self._lock:
-                return await self._read(sym)
+                snap = await self._read(sym)
+                if snap is not None:
+                    self._latest[sym] = (self._mono(), snap)
+                return snap
         except asyncio.CancelledError:
             raise
+        except BudgetSkipped:
+            self.skipped += 1                    # the shared Tradier budget said not now
+            return None
         except Exception as e:                                    # noqa: BLE001
             self._health.error(f"{sym}: {type(e).__name__}")
             return None
 
+    async def _expiration(self, sym: str, today: date) -> Optional[str]:
+        """The expiration to read, cached per ticker per ET day (review batch 4,
+        MED 3: one call a day instead of one per snapshot)."""
+        hit = self._expirations.get(sym)
+        if hit is not None and hit[0] == today:
+            return hit[1]
+        self.calls += 1
+        exp = pick_expiration(await self.client.option_expirations(sym) or [], today)
+        self._expirations[sym] = (today, exp)
+        return exp
+
     async def _read(self, sym: str) -> Optional[OptionSnap]:
         now = self._clock()
+        if not self.options_live(now):
+            return None                          # before options_open: not today's prices
         self.calls += 1
         quotes = await self.client.stock_quotes([sym]) or {}
         q = quotes.get(sym) or {}
@@ -216,14 +299,23 @@ class OptionsWatch:
             spot = (bid + ask) / 2 if bid and ask else _f(q.get("prevclose"))
         if not spot or spot <= 0:
             return None
-        self.calls += 1
-        exp = pick_expiration(await self.client.option_expirations(sym) or [],
-                              now.astimezone(ET).date())
+        exp = await self._expiration(sym, now.astimezone(ET).date())
         if exp is None:
             return None
         self.calls += 1
         rows = await self.client.options_chain(sym, exp, greeks=False)
-        return snap_from_chain(sym, now, spot, exp, rows or [])
+        return snap_from_chain(sym, now, spot, exp, rows or [],
+                               fresh_after=options_cutoff(now, self._settings().options_open))
+
+    async def snapshot_shared(self, ticker: str, max_age_s: float = 60.0) -> Optional[OptionSnap]:
+        """A snapshot no older than ``max_age_s`` — reused when another reader (the
+        baselines, the options-flow ear, an analyst) took one that recently, so the
+        same ticker is never polled twice within a minute."""
+        sym = ticker.upper()
+        hit = self._latest.get(sym)
+        if hit is not None and self._mono() - hit[0] < max_age_s:
+            return hit[1]
+        return await self.snapshot(sym)
 
     def baseline(self, ticker: str, before: datetime) -> Optional[OptionSnap]:
         for s in reversed(self._snaps.get(ticker.upper(), ())):
@@ -240,8 +332,9 @@ class OptionsWatch:
         while True:
             try:
                 now = self._clock()
-                if not self._is_regular(now) or not self._symbols:
-                    self._health.set("up", "outside regular hours" if self._symbols
+                if not self.options_live(now) or not self._symbols:
+                    self._health.set("up", f"outside {self._settings().options_open}–16:00 ET"
+                                     if self._symbols
                                      else "no tickers")
                     await self._sleep(IDLE_SLEEP_S)
                     continue
@@ -259,16 +352,21 @@ class OptionsWatch:
                 await self._sleep(IDLE_SLEEP_S)
 
     async def baseline_cycle(self, interval: float) -> int:
+        with priority("baseline"):           # skipped first-but-one under Tradier load
+            return await self._baseline_cycle(interval)
+
+    async def _baseline_cycle(self, interval: float) -> int:
         syms = self._symbols
         gap = interval / max(1, len(syms)) * 0.9
         n = 0
         for i, sym in enumerate(syms):
             if i:
                 await self._sleep(gap)
-            if not self._is_regular(self._clock()):
+            if not self.options_live(self._clock()):
                 break
-            snap = await self.snapshot(sym)
+            snap = await self.snapshot_shared(sym)
             if snap is not None:
-                self.remember(snap)
+                if not self._snaps.get(sym) or self._snaps[sym][-1] is not snap:
+                    self.remember(snap)
                 n += 1
         return n

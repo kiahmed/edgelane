@@ -110,9 +110,14 @@ class MarketMoversPublisher:
 
 def build_message(*, item_id: str, at: str, author: Optional[str], url: Optional[str],
                   headline: str, gist: str, market_wide: bool, market_direction: str,
-                  materiality: float, sectors: list[dict], tickers: list[dict]) -> dict:
-    """The topic's message body (schema in spec §18.11)."""
+                  materiality: float, sectors: list[dict], tickers: list[dict],
+                  etfs: Optional[list[dict]] = None) -> dict:
+    """The topic's message body (schema in spec §18.11). ``tickers`` = the model's
+    calls (with its confidence); ``etfs`` = ETFs the code derived from a sector or a
+    market-wide call (``derived: true``, no confidence)."""
     return {"id": item_id, "at": at, "source": "x", "author": author, "url": url,
             "headline": headline[:400], "gist": gist[:200], "market_wide": bool(market_wide),
             "market_direction": market_direction, "materiality": round(float(materiality), 2),
-            "sectors": sectors[:8], "tickers": tickers[:6], "version": MESSAGE_VERSION}
+            "sectors": sectors[:8], "tickers": tickers[:6],
+            "etfs": [{**e, "derived": True} for e in (etfs or [])][:6],
+            "version": MESSAGE_VERSION}

@@ -85,7 +85,10 @@ class FakeOptions:
 
     async def snapshot(self, ticker: str) -> Optional[OptionSnap]:
         self.snap_calls += 1
-        return self.next.pop(0) if self.next else None
+        # the last scripted snapshot repeats (the confirm loop reads on every pass)
+        if len(self.next) > 1:
+            return self.next.pop(0)
+        return self.next[0] if self.next else None
 
     def health(self) -> dict:
         return {"state": "up"}
@@ -120,7 +123,8 @@ class FakeLLM:
 
     async def why(self, ticker, company, move_desc, since, now):
         self.calls.append("why")
-        return WhyResult(self.w, Step("verdict", self.w is not None, "searched", now,
+        return WhyResult(self.w, Step("verdict", self.w is not None,
+                                      "searched" if self.w else "no reason found", now,
                                       cost_usd=0.01),
                          [{"url": "https://example.com/x"}] if self.w else [])
 

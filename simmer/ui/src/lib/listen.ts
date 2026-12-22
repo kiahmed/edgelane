@@ -6,13 +6,14 @@ import { getJSON, postJSON } from './api';
 export const STEP_ORDER = ['filter', 'judge', 'verdict', 'stock', 'options', 'decision'] as const;
 export type StepName = (typeof STEP_ORDER)[number];
 
-export const LISTENER_ORDER = ['benzinga', 'x', 'edgar', 'wires', 'tape'] as const;
+export const LISTENER_ORDER = ['benzinga', 'x', 'edgar', 'wires', 'tape', 'options_flow'] as const;
 export const LISTENER_LABEL: Record<string, string> = {
 	benzinga: 'Benzinga',
 	x: 'X',
 	edgar: 'SEC 8-K',
 	wires: 'Wires',
 	tape: 'Tape',
+	options_flow: 'Options flow',
 	llm: 'LLM'
 };
 
@@ -164,9 +165,11 @@ export function stateTone(state: string | undefined): 'good' | 'warn' | 'bad' | 
 	}
 }
 
-/** A step box's colour: passed / stopped here / not reached. */
-export function stepTone(step: FlowStep | undefined): 'pass' | 'fail' | 'skip' {
-	if (!step || step.ok === null || step.ok === undefined) return 'skip';
+/** A step box's colour: passed / stopped here / neutral (ran, neither way — e.g. options
+ *  closed or not confirming) / not reached. */
+export function stepTone(step: FlowStep | undefined): 'pass' | 'fail' | 'neutral' | 'skip' {
+	if (!step) return 'skip';
+	if (step.ok === null || step.ok === undefined) return 'neutral';
 	return step.ok ? 'pass' : 'fail';
 }
 
@@ -243,4 +246,24 @@ export function deskRead(item: Pick<FlowItem, 'steps'>): {
 		sectors,
 		published: pub.sent === true
 	};
+}
+
+/** Item platform as shown on the page ("options" = the options-first ear). */
+export function platformLabel(platform: string): string {
+	return platform === 'options' ? 'options flow' : platform;
+}
+
+/** The confirm tier of a would-trade decision (strong | stock_only | flow_lead). */
+export const TIER_LABEL: Record<string, string> = {
+	strong: 'stock + options',
+	stock_only: 'stock only',
+	flow_lead: 'options led'
+};
+
+export function itemTier(item: Pick<FlowItem, 'steps'>): { tier: string; label: string; confirmS: number | null } | null {
+	const dec = item.steps.find((s) => s.name === 'decision');
+	const tier = dec?.data?.tier;
+	if (typeof tier !== 'string' || !tier) return null;
+	const c = dec?.data?.confirm_s;
+	return { tier, label: TIER_LABEL[tier] ?? tier, confirmS: typeof c === 'number' ? c : null };
 }

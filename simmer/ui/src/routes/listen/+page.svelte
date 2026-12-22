@@ -20,6 +20,8 @@
 		setListenSourceEnabled,
 		stateTone,
 		stepTone,
+		itemTier,
+		platformLabel,
 		type FlowItem,
 		type ListenOverview,
 		type ListenReport,
@@ -266,9 +268,13 @@
 						<div class="item space-y-1 border-t border-slate-700/40 pt-2">
 							<div class="flex flex-wrap items-baseline gap-2 text-xs">
 								<span class="text-slate-500">{time(it.heard_at)}</span>
-								<span class="text-slate-400">{it.platform}{it.author ? ` · ${it.author}` : ''}</span>
+								<span class="text-slate-400">{platformLabel(it.platform)}{it.author ? ` · ${it.author}` : ''}</span>
 								<span class="text-slate-500" title="heard after published">lag {fmtLag(lag)}</span>
 								<span class="outcome outcome-{it.outcome}">{OUTCOME_LABEL[it.outcome] ?? it.outcome}</span>
+								{#if it.outcome === 'would_trade'}
+									{@const tr = itemTier(it)}
+									{#if tr}<span class="tier tier-{tr.tier}" title="confirm tier">{tr.label}{tr.confirmS !== null ? ` · ${Math.round(tr.confirmS)}s` : ''}</span>{/if}
+								{/if}
 								{#if it.direction && it.direction !== 'none'}<span class:text-emerald-300={it.direction === 'up'} class:text-rose-300={it.direction === 'down'}>{arrow(it.direction)}</span>{/if}
 							</div>
 							<div class="text-sm text-slate-200">
@@ -446,6 +452,24 @@
 		background: rgba(244, 63, 94, 0.15);
 		border-color: rgba(244, 63, 94, 0.45);
 		color: #fda4af;
+	}
+	.step-neutral {
+		background: rgba(234, 179, 8, 0.12);
+		border-color: rgba(234, 179, 8, 0.4);
+		color: #fde68a;
+	}
+	.tier {
+		border-radius: 0.25rem;
+		padding: 0 0.35rem;
+		font-size: 0.7rem;
+		background: rgba(51, 65, 85, 0.5);
+		color: #cbd5e1;
+	}
+	.tier-strong {
+		color: #bbf7d0;
+	}
+	.tier-flow_lead {
+		color: #c4b5fd;
 	}
 	.step-skip {
 		background: rgba(51, 65, 85, 0.35);

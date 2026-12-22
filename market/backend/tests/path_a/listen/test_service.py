@@ -406,7 +406,7 @@ async def test_build_listen_assembles_every_real_part():
                                              x_bearer_token=""),
                              object(), may_act=lambda: False, supabase=FakeSupabase())
     p = s.parts
-    assert sorted(p.listeners) == ["benzinga", "edgar", "tape", "wires", "x"]
+    assert sorted(p.listeners) == ["benzinga", "edgar", "options_flow", "tape", "wires", "x"]
     assert type(p.router).__name__ == "Router"
     assert p.llm is not None and p.make_analyst is not None
     assert "options" in p.background and len(p.stoppers) == 1 and len(p.target_sinks) == 1

@@ -8,10 +8,17 @@ warning. Fail closed: a failed or unreadable read → ``enabled=False``.
 Shape of the row (every key optional):
 
     {"enabled": true,
-     "listeners": {"benzinga": true, "x": true, "edgar": true, "wires": true, "tape": true},
+     "listeners": {"benzinga": true, "x": true, "edgar": true, "wires": true, "tape": true,
+                   "options_flow": true},
      "fresh_max_min": 15, "min_sentiment": 0.6, "min_materiality": 0.6,
      "tape_poll_s": 60, "tape_quiet_poll_s": 180,
-     "options_snapshot_s": 600, "confirm_after_s": 120,
+     "options_snapshot_s": 600, "confirm_window_s": 300, "confirm_every_s": 30,
+     "big_volume_x": 0, "big_move_pct": 0,
+     "flow_poll_s": 180, "flow_max_tickers": 12, "flow_volume_x": 5,
+     "flow_min_contracts": 200, "flow_premium_pct": 15, "flow_cooldown_min": 20,
+     "flow_why_daily": 10, "big_min_shares": 50000, "big_min_dollars": 2000000,
+     "min_regular_bars": 5, "pre_big_volume_x": 0, "pre_big_move_pct": 0,
+     "same_move_min": 25, "tradier_calls_per_min": 45, "options_open": "09:33",
      "volume_surge_x": 2.5, "move_min_pct": 0.4,
      "momentum_quiet_min": 10,
      "source_map_days": 7,
@@ -34,7 +41,7 @@ log = logging.getLogger("edgelane.path_a.listen.settings")
 
 SECTION = "path_a_listen"
 TABLE = "simmer_engine_settings"
-LISTENERS = ("benzinga", "x", "edgar", "wires", "tape")
+LISTENERS = ("benzinga", "x", "edgar", "wires", "tape", "options_flow")
 
 #: Default OpenRouter models. Free ones are tried in order (OpenRouter ``models``
 #: fallback array); swap them in the DB row without a code change.
@@ -71,6 +78,8 @@ class DeskSettings:
     enabled: bool = True                        # inside the listen switch
     min_text_chars: int = 40                    # shorter posts dropped (no $CASHTAG/keyword)
     min_reply_chars: int = 80                   # replies to non-global users shorter → dropped
+    hot_text_chars: int = 8                     # …both, for an author with a material post
+    hot_window_min: int = 120                   # in the last this-many minutes (a burst)
     per_author_daily: int = 30                  # triage calls per author per ET day
     total_daily: int = 120                      # triage calls per ET day, all authors
     min_ticker_confidence: float = 0.6
@@ -87,10 +96,42 @@ class ListenSettings:
     fresh_max_min: float = 15.0                 # item older than this (published) → dropped
     min_sentiment: float = 0.6                  # |sentiment| needed to go past the judge
     min_materiality: float = 0.6
+    options_open: str = "09:33"                 # ET HH:MM — option data counts only from here
     tape_poll_s: float = 60.0                   # 1-min bars poll per ticker
     tape_quiet_poll_s: float = 180.0            # inside the C4 window (07:00–09:30 ET)
     options_snapshot_s: float = 600.0           # pre-news option baseline, per ticker
-    confirm_after_s: float = 120.0              # wait before the stock/options re-check
+    confirm_after_s: float = 120.0              # legacy (unused since early fire); kept for old rows
+    # Early fire (owner, 2026-12-22): the stock is checked right after the verdict and
+    # then every ``confirm_every_s`` until ``confirm_window_s`` after the item was heard.
+    confirm_window_s: float = 300.0
+    confirm_every_s: float = 30.0
+    # A "big" stock confirm fires without the options read (tier stock_only); 0 = derived
+    # as 2× volume_surge_x / 2× move_min_pct.
+    big_volume_x: float = 0.0
+    big_move_pct: float = 0.0
+    # stock_only guards (review batch 4, MED 2): volume AND move on finished bars, still
+    # holding on a second bar, a floor in shares AND dollars in the surge bar, a
+    # same-session baseline (from 09:30 never premarket bars), stricter premarket
+    # thresholds (0 = derived as 2× the regular big thresholds).
+    big_min_shares: float = 50_000
+    big_min_dollars: float = 2_000_000
+    min_regular_bars: float = 5
+    pre_big_volume_x: float = 0.0
+    pre_big_move_pct: float = 0.0
+    # One would_trade per ticker + direction per this many minutes; later ones are
+    # linked as "same move" (outcome repeat) and not counted twice (LOW 9).
+    same_move_min: float = 25.0
+    # One shared budget for every listener Tradier call (MED 3).
+    tradier_calls_per_min: float = 45.0
+    # Options-first ear (the reverse analysis): unusual near-the-money volume + premium
+    # before the stock moves → an "options" item (regular hours only).
+    flow_poll_s: float = 180.0
+    flow_max_tickers: float = 12               # focus set: live story / news today + RQ
+    flow_volume_x: float = 5.0                  # side volume delta vs its per-interval median
+    flow_min_contracts: float = 200             # floor of that baseline, contracts
+    flow_premium_pct: float = 15.0              # side's average mid change, %
+    flow_cooldown_min: float = 20.0             # at most one options item per ticker per …
+    flow_why_daily: float = 10                  # grounded "why" searches for options items / ET day
     volume_surge_x: float = 2.5                 # 1-min volume vs pre-story baseline
     move_min_pct: float = 0.4                   # price move in the verdict's direction, %
     momentum_quiet_min: float = 10.0            # volume back to baseline this long → story spent
@@ -104,6 +145,17 @@ class ListenSettings:
     desk: DeskSettings = DeskSettings()
 
 
+def big_thresholds(s: "ListenSettings", premarket: bool = False) -> tuple[float, float]:
+    """(volume ×, move %) that make a stock confirm "big" (fires without options).
+    ``premarket`` (outside the regular session) → the stricter pair."""
+    vx = s.big_volume_x if s.big_volume_x > 0 else 2.0 * s.volume_surge_x
+    mp = s.big_move_pct if s.big_move_pct > 0 else 2.0 * s.move_min_pct
+    if premarket:
+        vx = s.pre_big_volume_x if s.pre_big_volume_x > 0 else 2.0 * vx
+        mp = s.pre_big_move_pct if s.pre_big_move_pct > 0 else 2.0 * mp
+    return vx, mp
+
+
 DEFAULTS = ListenSettings()
 FAIL_CLOSED = replace(DEFAULTS, enabled=False)
 
@@ -115,6 +167,24 @@ _RANGES: dict[str, tuple[float, float]] = {
     "tape_quiet_poll_s": (60, 1800),
     "options_snapshot_s": (120, 3600),
     "confirm_after_s": (30, 900),
+    "confirm_window_s": (30, 1800),
+    "confirm_every_s": (10, 120),
+    "big_volume_x": (0.0, 50.0),
+    "big_move_pct": (0.0, 20.0),
+    "big_min_shares": (0, 10_000_000),
+    "big_min_dollars": (0, 1_000_000_000),
+    "min_regular_bars": (1, 60),
+    "pre_big_volume_x": (0.0, 100.0),
+    "pre_big_move_pct": (0.0, 30.0),
+    "same_move_min": (0, 240),
+    "tradier_calls_per_min": (5, 110),
+    "flow_why_daily": (0, 200),
+    "flow_poll_s": (60, 1800),
+    "flow_max_tickers": (1, 60),
+    "flow_volume_x": (1.5, 50.0),
+    "flow_min_contracts": (0, 100_000),
+    "flow_premium_pct": (0.0, 500.0),
+    "flow_cooldown_min": (1, 240),
     "volume_surge_x": (1.0, 20.0),
     "move_min_pct": (0.05, 10.0),
     "momentum_quiet_min": (2, 120),
@@ -134,6 +204,8 @@ _LLM_RANGES: dict[str, tuple[float, float]] = {
 _DESK_INTS: dict[str, tuple[int, int]] = {
     "min_text_chars": (0, 500),
     "min_reply_chars": (0, 1000),
+    "hot_text_chars": (0, 500),
+    "hot_window_min": (0, 720),
     "per_author_daily": (0, 1000),
     "total_daily": (0, 5000),
     "max_tickers_per_post": (1, 10),
@@ -201,6 +273,22 @@ def _llm(v: Any, warn: list[str]) -> LLMSettings:
     return replace(d, **vals)
 
 
+OPTIONS_OPEN_RANGE = ("09:30", "11:00")
+
+
+def _options_open(v: Any, warn: list[str]) -> str:
+    """ET "HH:MM" between 09:30 and 11:00 (the owner's rule, 2026-12-22: option data
+    counts only from 09:33 ET — the opening auction's quotes are not prices)."""
+    from app.path_a.listen.hours import parse_hhmm
+    t = parse_hhmm(v)
+    lo, hi = (parse_hhmm(x) for x in OPTIONS_OPEN_RANGE)
+    if t is None or not (lo <= t <= hi):
+        warn.append(f"options_open: not an ET HH:MM in {OPTIONS_OPEN_RANGE[0]}–"
+                    f"{OPTIONS_OPEN_RANGE[1]} ({v!r}) — {DEFAULTS.options_open}")
+        return DEFAULTS.options_open
+    return t.strftime("%H:%M")
+
+
 def _desk(v: Any, warn: list[str]) -> DeskSettings:
     d = DeskSettings()
     if not isinstance(v, dict):
@@ -251,6 +339,8 @@ def parse(raw: Any) -> tuple[ListenSettings, list[str]]:
                 vals[k] = ls
             else:
                 warn.append("listeners: not an object — defaults")
+        elif k == "options_open":
+            vals[k] = _options_open(v, warn)
         elif k in _RANGES:
             vals[k] = _num(k, v, getattr(DEFAULTS, k), _RANGES[k], warn)
         elif k == "llm":

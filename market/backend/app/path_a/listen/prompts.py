@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 from app.path_a.contracts import EventType
 from app.path_a.listen.models import MAX_TEXT, RawItem, StoryLine
 
-PROMPT_VERSION = "listen-v1"
+PROMPT_VERSION = "listen-v3"      # v2: desk triage sees earlier posts (repeat_of_earlier)
 ET = ZoneInfo("America/New_York")
 MAX_STORY_LINES = 12
 MAX_RELATED = 6
@@ -97,6 +97,10 @@ RULES = """Rules:
   commentary, opinion pieces; 0.4 minor product/partner news; 0.7 analyst rating
   change, sizable contract, executive change; 0.9 guidance, earnings surprise, M&A,
   regulatory decision, CEO statement on demand/production.
+- A public clash between this company's CEO/owner and the head of government or its
+  regulators (either side attacking the other; threats to contracts, subsidies,
+  licences or investigations) is NOT political chatter: it is business risk for the
+  company — relevant, materiality ≥ 0.7, direction down while the clash escalates.
 - Never invent facts. Use only the item and the story lines. If unsure, lower
   confidence. published_guess only if the item states a time; else null.
 - Answer with ONE JSON object and nothing else.
@@ -233,16 +237,22 @@ DESK_FIELDS = (
     '"materiality": number 0..1, "gist": "<=20 words", '
     '"sectors": [{"name": "sector or industry", "direction": "up"|"down"|"none"}], '
     '"tickers": [{"ticker": "US listed symbol", "direction": "up"|"down"|"none", '
-    '"confidence": number 0..1, "why": "<=12 words"}]}'
+    '"confidence": number 0..1, "why": "<=12 words"}], '
+    '"repeat_of_earlier": bool}'
 )
 
 DESK_RULES = """Rules:
 - relevant: the post could move a US stock, a sector or the whole market TODAY.
   Jokes, memes, one-word replies, personal or political chatter with no business
   content → relevant false, materiality ≤ 0.1, empty lists.
+- EXCEPTION: a public clash between a company's CEO/owner and the head of government
+  or its regulators (either side attacking the other; contracts, subsidies, licences
+  or investigations at risk) IS business content — the companies that person runs
+  are tickers (direction down while it escalates), materiality ≥ 0.7.
 - tickers: only companies the post DIRECTLY affects: named or clearly implied
   companies, their listed parent, and an obvious direct competitor/supplier.
-  Use the primary US listing symbol. No index ETFs. At most 6. Private companies
+  Use the primary US listing symbol. No ETFs (name sectors under "sectors"; code
+  maps them to ETFs). At most 6. Private companies
   (e.g. SpaceX) are not tickers — name the listed companies they affect instead,
   only if the link is direct.
 - market_wide: policy, macro or rates news that moves the broad market.
@@ -251,8 +261,13 @@ DESK_RULES = """Rules:
   policy or regulatory statement; 0.9 tariffs, rate decisions, export bans,
   contracts or deals with named companies, production/demand statements by a CEO.
 - confidence: how sure you are that THIS ticker moves because of the post.
+- repeat_of_earlier: true ONLY if the post adds no new information beyond one of
+  the earlier market-moving posts listed (a repost, a quote, a headline rewrite of
+  the same statement). A new statement, escalation, reversal or new detail → false.
 - Answer with ONE JSON object and nothing else.
 """ + "- " + DATA_NOTE
+
+MAX_DESK_EARLIER = 8
 
 DESK_SCHEMA = {
     "type": "object",
@@ -270,14 +285,21 @@ DESK_SCHEMA = {
             "direction": {"type": "string", "enum": ["up", "down", "none"]},
             "confidence": {"type": "number"},
             "why": {"type": "string"}}}},
+        "repeat_of_earlier": {"type": "boolean"},
     },
     "required": ["relevant", "market_wide", "market_direction", "materiality", "gist",
                  "sectors", "tickers"],
 }
 
 
-def desk_prompt(item: RawItem, now: datetime) -> tuple[str, str]:
-    """→ (system, user) for the market desk's free-tier triage."""
-    user = (f"Now: {_et(now)}.\n\nPost:\n{_item_block(item, text_cap=1500)}\n\n"
+def desk_prompt(item: RawItem, now: datetime,
+                earlier: Sequence[tuple[datetime, str, str]] = ()) -> tuple[str, str]:
+    """→ (system, user) for the market desk's free-tier triage. ``earlier`` = today's
+    earlier market-moving desk posts as (at, author, gist), newest last."""
+    rows = [f"- {_et(at)[11:]} @{_clip(_defang(a or '?'), 30)}: {_clip(_defang(g), 140)}"
+            for at, a, g in list(earlier)[-MAX_DESK_EARLIER:]]
+    prior = fence("\n".join(rows)) if rows else "(none yet today)"
+    user = (f"Now: {_et(now)}.\n\nEarlier market-moving posts today:\n{prior}\n\n"
+            f"Post:\n{_item_block(item, text_cap=1500)}\n\n"
             f"{DESK_RULES}\n\nJSON shape: {DESK_FIELDS}")
     return DESK_SYSTEM, user

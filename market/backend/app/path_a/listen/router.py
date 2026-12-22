@@ -5,8 +5,8 @@
 * wire / EDGAR / RSS / web items that carry no symbols → company-name / alias match
   on headline + text, whole words, case-insensitive — except aliases that are also
   common words (``movers_map.CASE_SENSITIVE_ALIASES``, e.g. "Meta"), which must match
-  with their exact casing. Index / data-only symbols (``NO_ALIAS_TICKERS``) are never
-  routed by alias, only by an explicit symbol.
+  with their exact casing. Index / data-only symbols and ETFs (``NO_ALIAS_TICKERS``)
+  are never routed by alias, only by an explicit symbol.
 
 Matching reuses ``movers_map.MoversMap`` (same rules as the webhook intake). Pure,
 synchronous, never raises.
@@ -17,7 +17,12 @@ import logging
 from typing import Iterable
 
 from app.path_a.listen.models import DESK, RawItem, Targets
-from app.path_a.movers_map import CASE_SENSITIVE_ALIASES, NO_ALIAS_TICKERS, MoversMap
+from app.path_a.listen.etfs import ETFS
+from app.path_a.movers_map import CASE_SENSITIVE_ALIASES, NO_ALIAS_TICKERS as _NO_ALIAS, MoversMap
+
+#: Index symbols and every ETF are routed only by an explicit symbol (or the desk),
+#: never by a name match ("Technology Select Sector SPDR" in a headline is not news).
+NO_ALIAS_TICKERS = _NO_ALIAS | ETFS
 
 log = logging.getLogger("edgelane.path_a.listen.router")
 

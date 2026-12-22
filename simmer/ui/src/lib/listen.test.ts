@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { deskRead, deskTickers, fmtLag, leadSeconds, orderedSteps, stateTone, stepTone } from './listen';
+import {
+	deskRead,
+	deskTickers,
+	fmtLag,
+	itemTier,
+	leadSeconds,
+	orderedSteps,
+	platformLabel,
+	stateTone,
+	stepTone
+} from './listen';
 
 describe('listen helpers', () => {
 	it('orders steps and leaves gaps for steps not reached', () => {
@@ -76,5 +86,19 @@ describe('market desk helpers', () => {
 	});
 	it('copes with a missing judge', () => {
 		expect(deskRead({ steps: [] })).toEqual({ gist: '', materiality: null, marketWide: false, sectors: [], published: false });
+	});
+});
+
+describe('confirm tiers and the options ear', () => {
+	it('reads the decision tier and confirm time', () => {
+		const steps = [
+			{ name: 'options', ok: null, reason: 'options market closed', at: '' },
+			{ name: 'decision', ok: true, reason: 'would trade', at: '', data: { tier: 'stock_only', confirm_s: 42.4 } }
+		];
+		expect(itemTier({ steps } as never)).toEqual({ tier: 'stock_only', label: 'stock only', confirmS: 42.4 });
+		expect(itemTier({ steps: [] } as never)).toBeNull();
+		expect(stepTone(steps[0] as never)).toBe('neutral');
+		expect(platformLabel('options')).toBe('options flow');
+		expect(platformLabel('x')).toBe('x');
 	});
 });

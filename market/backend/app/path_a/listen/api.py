@@ -35,7 +35,7 @@ CIK_RE = re.compile(r"^\d{1,10}$")
 URL_RE = re.compile(r"^https://[^\s<>\"'`]{4,292}$")
 MAX_URL = 300
 #: Platforms a hand-added source may use (the tape is not a source).
-SOURCE_PLATFORMS = tuple(p for p in PLATFORMS if p != "tape")
+SOURCE_PLATFORMS = tuple(p for p in PLATFORMS if p not in ("tape", "options"))
 URL_PLATFORMS = frozenset({"ir", "rss", "web"})
 
 Getter = Callable[[Request], Any]

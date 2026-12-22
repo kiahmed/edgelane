@@ -577,6 +577,14 @@ class TieredLLM:
             priority=priority)
         return self._to_verdict(name, raw, model, "gemini", err, cost, t0)
 
+    def _paid_unusable(self, err: Optional[str]) -> bool:
+        """The paid OpenRouter tier refused for the account, not the call (402 no
+        credits / 401-403 auth): Gemini answers instead, under the same daily cap —
+        an account with no OpenRouter credits otherwise goes deaf after the free
+        tier's 50 calls a day (replay, 2026-12-22)."""
+        return (self.gemini is not None and bool(err)
+                and ("(auth)" in err or "402" in err or "credits" in err.lower()))
+
     async def judge(self, ticker: str, company: str, item: RawItem,
                     story: Sequence[StoryLine], now: datetime) -> tuple[Optional[Verdict], Step]:
         t0 = self._mono()
@@ -598,6 +606,10 @@ class TieredLLM:
                                               stage="listen_judge_escalated", priority="normal")
             if err == "cost cap":
                 err = "free tier busy"
+            elif r is None and self._paid_unusable(err):
+                return await self._gemini_verdict("judge", system, user, ticker=ticker,
+                                                  stage="listen_judge_escalated",
+                                                  priority="normal", t0=t0)
             return self._to_verdict("judge", r.text if r else None, r.model if r else "",
                                     "paid", err, cost, t0, {"escalated": True})
         except Exception as e:                                    # noqa: BLE001
@@ -618,6 +630,10 @@ class TieredLLM:
                                                   t0=t0)
             r, err, cost = await self._or_raw("paid", system, user, ticker=ticker,
                                               stage="listen_verdict", priority="breaking")
+            if r is None and self._paid_unusable(err):
+                return await self._gemini_verdict("verdict", system, user, ticker=ticker,
+                                                  stage="listen_verdict", priority="breaking",
+                                                  t0=t0)
             return self._to_verdict("verdict", r.text if r else None, r.model if r else "",
                                     "paid", err, cost, t0)
         except Exception as e:                                    # noqa: BLE001
@@ -668,6 +684,8 @@ class TieredLLM:
         if err in ("no openrouter key", "free tier busy") and self.gemini is not None:
             raw, gerr, cost, gmodel = await self._gemini_extract(
                 f"{system}\n\n{user}", schema, ticker=ticker, stage=stage, priority="low")
+            if gerr is None and isinstance(raw, str):
+                raw = decode_json(raw)          # Gemini's extract hands back JSON text
             if gerr is None and isinstance(raw, dict):
                 return raw, None, gmodel, "gemini", cost
             return None, gerr or "bad llm output", gmodel, "gemini", cost
