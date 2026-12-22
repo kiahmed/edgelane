@@ -363,7 +363,7 @@ async def test_before_10_the_bias_changes_nothing(db):
     db["rows"] = [_row("sell_bear_call")]
     await paper.run(Provider(), SESSION, _at(9, 55), True)
     (t,) = _mine(db)
-    assert (t["entry_bias"], t["bias_mode"]) == (None, None)                 # not in effect yet
+    assert (t["entry_bias"], t["bias_mode"]) == ("bullish", "manual")        # recorded, not acted on
     await paper.run(Provider(), SESSION, _at(15, 55), True)                  # the end-of-day close
     assert _mine(db)[0]["exit_bias"] == "bullish"                            # stamped at exit
 
@@ -404,7 +404,7 @@ async def test_auto_bias_never_closes_a_held_trade(db):
     db["rows"] = [_row("sell_bear_call", giveback_since=long_ago)]
     await paper.run(Provider(), SESSION, _at(11, 30), True)
     (t,) = _mine(db)
-    assert t["status"] == "open" and t["bias_mode"] is None                  # opened before 10
+    assert t["status"] == "open" and t["entry_bias"] == "bullish"             # opened before 10
 
 
 async def test_auto_reads_the_chosen_source(db):
@@ -420,6 +420,37 @@ async def test_auto_reads_the_chosen_source(db):
     (t,) = _mine(db)                                                          # breadth: neutral
     assert (t["entry_bias"], t["bias_mode"], t["bias_source"], t["bias_changes"]) == \
         ("neutral", "auto", "rq_breadth", 0)
+
+
+async def test_with_nothing_chosen_the_day_runs_on_auto_and_is_recorded(db, monkeypatch):
+    wrote = []
+
+    async def ins(table, row, on_conflict):
+        wrote.append((table, row))
+        return True
+    monkeypatch.setattr(paper.supabase_admin, "insert_row_ignore_duplicates", ins)
+    monkeypatch.setattr(paper, "_bias_rows", {})
+    _reading("rq_breadth", "bullish")
+    db["bias"], db["rows"] = [], [_row("sell_bear_call")]
+    await paper.run(Provider(), SESSION, _at(10, 5), True)
+    assert len(rows(db)) == 1 and _mine(db) == []                            # held off by Auto
+    await paper.run(Provider(), SESSION, _at(10, 6), True)
+    days = [r for t, r in wrote if t == "simmer_market_bias"]
+    assert sorted(r["user_id"] for r in days) == ["u1", "u2"]                # once per user
+    assert all((r["enabled"], r["mode"], r["source"]) == (True, "auto", "rq_breadth") for r in days)
+
+
+async def test_a_trade_closes_with_the_last_grade_its_call_had(db):
+    db["rows"] = [_row("sell_bull_put", grade="new")]
+    await paper.run(Provider(), SESSION, _at(10, 0), True)
+    db["rows"] = [_row("wait", grade=None, left={"call": "sell_bull_put", "grade": "B"})]
+    await paper.run(Provider(), SESSION, _at(11, 0), True)
+    done = rows(db) + rows(db, "debit")
+    assert {(t["status"], t["entry_grade"], t["exit_grade"]) for t in done} == {("closed", "new", "B")}
+    db["trades"], db["rows"] = [], [_row("sell_bull_put", grade="A")]
+    await paper.run(Provider(), SESSION, _at(12, 0), True)
+    await paper.run(Provider(), SESSION, _at(15, 55), True)                  # the end-of-day close
+    assert {t["exit_grade"] for t in db["trades"]} == {"A"}
 
 
 async def test_manual_with_nothing_picked_or_turned_off_is_no_bias(db):
@@ -460,13 +491,14 @@ def _api(monkeypatch, store):
     return TestClient(app)
 
 
-def test_a_new_day_starts_off_on_auto_reading_rq_breadth(monkeypatch):
+def test_a_new_day_starts_on_auto_reading_rq_breadth(monkeypatch):
     c = _api(monkeypatch, {"bias": [{"session_date": "2000-01-03", "enabled": True,
                                      "mode": "manual", "bias": "bullish"}]})
     _reading("rq_breadth", "neutral")
     r = c.get("/simmer/market-bias").json()
     assert (r["enabled"], r["mode"], r["source"], r["applies"], r["from"]) == \
-        (False, "auto", "rq_breadth", None, "10:00")
+        (True, "auto", "rq_breadth", {"label": "neutral", "mode": "auto", "source": "rq_breadth",
+                                      "changes": 0, "early_close": False}, "10:00")
     assert r["readings"]["rq_breadth"]["settled"] == "neutral"
 
 

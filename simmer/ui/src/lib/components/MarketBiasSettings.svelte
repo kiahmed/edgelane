@@ -1,6 +1,6 @@
 <script lang="ts">
 	// Market bias for today (docs/simmer_path_b_spec.md §9.2). Per day: a new
-	// day starts off. From 10:00 ET it steers YOUR overnight-mover alerts and the "with
+	// day starts on, on Auto. From 10:00 ET it steers YOUR overnight-mover alerts and the "with
 	// market bias" view of your paper account; the engine's own call stays as is.
 	import { getJSON, postJSON, errorMessage } from '$lib/api';
 	import { toast } from '$lib/stores/toast.svelte';
@@ -94,8 +94,8 @@
 	<h2 class="mb-1 text-[0.7rem] font-bold tracking-wider text-slate-400 uppercase">Market bias today</h2>
 	<p class="mb-3 text-[0.72rem] text-slate-500">
 		From 10:00 AM ET, no new overnight-mover trade is opened against the market's direction; it goes
-		in later if the direction turns neutral or its way. Today only — it's off again tomorrow. Your
-		paper account shows P&amp;L with and without it.
+		in later if the direction turns neutral or its way. A change here is for today only: every day
+		starts on, on Auto. Your paper account shows P&amp;L with and without it.
 	</p>
 	{#if error && !st}
 		<p class="text-[0.72rem] text-rose-300">{error}</p>

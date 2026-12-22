@@ -874,3 +874,13 @@ def test_giveback_is_tracked_with_drift_off():
 
 def test_a_missing_since_is_not_read_as_just_now():
     assert _grade({"call": "sell_bull_put", "since": None}, _t(11, 0)) == "A"
+
+
+def test_the_grade_a_call_had_is_kept_when_the_engine_leaves_it():
+    from app import simmer_overnight_combiner as c
+    now = datetime(2026, 12, 22, 11, 0, tzinfo=c.datetime.now().astimezone().tzinfo)
+    prev = {"call": "sell_bull_put", "grade": "B", "flips": 0}
+    left = c._track(prev, {"call": "wait"}, {}, now, {**c.DRIFT_DEFAULTS, **c.MEMORY_DEFAULTS})
+    assert left["grade"] is None and c.held_grade(left, "sell_bull_put") == "B"
+    assert c.held_grade(left, "sell_bear_call") is None
+    assert c.held_grade({"call": "sell_bull_put", "grade": "A"}, "sell_bull_put") == "A"

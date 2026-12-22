@@ -209,6 +209,27 @@ export const ORIGIN_LABEL: Record<string, string> = {
 	watchlist: 'Watchlist'
 };
 
+/** The engine's call the trade was opened on → what it was when it closed. */
+export function callChange(t: PaperTrade): string {
+	const side: Record<string, string> = {
+		sell_bull_put: 'Bull put',
+		buy_bull_call: 'Bull put',
+		sell_bear_call: 'Bear call',
+		buy_bear_put: 'Bear call'
+	};
+	const was = side[t.structure];
+	if (!was || (t.origin ?? 'rq') !== 'rq') return '—';
+	if (t.status === 'open') return was;
+	const now: Record<string, string> = { ...side, wait: 'Wait', skip: 'Skip' };
+	return `${was} → ${t.exit_reason === 'close' ? was : (now[t.exit_call ?? ''] ?? '—')}`;
+}
+
+/** The overall market when it opened → when it closed; "off" = the setting was off. */
+export function marketChange(t: PaperTrade): string {
+	const word = (b: string | null | undefined) => (b ? (BIAS_LABEL[b] ?? b) : 'off');
+	return t.status === 'closed' ? `${word(t.entry_bias)} → ${word(t.exit_bias)}` : word(t.entry_bias);
+}
+
 export const EXIT_LABEL: Record<string, string> = {
 	exit: 'Exit alert',
 	flip: 'Call flipped',

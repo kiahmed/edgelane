@@ -307,6 +307,8 @@ def _track(prev: Optional[dict], new: dict, premium: dict, now: datetime, cfg: d
           and seconds_since(prev.get("read_at"), now) <= float(cfg["max_gap_sec"])):
         wobbles += 1                                 # leaned away, never confirmed
     out["flips"], out["wobbles"] = flips, wobbles
+    if was in _SIDES and call != was:                # what a trade on that call closes with
+        out["left"] = {"call": was, "grade": prev.get("grade")}
 
     spot = premium.get("spot_now")
     side = dict(out.get("side") or {})
@@ -344,6 +346,16 @@ def grade(st: dict, now: datetime, cfg: dict | None = None) -> Optional[str]:
     if int(st.get("flips") or 0) == 1 or int(st.get("wobbles") or 0) or st.get("giveback_since"):
         return "B"
     return "A"
+
+
+def held_grade(live: Optional[dict], call: Optional[str]) -> Optional[str]:
+    """The last grade `call` had: the running one, or — once the engine has left it, when a
+    trade on it closes — the one it had at the last check before leaving."""
+    live = live or {}
+    if live.get("call") == call:
+        return live.get("grade")
+    left = live.get("left") or {}
+    return left.get("grade") if left.get("call") == call else None
 
 
 # ── Market bias (per user, docs/simmer_path_b_spec.md §9.2) ─────────

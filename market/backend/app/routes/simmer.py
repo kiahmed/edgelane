@@ -1130,17 +1130,17 @@ async def get_paper(user: dict = Depends(require_simmer_access)):
 
 
 # ── Market bias for today (docs/simmer_path_b_spec.md §9.2) ─────────
-# Per user, per ET date: a new day has no row, so it starts off. Acts from 10:30 on that
+# Per user, per ET date: a new day starts on, on Auto (RQ breadth). Acts from 10:00 on that
 # user's Path B alerts and the `bias` view of their paper account.
 _BIAS_MODES = ("auto", "manual")
 _BIAS_SOURCES = ("rq_breadth", "matrix")
 
 
 def _bias_view(row: dict | None, day: str) -> dict:
-    """Today's setting + what applies now + both live readings. A day with no row starts
-    off, on Auto reading RQ breadth (the toggle alone then means something)."""
-    row = row or {}
-    applies = simmer_watcher.resolve_bias(row) if row else None
+    """Today's setting + what applies now + both live readings. A day with no row is
+    on the default: on, Auto, RQ breadth."""
+    row = row or simmer_watcher.BIAS_DEFAULT
+    applies = simmer_watcher.resolve_bias(row)
     return {"session_date": day, "enabled": bool(row.get("enabled")),
             "mode": row.get("mode") or "auto", "source": row.get("source") or "rq_breadth",
             "bias": row.get("bias"), "applies": applies,

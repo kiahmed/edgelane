@@ -4,6 +4,8 @@
 	import {
 		addWeeks,
 		BIAS_LABEL,
+		callChange,
+		marketChange,
 		EXIT_LABEL,
 		maxLoss,
 		mondayOf,
@@ -35,7 +37,7 @@
 	const thisWeek = mondayOf(todayET());
 	let week = $state(thisWeek);
 	let strategy = $state<Strategy>('credit');
-	// "With market bias" is offered once you've set a bias on any day, and is on by default;
+	// "With market bias" is offered once any day had a bias, and is on by default;
 	// unchecked shows every day as the engine traded it without the bias. Days with no bias
 	// are the same either way. One choice for the whole account, so totals never depend on
 	// the week being viewed.
@@ -47,13 +49,14 @@
 	const shown = $derived(viewTrades(trades, strategy, biased));
 	const sum = $derived(summarize(shown, account.starting_balance, viewCarried(carried, strategy, biased)));
 	const rows = $derived(weekTrades(shown, week));
-	const short = (b: string | null | undefined) => (b ? (BIAS_LABEL[b] ?? b) : '—');
 	const biasTip = (t: PaperTrade) =>
 		t.bias_mode === 'auto'
 			? `auto · ${t.bias_source === 'matrix' ? 'engine bias' : 'RQ breadth'} · ${t.bias_changes ?? 0} change(s) before entry`
 			: t.bias_mode === 'manual'
 				? 'manual'
-				: '';
+				: t.entry_bias
+					? 'market reading at the time; the setting was off, so it did not affect this trade'
+					: 'market bias was off when this opened';
 	const biasNote = (d: BiasDay) =>
 		d.mode === 'auto'
 			? `auto (${d.source === 'matrix' ? 'engine bias' : 'RQ breadth'})`
@@ -167,8 +170,9 @@
 							<th class="pr-2">Trade</th>
 							<th class="pr-2 text-right">Opened</th>
 							<th class="pr-2 text-right">Closed</th>
+							<th class="pr-2" title="the engine's call when opened → when closed">Call</th>
 							<th class="pr-2" title="consistency grade when opened → when closed">Grade</th>
-							<th class="pr-2" title="your market bias when opened → when closed">Bias</th>
+							<th class="pr-2" title="the overall market when opened → when closed (it acts on new trades from 10:00 AM)">Market</th>
 							<th class="pr-2">Why closed</th>
 							<th class="text-right">P&amp;L</th>
 						</tr>
@@ -199,15 +203,14 @@
 										<span class="block text-[0.65rem] text-slate-500">{etTime(t.exit_at)}</span>
 									{/if}
 								</td>
+								<td class="pr-2 whitespace-nowrap text-slate-300">{callChange(t)}</td>
 								<td class="pr-2 whitespace-nowrap text-slate-300">
 									{#if t.entry_grade || t.exit_grade}
 										{t.entry_grade ?? '—'}{#if t.status === 'closed'} → {t.exit_grade ?? '—'}{/if}
 									{:else}—{/if}
 								</td>
 								<td class="pr-2 whitespace-nowrap text-slate-400" title={biasTip(t)}>
-									{#if t.entry_bias || t.exit_bias}
-										{short(t.entry_bias)}{#if t.status === 'closed'} → {short(t.exit_bias)}{/if}
-									{:else}—{/if}
+									{marketChange(t)}
 								</td>
 								<td class="pr-2 text-slate-400">{t.exit_reason ? EXIT_LABEL[t.exit_reason] : '—'}</td>
 								<td class="text-right font-mono font-semibold {pnlClass(t.pnl)}">
@@ -228,7 +231,8 @@
 		close (3:55 PM ET, 12:55 PM on a half day). No fees. Each one also has a debit spread the same
 		direction (bull call for a bull put, bear put for a bear call), bought nearest the money and
 		closed with it — pick Debit spreads to see those (from Dec 21, 2026). Grade: A held steady, B
-		wavered once, C flipped twice or more, new = too early to tell. Rows marked backtest were
+		wavered once, C flipped twice or more, new = too early to tell. Market is the overall market
+		direction, not the trade's. Rows marked backtest were
 		replayed from the engine's recorded calls at real traded prices.
 	</p>
 </div>

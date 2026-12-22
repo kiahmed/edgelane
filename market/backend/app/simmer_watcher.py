@@ -1798,6 +1798,10 @@ def _overnight_alert_action(call: str, conf: float, shown: dict | None, cfg: dic
     return "enter" if strong else "exit"
 
 
+# What a day starts with until the user changes it (owner, 2026-12-22).
+BIAS_DEFAULT = {"enabled": True, "mode": "auto", "source": "rq_breadth"}
+
+
 def resolve_bias(row: dict | None) -> dict | None:
     """A user's bias row for today → what applies now (spec §9.2), or None for no bias.
     Manual: the label picked (none picked = no bias). Auto: the settled reading of the
@@ -1817,8 +1821,8 @@ def resolve_bias(row: dict | None) -> dict | None:
 
 
 async def market_biases(session_day: str, users: set[str]) -> dict[str, dict] | None:
-    """{user_id: bias} for users with a market bias on today. No row, a row turned off,
-    or manual with nothing picked means no bias. None on a failed read."""
+    """{user_id: bias} for users with a market bias on today. No row = the default (on,
+    Auto). Turned off, or manual with nothing picked, means no bias. None on a failed read."""
     if not users:
         return {}
     rows = await supabase_admin.select_many(
@@ -1826,7 +1830,8 @@ async def market_biases(session_day: str, users: set[str]) -> dict[str, dict] | 
         {"session_date": f"eq.{session_day}", "user_id": f"in.({','.join(sorted(users))})"})
     if rows is None:
         return None
-    out = {str(r["user_id"]): resolve_bias(r) for r in rows}
+    saved = {str(r["user_id"]): r for r in rows}
+    out = {u: resolve_bias(saved.get(u) or BIAS_DEFAULT) for u in users}
     return {u: b for u, b in out.items() if b}
 
 

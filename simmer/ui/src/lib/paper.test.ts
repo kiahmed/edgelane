@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
 	addWeeks,
+	callChange,
+	marketChange,
 	maxLoss,
 	mondayOf,
 	summarize,
@@ -115,5 +117,23 @@ describe('paper account math', () => {
 	it('a debit spread risks what was paid', () => {
 		expect(maxLoss(t({ kind: 'debit', structure: 'buy_bull_call', entry_credit: 0.45 }))).toBe(45);
 		expect(maxLoss(t({ entry_credit: 0.4 }))).toBe(60);
+	});
+});
+
+describe('call and market columns', () => {
+	it('shows what the call turned into, credit or debit', () => {
+		expect(callChange(t({ exit_reason: 'exit', exit_call: 'wait' }))).toBe('Bull put → Wait');
+		expect(callChange(t({ exit_reason: 'flip', exit_call: 'sell_bear_call' }))).toBe('Bull put → Bear call');
+		expect(callChange(t({}))).toBe('Bull put → Bull put'); // closed for the day, call still on
+		expect(callChange(t({ structure: 'buy_bear_put', exit_reason: 'exit', exit_call: 'skip' }))).toBe(
+			'Bear call → Skip'
+		);
+		expect(callChange(t({ status: 'open' }))).toBe('Bull put');
+		expect(callChange(t({ origin: 'watchlist' }))).toBe('—');
+	});
+
+	it('says "off" instead of a blank when the market bias was off', () => {
+		expect(marketChange(t({}))).toBe('off → off');
+		expect(marketChange(t({ entry_bias: 'neutral', exit_bias: 'bearish' }))).toBe('Neutral → Bearish');
 	});
 });

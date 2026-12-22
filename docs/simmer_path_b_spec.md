@@ -676,7 +676,8 @@ Grade, recomputed every check (`verdict.live.grade`):
 | **A** | none of the above: the call held, premium and price stayed with it |
 
 The grade is shown on the card, carried on every Path B alert, and stamped on every
-paper trade (grade when opened → grade when closed). It does **not** block or close
+paper trade (grade when opened → the last grade the call had before it closed, kept in
+`verdict.live.left` once the engine leaves it). It does **not** block or close
 trades on its own; trades happen as they do today. Every confirmed call change is also
 written to `simmer_overnight_calls` (a few rows per name per day), kept 90 days.
 
@@ -684,7 +685,7 @@ written to `simmer_overnight_calls` (a few rows per name per day), kept 90 days.
 
 Settings → **Market bias today**: a toggle, then **Auto** or **Manual**.
 
-- **Auto** (the default when the toggle is turned on) reads a live source, picked by the
+- **Auto** (the default) reads a live source, picked by the
   user: **RQ breadth** (default — RelativeQs's share of Nasdaq-100 names up vs yesterday's
   close; ≥60% bullish, ≤40% bearish, else neutral) or **Matrix** — the bias Matrix shows on
   SPX: in levels mode (production) the level engine's combined bias, otherwise its SPX
@@ -695,8 +696,9 @@ Settings → **Market bias today**: a toggle, then **Auto** or **Manual**.
 - **Manual** — pick bullish / mild bullish / neutral / mild bearish / bearish. On with
   nothing picked = no bias (it does not fall back to neutral).
 
-Stored per user per trading day (`simmer_market_bias`); the next day has no row, so it
-starts off. It acts only **from 10:00 ET**, only for that user (their alerts and the
+Stored per user per trading day (`simmer_market_bias`). **Every day starts on, on Auto (RQ
+breadth)** (owner, 2026-12-22): the default row is written at the first paper pass, and a
+change lasts for that day. It acts only **from 10:00 ET**, only for that user (their alerts and the
 "with bias" view of their paper account; the shared engine call and card don't change):
 
 | | Auto | Manual |
@@ -766,7 +768,7 @@ Breadth (or Matrix) acting on the engine's call itself, for everyone — not unt
 - Every Path B alert carries the bias in effect when it fired (label, auto / manual,
   source) — exits and waits included. Alerts are still cleared at 07:00.
 - Every paper trade (credit and debit, both views) keeps the bias at entry and at exit
-  (only while it is in effect — from 10:00; earlier stays blank),
+  (recorded all day; it acts from 10:00; blank = the setting was off),
   auto / manual, the source, and — on Auto — how many times the settled reading changed
   that day before it opened. Rolls off with the trade at 90 days.
 - Code: `app/simmer_market_direction.py` (readings, settle rule, restart rebuild from
