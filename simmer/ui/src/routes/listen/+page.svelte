@@ -15,6 +15,12 @@
 		getListenOverview,
 		getListenReport,
 		getListenTicker,
+		getListenLlmCalls,
+		setListenExcluded,
+		windowBanner,
+		callsForStep,
+		LLM_STEPS,
+		pillHelp,
 		leadSeconds,
 		orderedSteps,
 		setListenSourceEnabled,
@@ -27,6 +33,7 @@
 		type ListenReport,
 		type ListenSource,
 		type ListenerHealth,
+		type LlmCall,
 		type TickerDetail
 	} from '$lib/listen';
 
@@ -39,6 +46,8 @@
 	let selected = $state<string | null>(null);
 	let error = $state<string | null>(null);
 	let openStep = $state<Record<string, string>>({}); // item id → step name shown
+	// item id → its saved LLM calls (prompt + raw response), fetched on demand
+	let llmCalls = $state<Record<string, LlmCall[] | 'loading' | { error: string }>>({});
 	let busy = $state(false);
 	let form = $state({ platform: 'x', handle: '', label: '' });
 	let formMsg = $state<string | null>(null);
@@ -120,6 +129,33 @@
 		openStep = { ...openStep, [item.id]: openStep[item.id] === name ? '' : name };
 	}
 
+	async function loadLlm(item: FlowItem) {
+		llmCalls = { ...llmCalls, [item.id]: 'loading' };
+		try {
+			const r = await getListenLlmCalls(item.id);
+			llmCalls = { ...llmCalls, [item.id]: r.calls };
+		} catch (e) {
+			llmCalls = { ...llmCalls, [item.id]: { error: errorMessage(e) } };
+		}
+	}
+
+	async function setExcluded(t: string, excluded: boolean) {
+		busy = true;
+		formMsg = null;
+		try {
+			await setListenExcluded({ ticker: t, excluded });
+			if (excluded && selected === t) {
+				selected = null;
+				detail = null;
+			}
+			await loadOverview();
+		} catch (e) {
+			formMsg = errorMessage(e);
+		} finally {
+			busy = false;
+		}
+	}
+
 	async function toggleSource(s: ListenSource) {
 		busy = true;
 		try {
@@ -193,10 +229,15 @@
 		</div>
 
 		{#if error}<p class="text-sm text-rose-300">{error}</p>{/if}
+		{#if windowBanner(overview?.window)}
+			<p class="rounded border border-slate-700 bg-slate-800/60 px-3 py-2 text-sm text-slate-300">
+				{windowBanner(overview?.window)}
+			</p>
+		{/if}
 
 		<div class="flex flex-wrap gap-2">
 			{#each chips as c (c.name)}
-				<span class="pill chip chip-{stateTone(c.h?.state)}" title={c.h?.detail ?? ''}>
+				<span class="pill chip chip-{stateTone(c.h?.state)}" title={pillHelp(c.name, c.h)}>
 					<span class="dot"></span>
 					{LISTENER_LABEL[c.name] ?? c.name}
 					<span class="opacity-70">{(c.h?.state ?? '?').replace('_', ' ')}</span>
@@ -204,6 +245,19 @@
 				</span>
 			{/each}
 		</div>
+		{#if overview?.warnings?.length}
+			<ul class="space-y-0.5 text-xs text-amber-300">
+				{#each overview.warnings as w, i (i)}<li>{w}</li>{/each}
+			</ul>
+		{/if}
+		{#if overview?.x_checks}
+			{@const xc = overview.x_checks}
+			<p class="text-xs text-slate-500">
+				X today: {xc.posts_today ?? 0} posts read + {xc.lookups_today ?? 0} account checks
+				= {xc.units_today ?? 0}/{xc.daily_cap_units ?? '—'} units (resets at ET midnight)
+				{#if xc.last_error}<span class="text-amber-300"> · last check: {xc.last_error}</span>{/if}
+			</p>
+		{/if}
 
 		<div class="flex flex-wrap gap-1">
 			{#each tickers as t (t)}
@@ -216,14 +270,31 @@
 				<p class="text-sm text-slate-500">No watched tickers yet.</p>
 			{/each}
 		</div>
+		{#if overview?.excluded?.length}
+			<p class="flex flex-wrap items-center gap-1 text-xs text-slate-500">
+				Not listened to:
+				{#each overview.excluded as t (t)}
+					<span class="pill">
+						{t}
+						<button type="button" class="ml-1 text-sky-300 hover:underline" disabled={busy}
+							onclick={() => setExcluded(t, false)}>listen again</button>
+					</span>
+				{/each}
+			</p>
+		{/if}
 
 		{#if selected}
 			{@const d = detail}
 			<div class="grid gap-4 md:grid-cols-3">
 				<section class="card space-y-2 p-3 md:col-span-1">
-					<h3 class="text-sm font-semibold text-slate-200">
-						{selected}
-						<span class="font-normal text-slate-500">{d?.company && d.company !== selected ? d.company : ''}</span>
+					<h3 class="flex items-baseline gap-2 text-sm font-semibold text-slate-200">
+						<span>
+							{selected}
+							<span class="font-normal text-slate-500">{d?.company && d.company !== selected ? d.company : ''}</span>
+						</span>
+						<button type="button" class="ml-auto text-xs font-normal text-rose-300 hover:underline" disabled={busy}
+							title="never watch this ticker in the listeners, even on a watchlist or RQ"
+							onclick={() => selected && setExcluded(selected, true)}>stop listening</button>
 					</h3>
 					<h4 class="text-xs tracking-wide text-slate-400 uppercase">Today's story</h4>
 					{#each d?.story ?? [] as line, i (i)}
@@ -294,6 +365,32 @@
 									{#if st?.latency_s}<span class="text-slate-500"> · {st.latency_s.toFixed(1)}s</span>{/if}
 									{#if st?.cost_usd}<span class="text-slate-500"> · ${st.cost_usd.toFixed(4)}</span>{/if}
 								</p>
+								{#if st && LLM_STEPS[openStep[it.id]]}
+									{@const lc = llmCalls[it.id]}
+									{#if lc === undefined}
+										<button type="button" class="btn text-xs" onclick={() => loadLlm(it)}>Show prompt &amp; response</button>
+									{:else if lc === 'loading'}
+										<p class="text-xs text-slate-500">Loading the LLM calls…</p>
+									{:else if !Array.isArray(lc)}
+										<p class="text-xs text-rose-300">{lc.error}</p>
+									{:else if !lc.length}
+										<p class="text-xs text-slate-500">No saved LLM call for this item (calls are saved from 2026-12-22 on).</p>
+									{:else}
+										{#each callsForStep(lc, openStep[it.id]) as c, i (i)}
+											<div class="space-y-1 rounded border border-slate-700/50 p-2 text-xs">
+												<p class="text-slate-400">
+													{c.stage} · {c.backend} · {c.model}
+													{#if c.cost_usd}· ${Number(c.cost_usd).toFixed(4)}{/if}
+													{#if c.error}<span class="text-rose-300"> · {c.error}</span>{/if}
+												</p>
+												<p class="text-slate-500">Prompt</p>
+												<pre class="llm-io">{c.prompt ?? '—'}</pre>
+												<p class="text-slate-500">Response</p>
+												<pre class="llm-io">{c.response ?? '—'}</pre>
+											</div>
+										{/each}
+									{/if}
+								{/if}
 							{/if}
 						</div>
 					{:else}
@@ -399,6 +496,16 @@
 		color: #bbf7d0;
 		border-color: rgba(34, 197, 94, 0.45);
 		background: rgba(34, 197, 94, 0.12);
+	}
+	.llm-io {
+		max-height: 16rem;
+		overflow: auto;
+		white-space: pre-wrap;
+		word-break: break-word;
+		color: rgb(203 213 225);
+		background: rgb(15 23 42 / 0.6);
+		padding: 0.4rem;
+		border-radius: 0.25rem;
 	}
 	.chip .dot {
 		width: 0.45rem;

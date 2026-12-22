@@ -41,13 +41,14 @@ Steps, each a ``models.Step`` on the item's ``FlowItem``, saved after every step
    ``same_move_min`` → outcome ``repeat``, linked (``data.same_move_of``). Text only —
    Stage 1 never trades; nothing here imports plays / paper / a broker.
 
-**Off-hours hold** ("pending_open"): an item that passes its verdict while the 1-min
-bars don't exist (20:00–04:00 ET, weekends, holidays — ``hours.MarketHours``) waits
-for the next session start (04:00 ET); its stock window then runs ``HELD_WINDOW_S``
-against the last close before the item (the tape's last price when it was heard),
-with the premarket big thresholds (options are closed at 04:00). Its story line stays
-live (carried over the ET day roll, not spent while the market is shut). Freshness
-was judged when it was heard. Grading follows from the release.
+**Listening window, no overnight holds** (owner, 2026-12-22): items are heard only
+inside ``listen_start`` → ``listen_end`` ET on trading days (``deps.in_window``); one
+that reaches the analyst outside it is not heard (counted ``outside_window``, never
+judged or saved). The window lies inside the hours the 1-min bars exist, so the old
+off-hours hold ("pending_open": wait for 04:00) is gone from the flow; an item that
+somehow passes its verdict while the market is shut is closed ``unconfirmed``
+("session ended"). Old saved holds are closed by the service (``close_stale``).
+``reset_day()`` clears everything the day built (the service's closeout).
 
 *Options items* (the reverse ear, ``listeners/options_flow``) start like tape items with
 a grounded ``why`` (its own small daily budget, ``flow_why_daily``); with no public
@@ -81,6 +82,7 @@ from app.path_a.listen.listeners.tape import (ET as TAPE_ET, REG_CLOSE_T, REG_OP
                                               stock_confirms)
 from app.path_a.listen.market import (is_regular_hours, options_confirms, options_contradicts,
                                       pick_entry)
+from app.path_a.listen.llm import CURRENT_ITEM
 from app.path_a.listen.models import (FlowItem, RawItem, Step, StoryLine, Verdict, flow_id,
                                       item_row)
 from app.path_a.listen.ports import JudgeLLM, OptionSnap, OptionsSource, TapeSource
@@ -96,7 +98,6 @@ QUEUE_MAX = 500
 RELATED_MAX = 10
 TAPE_WHY_LOOKBACK_MIN = 30
 QUIET_X = 1.5                       # momentum: bars below this × baseline = quiet
-HELD_WINDOW_S = 1800.0              # an off-hours item is watched this long from 04:00
 PASSES_KEPT = 12
 #: Items that come from the tape / the options-first ear (no text to judge): a grounded
 #: "why" replaces judge + verdict.
@@ -186,14 +187,6 @@ class DayStory:
                 and (direction is None or x.line.direction == direction)
                 and x.line.materiality >= min_materiality]
 
-    def carry(self, old: "DayStory", ids: set) -> None:
-        """Carry the lines (and seen headlines) of ``ids`` over from yesterday's story —
-        the off-hours items still waiting for the open."""
-        for x in old._lines:
-            if x.line.item_id in ids and self.line_for(x.line.item_id) is None:
-                self._lines.append(x)
-        self._seen.extend((sh, iid) for sh, iid in old._seen if iid in ids)
-
     def update_momentum(self, bars: Sequence[Any], now: datetime, quiet_min: float,
                         exempt: frozenset = frozenset()) -> None:
         """A live line is spent once every 1-min bar of the last ``quiet_min`` minutes
@@ -207,7 +200,7 @@ class DayStory:
         hid the 12:02 surge on Trump's remarks). A regular bar under a line whose
         baseline is premarket uses the regular session's own median from before the
         quiet window (not judged — stays live — until there are enough regular bars).
-        ``exempt`` lines (held for the open) are never spent here."""
+        ``exempt`` lines are never spent here."""
         start = now - timedelta(minutes=quiet_min)
         own: dict[bool, Optional[float]] = {}
 
@@ -258,8 +251,8 @@ class AnalystDeps:
     is_regular: Callable[[datetime], bool] = is_regular_hours
     on_update: Optional[Callable[[FlowItem], None]] = None
     in_session: Callable[[datetime], bool] = DEFAULT_HOURS.in_session
-    next_open: Callable[[datetime], datetime] = DEFAULT_HOURS.next_open
     flow_whys: Optional["DailyBudget"] = None     # shared across analysts
+    in_window: Optional[Callable[[datetime], bool]] = None   # the listening window
 
 
 class DailyBudget:
@@ -298,7 +291,6 @@ class TickerAnalyst:
         self.dropped_full = 0
         self._task: Optional[asyncio.Task] = None
         self._children: set[asyncio.Task] = set()
-        self._held: dict[str, datetime] = {}          # item id → release time (04:00 ET)
         self._fires: deque[tuple[datetime, str, str, str]] = deque(maxlen=50)
 
     # ------------------------------------------------------------ lifecycle --
@@ -362,10 +354,35 @@ class TickerAnalyst:
     def _roll(self, now: datetime) -> None:
         d = et_day(now)
         if d != self.story.day:
-            old, self.story = self.story, DayStory(d)
-            if self._held:
-                self.story.carry(old, set(self._held))
+            self.story = DayStory(d)
             self.counters = {}
+
+    def reset_day(self) -> int:
+        """Forget the day (the service's closeout, and a new day's first start): the
+        queue, the items, the story, the counters, the same-move memory. Only while
+        stopped. → queued items dropped."""
+        n = 0
+        while True:
+            try:
+                self.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            self.queue.task_done()
+            n += 1
+        self.items.clear()
+        self.story = DayStory(et_day(self.d.clock()))
+        self.counters = {}
+        self._fires.clear()
+        self.dropped_full = 0
+        return n
+
+    def _open_window(self, now: datetime) -> bool:
+        if self.d.in_window is None:
+            return True
+        try:
+            return bool(self.d.in_window(now))
+        except Exception:                                         # noqa: BLE001
+            return False
 
     async def _saved_today(self, fid: str, now: datetime) -> bool:
         """True when the store already has this item from an earlier run today (a
@@ -406,10 +423,24 @@ class TickerAnalyst:
         return out[:RELATED_MAX]
 
     async def process(self, item: RawItem) -> FlowItem:
+        """Run one item; every LLM call made for it (here and in the confirm / hold
+        tasks it spawns, which copy the context) is saved with its id."""
+        tok = CURRENT_ITEM.set(flow_id(self.ticker, item.platform, item.item_key))
+        try:
+            return await self._process(item)
+        finally:
+            CURRENT_ITEM.reset(tok)
+
+    async def _process(self, item: RawItem) -> FlowItem:
         now = self.d.clock()
         self._roll(now)
         s = self.d.settings()
         fid = flow_id(self.ticker, item.platform, item.item_key)
+        if not self._open_window(now):
+            # outside the listening window nothing is heard: no step, no LLM, no row
+            self.counters["outside_window"] = self.counters.get("outside_window", 0) + 1
+            return FlowItem(id=fid, ticker=self.ticker, day=et_day(now), item=item,
+                            outcome="dropped")
         prior = next((x for x in self.items if x.id == fid and x.day == et_day(now)), None)
         if prior is not None:
             return prior                    # already handled today (e.g. desk + router)
@@ -455,17 +486,12 @@ class TickerAnalyst:
             if not flow_lead:
                 f.verdict, f.direction = v, v.direction
             if not open_now:
+                # no 1-min bars now: nothing is held overnight (owner, 2026-12-22)
                 current = "stock"
-                until = self.d.next_open(now)
-                ref = self.d.tape.last_price(self.ticker)
-                self._step(f, "stock", None,
-                           "pending_open: the market is shut — the stock window opens "
-                           f"{until.astimezone(ET).strftime('%a %b %d %H:%M')} ET",
-                           {"pending_open": until.isoformat(), "ref_close": ref})
-                self._held[f.id] = until
+                self._step(f, "stock", None, "session ended: the market is shut — "
+                           "nothing is held overnight")
+                self._finish(f, "unconfirmed")
                 await self._save(f)
-                self._spawn(self._hold(f, v, until, ref, flow_lead),
-                            f"pa.hold.{self.ticker}")
                 return f
             pre: Optional[OptionSnap] = None
             since = item.published_at or item.heard_at
@@ -488,24 +514,6 @@ class TickerAnalyst:
             return bool(self.d.in_session(now))
         except Exception:                                         # noqa: BLE001
             return True
-
-    async def _hold(self, f: FlowItem, v: Verdict, until: datetime, ref: Optional[float],
-                    flow_lead: bool) -> None:
-        """The off-hours hold: sleep to the next session start, then watch."""
-        try:
-            while True:
-                wait = (until - self.d.clock()).total_seconds()
-                if wait <= 0:
-                    break
-                await self.d.sleep(min(wait, 3600.0))
-            self._roll(self.d.clock())          # the new day's story keeps this line
-            f.steps = [x for x in f.steps
-                       if not (x.name == "stock" and (x.data or {}).get("pending_open"))]
-            if self.d.grader is not None:
-                self.d.grader.track(f, start=until)
-            await self._confirm(f, v, None, flow_lead=flow_lead, start=until, ref_close=ref)
-        finally:
-            self._held.pop(f.id, None)
 
     def _filter(self, f: FlowItem, now: datetime, s: ListenSettings) -> bool:
         it = f.item
@@ -721,15 +729,13 @@ class TickerAnalyst:
         return None
 
     async def _confirm(self, f: FlowItem, v: Verdict, pre: Optional[OptionSnap], *,
-                       flow_lead: bool = False, start: Optional[datetime] = None,
-                       ref_close: Optional[float] = None) -> None:
+                       flow_lead: bool = False) -> None:
         s = self.d.settings()
         current = "stock"
         try:
-            held = start is not None
-            since = start if held else (f.item.published_at or f.item.heard_at)
-            t0 = start if held else f.item.heard_at
-            window = max(s.confirm_window_s, HELD_WINDOW_S) if held else s.confirm_window_s
+            since = f.item.published_at or f.item.heard_at
+            t0 = f.item.heard_at
+            window = s.confirm_window_s
             deadline = t0 + timedelta(seconds=window)
             big_x, big_m = big_thresholds(s)
             pre_x, pre_m = big_thresholds(s, premarket=True)
@@ -742,20 +748,15 @@ class TickerAnalyst:
                 checks += 1
                 current = "stock"
                 now = self.d.clock()
-                bars = self.d.tape.bars(self.ticker)
-                if held:                     # off-hours hold: only a big gap move counts
-                    ok_s, why_s, data_s = big_confirm(bars, since, v.direction, now,
-                                                      ref_close=ref_close, **big_kw)
-                    big = ok_s
-                else:
-                    ok_s, why_s, data_s = stock_confirms(bars, since, v.direction,
-                                                         s.volume_surge_x, s.move_min_pct,
-                                                         min_regular=int(s.min_regular_bars))
-                    big = False
-                    if ok_s and data_s.get("baseline") != "open":
-                        big, big_why, _bd = big_confirm(bars, since, v.direction, now,
-                                                        **big_kw)
-                        data_s = {**data_s, "big_check": big_why[:160]}
+                # only bars inside the window are judged (review batch 6, MED 1)
+                bars = [b for b in self.d.tape.bars(self.ticker) if b.ts < deadline]
+                ok_s, why_s, data_s = stock_confirms(bars, since, v.direction,
+                                                     s.volume_surge_x, s.move_min_pct,
+                                                     min_regular=int(s.min_regular_bars))
+                big = False
+                if ok_s and data_s.get("baseline") != "open":
+                    big, big_why, _bd = big_confirm(bars, since, v.direction, now, **big_kw)
+                    data_s = {**data_s, "big_check": big_why[:160]}
                 current = "options"
                 ok_o, why_o, data_o, contradict, snap_now = await self._options_read(
                     v, since, pre, now, ok_s)
@@ -781,13 +782,10 @@ class TickerAnalyst:
             data_s = {**data_s, "checks": checks, "big": big,
                       "confirm_s": round((now - t0).total_seconds(), 1),
                       "passes": passes[-PASSES_KEPT:]}
-            if held:
-                data_s["held_from"] = t0.isoformat()
             if not ok_s:
                 why_s = f"{why_s} (window {window:g} s)"
             self._step(f, "stock", ok_s, why_s, data_s)
-            self.story.update_momentum(bars, now, s.momentum_quiet_min,
-                                       frozenset(self._held) - {f.id})
+            self.story.update_momentum(bars, now, s.momentum_quiet_min)
             await self._save(f)
 
             current = "options"
@@ -840,7 +838,7 @@ class TickerAnalyst:
         now = self.d.clock()
         self._roll(now)
         self.story.update_momentum(self.d.tape.bars(self.ticker), now,
-                                   self.d.settings().momentum_quiet_min, frozenset(self._held))
+                                   self.d.settings().momentum_quiet_min)
 
     def has_news_today(self) -> bool:
         """News (not the tape / options ears) past the filter today, or a live story
@@ -858,5 +856,4 @@ class TickerAnalyst:
                 "day": self.story.day.isoformat(), "story": self.story.public(),
                 "items": [item_row(x) for x in reversed(items)],
                 "counters": dict(self.counters), "queue": self.queue.qsize(),
-                "dropped_full": self.dropped_full, "confirming": len(self._children),
-                "held": len(self._held)}
+                "dropped_full": self.dropped_full, "confirming": len(self._children)}

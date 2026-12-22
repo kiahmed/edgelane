@@ -1,9 +1,18 @@
-"""Persistence for the listeners: pa_sources and pa_listen_items (migration 0057).
+"""Persistence for the listeners: pa_sources and pa_listen_items (migration 0057); the
+day's closeout summary is a pa_runs row (0055: ticker '*', stage ``listen_closeout``,
+``detail.day``); the exclude list is its OWN simmer_engine_settings row (section
+``path_a_listen_exclude``, ``{"tickers": [...]}``) — writing it never touches the
+path_a_listen row (its ``enabled`` kill switch).
+
+Supabase answers at most 1,000 rows per request: the bulk reads page with
+offset / limit ``PAGE`` until a short page comes back.
 
 ``client`` is ``app.supabase_admin`` or a fake with the same helpers. Never
 raises: a failed call logs and returns the default (None / False / [])."""
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import math
 from datetime import date, datetime, timezone
@@ -14,9 +23,16 @@ from app.path_a.listen.models import FlowItem, SourceRow, item_row
 log = logging.getLogger("edgelane.path_a.listen.store")
 
 SOURCES = "pa_sources"
+LLM_CALLS = "pa_llm_calls"
 ITEMS = "pa_listen_items"
 X_USAGE = "pa_x_usage"
+RUNS = "pa_runs"
+CLOSEOUT_STAGE = "listen_closeout"
+SETTINGS_TABLE = "simmer_engine_settings"
+EXCLUDE_SECTION = "path_a_listen_exclude"
 MAX_LIST = 500
+PAGE = 1000                      # Supabase's per-response row cap
+MAX_PAGES = 50
 
 
 def _eq(v: Any) -> str:
@@ -50,6 +66,25 @@ def source_from_row(r: dict) -> Optional[SourceRow]:
 class ListenStore:
     def __init__(self, client: Any):
         self._c = client
+        self._exclude_lock = asyncio.Lock()     # one read-modify-write of the exclude row
+
+    async def _paged(self, what: str, table: str, *, filters: dict, order: str,
+                     select: str = "*", limit: int = PAGE * MAX_PAGES) -> Optional[list[dict]]:
+        """Every matching row, ``PAGE`` at a time until a short page (or ``limit``).
+        None = a page failed (never a partial list)."""
+        out: list[dict] = []
+        offset = 0
+        while offset < limit:
+            n = min(PAGE, limit - offset)
+            rows = await self._guard(what, lambda o=offset, n=n: self._c.select_many(
+                table, select=select, filters=filters, order=order, limit=n, offset=o), None)
+            if rows is None:
+                return None
+            out.extend(r for r in rows if isinstance(r, dict))
+            if len(rows) < n:
+                break
+            offset += n
+        return out
 
     async def _guard(self, what: str, make, default):
         try:
@@ -123,6 +158,22 @@ class ListenStore:
             return None
         return out if out is not None and math.isfinite(out) else None
 
+    async def stage_spend_since(self, ts: datetime, stage_like: str) -> Optional[float]:
+        """Sum of pa_llm_calls.cost_usd for stages LIKE ``stage_like`` since ``ts``
+        (e.g. the grounded source maps' daily budget). None = read failed."""
+        res = await self._guard("stage_spend_since", lambda: self._c._rpc(
+            "pa_llm_spend_since_stage", {"p_since": ts.isoformat(),
+                                         "p_stage_like": stage_like}), None)
+        if isinstance(res, list):
+            res = res[0] if res else 0
+            if isinstance(res, dict):
+                res = next(iter(res.values()), 0)
+        try:
+            out = float(res) if res is not None else None
+        except (TypeError, ValueError):
+            return None
+        return out if out is not None and math.isfinite(out) else None
+
     async def mark_source_built(self, ticker: str, built_at_iso: str) -> bool:
         return bool(await self._guard("mark_source_built", lambda: self._c.update_rows(
             SOURCES, {"ticker": _eq(ticker.upper()), "origin": "eq.auto"},
@@ -168,6 +219,103 @@ class ListenStore:
             filters["day"] = _eq(day.isoformat())
         elif since_day:
             filters["day"] = f"gte.{since_day.isoformat()}"
-        return await self._guard("items", lambda: self._c.select_many(
-            ITEMS, filters=filters or None, order="heard_at.desc",
-            limit=max(1, min(int(limit), MAX_LIST * 10))), None)
+        return await self._paged("items", ITEMS, filters=filters, order="heard_at.desc,id.asc",
+                                 limit=max(1, min(int(limit), PAGE * MAX_PAGES)))
+
+    async def pending_items(self, since_day: date,
+                            limit: int = PAGE * MAX_PAGES) -> Optional[list[dict]]:
+        """Items still ``pending`` since ``since_day`` (all pages; the start's stale
+        close and the closeout read every one before closing any). None = read failed."""
+        return await self._paged(
+            "pending_items", ITEMS,
+            filters={"outcome": "eq.pending", "day": f"gte.{since_day.isoformat()}"},
+            order="heard_at.asc,id.asc", limit=max(1, int(limit)))
+
+    # ----------------------------------------------------------- LLM calls --
+
+    async def llm_calls(self, item_id: str, limit: int = 20) -> Optional[list[dict]]:
+        """The LLM calls saved for one flow item (prompt + raw response in ``detail``),
+        oldest first. None = read failed."""
+        return await self._guard("llm_calls", lambda: self._c.select_many(
+            LLM_CALLS, select="ts,stage,backend,model,prompt_version,cost_usd,latency_s,"
+                              "error,detail",
+            filters={"detail->>item_id": _eq(item_id)}, order="ts.asc",
+            limit=max(1, min(int(limit), 50))), None)
+
+
+    # -------------------------------------------------------- the closeout --
+
+    async def close_pending(self, row: dict, reason: str, at: datetime, *,
+                            cut_by_close: bool = False) -> bool:
+        """A still-``pending`` item → ``unconfirmed`` with a closing decision step. Only
+        if it is still pending (a row settled meanwhile is left alone). ``cut_by_close``:
+        heard too near the window's end to finish its confirm — the report counts it
+        apart from failed confirms."""
+        steps = [st for st in (row.get("steps") or []) if isinstance(st, dict)]
+        steps.append({"name": "decision", "ok": False, "reason": reason[:300],
+                      "at": at.isoformat(),
+                      "data": {"tier": None, "session_ended": True,
+                               "cut_by_close": bool(cut_by_close)},
+                      "cost_usd": 0.0, "latency_s": None})
+        return bool(await self._guard("close_pending", lambda: self._c.update_rows(
+            ITEMS, {"id": _eq(row.get("id")), "outcome": "eq.pending"},
+            {"outcome": "unconfirmed", "steps": steps}), False))
+
+    async def closeout_for(self, day: date) -> Optional[list[dict]]:
+        """The day's closeout row(s) ([] = not closed out yet). None = read failed."""
+        return await self._guard("closeout_for", lambda: self._c.select_many(
+            RUNS, select="id,started_at,output,detail",
+            filters={"stage": _eq(CLOSEOUT_STAGE), "detail->>day": _eq(day.isoformat())},
+            limit=1), None)
+
+    async def save_closeout(self, day: date, summary: dict, started: datetime,
+                            finished: datetime) -> bool:
+        return bool(await self._guard("save_closeout", lambda: self._c.insert_row(
+            RUNS, {"ticker": "*", "stage": CLOSEOUT_STAGE, "started_at": started.isoformat(),
+                   "finished_at": finished.isoformat(), "status": "ok", "output": summary,
+                   "detail": {"day": day.isoformat()}}), False))
+
+    async def closeouts(self, since_day: date, limit: int = 90) -> Optional[list[dict]]:
+        """The closeout summaries since ``since_day``, newest first. None = read failed."""
+        return await self._guard("closeouts", lambda: self._c.select_many(
+            RUNS, select="started_at,output,detail",
+            filters={"stage": _eq(CLOSEOUT_STAGE),
+                     "started_at": f"gte.{since_day.isoformat()}"},
+            order="started_at.desc", limit=max(1, min(int(limit), 365))), None)
+
+    # ------------------------------------------------------------ exclude --
+
+    async def exclude_list(self) -> Optional[list[str]]:
+        """The ``path_a_listen_exclude`` row's tickers ([] = no row yet). None = the
+        read failed or the row is malformed (the caller keeps its last good list)."""
+        rows = await self._guard("exclude_read", lambda: self._c.select_many(
+            SETTINGS_TABLE, filters={"section": _eq(EXCLUDE_SECTION)}, limit=1), None)
+        if rows is None:
+            return None
+        if not rows:
+            return []
+        raw = rows[0].get("settings") if isinstance(rows[0], dict) else None
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                return None
+        if not isinstance(raw, dict) or not isinstance(raw.get("tickers"), list):
+            return None
+        from app.path_a.listen.settings import _exclude
+        return list(_exclude(raw["tickers"], []))
+
+    async def set_excluded(self, ticker: str, excluded: bool) -> Optional[list[str]]:
+        """Add / remove ``ticker`` in the exclude row (an upsert on section — the
+        path_a_listen row is never written). → the new list; None = not saved (a list
+        that can't be read is never overwritten)."""
+        t = ticker.strip().upper()
+        async with self._exclude_lock:
+            cur = await self.exclude_list()
+            if cur is None:
+                return None
+            new = sorted(set(cur) - {t} | ({t} if excluded else set()))
+            ok = await self._guard("exclude_write", lambda: self._c.upsert_row(
+                SETTINGS_TABLE, {"section": EXCLUDE_SECTION, "settings": {"tickers": new}},
+                "section"), False)
+            return new if ok else None

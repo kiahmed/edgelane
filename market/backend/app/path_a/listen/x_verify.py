@@ -163,8 +163,10 @@ class Check:
 
 class HandleVerifier:
     def __init__(self, lookup: Lookup, store: Any, *,
-                 clock: Callable[[], datetime] = _utcnow, cache_days: float = CACHE_DAYS):
+                 clock: Callable[[], datetime] = _utcnow, cache_days: float = CACHE_DAYS,
+                 reason: Callable[[], Optional[str]] = lambda: None):
         self._lookup = lookup
+        self._reason = reason            # why the lookup gave nothing (cap vs API error)
         self.store = store
         self._clock = clock
         self.cache_days = cache_days
@@ -219,9 +221,14 @@ class HandleVerifier:
                     break
                 got = await self._lookup(need[i:i + BATCH])
                 if got is None:
-                    out["stopped"] = "lookup failed or X cap reached"
+                    try:
+                        why = self._reason()
+                    except Exception:                             # noqa: BLE001
+                        why = None
+                    out["stopped"] = why or "X lookup gave nothing (no reason reported)"
                     self.last_error = out["stopped"]
                     break
+                self.last_error = None
                 now = self._clock()
                 for h in need[i:i + BATCH]:
                     self._cache[h] = Check(user=got.get(h), at=now)

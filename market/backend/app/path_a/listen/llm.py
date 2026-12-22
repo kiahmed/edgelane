@@ -27,6 +27,10 @@ upper-bound estimate before it is sent and settles at the real cost (OpenRouter
 returns ``usage.cost`` on every response). Each call is also offered to an optional
 async ``record`` callable (a pa_llm_calls row); a failing recorder never matters.
 
+Listening window (owner, 2026-12-22): with ``window_open`` given, every request —
+OpenRouter free / paid, Gemini extract, grounded search — first asks it; closed →
+error ``CLOSED`` and nothing is sent or billed.
+
 Never raises out of judge / verdict / why / free_json / grounded_json. Keys never logged.
 """
 from __future__ import annotations
@@ -36,6 +40,7 @@ import json
 import logging
 import re
 import time as _time
+from contextvars import ContextVar
 from datetime import date, datetime, timezone
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
@@ -46,6 +51,36 @@ from app.path_a.listen.models import RawItem, Step, StoryLine, Verdict
 from app.path_a.listen.ports import WhyResult
 from app.path_a.listen.settings import ListenSettings
 from app.path_a.prompts import to_et
+
+#: The flow item an LLM call is made for (set by the analyst / desk around each item)
+#: — saved with the call so the page can show its prompt and response.
+CURRENT_ITEM: ContextVar[Optional[str]] = ContextVar("pa_listen_item", default=None)
+IO_MAX_CHARS = 4000
+#: the stages routed free → paid → Gemini (the LLM pill's "fallback" counts only these)
+_ROUTED_STAGES = ("listen_judge", "listen_verdict", "listen_desk")
+#: The error every LLM entry point returns outside the listening window (no call sent).
+CLOSED = "listening window closed"
+
+
+def _dump(v: Any) -> str:
+    if isinstance(v, str):
+        return v
+    try:
+        return json.dumps(v, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def io_detail(prompt: Optional[str], response: Optional[str]) -> Optional[dict]:
+    """pa_llm_calls.detail: the prompt and raw response (each ≤ 4,000 chars) and the
+    flow item the call served (owner review 2026-12-22: "show me a prompt and the
+    response it got"). None when there is nothing to keep."""
+    item = CURRENT_ITEM.get()
+    if prompt is None and response is None and item is None:
+        return None
+    return {"prompt": None if prompt is None else str(prompt)[:IO_MAX_CHARS],
+            "response": None if response is None else str(response)[:IO_MAX_CHARS],
+            "item_id": item}
 
 log = logging.getLogger("edgelane.path_a.listen.llm")
 
@@ -276,8 +311,13 @@ class TieredLLM:
                  clock: Callable[[], datetime] = _utcnow,
                  monotonic: Callable[[], float] = _time.monotonic,
                  sleep=asyncio.sleep,
-                 spend_reader: Optional[Callable[[datetime], Awaitable[Optional[float]]]] = None):
+                 spend_reader: Optional[Callable[[datetime], Awaitable[Optional[float]]]] = None,
+                 window_open: Optional[Callable[[], bool]] = None):
         self._settings = settings
+        # The listening window (owner, 2026-12-22): outside it no LLM call is sent at
+        # all — desk, judge, verdict, why, source maps. Checked before every request.
+        self._window_open = window_open
+        self.refused_closed = 0
         # Restart safety (review MED 3): with a reader, billed calls (paid tier,
         # Gemini) wait until today's listen spend is read back from pa_llm_calls.
         # Free-tier calls cost nothing and never wait.
@@ -298,6 +338,32 @@ class TieredLLM:
         self._calls_day: Optional[date] = None
         self.calls_today = 0
         self.errors = 0
+        # health (owner review 2026-12-22: the page showed "LLM ?"): which backend
+        # answered last, and when the paid OpenRouter tier last refused the account
+        self.last_ok: Optional[str] = None          # "free" | "paid" | "gemini"
+        self.last_ok_at: Optional[float] = None
+        self._paid_refused_at: Optional[float] = None
+
+    def _closed(self) -> Optional[str]:
+        """"listening window closed" when no call may be sent now, else None."""
+        if self._window_open is None:
+            return None
+        try:
+            open_ = bool(self._window_open())
+        except Exception:                                         # noqa: BLE001
+            open_ = False
+        if open_:
+            return None
+        self.refused_closed += 1
+        return CLOSED
+
+    def _ok(self, backend: str, stage: str = "") -> None:
+        """Remember who answered a judge / verdict / desk call. ``why`` and grounded
+        source maps always use Gemini by design — they don't make the pill say
+        "fallback" (review batch 6, LOW 6)."""
+        if stage and not stage.startswith(_ROUTED_STAGES):
+            return
+        self.last_ok, self.last_ok_at = backend, self._mono()
 
     def __repr__(self) -> str:
         return f"TieredLLM(openrouter={self.openrouter.has_key}, gemini={self.gemini is not None})"
@@ -356,12 +422,13 @@ class TieredLLM:
 
     def _row(self, *, ticker: str, stage: str, priority: str, backend: str, model: str,
              tokens: dict, searches: int, cost: float, latency: float,
-             error: Optional[str]) -> dict:
+             error: Optional[str], prompt: Optional[str] = None,
+             response: Optional[str] = None) -> dict:
         return {"ts": self._clock().isoformat(), "ticker": ticker, "stage": stage,
                 "priority": priority, "prompt_version": prompts.PROMPT_VERSION,
                 "backend": backend, "model": model, "tokens": tokens, "searches": searches,
                 "cost_usd": round(cost, 6), "latency_s": round(latency, 3), "error": error,
-                "detail": None}
+                "detail": io_detail(prompt, response)}
 
     def _step(self, name: str, ok: Optional[bool], reason: str, *, data: Optional[dict] = None,
               cost: float = 0.0, latency: Optional[float] = None) -> Step:
@@ -424,6 +491,9 @@ class TieredLLM:
             provider = {"data_collection": s.llm.data_collection, "sort": "price",
                         "max_price": {"prompt": s.llm.paid_max_price_prompt,
                                       "completion": s.llm.paid_max_price_completion}}
+        closed = self._closed()
+        if closed is not None:
+            return None, closed, 0.0
         token: Optional[int] = None
         if tier != "free":                        # free models cost nothing: never capped
             gate = await self._billed_gate()
@@ -451,7 +521,8 @@ class TieredLLM:
             self.errors += 1
             await self._rec(self._row(ticker=ticker, stage=stage, priority=priority,
                                       backend="openrouter", model=label, tokens={}, searches=0,
-                                      cost=billed, latency=self._mono() - t0, error=e.kind))
+                                      cost=billed, latency=self._mono() - t0, error=e.kind,
+                                      prompt=f"{system}\n\n{user}", response=f"error: {e.kind}"))
             if tier == "free" and e.kind == "rate_limited":
                 raise
             code = re.match(r"HTTP (\d{3})", e.detail or "")
@@ -463,13 +534,16 @@ class TieredLLM:
             self.errors += 1
             await self._rec(self._row(ticker=ticker, stage=stage, priority=priority,
                                       backend="openrouter", model=label, tokens={}, searches=0,
-                                      cost=est, latency=self._mono() - t0, error="timeout"))
+                                      cost=est, latency=self._mono() - t0, error="timeout",
+                                      prompt=f"{system}\n\n{user}", response="error: timeout"))
             return None, f"{tier} tier error: timeout", est
         cost = r.cost_usd if r.cost_usd is not None else est
         self.ledger.settle(token, cost, self._clock())
+        self._ok(tier, stage)
         await self._rec(self._row(ticker=ticker, stage=stage, priority=priority,
                                   backend="openrouter", model=r.model, tokens=r.tokens,
-                                  searches=0, cost=cost, latency=self._mono() - t0, error=None))
+                                  searches=0, cost=cost, latency=self._mono() - t0, error=None,
+                                  prompt=f"{system}\n\n{user}", response=r.text))
         return r, None, cost
 
     async def _or_raw(self, tier: str, system: str, user: str, *, ticker: str, stage: str,
@@ -478,6 +552,9 @@ class TieredLLM:
                       ) -> tuple[Optional[ORResult], Optional[str], float]:
         """Free tier: chunk by chunk, a 429 tries the next chunk; every chunk 429 →
         raises _FreeBusy (and cools the tier off). Paid tier: one request."""
+        closed = self._closed()
+        if closed is not None:
+            return None, closed, 0.0
         s = self._s()
         if tier == "paid":
             return await self._or_once("paid", list(s.llm.paid_models), system, user,
@@ -516,6 +593,9 @@ class TieredLLM:
         """→ (raw extract data|None, error|None, cost, model)."""
         if self.gemini is None:
             return None, "no llm", 0.0, ""
+        closed = self._closed()
+        if closed is not None:
+            return None, closed, 0.0, str(getattr(self.gemini, "model", "gemini"))
         gate = await self._billed_gate()
         if gate is not None:
             return None, gate, 0.0, str(getattr(self.gemini, "model", "gemini"))
@@ -541,13 +621,16 @@ class TieredLLM:
             self.errors += 1
             await self._rec(self._row(ticker=ticker, stage=stage, priority=priority,
                                       backend="gemini", model=model, tokens={}, searches=0,
-                                      cost=billed, latency=self._mono() - t0, error=kind))
+                                      cost=billed, latency=self._mono() - t0, error=kind,
+                                      prompt=prompt, response=f"error: {kind}"))
             return None, f"gemini error: {kind}", billed, model
         cost = research.call_cost_usd(model, ex.tokens or {})
         self.ledger.settle(token, cost, self._clock())
+        self._ok("gemini", stage)
         await self._rec(self._row(ticker=ticker, stage=stage, priority=priority,
                                   backend="gemini", model=model, tokens=ex.tokens or {},
-                                  searches=0, cost=cost, latency=self._mono() - t0, error=None))
+                                  searches=0, cost=cost, latency=self._mono() - t0, error=None,
+                                  prompt=prompt, response=_dump(ex.data)))
         return ex.data, None, cost, model
 
     # ------------------------------------------------------------- JudgeLLM
@@ -582,8 +665,11 @@ class TieredLLM:
         credits / 401-403 auth): Gemini answers instead, under the same daily cap —
         an account with no OpenRouter credits otherwise goes deaf after the free
         tier's 50 calls a day (replay, 2026-12-22)."""
-        return (self.gemini is not None and bool(err)
-                and ("(auth)" in err or "402" in err or "credits" in err.lower()))
+        bad = (self.gemini is not None and bool(err)
+               and ("(auth)" in err or "402" in err or "credits" in err.lower()))
+        if bad:
+            self._paid_refused_at = self._mono()
+        return bad
 
     async def judge(self, ticker: str, company: str, item: RawItem,
                     story: Sequence[StoryLine], now: datetime) -> tuple[Optional[Verdict], Step]:
@@ -714,6 +800,9 @@ class TieredLLM:
         """Grounded search → strict extract. → (data|None, error|None, cost, grounding)."""
         if self.gemini is None:
             return None, "no llm", 0.0, []
+        closed = self._closed()
+        if closed is not None:
+            return None, closed, 0.0, []
         gate = await self._billed_gate()
         if gate is not None:
             return None, gate, 0.0, []
@@ -754,14 +843,17 @@ class TieredLLM:
                 await self._rec(self._row(ticker=ticker, stage=stage, priority=priority,
                                           backend="gemini", model=model, tokens=tokens,
                                           searches=searches, cost=billed,
-                                          latency=self._mono() - t0, error=kind))
+                                          latency=self._mono() - t0, error=kind,
+                                          prompt=prompt, response=f"error: {kind}"))
                 return None, f"gemini error: {kind}", billed, []
             self.ledger.settle(token, cost, self._clock())
+            self._ok("gemini", stage)
             data = decode_json(ex.data)
             await self._rec(self._row(ticker=ticker, stage=stage, priority=priority,
                                       backend="gemini", model=model, tokens=tokens,
                                       searches=searches, cost=cost, latency=self._mono() - t0,
-                                      error=None if data is not None else "bad output"))
+                                      error=None if data is not None else "bad output",
+                                      prompt=prompt, response=f"{note.text}\n\n--- extract ---\n{_dump(ex.data)}"))
             if data is None:
                 self.errors += 1
                 return None, "bad llm output", cost, list(note.grounding)
@@ -829,10 +921,43 @@ class TieredLLM:
 
     # -------------------------------------------------------------- health
 
+    def state(self) -> tuple[str, str]:
+        """(state, detail) for the page's LLM pill:
+        up        OpenRouter (free / paid) answering as designed
+        fallback  free tier busy or out of quota and/or paid OpenRouter refused (no
+                  credits) — Gemini is answering instead, billed, under the cap
+        capped    today's listen spend reached the daily cap: billed calls refused
+        down      no backend configured, or nothing has answered today"""
+        now = self._clock()
+        spent, cap = self.ledger.spent(now), self._cap()
+        if not self.openrouter.has_key and self.gemini is None:
+            return "down", "no LLM key configured"
+        if cap > 0 and spent >= cap - 1e-6:
+            return "capped", f"daily cap reached (${spent:.2f} / ${cap:.2f}); free tier only"
+        recent = 3600.0
+        t = self._mono()
+        refused = self._paid_refused_at is not None and t - self._paid_refused_at < recent
+        if self.gemini is not None and (not self.openrouter.has_key or self.free_busy()
+                                        or refused or self.last_ok == "gemini"):
+            why = ("no OpenRouter key" if not self.openrouter.has_key else
+                   "free tier busy / out of today's quota" if self.free_busy() else
+                   "OpenRouter paid tier refused (no credits)" if refused else
+                   "Gemini answered last")
+            return "fallback", f"{why} — Gemini (billed) is answering"
+        if self.last_ok is None and self.calls_today and self.errors:
+            return "down", "no LLM call has succeeded today"
+        return "up", f"OpenRouter answering (last: {self.last_ok or 'none yet'})"
+
     def health(self) -> dict:
         now = self._clock()
         busy = max(0.0, self._free_busy_until - self._mono())
-        return {"openrouter": self.openrouter.has_key, "gemini": self.gemini is not None,
+        state, detail = self.state()
+        spent, cap = round(self.ledger.spent(now), 4), self._cap()
+        calls = self.calls_today if self._calls_day == to_et(now).date() else 0
+        return {"state": state,
+                "detail": f"{detail} · ${spent:.2f} / ${cap:.2f} today · {calls} calls",
+                "items_today": calls, "last_ok": self.last_ok,
+                "openrouter": self.openrouter.has_key, "gemini": self.gemini is not None,
                 "spent_today": round(self.ledger.spent(now), 4), "cap": self._cap(),
                 "free_busy_until": (datetime.fromtimestamp(now.timestamp() + busy,
                                                            tz=timezone.utc).isoformat()

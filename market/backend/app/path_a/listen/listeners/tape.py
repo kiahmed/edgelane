@@ -47,6 +47,7 @@ BASELINE_BARS = 20                  # median volume of the bars before = the bas
 MIN_BASELINE_BARS = 5               # fewer bars before than this → no baseline
 MOVE_BARS = 3                       # tape trigger: move over the last N finished bars
 TAPE_COOLDOWN_MIN = 15
+MAX_CATCH_UP_BARS = 10          # bars checked per poll at most (a long gap → newest 10)
 IDLE_SLEEP_S = 60.0
 BACKOFF_START_S = 60.0
 BACKOFF_MAX_S = 600.0
@@ -287,8 +288,13 @@ class TapePoller:
                  calendar: Any = None,
                  clock: Callable[[], datetime] = utcnow,
                  sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-                 monotonic: Callable[[], float] = _time.monotonic):
+                 monotonic: Callable[[], float] = _time.monotonic,
+                 focus: Optional[Callable[[], Sequence[str]]] = None):
         self._fetch = fetch
+        # Tiers (review MED, batch 4+5): focus names (live story / news today, RQ,
+        # desk on-demand) every cycle; the rest every ``tape_slow_poll_s``.
+        self._focus = focus
+        self._cycle = 0
         self._settings = settings
         self._calendar = calendar
         self._clock = clock
@@ -299,6 +305,7 @@ class TapePoller:
         self._day: Optional[date] = None
         self._last_emit: dict[str, datetime] = {}       # ticker → bar time of last tape item
         self._emitted: set[str] = set()
+        self._checked_to: dict[str, datetime] = {}      # ticker → newest bar checked
         self._backoff_until = 0.0
         self._backoff_s = BACKOFF_START_S
         self._sem = asyncio.Semaphore(MAX_CONCURRENCY)
@@ -352,6 +359,7 @@ class TapePoller:
             self._bars.clear()
             self._last_emit.clear()
             self._emitted.clear()
+            self._checked_to.clear()
         return d
 
     async def run(self, emit: Emit) -> None:
@@ -386,10 +394,27 @@ class TapePoller:
                 log.warning("path_a.listen tape: cycle failed: %s", type(e).__name__)
                 await self._sleep(IDLE_SLEEP_S)
 
-    async def poll_cycle(self, emit: Emit, interval: float) -> None:
-        """One pass over every ticker, request starts spread across ``interval``."""
-        day = self._roll_day(self._clock())
+    def cycle_symbols(self, interval: float) -> tuple[str, ...]:
+        """This cycle's tickers: every focus name, plus the slice of the rest whose
+        turn it is (each non-focus name once per ``tape_slow_poll_s``)."""
         syms = self._symbols
+        if self._focus is None:
+            return syms
+        try:
+            want = {str(t).upper() for t in (self._focus() or ())}
+        except Exception:                                         # noqa: BLE001
+            return syms
+        fast = [t for t in syms if t in want]
+        slow = [t for t in syms if t not in want]
+        n = max(1, int(round(float(self._settings().tape_slow_poll_s) / max(1.0, interval))))
+        turn = self._cycle % n
+        return tuple(fast + [t for i, t in enumerate(slow) if i % n == turn])
+
+    async def poll_cycle(self, emit: Emit, interval: float) -> None:
+        """One pass over this cycle's tickers, request starts spread across ``interval``."""
+        day = self._roll_day(self._clock())
+        syms = self.cycle_symbols(interval)
+        self._cycle += 1
         gap = interval / max(1, len(syms)) * 0.9
         tasks = []
         for i, sym in enumerate(syms):
@@ -401,6 +426,23 @@ class TapePoller:
             tasks.append(asyncio.create_task(self._poll_one(sym, day, emit)))
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def refresh_bars(self, sym: str) -> bool:
+        """One price read for ``sym`` (grading follow-ups after the listening window
+        closed): today's bars into the cache — nothing is checked or emitted. → read?"""
+        sym = sym.upper()
+        day = self._roll_day(self._clock())
+        try:
+            self.calls += 1
+            bars = await self._fetch(sym, day)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                                    # noqa: BLE001
+            log.warning("path_a.listen tape: price read %s failed: %s", sym, type(e).__name__)
+            return False
+        if bars:
+            self._bars[sym] = list(bars)
+        return bool(bars)
 
     async def _poll_one(self, sym: str, day: date, emit: Emit) -> None:
         try:
@@ -428,12 +470,25 @@ class TapePoller:
         await self._check(sym, emit)
 
     async def _check(self, sym: str, emit: Emit) -> None:
+        """Every finished bar since this ticker's last check (review batch 6, MED 2: a
+        slow-tier name polled every 120 s otherwise skipped every other bar). The
+        first check of a ticker today looks at the newest finished bar only."""
         now = self._clock()
         s = self._settings()
         done = finished_bars(self._bars.get(sym, ()), now)
-        hit = detect_surge(done, s.volume_surge_x, s.move_min_pct)
-        if hit is None:
+        if not done:
             return
+        last = self._checked_to.get(sym)
+        idx = [i for i, b in enumerate(done) if last is None or b.ts > last]
+        if last is None:
+            idx = idx[-1:]
+        self._checked_to[sym] = done[-1].ts
+        for i in idx[-MAX_CATCH_UP_BARS:]:
+            hit = detect_surge(done[:i + 1], s.volume_surge_x, s.move_min_pct)
+            if hit is not None:
+                await self._emit_hit(sym, hit, now, emit)
+
+    async def _emit_hit(self, sym: str, hit: dict, now: datetime, emit: Emit) -> None:
         bar: Bar = hit["bar"]
         key = f"tape-{sym}-{bar.ts.astimezone(ET).strftime('%Y%m%d%H%M')}"
         last = self._last_emit.get(sym)

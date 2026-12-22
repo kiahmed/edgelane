@@ -1143,6 +1143,100 @@ sweep)
 - `tools/path_a_replay.py` replays real days (Elon's X posts and 1-min bars) with the live
   LLM. There is no options history, so only `stock_only` can fire there.
 
+### 18.13 Owner review of the live page (2026-12-22, batch 6)
+
+- **LLM pill** shows a state: `up` (OpenRouter answering), `fallback` (free tier busy / out
+  of quota or paid OpenRouter refused for no credits — billed Gemini answers), `capped`
+  (daily listen cap reached), `down`. The number is LLM calls today; the tooltip has
+  `$spent / $cap`.
+- **Pills**: the owner keeps the name **Benzinga**; its tooltip says "via Alpaca's free
+  stream" (Benzinga-written headlines, no paid Benzinga subscription). Each pill's tooltip
+  says what the state means and that the number is items heard today for watched tickers.
+- **Prompt and response** of every `listen_*` LLM call are saved in
+  `pa_llm_calls.detail` (`prompt`, `response`, ≤ 4,000 chars each, `item_id`). The page
+  shows them under the judge / verdict / decision step (`GET /simmer/path-a/listen/llm/{item_id}`),
+  as plain text.
+- **Grading** uses the item's own direction (verdict, else the options-flow direction);
+  the early "assumed up" is dropped once the verdict sets one.
+- **Source maps**: order is watched RQ names, other watched names by traded dollar volume,
+  then the desk's on-demand single names; ETFs never. The free tier answers first; a
+  grounded (paid) search only when it gives fewer than 3 usable rows, within
+  `source_map_budget_usd` (default $0.75) per ET day, inside the listen cap. Manual rows
+  are never overwritten, re-checked or disabled by auto refreshes.
+- **Options starved**: the overview warns when the Tradier budget skipped option
+  baselines / flow reads in the last 15 min. **Tape tiers**: names with news or a live
+  story today, RQ and desk on-demand names every `tape_poll_s`; the rest every
+  `tape_slow_poll_s` (default 120 s).
+- **X checks** say why a lookup gave nothing — the daily cap (units used / cap) or the X
+  API status — and the page shows today's X usage (posts + 2 units per account check,
+  one daily cap, ET day).
+- **Review batch 6 follow-ups:** a confirm judges only bars inside its window; the tape
+  checks every finished bar since a ticker's last check (the slow tier no longer skips bars); grounded source maps wait until today's spend is read back; the LLM
+  pill's "fallback" counts only judge / verdict / desk calls (`why` and grounded source maps
+  use Gemini by design).
+- **Next migration:**
+  - an index on `pa_llm_calls ((detail->>'item_id'))` for the prompt / response lookup
+    (a plain filter today; the table is small and rolled off at 90 days);
+  - a partial unique index on `pa_runs (stage, (detail->>'day')) where stage =
+    'listen_closeout'`, so two lease holders can never both write a day's closeout
+    (today the closeout re-checks for the row right before its insert).
+
+### 18.14 Listening window, closeout, exclude (owner, 2026-12-22, batch 7)
+
+- **Hard stop by time of day.** `listen_start` / `listen_end` (ET HH:MM, default
+  07:00 / 16:00; start 04:00–15:00, end 09:30–20:00, end after start), trading days only
+  (Tradier's calendar; a half day ends at its early close). Outside the window:
+  - every listener task is cancelled. The X filtered-stream connection closes (nothing
+    delivered or billed); its `pa:` rules are kept. The Alpaca socket closes. EDGAR,
+    wires, tape and options flow are not polled.
+  - analysts and the desk stop, and no on-demand analyst starts.
+  - the LLM sends nothing (desk, judge, verdict, why, source maps): `TieredLLM` asks
+    `window_open` before every request. Source maps and X account checks run only
+    inside the window.
+  - grading follow-ups already running finish (to +20 min). Their prices come from one
+    1-min-bars read each (`TapePoller.refresh_bars`), not from an LLM.
+  - the overview, healthz and every listener pill show `closed until <next start>`,
+    and the page shows a banner.
+- **No overnight holds.** The window lies inside the hours the 1-min bars exist, so the
+  "pending_open" hold is gone from the flow. An item that still reaches its verdict while
+  the market is shut is closed `unconfirmed` ("session ended"). At each start, pending
+  rows of earlier days and any old hold are closed `unconfirmed` ("session ended").
+- **Closeout** at `listen_end` + 25 min, once per ET day (by the lease holder, when
+  listening is on). It is idempotent: a `pa_runs` row with ticker `'*'`, stage
+  `listen_closeout` and `detail.day` is checked first, so there is no new migration.
+  In order:
+  1. the grader stops; open follow-ups are marked `session_ended`;
+  2. still-pending items close `unconfirmed` ("session ended");
+  3. the day's Stage 1 summary is written to `pa_runs.output`. It holds the
+     `grading.summarize` numbers (outcomes, per-platform items / lead times,
+     would_trade results), `platform_outcomes`, LLM $ by stage group (judge, verdict,
+     why, desk, source_map, total), X posts / lookups (`pa_x_usage`), and the counts
+     closed / stopped;
+  4. the in-memory day is cleared: analyst stories, items and queues, the desk,
+     on-demand tickers and counters;
+  5. one log line is written.
+
+  The first start of a new day clears memory again, so nothing carries over. `GET …/report`
+  lists the closeouts; the overview has `last_closeout`.
+  - **Missed days:** at any start (inside or outside the window), the last trading day
+    whose closeout row is missing is closed out (its own pending rows and LLM spend
+    only; today's grading and memory are untouched).
+  - **Large days:** the closeout and the stale close read every page (Supabase caps a
+    response at 1,000 rows).
+  - **Cut off by the close:** an item heard within `confirm_window_s` of `listen_end`
+    that ends "session ended" is counted as `cut_off_by_close` in the summary and the
+    report, not as a failed confirm (`unconfirmed`).
+- **Exclude.** The list lives in its own `simmer_engine_settings` row, section
+  `path_a_listen_exclude` `{"tickers": [...]}`. It is written by an upsert on section,
+  under an in-process lock, and never touches the `path_a_listen` row, so it can't
+  undo the `enabled` kill switch. The service reads it every refresh; a failed or
+  malformed read keeps the last good list (empty if there never was one). An old
+  `exclude` key inside `path_a_listen` still counts, read only. Excluded tickers are
+  never watched, even on a watchlist or RQ, and never started on demand. The 60-ticker
+  cap counts after exclusion. `POST /simmer/path-a/listen/exclude {ticker, excluded}`
+  (admin) writes the row. The page has a "stop listening" button on
+  the ticker card and a "Not listened to" list with "listen again".
+
 ---
 
 # Part II — The Simmer platform (shared by Path A and Path B)

@@ -41,6 +41,7 @@ from zoneinfo import ZoneInfo
 
 from app.path_a.listen import prompts
 from app.path_a.listen.etfs import INDEX_SYMBOLS, etfs_for
+from app.path_a.listen.llm import CURRENT_ITEM
 from app.path_a.listen.models import DESK, FlowItem, RawItem, Step, flow_id, item_row
 from app.path_a.listen.publish import build_message
 from app.path_a.listen.settings import DeskSettings, ListenSettings
@@ -282,6 +283,23 @@ class MarketDesk:
     def tick(self) -> None:
         self._roll(self.d.clock())
 
+    def reset_day(self) -> int:
+        """Forget the day (the service's closeout / a new day's first start; only while
+        stopped): the queue, today's items, the per-author counts, the seen posts.
+        → queued posts dropped."""
+        n = 0
+        while True:
+            try:
+                self.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            n += 1
+        self.items.clear()
+        self._day = None
+        self._roll(self.d.clock())
+        self.dropped_full = self.routed = self.published = self.repeats = self.errors = 0
+        return n
+
     # ---------------------------------------------------------- internals --
 
     def _s(self) -> ListenSettings:
@@ -329,6 +347,13 @@ class MarketDesk:
     # ------------------------------------------------------------ process --
 
     async def process(self, item: RawItem, already: frozenset = frozenset()) -> FlowItem:
+        tok = CURRENT_ITEM.set(flow_id(DESK, item.platform, item.item_key))
+        try:
+            return await self._process(item, already)
+        finally:
+            CURRENT_ITEM.reset(tok)
+
+    async def _process(self, item: RawItem, already: frozenset = frozenset()) -> FlowItem:
         now = self.d.clock()
         self._roll(now)
         s = self._s()

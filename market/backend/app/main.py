@@ -334,6 +334,9 @@ def _listen_health(svc) -> "dict | None":
         return None
     try:
         out = {"enabled": bool(svc.settings.enabled), "listeners": svc.listener_states()}
+        win = getattr(svc, "window_info", None)
+        if win is not None:                   # the listening window: "open" | "closed until …"
+            out["window"] = win().get("label")
     except Exception:
         return {"enabled": False, "listeners": {}}
     desk = getattr(svc, "desk_snapshot", None)

@@ -29,6 +29,7 @@ import contextlib
 import inspect
 import logging
 import time as _time
+from collections import deque
 from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, Iterator, Optional
 
@@ -43,6 +44,8 @@ HEADER_LOW_SHARE = 0.15
 HEADER_LOW_MIN = 10
 CORE_HEADER_PAUSE_S = 2.0
 CORE_MAX_WAIT_S = 120.0
+#: "options starved" window: low-priority (baseline / flow) skips in the last 15 min
+STARVED_WINDOW_S = 900.0
 
 
 class BudgetSkipped(Exception):
@@ -92,6 +95,7 @@ class TradierBudget:
         self.taken: dict[str, int] = {}
         self.skipped: dict[str, int] = {}
         self.rate_limited = 0
+        self._recent_skips: deque[tuple[float, str]] = deque()
 
     def _rate(self) -> float:
         try:
@@ -123,7 +127,19 @@ class TradierBudget:
 
     def _skip(self, p: str) -> bool:
         self.skipped[p] = self.skipped.get(p, 0) + 1
+        if p in LOW_PRIORITIES:
+            self._recent_skips.append((self._mono(), p))
         return False
+
+    def skipped_recent(self) -> dict[str, int]:
+        """Baseline / flow reads skipped in the last ``STARVED_WINDOW_S``."""
+        cut = self._mono() - STARVED_WINDOW_S
+        while self._recent_skips and self._recent_skips[0][0] < cut:
+            self._recent_skips.popleft()
+        out: dict[str, int] = {}
+        for _, p in self._recent_skips:
+            out[p] = out.get(p, 0) + 1
+        return out
 
     async def take(self, p: Optional[str] = None) -> bool:
         """One token for a ``p`` call (default: the context's priority). → True to go
@@ -172,7 +188,11 @@ class TradierBudget:
         return {"per_min": cap, "tokens": round(tokens, 1),
                 "backoff_s": max(0.0, round(self.backoff_until - self._mono(), 1)),
                 "header_low": self.header_low(), "taken": dict(self.taken),
-                "skipped": dict(self.skipped), "rate_limited": self.rate_limited}
+                "skipped": dict(self.skipped), "rate_limited": self.rate_limited,
+                # options starved (review MED): the budget shed option baselines or
+                # flow reads recently — "strong" tiers then get harder, say so
+                "skipped_15m": (recent := self.skipped_recent()),
+                "options_starved": bool(recent)}
 
 
 class BudgetedClient:

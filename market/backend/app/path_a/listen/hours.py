@@ -11,12 +11,17 @@ month-day). A day not in the cache yet uses the fallback.
 - listening session ("extended"): 04:00 → close + 4 h (20:00; 17:00 on a half day)
   — the hours Tradier's 1-min bars exist;
 - ``next_open(now)`` — the next extended-session start (04:00 ET of the next trading
-  day, or today's when ``now`` is before 04:00 on one). The off-hours hold waits for it;
+  day, or today's when ``now`` is before 04:00 on one);
 - options session: ``options_open`` (09:33, owner 2026-12-22 — the same rule as Path B
   and the readiness sweep) → close. ``options_live`` / ``options_gate`` are the ONE
   place that rule lives; the options watcher, the options-flow ear and the analyst's
   options read all ask it. ``options_cutoff`` is the stamp before which an option
   quote is last night's (``fresh_quote``).
+- listening window (owner, 2026-12-22): ``listen_start`` → ``listen_end`` ET (07:00 →
+  16:00) on trading days; a half day ends at its early close. Outside it nothing is
+  heard, polled or sent to an LLM (``ListenService``); the day closes out
+  ``CLOSEOUT_AFTER`` later. ``listen_window`` / ``in_listen_window`` /
+  ``next_listen_start`` are the one place that rule lives.
 """
 from __future__ import annotations
 
@@ -34,6 +39,11 @@ REG_CLOSE = time(16, 0)
 POST_HOURS = timedelta(hours=4)
 OPTIONS_OPEN = "09:33"                   # the default; the live value is settings.options_open
 LOOKAHEAD_DAYS = 7
+LISTEN_START = "07:00"                   # defaults; the live values are settings.listen_*
+LISTEN_END = "16:00"
+#: The day's closeout runs this long after the window ends (grading follow-ups of the
+#: last items finish first — they run to +20 min).
+CLOSEOUT_AFTER = timedelta(minutes=25)
 
 
 class _Day:
@@ -102,13 +112,15 @@ class MarketHours:
     def _day(self, d: date) -> _Day:
         return self._days.get(d) or fallback_day(d)
 
-    async def prefetch(self, now: datetime, days: int = LOOKAHEAD_DAYS) -> None:
-        """Read today's and the next ``days`` sessions into the cache. Never raises."""
+    async def prefetch(self, now: datetime, days: int = LOOKAHEAD_DAYS, back: int = 0) -> None:
+        """Read today's, the next ``days`` and the last ``back`` sessions into the cache
+        (the start looks back for a missed closeout). Never raises."""
         if self._cal is None:
             return
         from app.path_a.settings import DEFAULTS as PA_DEFAULTS
-        start = now.astimezone(ET).date()
-        for i in range(days + 1):
+        today = now.astimezone(ET).date()
+        start = today - timedelta(days=max(0, int(back)))
+        for i in range(days + 1 + max(0, int(back))):
             d = start + timedelta(days=i)
             if d in self._days:
                 continue
@@ -121,7 +133,8 @@ class MarketHours:
                 continue                          # don't cache a fallback — retry later
             self._days[d] = _Day(d, bool(sess.trading), getattr(sess, "open", None),
                                  getattr(sess, "close", None))
-        for d in [d for d in self._days if d < start - timedelta(days=3)]:
+        for d in [d for d in self._days
+                  if d < today - timedelta(days=max(3, int(back)) + 1)]:
             self._days.pop(d, None)
 
     def is_regular(self, now: datetime) -> bool:
@@ -138,6 +151,38 @@ class MarketHours:
         et = now.astimezone(ET)
         x = self._day(et.date())
         return x.trading and x.ext_start <= et < x.ext_end
+
+    def listen_window(self, now: datetime, start: Any = LISTEN_START,
+                      end: Any = LISTEN_END) -> Optional[tuple[datetime, datetime]]:
+        """``now``'s ET day's listening window (aware ET), or None on a non-trading day.
+        A half day (close before 16:00) ends at its early close."""
+        return self._window(now.astimezone(ET).date(), start, end)
+
+    def _window(self, d: date, start: Any, end: Any) -> Optional[tuple[datetime, datetime]]:
+        x = self._day(d)
+        if not x.trading:
+            return None
+        st = datetime.combine(d, parse_hhmm(start) or parse_hhmm(LISTEN_START), tzinfo=ET)
+        en = datetime.combine(d, parse_hhmm(end) or parse_hhmm(LISTEN_END), tzinfo=ET)
+        if x.close < datetime.combine(d, REG_CLOSE, tzinfo=ET):
+            en = min(en, x.close)                 # half day: the early close
+        return (st, en) if en > st else None
+
+    def in_listen_window(self, now: datetime, start: Any = LISTEN_START,
+                         end: Any = LISTEN_END) -> bool:
+        w = self.listen_window(now, start, end)
+        return w is not None and w[0] <= now.astimezone(ET) < w[1]
+
+    def next_listen_start(self, now: datetime, start: Any = LISTEN_START,
+                          end: Any = LISTEN_END) -> datetime:
+        """The next window start after ``now`` (today's when ``now`` is before it)."""
+        et = now.astimezone(ET)
+        for i in range(0, 15):
+            w = self._window(et.date() + timedelta(days=i), start, end)
+            if w is not None and w[0] > et:
+                return w[0]
+        return datetime.combine(et.date() + timedelta(days=1),
+                                parse_hhmm(start) or parse_hhmm(LISTEN_START), tzinfo=ET)
 
     def next_open(self, now: datetime) -> datetime:
         """The next extended-session start after ``now`` (aware ET)."""

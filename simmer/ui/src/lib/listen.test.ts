@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+	callsForStep,
 	deskRead,
+	LISTENER_LABEL,
+	pillHelp,
+	windowBanner,
 	deskTickers,
 	fmtLag,
 	itemTier,
@@ -100,5 +104,47 @@ describe('confirm tiers and the options ear', () => {
 		expect(stepTone(steps[0] as never)).toBe('neutral');
 		expect(platformLabel('options')).toBe('options flow');
 		expect(platformLabel('x')).toBe('x');
+	});
+
+	it('keeps the Benzinga name and explains each pill', () => {
+		expect(LISTENER_LABEL.benzinga).toBe('Benzinga');
+		const t = pillHelp('benzinga', { state: 'up', items_today: 2 });
+		expect(t).toContain("via Alpaca's free stream");
+		expect(t).toContain('connected and working');
+		expect(t).toContain('items heard today');
+		const l = pillHelp('llm', { state: 'fallback', detail: '$1.92 / $5.00 today' });
+		expect(l).toContain('backup');
+		expect(l).toContain('LLM calls today');
+		expect(l).toContain('$1.92 / $5.00');
+		expect(stateTone('fallback')).toBe('warn');
+		expect(stateTone('capped')).toBe('warn');
+	});
+
+	it('shows a banner only while the listening window is closed', () => {
+		expect(windowBanner(undefined)).toBeNull();
+		expect(windowBanner({ open: true, start: '07:00', end: '16:00', label: 'open' })).toBeNull();
+		const b = windowBanner({
+			open: false,
+			start: '07:00',
+			end: '16:00',
+			label: 'closed until Wed Dec 23 07:00 ET'
+		});
+		expect(b).toContain('closed until Wed Dec 23 07:00 ET');
+		expect(b).toContain('07:00–16:00 ET');
+		expect(stateTone('closed')).toBe('idle');
+		expect(pillHelp('x', { state: 'closed', detail: 'closed until Wed Dec 23 07:00 ET' })).toContain(
+			'outside the listening window'
+		);
+	});
+
+	it('picks the LLM calls that belong to a step', () => {
+		const calls = [
+			{ stage: 'listen_judge_escalated', prompt: 'p1', response: 'r1' },
+			{ stage: 'listen_verdict', prompt: 'p2', response: 'r2' }
+		];
+		expect(callsForStep(calls, 'judge').map((c) => c.prompt)).toEqual(['p1']);
+		expect(callsForStep(calls, 'verdict').map((c) => c.prompt)).toEqual(['p2']);
+		expect(callsForStep(calls, 'stock')).toEqual([]);
+		expect(callsForStep([{ stage: 'listen_desk' }], 'verdict')).toHaveLength(1);
 	});
 });

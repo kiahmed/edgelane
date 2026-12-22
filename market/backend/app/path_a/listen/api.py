@@ -5,8 +5,13 @@
     GET  /simmer/path-a/listen/overview        listener health, tickers, stories
     GET  /simmer/path-a/listen/ticker/{symbol} one ticker: sources, story, items + steps
     GET  /simmer/path-a/listen/report?days=5   Stage 1 numbers (lead times, outcomes)
+    GET  /simmer/path-a/listen/llm/{item_id}   the LLM calls one item made: prompt and
+                                               raw response (plain text, untrusted)
     POST /simmer/path-a/listen/sources         add / overwrite a manual source
     POST /simmer/path-a/listen/sources/enable  switch a source on / off
+    POST /simmer/path-a/listen/exclude         {ticker, excluded} — stop / resume
+                                               listening to a ticker (the
+                                               path_a_listen_exclude row)
 
 Gate (``require_listen_admin``): the server admin token (``app.auth``), or a
 signed-in Supabase user whose id is in ``SIMMER_ADMIN_USER_IDS``. That is the
@@ -27,6 +32,7 @@ from app.config import get_settings
 from app.path_a.listen.models import DESK, PLATFORMS
 
 PREFIX = "/simmer/path-a/listen"
+_ITEM_ID = re.compile(r"^[0-9a-f-]{8,64}$")
 
 TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 X_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
@@ -129,6 +135,11 @@ class SourceSwitch(BaseModel):
     enabled: bool
 
 
+class ExcludeIn(BaseModel):
+    ticker: str = Field(max_length=10)
+    excluded: bool
+
+
 def _state(request: Request) -> Any:
     return getattr(request.app.state, "path_a_listen", None)
 
@@ -162,6 +173,24 @@ def build_router(*, get_service: Getter = _state) -> APIRouter:
     async def listen_report(request: Request, days: int = Query(default=5, ge=1, le=90)):
         return await svc_or_503(request).report(days)
 
+    @router.get(f"{PREFIX}/llm/{{item_id}}", dependencies=[Depends(require_listen_admin)])
+    async def listen_llm_calls(request: Request, item_id: str):
+        iid = str(item_id or "").strip().lower()
+        if not _ITEM_ID.match(iid):
+            raise HTTPException(422, "bad item id")
+        rows = await svc_or_503(request).llm_calls(iid)
+        if rows is None:
+            raise HTTPException(503, "could not read the LLM calls")
+        out = []
+        for r in rows:
+            d = r.get("detail") if isinstance(r.get("detail"), dict) else {}
+            out.append({"ts": r.get("ts"), "stage": r.get("stage"), "backend": r.get("backend"),
+                        "model": r.get("model"), "prompt_version": r.get("prompt_version"),
+                        "cost_usd": r.get("cost_usd"), "latency_s": r.get("latency_s"),
+                        "error": r.get("error"), "prompt": d.get("prompt"),
+                        "response": d.get("response")})
+        return {"item_id": iid, "calls": out}
+
     @router.post(f"{PREFIX}/sources", dependencies=[Depends(require_listen_admin)])
     async def listen_add_source(request: Request, body: SourceIn):
         svc = svc_or_503(request)
@@ -192,6 +221,17 @@ def build_router(*, get_service: Getter = _state) -> APIRouter:
             raise HTTPException(503, "could not update the source")
         svc.request_refresh()
         return {"ok": True, "enabled": body.enabled}
+
+    @router.post(f"{PREFIX}/exclude", dependencies=[Depends(require_listen_admin)])
+    async def listen_exclude(request: Request, body: ExcludeIn):
+        svc = svc_or_503(request)
+        ticker = _clean_ticker(body.ticker)
+        if ticker == DESK:
+            raise HTTPException(422, "bad ticker")
+        new = await svc.set_excluded(ticker, body.excluded)
+        if new is None:
+            raise HTTPException(503, "could not save the exclude list")
+        return {"ok": True, "ticker": ticker, "excluded": body.excluded, "exclude": new}
 
     return router
 

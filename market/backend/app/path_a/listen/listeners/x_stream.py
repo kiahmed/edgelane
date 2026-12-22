@@ -218,6 +218,18 @@ class HTTPFail(Exception):
         self.status = status
 
 
+def _lookup_reason(e: BaseException) -> str:
+    """A safe one-line reason for a failed X call: the HTTP status / problem kind,
+    never headers, tokens or bodies."""
+    if isinstance(e, HTTPFail):
+        return f"HTTP {e.status}"
+    if isinstance(e, NoCredit):
+        return "credits depleted / spend cap (X console)"
+    if isinstance(e, NoKey):
+        return "unauthorized (key / bearer)"
+    return type(e).__name__
+
+
 class CapReached(Exception):
     """The day's X post cap is used up: the stream stays closed until the next ET day."""
 
@@ -264,6 +276,9 @@ class XStreamListener:
         self._units_day: Optional[date] = None
         self.posts_today = 0                      # posts delivered (billed)
         self.lookups_today = 0                    # user lookups (billed, 2 units each)
+        # why the last user lookup gave nothing (owner review 2026-12-22: "lookup
+        # failed or X cap reached" told them neither) — a reason, never a secret
+        self.last_lookup_error: Optional[str] = None
         self._usage_day: Optional[date] = None    # the ET day whose usage is seeded
         self._saved_posts = 0
         self.rule_problems: list[str] = []
@@ -296,7 +311,10 @@ class XStreamListener:
     def health(self) -> dict:
         return {**self._health.as_dict(), "handles": len(self._handles),
                 "rules": len(self._desired), "units_today": self.units_today,
-                "daily_cap": self._post_cap(), "dropped_handles": self.dropped_handles,
+                "daily_cap": self._post_cap(), "posts_today": self.posts_today,
+                "lookups_today": self.lookups_today,
+                "last_lookup_error": self.last_lookup_error,
+                "dropped_handles": self.dropped_handles,
                 "rule_problems": list(self.rule_problems)[:5]}
 
     # ----------------------------------------------------------------- caps --
@@ -401,7 +419,13 @@ class XStreamListener:
         names = [h for h in normalize_handles(usernames)][:100]
         if not names:
             return {}
+        if not self.usage_ready():
+            self.last_lookup_error = "X usage not read yet (cap unknown) — waiting"
+            return None
         if not self._charge_lookups(len(names)):
+            self.last_lookup_error = (f"X daily cap reached: {self.units_today}/"
+                                      f"{self._post_cap()} units today ({self.posts_today} "
+                                      f"posts + {self.lookups_today} lookups × {LOOKUP_UNITS})")
             return None
         await self.flush_usage(force=True)
         try:
@@ -411,8 +435,10 @@ class XStreamListener:
                                                "user.fields": USER_FIELDS})
             body = self._check(r, "user lookup")
         except Exception as e:                                    # noqa: BLE001
-            log.warning("x stream: user lookup failed: %s", type(e).__name__)
+            self.last_lookup_error = "X API lookup failed: " + _lookup_reason(e)
+            log.warning("x stream: user lookup failed: %s", self.last_lookup_error)
             return None
+        self.last_lookup_error = None
         out: dict[str, Optional[dict]] = {n: None for n in names}
         for u in (body.get("data") or []) if isinstance(body, dict) else []:
             if isinstance(u, dict) and u.get("username"):

@@ -21,7 +21,10 @@ Shape of the row (every key optional):
      "same_move_min": 25, "tradier_calls_per_min": 45, "options_open": "09:33",
      "volume_surge_x": 2.5, "move_min_pct": 0.4,
      "momentum_quiet_min": 10,
-     "source_map_days": 7,
+     "source_map_days": 7, "source_map_budget_usd": 0.75, "tape_slow_poll_s": 120,
+     "listen_start": "07:00", "listen_end": "16:00",
+     "exclude": ["XOM"],     # legacy, read only — the page writes its own row,
+                             # section path_a_listen_exclude {"tickers": [...]}
      "llm": {"free_models": ["…:free", …], "paid_models": ["…"],
              "paid_max_price_prompt": 1.0, "paid_max_price_completion": 4.0,
              "data_collection": "allow", "daily_cap_usd": 5.0,
@@ -97,6 +100,15 @@ class ListenSettings:
     min_sentiment: float = 0.6                  # |sentiment| needed to go past the judge
     min_materiality: float = 0.6
     options_open: str = "09:33"                 # ET HH:MM — option data counts only from here
+    # The listening window (owner, 2026-12-22): ET HH:MM, trading days only (a half
+    # day ends at its early close). Outside it every listener is closed and no LLM is
+    # called; the day closes out 25 min after the end.
+    listen_start: str = "07:00"
+    listen_end: str = "16:00"
+    # Tickers never listened to, even on a watchlist or RQ (owner, 2026-12-22). Read
+    # only here (a hand edit); the page's list is its own row (path_a_listen_exclude) so
+    # writing it can never undo this row's kill switch (review MED 1). Both count.
+    exclude: tuple[str, ...] = ()
     tape_poll_s: float = 60.0                   # 1-min bars poll per ticker
     tape_quiet_poll_s: float = 180.0            # inside the C4 window (07:00–09:30 ET)
     options_snapshot_s: float = 600.0           # pre-news option baseline, per ticker
@@ -136,6 +148,12 @@ class ListenSettings:
     move_min_pct: float = 0.4                   # price move in the verdict's direction, %
     momentum_quiet_min: float = 10.0            # volume back to baseline this long → story spent
     source_map_days: float = 7.0                # source map refresh cadence
+    # Grounded (paid, Google-search) source maps: at most this many $ per ET day,
+    # inside the listen cap (owner review 2026-12-22: 12 maps cost $1.61).
+    source_map_budget_usd: float = 0.75
+    # Tape tiers (review MED): focus names (live story / RQ / desk on-demand) every
+    # tape_poll_s; the rest every tape_slow_poll_s.
+    tape_slow_poll_s: float = 120.0
     # X spend caps (review MED 4). Pay-per-use bills each post delivered ($0.005) and
     # each user lookup (~$0.01, counted as 2 units). At the daily cap the stream
     # closes (state "cap") until the next ET day.
@@ -189,6 +207,8 @@ _RANGES: dict[str, tuple[float, float]] = {
     "move_min_pct": (0.05, 10.0),
     "momentum_quiet_min": (2, 120),
     "source_map_days": (1, 60),
+    "source_map_budget_usd": (0.0, 10.0),
+    "tape_slow_poll_s": (60, 1800),
     "x_max_handles": (0, 1000),
     "x_daily_post_cap": (0, 100_000),
 }
@@ -274,6 +294,36 @@ def _llm(v: Any, warn: list[str]) -> LLMSettings:
 
 
 OPTIONS_OPEN_RANGE = ("09:30", "11:00")
+#: The window stays inside the hours Tradier's 1-min bars exist (04:00–20:00 ET), so an
+#: item heard in it can always be checked on the tape — nothing is ever held overnight.
+LISTEN_START_RANGE = ("04:00", "15:00")
+LISTEN_END_RANGE = ("09:30", "20:00")
+MAX_EXCLUDE = 200
+
+
+def _hhmm(key: str, v: Any, rng: tuple[str, str], default: str, warn: list[str]) -> str:
+    from app.path_a.listen.hours import parse_hhmm
+    t = parse_hhmm(v)
+    lo, hi = (parse_hhmm(x) for x in rng)
+    if t is None or not (lo <= t <= hi):
+        warn.append(f"{key}: not an ET HH:MM in {rng[0]}–{rng[1]} ({v!r}) — {default}")
+        return default
+    return t.strftime("%H:%M")
+
+
+def _exclude(v: Any, warn: list[str]) -> tuple[str, ...]:
+    import re
+    if not isinstance(v, list):
+        warn.append("exclude: not a list — none excluded")
+        return ()
+    out: list[str] = []
+    for x in v:
+        t = str(x or "").strip().upper() if isinstance(x, str) else ""
+        if re.match(r"^[A-Z][A-Z0-9.\-]{0,9}$", t):
+            out.append(t)
+        else:
+            warn.append(f"exclude: {x!r} is not a ticker — ignored")
+    return tuple(sorted(dict.fromkeys(out)))[:MAX_EXCLUDE]
 
 
 def _options_open(v: Any, warn: list[str]) -> str:
@@ -341,6 +391,12 @@ def parse(raw: Any) -> tuple[ListenSettings, list[str]]:
                 warn.append("listeners: not an object — defaults")
         elif k == "options_open":
             vals[k] = _options_open(v, warn)
+        elif k == "listen_start":
+            vals[k] = _hhmm(k, v, LISTEN_START_RANGE, DEFAULTS.listen_start, warn)
+        elif k == "listen_end":
+            vals[k] = _hhmm(k, v, LISTEN_END_RANGE, DEFAULTS.listen_end, warn)
+        elif k == "exclude":
+            vals[k] = _exclude(v, warn)
         elif k in _RANGES:
             vals[k] = _num(k, v, getattr(DEFAULTS, k), _RANGES[k], warn)
         elif k == "llm":
@@ -350,6 +406,10 @@ def parse(raw: Any) -> tuple[ListenSettings, list[str]]:
         else:
             warn.append(f"{k}: unknown key ignored")
     s = replace(DEFAULTS, **vals)
+    if s.listen_end <= s.listen_start:             # "HH:MM" strings order like times
+        warn.append(f"listen window: end {s.listen_end} not after start {s.listen_start} — "
+                    f"{DEFAULTS.listen_start}–{DEFAULTS.listen_end}")
+        s = replace(s, listen_start=DEFAULTS.listen_start, listen_end=DEFAULTS.listen_end)
     for w in warn:
         log.warning("path_a_listen settings: %s", w)
     return s, warn

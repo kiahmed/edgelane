@@ -252,7 +252,6 @@ async def build(settings=ON):
     deps = AnalystDeps(settings=get_settings, llm=llm, tape=tape, options=options, store=store,
                        clock=clock, sleep=clock.sleep, grader=grader,
                        is_regular=hours.is_regular, in_session=hours.in_session,
-                       next_open=hours.next_open,
                        flow_whys=DailyBudget(lambda: s.flow_why_daily))
     pub = Pub()
 

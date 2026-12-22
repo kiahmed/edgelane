@@ -89,6 +89,16 @@ def price_before(bars: Sequence[Bar], at: datetime) -> Optional[float]:
     return prior[-1].close if prior else (bars[0].open if bars else None)
 
 
+def item_direction(f: FlowItem) -> Optional[str]:
+    """The item's own direction: the flow's, else the verdict's, else the listener's
+    (an options-flow item carries one in ``meta``). None = no direction yet."""
+    for d in (f.direction, getattr(f.verdict, "direction", None),
+              (f.item.meta or {}).get("direction")):
+        if d in ("up", "down"):
+            return d
+    return None
+
+
 def fill(grading: dict, f: FlowItem, bars: Sequence[Bar], now: datetime, minute: Optional[int],
          last_price: Optional[float], s: ListenSettings,
          anchor: Optional[datetime] = None) -> dict:
@@ -97,9 +107,14 @@ def fill(grading: dict, f: FlowItem, bars: Sequence[Bar], now: datetime, minute:
     item held for the open is graded from its release (``held_from``)."""
     it = f.item
     anchor = anchor or it.heard_at
-    direction = f.direction if f.direction in ("up", "down") else None
+    direction = item_direction(f)
     if direction is None:
         grading["dir_assumed"] = "up"
+    else:
+        # Tracking starts at the filter step, before the verdict sets a direction —
+        # a later fill must drop the early assumption (owner, 2026-12-22: NVDA's
+        # downgrade showed "assumed up").
+        grading.pop("dir_assumed", None)
     if anchor != it.heard_at:
         grading["held_from"] = anchor.isoformat()
     if grading.get("px0") is None:
@@ -131,8 +146,13 @@ class Grader:
                  settings: Callable[[], ListenSettings] = lambda: LISTEN_DEFAULTS,
                  clock: Callable[[], datetime] = utcnow,
                  sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-                 follow_ups: Sequence[int] = FOLLOW_UPS_MIN):
+                 follow_ups: Sequence[int] = FOLLOW_UPS_MIN,
+                 fresh_bars: Optional[Callable[[str], Awaitable[Any]]] = None):
         self.tape = tape
+        # After the listening window closes the tape poller is stopped; the last items'
+        # follow-ups (to +20 min) read their prices through this instead (one 1-min
+        # bars read per follow-up — a price read, never an LLM).
+        self._fresh_bars = fresh_bars
         self.store = store
         self._settings = settings
         self._clock = clock
@@ -167,6 +187,7 @@ class Grader:
                 wait = (due - self._clock()).total_seconds()
                 if wait > 0:
                     await self._sleep(wait)
+                await self._refresh(f.ticker)
                 fill(f.grading, f, self.tape.bars(f.ticker), self._clock(), m,
                      self.tape.last_price(f.ticker), self._settings(), anchor)
                 await self._save(f)
@@ -175,11 +196,27 @@ class Grader:
         except Exception as e:                                    # noqa: BLE001
             log.warning("path_a.listen grading: %s failed: %s", f.ticker, type(e).__name__)
 
-    async def stop(self) -> None:
+    async def _refresh(self, ticker: str) -> None:
+        if self._fresh_bars is None:
+            return
+        try:
+            await self._fresh_bars(ticker)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                                    # noqa: BLE001
+            log.warning("path_a.listen grading: price read for %s failed: %s", ticker,
+                        type(e).__name__)
+
+    @property
+    def open_count(self) -> int:
+        return len(self._open)
+
+    async def stop(self, status: str = "cut_off") -> None:
         # Follow-ups cut off by a stop are marked, so the report can count them
         # (review LOW 15). Saved before cancelling — a cancelled task can't save.
+        # The day's closeout stops what is left with status "session_ended".
         for f in list(self._open.values()):
-            f.grading["status"] = "cut_off"
+            f.grading["status"] = status
             await self._save(f)
         for t in list(self._tasks):
             t.cancel()
@@ -196,6 +233,15 @@ def _material(r: dict, min_materiality: float) -> bool:
         return float(v.get("materiality") or 0) >= min_materiality and bool(v.get("relevant"))
     except (TypeError, ValueError):
         return False
+
+
+def cut_by_close(r: dict) -> bool:
+    """Closed "session ended" because it was heard too near the window's end to finish
+    its confirm (review LOW 5) — not a failed confirm."""
+    return r.get("outcome") == "unconfirmed" and any(
+        isinstance(st, dict) and st.get("name") == "decision"
+        and isinstance(st.get("data"), dict) and st["data"].get("cut_by_close")
+        for st in r.get("steps") or [])
 
 
 def summarize(rows: Sequence[dict], *, min_materiality: float = 0.6) -> dict:
@@ -247,11 +293,16 @@ def summarize(rows: Sequence[dict], *, min_materiality: float = 0.6) -> dict:
     return {
         "items": sum(1 for r in rows if isinstance(r, dict)),
         "platforms": platforms,
-        "outcomes": {o: sum(1 for r in rows if isinstance(r, dict) and r.get("outcome") == o)
+        # "unconfirmed" = failed confirms only; items the close cut off are apart
+        "outcomes": {o: sum(1 for r in rows if isinstance(r, dict) and r.get("outcome") == o
+                            and not cut_by_close(r))
                      for o in ("dropped", "repeat", "weak", "unconfirmed", "would_trade",
                                "error", "pending", "routed")},
+        "cut_off_by_close": sum(1 for r in rows if isinstance(r, dict) and cut_by_close(r)),
         "cut_off": sum(1 for r in rows if isinstance(r, dict)
                        and (r.get("grading") or {}).get("status") == "cut_off"),
+        "session_ended": sum(1 for r in rows if isinstance(r, dict)
+                             and (r.get("grading") or {}).get("status") == "session_ended"),
         "would_trade": {
             "count": len(trades), "graded": graded, "hits": hits,
             "false_alarms": false_alarms,

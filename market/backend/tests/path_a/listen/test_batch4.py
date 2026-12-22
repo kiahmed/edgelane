@@ -511,15 +511,13 @@ class GateClock(Clock):
         await super().sleep(s)
 
 
-async def test_weekend_post_is_held_for_monday_0400_and_fires_on_a_big_gap():
+async def test_off_hours_item_is_closed_never_held_overnight():
+    """Owner, 2026-12-22: no overnight holds. An item that reaches its verdict while the
+    market is shut (no 1-min bars) is closed unconfirmed — never "pending_open"."""
     from app.path_a.listen.grading import Grader
-    fri = [bar(et(2026, 12, 18, 15, 30) + timedelta(minutes=i), 350.0, 5_000)
-           for i in range(270)]                                    # 15:30 → 19:59
-    mon = [bar(et(2026, 12, 21, 4, 0) + timedelta(minutes=i), 357.0 + 0.1 * i, 80_000)
-           for i in range(40)]                                     # +2 % gap from 04:00
     heard = et(2026, 12, 20, 16, 20, 4)                            # Sunday
     clock = GateClock(heard)
-    tape = HoldTape(clock, fri + mon)
+    tape = HoldTape(clock, [bar(et(2026, 12, 18, 15, 30), 350.0, 5_000)])
     store = FakeStore()
     grader = Grader(tape, store, settings=lambda: DEFAULTS, clock=clock, sleep=clock.sleep,
                     follow_ups=(1, 3))
@@ -527,52 +525,20 @@ async def test_weekend_post_is_held_for_monday_0400_and_fires_on_a_big_gap():
                        tape=tape, options=FakeOptions(), store=store, clock=clock,
                        sleep=clock.sleep, grader=grader, is_regular=lambda t: False)
     a = TickerAnalyst("TSLA", "Tesla", deps)
-    a.start()
-    a.submit(news("Elon: FSD approved in China", heard, published=heard - timedelta(seconds=4)))
-    for _ in range(20):
-        await asyncio.sleep(0)
-    f = a.items[-1]
+    f = await a.process(news("Elon: FSD approved in China", heard,
+                             published=heard - timedelta(seconds=4)))
     st = f.step("stock")
-    assert f.outcome == "pending" and st.ok is None and "pending_open" in st.reason
-    assert "Mon Dec 21 04:00" in st.reason and st.data["ref_close"] == 350.0
-    assert not grader._tasks                       # graded from the release, not Sunday
-    clock.t = heard + timedelta(minutes=30)
-    a.tick()                                       # Sunday, no bars: the line stays live
-    assert a.story.live_lines() and a.snapshot()["held"] == 1
-    clock.gate.set()
-    await a.drain()
-    a.tick()                                       # Monday: the day story rolled …
-    assert a.story.day.isoformat() == "2026-12-21"
-    assert [ln.item_id for ln in a.story.lines] == [f.id]          # … and carried the line
-    st = f.step("stock")
-    assert f.outcome == "would_trade" and f.step("decision").data["tier"] == "stock_only"
-    assert st.ok and st.data["held_from"].startswith("2026-12-21T04:00")
+    assert f.outcome == "unconfirmed" and st.ok is None and "session ended" in st.reason
     assert not any((x.data or {}).get("pending_open") for x in f.steps)
-    assert f.step("decision").data["entry_note"] == "options open 09:33 ET"
-    await asyncio.gather(*list(grader._tasks), return_exceptions=True)
-    assert f.grading["held_from"].startswith("2026-12-21T04:00") and "3" in f.grading["px"]
-    assert a.snapshot()["held"] == 0
-    await a.stop()
+    assert not grader._tasks and not a._children            # nothing waits for Monday
+    assert store.saved[-1]["outcome"] == "unconfirmed"
 
 
-async def test_weekend_post_with_no_gap_is_unconfirmed_after_the_held_window():
-    fri = [bar(et(2026, 12, 18, 15, 30) + timedelta(minutes=i), 350.0, 5_000)
-           for i in range(270)]
-    mon = [bar(et(2026, 12, 21, 4, 0) + timedelta(minutes=i), 350.3, 80_000)
-           for i in range(60)]                                     # +0.1 %: nothing
-    heard = et(2026, 12, 20, 16, 20, 4)
-    clock = Clock(heard)
-    a, _ = make(FakeLLM(verdict(), verdict()), tape=HoldTape(clock, fri + mon), clock=clock,
-                regular=lambda t: False)
-    f = await run_one(a, news("Elon: FSD approved in China", heard, published=heard))
-    assert f.outcome == "unconfirmed" and "window 1800 s" in f.step("stock").reason
-
-
-async def test_weak_off_hours_item_is_not_held():
+async def test_weak_off_hours_item_is_weak():
     heard = et(2026, 12, 20, 16, 20, 4)
     a, _ = make(FakeLLM(verdict(materiality=0.2)), tape=FakeTape(), clock=Clock(heard))
     f = await run_one(a, news("Tesla makes great cars", heard, published=heard))
-    assert f.outcome == "weak" and a.snapshot()["held"] == 0
+    assert f.outcome == "weak" and not a._children
 
 
 # ------------------------------------------- found by the end-to-end sim --

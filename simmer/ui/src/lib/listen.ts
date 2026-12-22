@@ -8,6 +8,8 @@ export type StepName = (typeof STEP_ORDER)[number];
 
 export const LISTENER_ORDER = ['benzinga', 'x', 'edgar', 'wires', 'tape', 'options_flow'] as const;
 export const LISTENER_LABEL: Record<string, string> = {
+	// Benzinga-written headlines, read through Alpaca's free news stream (no paid
+	// Benzinga subscription). The owner keeps the name "Benzinga" (2026-12-22).
 	benzinga: 'Benzinga',
 	x: 'X',
 	edgar: 'SEC 8-K',
@@ -18,7 +20,7 @@ export const LISTENER_LABEL: Record<string, string> = {
 };
 
 export interface ListenerHealth {
-	state: string; // off | starting | up | down | no_key | no_credit
+	state: string; // off | starting | up | down | no_key | no_credit | fallback | capped | closed
 	detail?: string;
 	last_item_at?: string | null;
 	items_today?: number;
@@ -80,19 +82,44 @@ export interface TickerSummary {
 	counts: Record<string, number>;
 }
 
+/** The listening window (owner, 2026-12-22): ET, trading days only. */
+export interface ListenWindow {
+	open: boolean;
+	start: string; // "07:00"
+	end: string; // "16:00" (a half day ends at its early close)
+	today?: [string, string] | null;
+	next_start?: string | null;
+	closeout_at?: string | null;
+	closed_out?: string | null;
+	label: string; // "open" | "closed until Wed Dec 23 07:00 ET"
+}
+
 export interface ListenOverview {
 	enabled: boolean;
 	active?: boolean;
 	lease_held?: boolean;
 	settings_source?: string;
 	warnings?: string[];
+	window?: ListenWindow;
+	excluded?: string[]; // settings.exclude — never listened to
+	excluded_watched?: string[]; // …of them, the ones on a watchlist / RQ
+	last_closeout?: Record<string, unknown> | null;
 	listeners: Record<string, ListenerHealth>;
 	llm?: ListenerHealth | null;
 	tickers: Record<string, TickerSummary>;
 	dropped_unrouted?: number;
 	dropped_tickers?: string[];
 	dropped_handles?: string[];
-	x_checks?: { checked?: number; rejected?: number; pending?: number; last_error?: string | null };
+	x_checks?: {
+		checked?: number;
+		rejected?: number;
+		pending?: number;
+		last_error?: string | null;
+		posts_today?: number;
+		lookups_today?: number;
+		units_today?: number;
+		daily_cap_units?: number | null;
+	};
 	desk?: DeskBlock | null;
 	errors?: Record<string, number>;
 }
@@ -149,6 +176,75 @@ export const setListenSourceEnabled = (row: {
 	enabled: boolean;
 }) => postJSON<{ ok: boolean }>('/simmer/path-a/listen/sources/enable', row);
 
+export const setListenExcluded = (row: { ticker: string; excluded: boolean }) =>
+	postJSON<{ ok: boolean; exclude: string[] }>('/simmer/path-a/listen/exclude', row);
+
+/** The banner shown while the listening window is closed (null while open). */
+export function windowBanner(w: ListenWindow | undefined | null): string | null {
+	if (!w || w.open) return null;
+	return `Listening ${w.label} (window ${w.start}–${w.end} ET, trading days). Nothing is heard, polled or sent to an LLM until then.`;
+}
+
+/** One saved LLM call of a flow item: the prompt and the raw response, as plain text. */
+export interface LlmCall {
+	ts?: string;
+	stage?: string;
+	backend?: string;
+	model?: string;
+	prompt_version?: string;
+	cost_usd?: number;
+	latency_s?: number;
+	error?: string | null;
+	prompt?: string | null;
+	response?: string | null;
+}
+
+export const getListenLlmCalls = (itemId: string) =>
+	getJSON<{ item_id: string; calls: LlmCall[] }>(
+		`/simmer/path-a/listen/llm/${encodeURIComponent(itemId)}`
+	);
+
+/** The steps whose LLM calls can be shown, and the ledger stages that belong to each. */
+export const LLM_STEPS: Record<string, string[]> = {
+	judge: ['listen_judge', 'listen_judge_escalated'],
+	verdict: ['listen_verdict', 'listen_why'],
+	decision: ['listen_desk']
+};
+
+/** The calls of ``calls`` made for ``step`` (all of them when none match the step). */
+export function callsForStep(calls: LlmCall[], step: string): LlmCall[] {
+	const stages = LLM_STEPS[step];
+	if (!stages) return [];
+	const mine = calls.filter((c) => stages.includes(c.stage ?? ''));
+	return mine.length ? mine : calls;
+}
+
+/** What a pill means, for its tooltip (owner review 2026-12-22). */
+export function pillHelp(name: string, h: ListenerHealth | undefined): string {
+	const state = h?.state ?? 'unknown';
+	const meaning: Record<string, string> = {
+		up: 'connected and working',
+		starting: 'connecting',
+		down: 'not working right now',
+		off: 'switched off',
+		no_key: 'no API key configured',
+		no_credit: 'the account has no credit',
+		cap: "today's spend cap reached",
+		fallback: 'answering through the backup (billed Gemini)',
+		capped: "today's LLM spend cap reached — free models only",
+		closed: 'closed — outside the listening window'
+	};
+	const what =
+		name === 'llm'
+			? `the number is LLM calls today`
+			: `the number is items heard today for watched tickers`;
+	const via = name === 'benzinga' ? "via Alpaca's free stream" : '';
+	const head = `${LISTENER_LABEL[name] ?? name}: ${meaning[state] ?? state}`;
+	return [head, via, what, h?.detail ?? '']
+		.filter(Boolean)
+		.join(' · ');
+}
+
 /** Colour class for a listener state chip. */
 export function stateTone(state: string | undefined): 'good' | 'warn' | 'bad' | 'idle' {
 	switch (state) {
@@ -157,9 +253,12 @@ export function stateTone(state: string | undefined): 'good' | 'warn' | 'bad' | 
 		case 'starting':
 		case 'no_credit':
 		case 'no_key':
+		case 'fallback':
+		case 'capped':
 			return 'warn';
 		case 'down':
 			return 'bad';
+		case 'closed':
 		default:
 			return 'idle';
 	}

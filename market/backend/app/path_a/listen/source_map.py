@@ -15,7 +15,13 @@ executives, IR, reporters), the IR news page, and the company's named newswire.
 
 Cost: source-map calls count toward the free tier's daily quota (50/day before
 credits are bought, 1,000/day after) and grounded supplements toward the daily
-cap, so ``SourceMapScheduler`` limits builds per hour and per day.
+cap, so ``SourceMapScheduler`` limits builds per hour and per day, and grounded
+supplements to ``source_map_budget_usd`` per ET day (owner review 2026-12-22:
+12 grounded maps cost $1.61 while a watched name still had none).
+
+**Order** (owner, 2026-12-22): the caller hands tickers in priority order —
+watched RQ names, other watched names by traded dollar volume, then the desk's
+on-demand single names. ETFs never get a map (no CEO / IR to follow).
 """
 from __future__ import annotations
 
@@ -26,6 +32,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Any, Iterable, Mapping, Optional, Sequence
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 from app.path_a import research
 from app.path_a.listen import prompts
@@ -52,6 +59,11 @@ WIRES: dict[str, str] = {
     "accesswire": "ACCESSWIRE", "newsfile": "Newsfile", "accesswire newswire": "ACCESSWIRE",
 }
 RETRY_EMPTY_AFTER = timedelta(hours=24)
+_ET = ZoneInfo("America/New_York")
+#: The free answer is enough at this many usable rows; fewer → grounded supplement.
+MIN_FREE_ROWS = 3
+#: Upper bound of one grounded source map (search + extract), for the daily budget.
+GROUNDED_EST_USD = 0.15
 
 
 def _utcnow() -> datetime:
@@ -165,8 +177,8 @@ class SourceMapResult:
 
 
 def needs_supplement(rows: Sequence[dict]) -> bool:
-    return (not rows or not any(r["platform"] == "x" for r in rows)
-            or _best_conf(rows) < GOOD_CONFIDENCE)
+    """Grounded search only when the free answer has fewer than 3 usable rows."""
+    return len(rows) < MIN_FREE_ROWS
 
 
 async def build_source_map(ticker: str, company: str, llm: Any, now: Optional[datetime] = None,
@@ -216,12 +228,21 @@ class SourceMapScheduler:
     an auto map alongside them (inserts never overwrite).
     Budget: ≤ ``max_per_hour`` and ≤ ``max_per_day`` builds (in memory)."""
 
-    def __init__(self, *, max_per_hour: int = 6, max_per_day: int = 20, clock=_utcnow):
+    def __init__(self, *, max_per_hour: int = 6, max_per_day: int = 20, clock=_utcnow,
+                 budget_usd: Callable[[], float] = lambda: 0.75,
+                 spend_reader: Optional[Callable[[datetime], Any]] = None):
         self.max_per_hour = max(0, int(max_per_hour))
         self.max_per_day = max(0, int(max_per_day))
         self._clock = clock
         self._builds: deque[datetime] = deque()
         self._attempted: dict[str, datetime] = {}
+        self._budget_usd = budget_usd
+        # today's grounded source-map spend; seeded once per ET day from pa_llm_calls
+        # (``spend_reader(since) -> float|None``) so a restart keeps the budget
+        self._spend_reader = spend_reader
+        self._spend_day: Optional[Any] = None
+        self.spent_today = 0.0
+        self._seeded_day: Optional[Any] = None
 
     def _prune(self, now: datetime) -> None:
         while self._builds and now - self._builds[0] > timedelta(days=1):
@@ -233,8 +254,42 @@ class SourceMapScheduler:
         hour = sum(1 for t in self._builds if now - t <= timedelta(hours=1))
         return max(0, min(self.max_per_hour - hour, self.max_per_day - len(self._builds)))
 
+    @staticmethod
+    def _et_day(now: datetime):
+        return now.astimezone(_ET).date()
+
+    async def _seed(self, now: datetime) -> None:
+        day = self._et_day(now)
+        if self._spend_day != day:
+            self._spend_day, self.spent_today = day, 0.0
+        if self._seeded_day == day or self._spend_reader is None:
+            return
+        try:
+            start = datetime.combine(day, datetime.min.time(), tzinfo=_ET)
+            got = await self._spend_reader(start)
+        except Exception:                                         # noqa: BLE001
+            got = None
+        if got is not None:
+            self.spent_today = max(self.spent_today, float(got))
+            self._seeded_day = day
+
+    def grounded_left(self) -> float:
+        """$ left for grounded source maps today. With a spend reader, nothing until
+        today's spend has been read back (review batch 6, LOW 5: a failed read must
+        not hand out the full budget again after a restart)."""
+        if self._spend_reader is not None and (self._seeded_day is None
+                                               or self._seeded_day != self._spend_day):
+            return 0.0
+        try:
+            cap = max(0.0, float(self._budget_usd()))
+        except Exception:                                         # noqa: BLE001
+            cap = 0.0
+        return max(0.0, cap - self.spent_today)
+
     def due(self, tickers: Iterable[str], sources: Sequence[SourceRow],
             source_map_days: float) -> list[str]:
+        """Due tickers in the CALLER's order (priority), ETFs skipped, within budget."""
+        from app.path_a.listen.etfs import is_etf
         now = self._clock()
         newest: dict[str, Optional[datetime]] = {}
         for s in sources:
@@ -245,7 +300,8 @@ class SourceMapScheduler:
             elif s.built_at and (newest[s.ticker] is None or s.built_at > newest[s.ticker]):
                 newest[s.ticker] = s.built_at
         out: list[str] = []
-        for t in sorted({x.upper() for x in tickers if x}):
+        order = list(dict.fromkeys(x.upper() for x in tickers if x and x != "*"))
+        for t in [x for x in order if not is_etf(x)]:
             last_try = self._attempted.get(t)
             if t not in newest:
                 if last_try is None or now - last_try >= RETRY_EMPTY_AFTER:
@@ -282,8 +338,14 @@ class SourceMapScheduler:
                 if not go:
                     summary["errors"]["_"] = "stopped (lease / switch)"
                     break
+                await self._seed(self._clock())
                 self.record(t)
-                res = await build_source_map(t, companies.get(t, t), llm, self._clock())
+                allowed = self.grounded_left() >= GROUNDED_EST_USD
+                res = await build_source_map(t, companies.get(t, t), llm, self._clock(),
+                                             supplement=allowed)
+                self.spent_today += float(res.cost_usd or 0.0)
+                if not allowed and needs_supplement(res.rows):
+                    res.errors.append("grounded: skipped (daily source-map budget spent)")
                 if res.rows:
                     summary["rows"] += await store.upsert_auto_sources(res.rows)
                     await store.mark_source_built(t, self._clock().isoformat())

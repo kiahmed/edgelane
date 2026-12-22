@@ -27,6 +27,25 @@ One supervisor task (``run``) owns everything:
 - **Market desk.** Posts by the global accounts (``pa_sources`` ticker ``'*'``)
   go to the desk, which may start an analyst on demand for a ticker nobody
   watches (``ensure_analyst``: for the ET day, inside the 60-ticker budget).
+- **Listening window** (owner, 2026-12-22). Parts run only inside ``listen_start`` →
+  ``listen_end`` ET on trading days (a half day ends at the early close —
+  ``hours.MarketHours``). Outside it every listener task is cancelled (the X stream
+  connection closes — its rules stay; the Alpaca socket closes; nothing is polled),
+  the analysts and the desk stop, no on-demand analyst starts, and the LLM refuses
+  every call (``TieredLLM(window_open=…)``). Grading follow-ups already running finish
+  (their price reads go through the tape's ``refresh_bars``). The page and healthz
+  show "closed until <next start>".
+- **Closeout** at ``listen_end`` + 25 min, once per ET day (``pa_runs`` row stage
+  ``listen_closeout`` — idempotent across restarts): grading stopped
+  ("session_ended"), still-pending items closed ``unconfirmed`` ("session ended"),
+  the day's Stage 1 summary written, the in-memory day (stories, on-demand tickers,
+  the desk) cleared. A new day's first start clears it again — nothing carries over.
+  At a start (inside or outside the window) the last trading day whose closeout is
+  missing is closed out too (the engine was down or without the lease after 16:25).
+- **Exclude.** The ``path_a_listen_exclude`` row's tickers (read every refresh; a failed
+  or malformed read keeps the last good list), plus any old ``exclude`` key inside
+  path_a_listen (read only) — never watched, even on a watchlist or RQ, and never
+  started on demand; the 60-ticker cap counts after exclusion.
 
 Nothing here raises out of ``run``, and one part failing never stops the others.
 The concrete parts (teammates' classes) are assembled by ``build_listen``. The
@@ -41,13 +60,14 @@ import logging
 import re
 import time as _time
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from app.path_a.listen import settings as listen_settings
 from app.path_a.listen.models import DESK, RawItem, SourceRow, Targets
 from app.path_a.listen.etfs import BROAD_ETFS, INDEX_SYMBOLS, is_etf
+from app.path_a.listen.hours import CLOSEOUT_AFTER
 from app.path_a.listen.settings import FAIL_CLOSED, LISTENERS, ListenSettings
 
 log = logging.getLogger("edgelane.path_a.listen.service")
@@ -59,6 +79,16 @@ TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 NOT_WATCHED = INDEX_SYMBOLS | BROAD_ETFS
 MAX_TICKERS = 60
 RESTART_BACKOFF_S = (5.0, 15.0, 30.0, 60.0, 120.0)
+CLOSEOUT_RETRY_S = 60.0
+SESSION_ENDED = "session ended — not confirmed inside the listening window"
+SESSION_CUT = ("session ended — cut off by the close (heard within the confirm window "
+               "of listen_end)")
+#: past days the start looks back for a missing closeout (review LOW 3)
+CLOSEOUT_LOOKBACK_DAYS = 10
+#: pa_llm_calls stage groups in the closeout summary (LIKE patterns)
+SPEND_STAGES = {"judge": "listen\\_judge%", "verdict": "listen\\_verdict",
+                "why": "listen\\_why", "desk": "listen\\_desk%",
+                "source_map": "listen\\_source\\_map%", "total": "listen\\_%"}
 
 
 def _utcnow() -> datetime:
@@ -189,7 +219,10 @@ class Parts:
     x_verify         ``split(sources) -> (usable, pending)``;
                      ``verify(rows, aliases_for, keep_going) -> awaitable dict``
     budget           the shared Tradier budget (``health()``)
-    hours            market hours (``prefetch(now)``, awaited once per refresh)
+    hours            market hours (``prefetch(now)``, awaited once per refresh; the
+                     listening window)
+    grader           the Grader (``stop(status)``, ``open_count``) — the closeout
+                     stops it with status "session_ended"
 
     Analysts also get ``tick()`` (sync or async) once per refresh while running:
     day roll + momentum upkeep.
@@ -208,6 +241,7 @@ class Parts:
     x_verify: Any = None
     budget: Any = None                # budget.TradierBudget (health only)
     hours: Any = None                 # hours.MarketHours (``prefetch`` each refresh)
+    grader: Any = None                # grading.Grader (closeout)
 
 
 SelectMany = Callable[..., Awaitable[Optional[list]]]
@@ -265,6 +299,15 @@ class ListenService:
         self._od_started: dict[date, int] = {}
         self.tickers_company_od: dict[str, str] = {}
         self.rq_tickers: set[str] = set()      # watchlist rows Path B imported (source rq)
+        self.excluded_watched: list[str] = []  # watchlist symbols skipped by settings.exclude
+        self.window_open = False               # inside the listening window now
+        self._grading_live = False             # follow-ups may still run (stoppers due)
+        self._fresh_day: Optional[date] = None # the ET day the parts last started fresh
+        self.closed_out: Optional[date] = None # the last ET day closed out
+        self._closed_days: set[date] = set()   # every ET day known closed out
+        self.exclude_row: tuple[str, ...] = () # the path_a_listen_exclude row (last good)
+        self.last_closeout: Optional[dict] = None
+        self._closeout_retry_at = 0.0
 
     # ------------------------------------------------------------ helpers --
 
@@ -281,6 +324,74 @@ class ListenService:
 
     def listener_enabled(self, key: str) -> bool:
         return bool(self.settings.enabled and self.settings.listeners.get(key, False))
+
+    @property
+    def excluded(self) -> frozenset[str]:
+        """Never listened to: the exclude row ∪ an old ``exclude`` key in path_a_listen."""
+        return frozenset(self.exclude_row) | frozenset(self.settings.exclude)
+
+    async def refresh_exclude(self) -> None:
+        fn = getattr(self.store, "exclude_list", None)
+        if fn is None:
+            return
+        try:
+            got = await fn()
+        except Exception as e:                                    # noqa: BLE001
+            self._err("exclude", e)
+            return
+        if got is not None:                    # None = failed / malformed: keep the last
+            self.exclude_row = tuple(sorted(got))
+
+    # ---------------------------------------------------- listening window --
+
+    def _hours(self) -> Any:
+        return self.parts.hours
+
+    def in_window(self, now: Optional[datetime] = None) -> bool:
+        """Inside the listening window. No ``hours`` part (unit tests of other parts)
+        → no window: always open. ``build_listen`` always wires one."""
+        s = self.settings
+        if self._hours() is None:
+            return True
+        try:
+            return bool(self._hours().in_listen_window(now or self.clock(), s.listen_start,
+                                                       s.listen_end))
+        except Exception as e:                                    # noqa: BLE001
+            self._err("window", e)
+            return False
+
+    def next_start(self, now: Optional[datetime] = None) -> Optional[datetime]:
+        s = self.settings
+        if self._hours() is None:
+            return None
+        try:
+            return self._hours().next_listen_start(now or self.clock(), s.listen_start,
+                                                   s.listen_end)
+        except Exception:                                         # noqa: BLE001
+            return None
+
+    def closed_label(self) -> str:
+        nxt = self.next_start()
+        when = nxt.astimezone(ET).strftime("%a %b %d %H:%M ET") if nxt else "the next session"
+        return f"closed until {when}"
+
+    def window_info(self) -> dict:
+        """The listening window for the page / healthz."""
+        now = self.clock()
+        s = self.settings
+        today = None
+        try:
+            if self._hours() is not None:
+                today = self._hours().listen_window(now, s.listen_start, s.listen_end)
+        except Exception:                                         # noqa: BLE001
+            today = None
+        nxt = self.next_start(now)
+        return {"open": self.window_open, "start": s.listen_start, "end": s.listen_end,
+                "today": [today[0].isoformat(), today[1].isoformat()] if today else None,
+                "next_start": nxt.isoformat() if nxt else None,
+                "closeout_at": (today[1] + CLOSEOUT_AFTER).isoformat() if today else None,
+                "closed_out": self.closed_out.isoformat() if self.closed_out else None,
+                "label": "open" if self.window_open else self.closed_label()}
 
     # ----------------------------------------------------------- refreshes --
 
@@ -312,15 +423,21 @@ class ListenService:
             return None
         out: set[str] = set()
         rq: set[str] = set()
+        excl = set(self.excluded)
+        skipped: set[str] = set()
         for r in rows:
             if not isinstance(r, dict):
                 continue
             sym = str(r.get("symbol") or "").strip().upper()
+            if sym in excl:
+                skipped.add(sym)               # the owner said don't listen (before the cap)
+                continue
             if TICKER_RE.match(sym) and sym not in NOT_WATCHED:
                 out.add(sym)
                 if str(r.get("source") or "") == "rq":
                     rq.add(sym)
         self.rq_tickers = rq
+        self.excluded_watched = sorted(skipped)
         ordered = sorted(out)
         dropped = ordered[MAX_TICKERS:]
         if dropped and dropped != self.dropped_tickers:
@@ -434,12 +551,62 @@ class ListenService:
             self.request_refresh()
         return res or {}
 
+    async def close_stale(self) -> int:
+        """Nothing carries over (owner, 2026-12-22): on a start, items still ``pending``
+        from an earlier day — and any old off-hours hold ("pending_open") — are closed
+        ``unconfirmed`` ("session ended"). Today's other pending items belong to the
+        analysts (or to the closeout)."""
+        fn = getattr(self.store, "pending_items", None)
+        close = getattr(self.store, "close_pending", None)
+        if fn is None or close is None:
+            return 0
+        today = self._today_et()
+        try:
+            rows = await fn(today - timedelta(days=7))
+        except Exception as e:                                    # noqa: BLE001
+            self._err("close_stale", e)
+            return 0
+        n = 0
+        for r in rows or []:
+            if not isinstance(r, dict):
+                continue
+            held = any(isinstance(st, dict) and isinstance(st.get("data"), dict)
+                       and st["data"].get("pending_open") for st in r.get("steps") or [])
+            if str(r.get("day") or "") >= today.isoformat() and not held:
+                continue
+            reason, cut = self._close_args(r)
+            try:
+                n += 1 if await close(r, reason, self.clock(), cut_by_close=cut) else 0
+            except Exception as e:                                # noqa: BLE001
+                self._err("close_stale", e)
+        if n:
+            log.info("path_a.listen: %d stale pending items closed (session ended)", n)
+        return n
+
+    async def set_excluded(self, ticker: str, excluded: bool) -> Optional[list[str]]:
+        """Stop / resume listening to ``ticker`` (the ``path_a_listen_exclude`` row —
+        the path_a_listen row and its kill switch are never written). → the new list;
+        None = not saved."""
+        fn = getattr(self.store, "set_excluded", None)
+        if fn is None:
+            return None
+        new = await fn(ticker, excluded)
+        if new is not None:
+            self.exclude_row = tuple(new)
+            self.request_refresh()             # re-read settings + tickers on the next tick
+        return new
+
+    async def llm_calls(self, item_id: str) -> Optional[list[dict]]:
+        """The saved LLM calls (prompt + raw response) for one flow item."""
+        fn = getattr(self.store, "llm_calls", None)
+        return None if fn is None else await fn(item_id)
+
     async def run_source_map(self) -> int:
         tick = self.parts.source_map_tick
-        if tick is None or not self.tickers:
+        if tick is None or not (self.tickers or self.on_demand):
             return 0
         try:
-            rows = await tick(dict(self.tickers), list(self.sources))
+            rows = await tick(self.source_map_order(), list(self.sources))
         except Exception as e:                                    # noqa: BLE001
             self._err("source_map", e)
             return 0
@@ -457,7 +624,9 @@ class ListenService:
     def _roll_on_demand(self) -> None:
         """Desk-started tickers last for their ET day (or until they are watched)."""
         today = self._today_et()
-        for t in [t for t, d in self.on_demand.items() if d != today or t in self.tickers]:
+        excl = set(self.excluded)
+        for t in [t for t, d in self.on_demand.items()
+                  if d != today or t in self.tickers or t in excl]:
             self.on_demand.pop(t, None)
             self.tickers_company_od.pop(t, None)
 
@@ -474,6 +643,10 @@ class ListenService:
         t = str(ticker or "").strip().upper()
         if not TICKER_RE.match(t) or t in INDEX_SYMBOLS or t == DESK:
             return None, "not a listenable symbol"
+        if t in self.excluded:
+            return None, "excluded (not listened to)"
+        if not self.window_open:
+            return None, f"listening window {self.closed_label()}"
         a = self.analysts.get(t)
         if a is not None:
             return a, "watched" if t in self.tickers else "on demand"
@@ -525,6 +698,46 @@ class ListenService:
         rq = sorted(t for t in self.rq_tickers if t in self.analysts)
         out = [t for t in dict.fromkeys(news + rq) if not is_etf(t)]
         return out[:max(1, int(self.settings.flow_max_tickers))]
+
+    def tape_focus(self) -> list[str]:
+        """The tape's fast tier (review MED): tickers with news or a live story today,
+        the RQ tickers and the desk's on-demand names — polled every ``tape_poll_s``;
+        every other watched name every ``tape_slow_poll_s``."""
+        news: list[str] = []
+        for t, a in sorted(self.analysts.items()):
+            fn = getattr(a, "has_news_today", None)
+            try:
+                if fn is not None and fn():
+                    news.append(t)
+            except Exception:                                     # noqa: BLE001
+                continue
+        return list(dict.fromkeys(news + sorted(self.rq_tickers) + sorted(self.on_demand)))
+
+    def source_map_order(self) -> dict[str, str]:
+        """Tickers for the source map, in priority order (owner, 2026-12-22): watched
+        RQ names, then the other watched names — each by traded dollar volume today,
+        most first — then the desk's on-demand single names. ETFs never (no CEO / IR)."""
+        tape = (self.parts.listeners or {}).get("tape")
+
+        def dollars(t: str) -> float:
+            try:
+                return float(sum(float(b.close) * float(b.volume) for b in tape.bars(t)))
+            except Exception:                                     # noqa: BLE001
+                return 0.0
+
+        def ranked(names) -> list[str]:
+            return sorted(names, key=lambda t: (-dollars(t), t))
+
+        watched = [t for t in self.tickers if not is_etf(t)]
+        rq = ranked([t for t in watched if t in self.rq_tickers])
+        rest = ranked([t for t in watched if t not in self.rq_tickers])
+        od = ranked([t for t in self.on_demand if t not in self.tickers and not is_etf(t)])
+        out: dict[str, str] = {}
+        for t in rq + rest:
+            out[t] = self.tickers.get(t, t)
+        for t in od:
+            out[t] = self.tickers_company_od.get(t, t)
+        return out
 
     def _od_started_today(self) -> int:
         today = self._today_et()
@@ -660,13 +873,20 @@ class ListenService:
             pass
 
     async def _apply(self) -> None:
-        """Bring the running parts in line with held / enabled / toggles."""
-        should = self.held and self.settings.enabled
+        """Bring the running parts in line with held / enabled / the window / toggles."""
+        run_ok = self.held and self.settings.enabled
+        should = run_ok and self.window_open
         if should and not self.active:
+            today = self._today_et()
+            if self._fresh_day != today:
+                self._reset_day(drop_on_demand=True)      # a new day starts fresh
+                self._fresh_day = today
             self.active = True
+            self._grading_live = True
             for t, a in self.analysts.items():
                 await self._start_analyst(t, a)
             await self._desk_call("start")
+            self._spawn_once("once:close_stale", self.close_stale)
             log.info("path_a.listen: started (%d tickers)", len(self.tickers))
         elif not should and self.active:
             self.active = False
@@ -675,9 +895,18 @@ class ListenService:
             for t, a in self.analysts.items():
                 await self._stop_analyst(t, a)
             await self._desk_call("stop")
-            await self._run_stoppers()
-            log.info("path_a.listen: stopped (%s)", "lease lost" if not self.held else "disabled")
+            why = ("lease lost" if not self.held else "disabled" if not self.settings.enabled
+                   else f"listening window {self.closed_label()}")
+            if not run_ok:
+                await self._run_stoppers()
+                self._grading_live = False
+            log.info("path_a.listen: stopped (%s)", why)
             return
+        if not run_ok and self._grading_live:
+            # the window had closed (follow-ups left running) and now the lease / switch
+            # went too: stop them here
+            await self._run_stoppers()
+            self._grading_live = False
         if not self.active:
             return
         for key, lst in self.parts.listeners.items():
@@ -689,6 +918,231 @@ class ListenService:
                 await self._cancel(tk)
         for name, factory in self.parts.background.items():
             self._spawn(f"bg:{name}", factory)
+
+    # ------------------------------------------------------------ closeout --
+
+    def _day_window(self, d: date) -> Optional[tuple[datetime, datetime]]:
+        s = self.settings
+        try:
+            return self._hours().listen_window(datetime.combine(d, time(12), tzinfo=ET),
+                                               s.listen_start, s.listen_end)
+        except Exception:                                         # noqa: BLE001
+            return None
+
+    def _last_closeout_day(self, now: datetime) -> Optional[date]:
+        """The latest trading day whose closeout time (window end + 25 min) has passed."""
+        today = now.astimezone(ET).date()
+        for i in range(CLOSEOUT_LOOKBACK_DAYS + 1):
+            d = today - timedelta(days=i)
+            w = self._day_window(d)
+            if w is not None and now >= w[1] + CLOSEOUT_AFTER:
+                return d
+        return None
+
+    def _closeout_due(self, now: datetime) -> Optional[date]:
+        """The ET day to close out now, if any: today once its closeout time has passed;
+        at a start, also the last trading day whose closeout is missing (review LOW 3 —
+        the engine was down or without the lease after 16:25)."""
+        if (not (self.held and self.settings.enabled) or self._hours() is None
+                or self._mono() < self._closeout_retry_at):
+            return None
+        d = self._last_closeout_day(now)
+        if d is None or d in self._closed_days:
+            return None
+        if d == self._today_et() and self.window_open:
+            return None
+        return d
+
+    def _close_args(self, row: dict) -> tuple[str, bool]:
+        """(reason, cut_by_close) for closing a pending row "session ended": heard
+        within ``confirm_window_s`` of its day's window end → cut off by the close
+        (review LOW 5), not a failed confirm."""
+        from app.path_a.listen.listeners.base import parse_iso
+        heard = parse_iso(row.get("heard_at"))
+        try:
+            d = date.fromisoformat(str(row.get("day")))
+        except (TypeError, ValueError):
+            d = None
+        w = self._day_window(d) if (d is not None and self._hours() is not None) else None
+        if heard is not None and w is not None and \
+                heard >= w[1] - timedelta(seconds=float(self.settings.confirm_window_s)):
+            return SESSION_CUT, True
+        return SESSION_ENDED, False
+
+    def _mark_closed(self, day: date, summary: Optional[dict]) -> None:
+        self._closed_days.add(day)
+        if self.closed_out is None or day >= self.closed_out:
+            self.closed_out = day
+            self.last_closeout = summary
+        for d in [d for d in self._closed_days
+                  if d < day - timedelta(days=CLOSEOUT_LOOKBACK_DAYS + 5)]:
+            self._closed_days.discard(d)
+
+    def _reset_day(self, *, drop_on_demand: bool) -> None:
+        """Forget the day in memory: every analyst's story / items / queue, the desk,
+        the service's counters and (``drop_on_demand``) the desk's on-demand tickers."""
+        if drop_on_demand:
+            for t in self.on_demand:
+                if t not in self.tickers:
+                    self.analysts.pop(t, None)     # stopped already (closeout / start)
+            self.on_demand.clear()
+            self.tickers_company_od.clear()
+        for t, a in list(self.analysts.items()):
+            fn = getattr(a, "reset_day", None)
+            if fn is not None:
+                try:
+                    fn()
+                except Exception as e:                            # noqa: BLE001
+                    self._err(f"analyst_reset:{t}", e)
+        fn = getattr(self.parts.desk, "reset_day", None) if self.parts.desk else None
+        if fn is not None:
+            try:
+                fn()
+            except Exception as e:                                # noqa: BLE001
+                self._err("desk_reset", e)
+        self.emitted = self.dropped_unrouted = self.dropped_unknown = self.dropped_etf = 0
+
+    async def closeout(self, day: date) -> Optional[dict]:
+        """The day's closeout (once per ET day, idempotent). → the summary, or None
+        when it must be retried (a read failed)."""
+        started = self.clock()
+        live = day == self._today_et()         # False: a missed earlier day (LOW 3)
+
+        def retry() -> None:
+            self._closeout_retry_at = self._mono() + CLOSEOUT_RETRY_S
+
+        async def already() -> Optional[bool]:
+            done = await self.store.closeout_for(day)
+            if done is None:
+                return None
+            if done:                           # another run / holder / restart did it
+                first = done[0] if isinstance(done[0], dict) else {}
+                self._mark_closed(day, first.get("output"))
+                if live:
+                    await self._end_day_memory()
+                return True
+            return False
+
+        got = await already()
+        if got is None:
+            retry()
+            return None
+        if got:
+            return self.last_closeout if self.closed_out == day else None
+        # 1. grading (today only): the follow-ups still open stop, marked "session_ended"
+        g = self.parts.grader
+        open_grades = 0
+        if live:
+            open_grades = int(getattr(g, "open_count", 0) or 0) if g is not None else 0
+            if g is not None:
+                try:
+                    await g.stop("session_ended")
+                except Exception as e:                            # noqa: BLE001
+                    self._err("closeout_grading", e)
+            else:
+                await self._run_stoppers()
+            self._grading_live = False
+        # 2. that day's still-pending items → unconfirmed ("session ended" / cut by close)
+        closed = cut = 0
+        rows = await self.store.pending_items(day)
+        if rows is None:
+            retry()
+            return None
+        for r in rows:
+            if not isinstance(r, dict) or str(r.get("day") or "") != day.isoformat():
+                continue
+            reason, is_cut = self._close_args(r)
+            if await self.store.close_pending(r, reason, self.clock(), cut_by_close=is_cut):
+                closed += 1
+                cut += 1 if is_cut else 0
+        # 3. the day's Stage 1 summary
+        items = await self.store.items(day=day, limit=50_000)
+        if items is None:
+            retry()
+            return None
+        summary = await self._day_summary(day, list(items))
+        summary.update({"closed_pending": closed, "closed_cut_by_close": cut,
+                        "grading_stopped": open_grades, "backfilled": not live,
+                        "window": [self.settings.listen_start, self.settings.listen_end]})
+        # two lease holders could race here (review LOW 4): re-check right before the
+        # insert; a partial unique index (stage, detail->>'day') is the next migration
+        got = await already()
+        if got is None:
+            retry()
+            return None
+        if got:
+            return self.last_closeout if self.closed_out == day else None
+        if not await self.store.save_closeout(day, summary, started, self.clock()):
+            retry()
+            return None
+        self._mark_closed(day, summary)
+        # 4. nothing carries to the next day
+        if live:
+            await self._end_day_memory()
+        oc = summary.get("outcomes") or {}
+        log.info("path_a.listen: closeout %s — %d items, %d would_trade, %d unconfirmed "
+                 "(%d closed now), LLM $%.2f, X %s posts / %s lookups", day.isoformat(),
+                 int(summary.get("items") or 0), int(oc.get("would_trade") or 0),
+                 int(oc.get("unconfirmed") or 0), closed,
+                 float((summary.get("llm_usd") or {}).get("total") or 0.0),
+                 (summary.get("x") or {}).get("posts", "?"),
+                 (summary.get("x") or {}).get("lookups", "?"))
+        return summary
+
+    async def _end_day_memory(self) -> None:
+        for t in list(self.on_demand):
+            a = self.analysts.pop(t, None)
+            if a is not None:
+                await self._stop_analyst(t, a)
+        self._reset_day(drop_on_demand=True)
+        self.push_targets()
+
+    async def _day_summary(self, day: date, rows: list) -> dict:
+        out: dict = {"day": day.isoformat()}
+        summarize = self.parts.summarize
+        if summarize is not None:
+            try:
+                got = summarize(rows)
+                if isinstance(got, Mapping):
+                    out.update(got)
+            except Exception as e:                                # noqa: BLE001
+                self._err("summarize", e)
+        if "items" not in out:
+            out["items"] = len(rows)
+        from app.path_a.listen.grading import cut_by_close
+        by: dict[str, dict[str, int]] = {}
+        for r in rows:
+            if isinstance(r, dict):
+                p = by.setdefault(str(r.get("platform") or "?"), {})
+                o = "cut_off_by_close" if cut_by_close(r) else str(r.get("outcome") or "?")
+                p[o] = p.get(o, 0) + 1
+        out["platform_outcomes"] = by
+        # the day's own spend: since its midnight minus since the next midnight (the
+        # RPC sums from a time on; a missed earlier day must not count later days)
+        since = datetime.combine(day, time(0), tzinfo=ET)
+        until = datetime.combine(day + timedelta(days=1), time(0), tzinfo=ET)
+        spend: dict[str, Optional[float]] = {}
+        fn = getattr(self.store, "stage_spend_since", None)
+        for k, like in SPEND_STAGES.items():
+            v = None
+            if fn is not None:
+                try:
+                    a = await fn(since, like)
+                    b = await fn(until, like) if until <= self.clock() else 0.0
+                    v = None if a is None or b is None else max(0.0, float(a) - float(b))
+                except Exception:                                 # noqa: BLE001
+                    v = None
+            spend[k] = round(float(v), 4) if v is not None else None
+        out["llm_usd"] = spend
+        xu = None
+        fn = getattr(self.store, "x_usage", None)
+        if fn is not None:
+            try:
+                xu = await fn(day)
+            except Exception:                                     # noqa: BLE001
+                xu = None
+        out["x"] = dict(xu) if isinstance(xu, Mapping) else None
+        return out
 
     async def _desk_call(self, name: str) -> None:
         fn = getattr(self.parts.desk, name, None) if self.parts.desk is not None else None
@@ -712,12 +1166,17 @@ class ListenService:
                 self._refreshed_at = now
                 await self._prefetch_hours()
                 await self.refresh_settings()
+                await self.refresh_exclude()
                 await self.refresh_registry()
                 await self._sync_analysts()
                 if self.active:
                     await self._tick_analysts()
                     await self._desk_call("tick")
+            self.window_open = self.in_window()
             await self._apply()
+            day = self._closeout_due(self.clock())
+            if day is not None:
+                self._spawn_once("once:closeout", lambda d=day: self.closeout(d))
             if not self.active:
                 return
             # Slow jobs run in their own tasks, never under this lock (review MED 2);
@@ -734,7 +1193,7 @@ class ListenService:
         if h is None:
             return
         try:
-            await h.prefetch(self.clock())
+            await h.prefetch(self.clock(), back=CLOSEOUT_LOOKBACK_DAYS)
         except Exception as e:                                    # noqa: BLE001
             self._err("hours", e)
 
@@ -768,6 +1227,8 @@ class ListenService:
         if not self.listener_enabled(key):
             return {"state": "off", "detail": "switched off" if self.settings.enabled
                     else "listening is off"}
+        if not self.window_open:
+            return {"state": "closed", "detail": self.closed_label()}
         try:
             h = lst.health()
             return dict(h) if isinstance(h, Mapping) else {"state": "unknown"}
@@ -795,6 +1256,9 @@ class ListenService:
                 llm = self.parts.llm.health()
             except Exception:                                     # noqa: BLE001
                 llm = {"state": "unknown"}
+            if not self.window_open and isinstance(llm, dict):
+                llm = {**llm, "state": "closed",
+                       "detail": f"{self.closed_label()} — no LLM calls"}
         tickers: dict[str, dict] = {}
         all_t = {**{t: self.tickers_company_od.get(t, t) for t in self.on_demand},
                  **self.tickers}
@@ -804,14 +1268,27 @@ class ListenService:
                           "sources": [source_dict(s) for s in self.sources if s.ticker == t],
                           "story": snap.get("story") or [],
                           "counts": snap.get("counts") or snap.get("counters") or {}}
+        tradier = self._budget_health()
+        warnings = list(self.warnings)
+        if isinstance(tradier, dict) and tradier.get("options_starved"):
+            sk = tradier.get("skipped_15m") or {}
+            warnings.append(
+                "options starved: the Tradier budget skipped "
+                f"{int(sk.get('baseline', 0))} option baselines and "
+                f"{int(sk.get('flow', 0))} options-flow reads in the last 15 min — "
+                "'strong' (stock + options) is harder to reach until it clears")
         return {"enabled": self.settings.enabled, "active": self.active, "lease_held": self.held,
-                "settings_source": self.settings_source, "warnings": list(self.warnings),
+                "settings_source": self.settings_source, "warnings": warnings,
+                "window": self.window_info(),
+                "excluded": sorted(self.excluded),
+                "excluded_watched": list(self.excluded_watched),
+                "last_closeout": self.last_closeout,
                 "listeners": {k: self._listener_health(k, v)
                               for k, v in self.parts.listeners.items()},
                 "llm": llm, "tickers": tickers,
                 "dropped_unrouted": self.dropped_unrouted,
                 "dropped_unknown": self.dropped_unknown, "emitted": self.emitted,
-                "dropped_etf": self.dropped_etf, "tradier": self._budget_health(),
+                "dropped_etf": self.dropped_etf, "tradier": tradier,
                 "dropped_tickers": list(self.dropped_tickers),
                 "dropped_handles": list(self.dropped_handles),
                 "x_checks": self._x_checks(),
@@ -835,7 +1312,21 @@ class ListenService:
                 h = dict(v.health())
             except Exception:                                     # noqa: BLE001
                 h = {}
-        return {**h, "pending": len(self.pending_x)}
+        out = {**h, "pending": len(self.pending_x)}
+        xl = (self.parts.listeners or {}).get("x")
+        if xl is not None:
+            # X spend is per ET day: posts delivered + 2 units per user lookup,
+            # against one daily cap (owner review 2026-12-22)
+            for k in ("posts_today", "lookups_today", "units_today"):
+                v = getattr(xl, k, None)
+                if isinstance(v, int):
+                    out[k] = v
+            try:
+                cap = xl._post_cap()
+            except Exception:                                     # noqa: BLE001
+                cap = None
+            out["daily_cap_units"] = cap
+        return out
 
     def desk_snapshot(self, *, items: bool = True) -> dict:
         """The market desk block: today's items + counts, on-demand tickers, publish."""
@@ -902,7 +1393,15 @@ class ListenService:
         except Exception as e:                                    # noqa: BLE001
             self._err("summarize", e)
             return {"ok": False, "error": "report failed", "days": days}
-        return {"ok": True, "days": days, **(out if isinstance(out, Mapping) else {})}
+        res = {"ok": True, "days": days, **(out if isinstance(out, Mapping) else {})}
+        fn = getattr(self.store, "closeouts", None)
+        if fn is not None:
+            # the per-day closeout summaries (pa_runs stage listen_closeout)
+            got = await fn(since)
+            res["closeouts"] = [{"day": (r.get("detail") or {}).get("day"),
+                                 **(r.get("output") or {})}
+                                for r in got or [] if isinstance(r, dict)]
+        return res
 
 
 # ================================================================ assembly ==
@@ -948,12 +1447,13 @@ def build_options_flow(options: Any, get_settings: Callable[[], ListenSettings],
 
 
 def build_tape(client: Any, get_settings: Callable[[], ListenSettings],
-               calendar: Any = None) -> Any:
+               calendar: Any = None, focus: Any = None) -> Any:
     from app.path_a.listen.listeners.tape import TapePoller, timesales_fetcher
     if calendar is None:
         from app.path_a.loop import TradingCalendar
         calendar = TradingCalendar(client)
-    return TapePoller(timesales_fetcher(client), settings=get_settings, calendar=calendar)
+    return TapePoller(timesales_fetcher(client), settings=get_settings, calendar=calendar,
+                      focus=focus)
 
 
 def build_options(client: Any, get_settings: Callable[[], ListenSettings],
@@ -965,8 +1465,8 @@ def build_options(client: Any, get_settings: Callable[[], ListenSettings],
 
 def build_llm(app_settings: Any, get_settings: Callable[[], ListenSettings],
               record: Optional[Callable[[dict], Awaitable[Any]]] = None,
-              spend_reader: Optional[Callable[[datetime], Awaitable[Optional[float]]]] = None
-              ) -> Any:
+              spend_reader: Optional[Callable[[datetime], Awaitable[Optional[float]]]] = None,
+              window_open: Optional[Callable[[], bool]] = None) -> Any:
     from app.path_a import research
     from app.path_a.listen.llm import TieredLLM
     try:
@@ -975,7 +1475,8 @@ def build_llm(app_settings: Any, get_settings: Callable[[], ListenSettings],
         gemini = None                                  # no Gemini key → OpenRouter only
     return TieredLLM(settings=get_settings,
                      openrouter_key=str(getattr(app_settings, "openrouter_api_key", "") or ""),
-                     gemini=gemini, record=record, spend_reader=spend_reader)
+                     gemini=gemini, record=record, spend_reader=spend_reader,
+                     window_open=window_open)
 
 
 def et_midnight(now: datetime) -> datetime:
@@ -1007,9 +1508,15 @@ def symbol_checker(client: Any) -> Optional[Callable[[Sequence[str]], Awaitable[
     return verify
 
 
-def build_grader(tape: Any, store: Any, get_settings: Callable[[], ListenSettings]) -> Any:
+def build_grader(tape: Any, store: Any, get_settings: Callable[[], ListenSettings],
+                 window_open: Callable[[], bool] = lambda: True) -> Any:
     from app.path_a.listen.grading import Grader
-    return Grader(tape, store, settings=get_settings)
+
+    async def fresh_bars(ticker: str) -> None:
+        # the tape poller is stopped outside the window: read the price directly
+        if not window_open() and hasattr(tape, "refresh_bars"):
+            await tape.refresh_bars(ticker)
+    return Grader(tape, store, settings=get_settings, fresh_bars=fresh_bars)
 
 
 def build_router() -> Any:
@@ -1071,16 +1578,26 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
     from app.path_a.loop import TradingCalendar
     calendar = TradingCalendar(client)
     hours = MarketHours(calendar)
-    tape = _try("tape", lambda: build_tape(client, get_settings, calendar))
+    def tape_focus() -> list[str]:
+        svc = holder.get("svc")
+        return svc.tape_focus() if svc is not None else []
+
+    tape = _try("tape", lambda: build_tape(client, get_settings, calendar, tape_focus))
     options = _try("options", lambda: build_options(client, get_settings, hours))
 
     async def listen_spend(now: datetime) -> Optional[float]:
         # today's listen_* spend, so a restart never resets the daily cap (MED 3)
         return await store.listen_spend_since(et_midnight(now))
 
+    def window_open() -> bool:
+        # the listening window, read live (no LLM call, no analysis outside it)
+        svc = holder.get("svc")
+        return svc.in_window() if svc is not None else False
+
     llm = _try("llm", lambda: build_llm(app_settings, get_settings, ledger.save_llm_call,
-                                        listen_spend))
-    grader = _try("grader", lambda: build_grader(tape, store, get_settings)) if tape else None
+                                        listen_spend, window_open))
+    grader = (_try("grader", lambda: build_grader(tape, store, get_settings, window_open))
+              if tape else None)
     router = _try("router", build_router) or _NullRouter()
     listeners: dict[str, Any] = {}
     for key, make in (("benzinga", lambda: build_alpaca(app_settings)),
@@ -1106,7 +1623,9 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
         from app.path_a.listen.analyst import AnalystDeps, DailyBudget, TickerAnalyst
         deps = AnalystDeps(settings=get_settings, llm=llm, tape=tape, options=options,
                            store=store, grader=grader, is_regular=hours.is_regular,
-                           in_session=hours.in_session, next_open=hours.next_open,
+                           in_session=hours.in_session,
+                           in_window=lambda now: (holder["svc"].in_window(now)
+                                                  if holder.get("svc") else False),
                            flow_whys=DailyBudget(lambda: get_settings().flow_why_daily))
 
         def make_analyst(ticker: str, company: str) -> Any:
@@ -1125,7 +1644,10 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
     if llm is not None:
         try:
             from app.path_a.listen.source_map import SourceMapScheduler
-            sched = SourceMapScheduler()
+            sched = SourceMapScheduler(
+                budget_usd=lambda: get_settings().source_map_budget_usd,
+                spend_reader=lambda ts: store.stage_spend_since(
+                    ts, "listen\\_source\\_map\\_grounded"))
 
             async def source_map_tick(companies: dict, sources: list) -> None:
                 # The scheduler builds the due tickers within its budget and stores
@@ -1151,7 +1673,8 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
     xl = listeners.get("x")
     if xl is not None and hasattr(xl, "lookup_users"):
         from app.path_a.listen.x_verify import HandleVerifier
-        x_verify = _try("x_verify", lambda: HandleVerifier(xl.lookup_users, store))
+        x_verify = _try("x_verify", lambda: HandleVerifier(
+            xl.lookup_users, store, reason=lambda: getattr(xl, "last_lookup_error", None)))
 
     publisher = _try("publisher", lambda: _build_publisher(app_settings))
     desk = None
@@ -1174,7 +1697,7 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
                   target_sinks=[p for p in (options,) if p is not None],
                   source_map_tick=source_map_tick, summarize=summarize, stoppers=stoppers,
                   desk=desk, publisher=publisher, x_verify=x_verify, budget=budget,
-                  hours=hours)
+                  hours=hours, grader=grader)
     select_many = getattr(supabase, "select_many", None)
 
     async def fetch_settings() -> Optional[list]:
