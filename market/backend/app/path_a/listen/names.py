@@ -23,7 +23,7 @@ CHUNK = 50
 _SUFFIX = re.compile(
     r"(?:[\s,]+(?:inc\.?|incorporated|corp\.?|corporation|co\.?|company|holdings?|"
     r"group|ltd\.?|limited|plc|n\.?v\.?|s\.?a\.?|ag|se|lp|l\.?p\.?|llc|"
-    r"class\s+[a-c]|cl\s+[a-c]|common\s+stock|ordinary\s+shares?|shares?|"
+    r"class\s+[a-c]|cl\s+[a-c]|common\s+stock|capital\s+stock|ordinary\s+shares?|shares?|"
     r"american\s+depositary\s+shares?|ads|adr|new|the))+\s*$",
     re.IGNORECASE)
 
@@ -43,11 +43,23 @@ def distinctive(word: str) -> bool:
     return any(c.isupper() for c in w[1:])
 
 
+_DASH_TAIL = re.compile(r"\s+[-–—]\s+.*\b(?:class|stock|shares?|units?|warrants?|adr|ads)\b.*$",
+                        re.IGNORECASE)
+
+
+def clean_description(desc: Any) -> str:
+    """Whitespace-collapsed, with a share-class tail after a dash removed:
+    'Alphabet Inc. - Class C Capital Stock' → 'Alphabet Inc.'."""
+    if not isinstance(desc, str):
+        return ""
+    return _DASH_TAIL.sub("", " ".join(desc.split())[:120]).strip()
+
+
 def short_name(desc: Any) -> str:
     """'Astera Labs, Inc. Common Stock' → 'Astera Labs' (display; '' for junk)."""
     if not isinstance(desc, str):
         return ""
-    short = " ".join(desc.split())[:120]
+    short = clean_description(desc)
     for _ in range(4):                          # peel repeated suffixes
         nxt = _SUFFIX.sub("", short).strip(" ,.-")
         if nxt == short:
@@ -65,11 +77,15 @@ def aliases_from_description(desc: Any) -> tuple[str, ...]:
     routes to MSTR (reviewer, batch 3)."""
     if not isinstance(desc, str):
         return ()
-    full = " ".join(desc.split())[:120]
+    full = clean_description(desc)
     if not full:
         return ()
     short = short_name(full)
     out = [full]
+    # An all-caps description ("STRATEGY INC") hides which words are names, so
+    # only its full form is used (reviewer, batch 3 LOW).
+    if full.isupper():
+        return (full,) if len(full) >= 3 else ()
     if len(short) >= 3 and (" " in short or distinctive(short)):
         out.insert(0, short)
     return tuple(dict.fromkeys(a for a in out if len(a) >= 3))

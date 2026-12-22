@@ -50,6 +50,30 @@ def test_everyday_words_do_not_route(headline, ticker):
     assert ticker not in r.route(item)
 
 
+@pytest.mark.parametrize("desc", ["STRATEGY INC", "TARGET CORP", "VISA INC", "GAP INC"])
+def test_all_caps_descriptions_keep_only_the_full_form(desc):
+    assert aliases_from_description(desc) == (desc,)
+
+
+def test_all_caps_descriptions_do_not_route_or_confirm():
+    from datetime import datetime, timezone
+    from app.path_a.listen.models import RawItem, Targets
+    from app.path_a.listen.router import Router
+    descs = {"MSTR": "STRATEGY INC", "TGT": "TARGET CORP", "V": "VISA INC", "GAP": "GAP INC"}
+    r = Router()
+    r.set_targets(Targets(symbols=frozenset(descs),
+                          aliases={t: aliases_from_description(d) for t, d in descs.items()}))
+    for h in ("Acme Bank unveils new growth strategy", "Analyst lifts price target after study",
+              "New visa rules begin; startups fill the gap"):
+        item = RawItem(platform="wire", item_key=h, headline=h,
+                       heard_at=datetime(2026, 12, 22, 15, tzinfo=timezone.utc))
+        assert r.route(item) == []
+    user = {"username": "growthguy", "name": "Growth Guy", "description": "Marketing strategy tips",
+            "protected": False, "verified_type": "blue", "public_metrics": {"followers_count": 9000}}
+    assert not judge_user(user, label="CEO", aliases=aliases_from_description("STRATEGY INC"),
+                          ticker="MSTR")[0]
+
+
 def test_marketing_impostor_is_not_mstr_ceo():
     user = {"username": "growthguy", "name": "Growth Guy",
             "description": "Marketing strategy tips", "protected": False,
@@ -76,6 +100,12 @@ def test_display_name_stays_short():
     n._names["MSTR"] = aliases_from_description("Strategy Inc")
     n._display["MSTR"] = short_name("Strategy Inc")
     assert company_for("MSTR", MoversWithNames(None, n)) == "Strategy"
+
+
+def test_share_class_tail_after_dash():
+    assert aliases_from_description("Alphabet Inc. - Class C Capital Stock") == ("Alphabet Inc.",)
+    assert short_name("Alphabet Inc. - Class C Capital Stock") == "Alphabet"
+    assert aliases_from_description("Rocket Lab Corp") == ("Rocket Lab", "Rocket Lab Corp")
 
 
 def test_aliases_junk():
