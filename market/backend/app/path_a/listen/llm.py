@@ -1,0 +1,835 @@
+"""Tiered LLM for the listeners (spec §18.6) — implements ``ports.JudgeLLM``.
+
+* **judge**     free tier: OpenRouter ``:free`` models, best first, ``openrouter/free``
+  (OpenRouter's auto-picking free router) last. Sent as OpenRouter's ``models``
+  fallback array in chunks of ``FREE_CHUNK`` (3); a 429 from one chunk tries the
+  next — one model being rate-limited upstream is normal for free models, not
+  the tier being dead.
+* **verdict**   paid tier: OpenRouter paid models, ``provider.sort = "price"`` +
+  ``max_price``, only for items the judge passed.
+* **free_json** a free-tier JSON call with a caller-supplied prompt (the source map).
+* **why**       grounded web search (Gemini, research.py's backend) for tape-only moves;
+  cited sources go through research.verify_sources (§7.3) and must be dated after
+  ``since``.
+* **grounded_json** the grounded → extract pair (why; source-map supplement).
+
+No OpenRouter key → judge and verdict both run on the Gemini backend (tier
+"gemini"). Neither key → every call is a failed Step "no llm".
+
+Free tier busy (every chunk 429ed, or the account's free-per-day quota is used
+up): the judge escalates to the paid tier ONCE for that item if the daily cap
+allows; otherwise "free tier busy". The free tier cools off until Retry-After
+(≥ 60 s; 1 h when the per-day quota is the cause).
+
+Budget: an in-memory ``research.CostLedger`` per ET calendar day, cap =
+``settings().llm.daily_cap_usd`` (read live). Every billed call reserves an
+upper-bound estimate before it is sent and settles at the real cost (OpenRouter
+returns ``usage.cost`` on every response). Each call is also offered to an optional
+async ``record`` callable (a pa_llm_calls row); a failing recorder never matters.
+
+Never raises out of judge / verdict / why / free_json / grounded_json. Keys never logged.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time as _time
+from datetime import date, datetime, timezone
+from typing import Any, Awaitable, Callable, Optional, Sequence
+
+from app.path_a import research
+from app.path_a.contracts import EventType
+from app.path_a.listen import prompts
+from app.path_a.listen.models import RawItem, Step, StoryLine, Verdict
+from app.path_a.listen.ports import WhyResult
+from app.path_a.listen.settings import ListenSettings
+from app.path_a.prompts import to_et
+
+log = logging.getLogger("edgelane.path_a.listen.llm")
+
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+REFERER = "https://facades.trade"
+TITLE = "Facades Simmer"
+MAX_TOKENS = 1000                    # paid tier (reasoning models think inside it)
+#: free models are often reasoning models: reasoning tokens count against max_tokens,
+#: so the free tier gets room to think (free = no cost). Both tiers ask for low effort.
+FREE_MAX_TOKENS = 2000
+REASONING = {"effort": "low", "exclude": True}
+FREE_CHUNK = 3                       # models per OpenRouter request (fallback array)
+FREE_COOLOFF_S = 60.0
+FREE_DAILY_COOLOFF_S = 3600.0        # the account's free-per-day quota is used up
+MAX_CONCURRENT = 4
+MAX_GIST_WORDS = 20
+EVENT_TYPES = frozenset(e.value for e in EventType)
+CHARS_PER_TOKEN = 3.0                # conservative prompt-token estimate
+GEMINI_EXTRACT_THINK = 4000          # assumed thinking for an extract-only Gemini call
+SEED_WAIT_S = 15.0                   # how long a caller waits for the shared spend read
+SEED_RETRY_S = 60.0                  # retry a failed spend read at most this often
+#: free-tier errors not worth trying the next chunk for (our key / request is bad)
+_FATAL_FREE = re.compile(r"auth|unauthor|forbidden|bad_request|invalid", re.I)
+_DAILY_QUOTA = re.compile(r"per[-_ ]?day|free-models-per-day|daily", re.I)
+
+Record = Callable[[dict], Awaitable[Any]]
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# ================================================================== validation
+
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, v))
+
+
+def _number(v: Any) -> Optional[float]:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return None if f != f else f
+
+
+def _bool(v: Any) -> Optional[bool]:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str) and v.strip().lower() in ("true", "false"):
+        return v.strip().lower() == "true"
+    return None
+
+
+_DIR_OK = {"up": "up", "down": "down", "none": "none", "bullish": "up", "positive": "up",
+           "bearish": "down", "negative": "down", "neutral": "none", "mixed": "none",
+           "unclear": "none"}
+
+
+def decode_json(text: Any) -> Optional[dict]:
+    """Model text → dict: plain JSON, fenced JSON, or the first {...} block."""
+    if isinstance(text, dict):
+        return text
+    d = research._decode(text)
+    if d is not None:
+        return d
+    if isinstance(text, str):
+        m = re.search(r"\{.*\}", text, re.S)
+        if m:
+            try:
+                d = json.loads(m.group(0))
+            except ValueError:
+                return None
+            return d if isinstance(d, dict) else None
+    return None
+
+
+def parse_verdict(raw: Any, *, model: str = "", tier: str = "free") -> Optional[Verdict]:
+    """Strict validation of the model's JSON into a Verdict (None = bad output).
+
+    Required: relevant, is_new (bools), direction (up/down/none or a clear synonym),
+    sentiment, materiality (numbers). Clamped: sentiment −1..1 (±10 / ±100 scales
+    rescaled); materiality and confidence 0..1 (0–10 / 0–100 rescaled). gist cut to
+    20 words; event_type outside the taxonomy → "other"."""
+    d = decode_json(raw)
+    if d is None:
+        return None
+    relevant, is_new = _bool(d.get("relevant")), _bool(d.get("is_new"))
+    if relevant is None or is_new is None:
+        return None
+    direction = _DIR_OK.get(str(d.get("direction") or "").strip().lower())
+    if direction is None:
+        return None
+    sent, mat = _number(d.get("sentiment")), _number(d.get("materiality"))
+    if sent is None or mat is None:
+        return None
+    if 1.0 < abs(sent) <= 100.0:
+        sent = sent / (10.0 if abs(sent) <= 10.0 else 100.0)
+    conf = _number(d.get("confidence"))
+    gist = " ".join(str(d.get("gist") or "").split()).strip().strip("\"'")
+    words = gist.split(" ") if gist else []
+    et = str(d.get("event_type") or "").strip().lower()
+    pg = d.get("published_guess")
+    pg = pg.strip()[:40] if isinstance(pg, str) and pg.strip() and \
+        pg.strip().lower() not in ("null", "none", "unknown") else None
+    return Verdict(
+        relevant=relevant, is_new=is_new, direction=direction,          # type: ignore[arg-type]
+        sentiment=round(_clamp(sent, -1.0, 1.0), 4),
+        materiality=round(research.to_unit(mat)[0], 4),
+        gist=" ".join(words[:MAX_GIST_WORDS]) or "(no gist)",
+        event_type=et if et in EVENT_TYPES else "other",
+        published_guess=pg,
+        model=str(model or ""), tier=tier,                              # type: ignore[arg-type]
+        confidence=round(research.to_unit(conf)[0], 4) if conf is not None else 0.0)
+
+
+VERDICT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "relevant": {"type": "boolean"}, "is_new": {"type": "boolean"},
+        "direction": {"type": "string", "enum": ["up", "down", "none"]},
+        "sentiment": {"type": "number"}, "materiality": {"type": "number"},
+        "gist": {"type": "string"},
+        "event_type": {"type": "string", "enum": sorted(EVENT_TYPES)},
+        "published_guess": {"type": "string"}, "confidence": {"type": "number"},
+    },
+}
+
+
+# ================================================================== OpenRouter
+
+class ORResult:
+    __slots__ = ("text", "model", "cost_usd", "tokens")
+
+    def __init__(self, text: str, model: str, cost_usd: Optional[float], tokens: dict):
+        self.text, self.model, self.cost_usd, self.tokens = text, model, cost_usd, tokens
+
+
+class OpenRouterClient:
+    """One chat-completions call. Raises ``research.BackendError``; the key is
+    only ever placed in the Authorization header."""
+
+    def __init__(self, api_key: str, *, post: Optional[research.PostFn] = None,
+                 sleep=asyncio.sleep):
+        self._key = api_key
+        self._post = post
+        self._sleep = sleep
+
+    def __repr__(self) -> str:                    # never show the key
+        return "OpenRouterClient(key=***)"
+
+    @property
+    def has_key(self) -> bool:
+        return bool(self._key)
+
+    def _headers(self) -> dict:
+        return {"Authorization": f"Bearer {self._key}", "Content-Type": "application/json",
+                "HTTP-Referer": REFERER, "X-Title": TITLE}
+
+    @staticmethod
+    def body(system: str, user: str, models: Sequence[str], provider: dict,
+             max_tokens: int = MAX_TOKENS, reasoning: Optional[dict] = None) -> dict:
+        # usage {include: true} is deprecated on chat completions: usage (incl. cost)
+        # comes back on every response (OpenRouter usage-accounting docs, 2026-12).
+        b = {"models": list(models),
+             "messages": [{"role": "system", "content": system},
+                          {"role": "user", "content": user}],
+             "response_format": {"type": "json_object"},
+             "temperature": 0, "max_tokens": max_tokens, "provider": provider}
+        if reasoning:
+            b["reasoning"] = dict(reasoning)
+        return b
+
+    async def chat(self, system: str, user: str, *, models: Sequence[str], provider: dict,
+                   timeout: float, max_retries: int = 0, max_tokens: int = MAX_TOKENS,
+                   reasoning: Optional[dict] = None) -> ORResult:
+        if not self._key:
+            raise research.BackendError("config", "no openrouter key")
+        j = await research.post_json(OPENROUTER_URL, self._headers(),
+                                     self.body(system, user, models, provider, max_tokens,
+                                               reasoning),
+                                     timeout=timeout, post=self._post, sleep=self._sleep,
+                                     max_retries=max_retries)
+        err = j.get("error") if isinstance(j, dict) else None
+        if err:                                   # an error inside a 200 body
+            code = err.get("code") if isinstance(err, dict) else None
+            msg = str(err.get("message") if isinstance(err, dict) else err)[:160]
+            kind = "rate_limited" if code == 429 or "rate" in msg.lower() else "http"
+            raise research.BackendError(kind, f"openrouter error {code}: {msg}")
+        try:
+            choice = (j.get("choices") or [{}])[0]
+            text = ((choice.get("message") or {}).get("content")) or ""
+            finish = str(choice.get("finish_reason") or "")
+        except Exception as e:                    # noqa: BLE001
+            raise research.BackendError("parse", f"openrouter body: {e}") from None
+        if not str(text).strip() and finish == "length":
+            # a reasoning model spent every token thinking: billed, but no answer
+            raise research.BackendError("parse", "out of tokens before answering")
+        u = j.get("usage") or {}
+        cost = _number(u.get("cost"))
+        tokens = {"in": int(u.get("prompt_tokens") or 0),
+                  "out": int(u.get("completion_tokens") or 0)}
+        return ORResult(str(text), str(j.get("model") or ""), cost, tokens)
+
+
+class _FreeBusy(Exception):
+    """Every free chunk was rate-limited (internal: the judge escalates)."""
+
+
+def chunks(models: Sequence[str], n: int = FREE_CHUNK) -> list[list[str]]:
+    ms = [m for m in models if m]
+    return [ms[i:i + n] for i in range(0, len(ms), n)] or [[]]
+
+
+# ================================================================== tiered LLM
+
+class TieredLLM:
+    """``ports.JudgeLLM`` over OpenRouter (free/paid) with a Gemini fallback.
+
+    ``settings`` is a getter so DB changes apply live. ``gemini`` is a research
+    backend (``research.make_backend("gemini", app_settings)``) or None.
+    ``fetch_time`` is research.fetch_published_time (None in tests = X-post ids only).
+    """
+
+    def __init__(self, *, settings: Callable[[], ListenSettings], openrouter_key: str = "",
+                 gemini: Any = None, post: Optional[research.PostFn] = None,
+                 record: Optional[Record] = None,
+                 fetch_time: Optional[research.FetchFn] = research.fetch_published_time,
+                 clock: Callable[[], datetime] = _utcnow,
+                 monotonic: Callable[[], float] = _time.monotonic,
+                 sleep=asyncio.sleep,
+                 spend_reader: Optional[Callable[[datetime], Awaitable[Optional[float]]]] = None):
+        self._settings = settings
+        # Restart safety (review MED 3): with a reader, billed calls (paid tier,
+        # Gemini) wait until today's listen spend is read back from pa_llm_calls.
+        # Free-tier calls cost nothing and never wait.
+        self._spend_reader = spend_reader
+        self._seeded_day: Optional[date] = None
+        self._seed_tried_at: Optional[float] = None
+        self._seed_lock = asyncio.Lock()          # one in-flight spend read; others wait
+        self.openrouter = OpenRouterClient(openrouter_key, post=post, sleep=sleep)
+        self.gemini = gemini
+        self._record = record
+        self._fetch = fetch_time
+        self._clock = clock
+        self._mono = monotonic
+        self.ledger = research.CostLedger(research.CostPolicy(
+            daily_cap_usd=self._cap(), reset_hour_et=0))
+        self._free_busy_until = 0.0
+        self._sem = asyncio.Semaphore(MAX_CONCURRENT)
+        self._calls_day: Optional[date] = None
+        self.calls_today = 0
+        self.errors = 0
+
+    def __repr__(self) -> str:
+        return f"TieredLLM(openrouter={self.openrouter.has_key}, gemini={self.gemini is not None})"
+
+    # ------------------------------------------------------------ helpers --
+
+    def _s(self) -> ListenSettings:
+        try:
+            return self._settings()
+        except Exception:                                         # noqa: BLE001
+            return ListenSettings()
+
+    def _cap(self) -> float:
+        return float(self._s().llm.daily_cap_usd)
+
+    def _count(self, now: datetime) -> None:
+        d = to_et(now).date()
+        if d != self._calls_day:
+            self._calls_day, self.calls_today = d, 0
+        self.calls_today += 1
+
+    def free_busy(self) -> bool:
+        return self._mono() < self._free_busy_until
+
+    def _cool_free(self, seconds: float) -> None:
+        self._free_busy_until = max(self._free_busy_until, self._mono() + seconds)
+
+    @staticmethod
+    def _prompt_tokens(*texts: str) -> int:
+        return int(sum(len(t) for t in texts) / CHARS_PER_TOKEN) + 50
+
+    def _paid_estimate(self, s: ListenSettings, system: str, user: str,
+                       max_tokens: int) -> float:
+        tin = self._prompt_tokens(system, user)
+        return round(tin * s.llm.paid_max_price_prompt / 1e6
+                     + max_tokens * s.llm.paid_max_price_completion / 1e6, 6)
+
+    def _gemini_extract_estimate(self, prompt: str) -> float:
+        b = research.CallBounds(in_tokens=self._prompt_tokens(prompt), out_tokens=1024,
+                                think_tokens=GEMINI_EXTRACT_THINK, searches=0)
+        return research.upper_bound_usd(str(getattr(self.gemini, "model", "")), b, 0.0)
+
+    def _gemini_grounded_estimate(self) -> float:
+        b = getattr(self.gemini, "bounds", None) or research.GeminiBackend.BOUNDS
+        return research.upper_bound_usd(str(getattr(self.gemini, "model", "")), b,
+                                        float(getattr(self.gemini, "search_usd",
+                                                      research.GEMINI_SEARCH_USD)))
+
+    async def _rec(self, row: dict) -> None:
+        if self._record is None:
+            return
+        try:
+            await self._record(row)
+        except Exception:                                         # noqa: BLE001
+            pass
+
+    def _row(self, *, ticker: str, stage: str, priority: str, backend: str, model: str,
+             tokens: dict, searches: int, cost: float, latency: float,
+             error: Optional[str]) -> dict:
+        return {"ts": self._clock().isoformat(), "ticker": ticker, "stage": stage,
+                "priority": priority, "prompt_version": prompts.PROMPT_VERSION,
+                "backend": backend, "model": model, "tokens": tokens, "searches": searches,
+                "cost_usd": round(cost, 6), "latency_s": round(latency, 3), "error": error,
+                "detail": None}
+
+    def _step(self, name: str, ok: Optional[bool], reason: str, *, data: Optional[dict] = None,
+              cost: float = 0.0, latency: Optional[float] = None) -> Step:
+        return Step(name=name, ok=ok, reason=reason, at=self._clock(), data=data or {},
+                    cost_usd=round(cost, 6),
+                    latency_s=None if latency is None else round(latency, 3))
+
+    # --------------------------------------------------- OpenRouter (raw) --
+
+    async def _billed_gate(self) -> Optional[str]:
+        """None when billed calls may go out; else the refusal reason.
+
+        One shared spend read per ET day: concurrent callers (start-up, ET midnight)
+        wait for the one read in flight (≤ SEED_WAIT_S) instead of failing."""
+        if self._spend_reader is None:
+            return None
+        if self._seeded_day == to_et(self._clock()).date():
+            return None
+        try:
+            await asyncio.wait_for(self._seed_lock.acquire(), SEED_WAIT_S)
+        except asyncio.TimeoutError:
+            return "spend not seeded"
+        try:
+            return await self._seed_once()
+        finally:
+            self._seed_lock.release()
+
+    async def _seed_once(self) -> Optional[str]:
+        now = self._clock()
+        today = to_et(now).date()
+        if self._seeded_day == today:            # a caller ahead of us seeded it
+            return None
+        t = self._mono()
+        if self._seed_tried_at is not None and t - self._seed_tried_at < SEED_RETRY_S:
+            return "spend not seeded"
+        self._seed_tried_at = t
+        try:
+            spent = await asyncio.wait_for(self._spend_reader(now), SEED_WAIT_S)
+        except Exception:                                         # noqa: BLE001
+            spent = None
+        if spent is None:
+            return "spend not seeded"
+        self.seed_spend(spent)
+        self._seeded_day = today
+        return None
+
+    async def _or_once(self, tier: str, models: Sequence[str], system: str, user: str, *,
+                       ticker: str, stage: str, priority: str, timeout: float,
+                       max_tokens: int) -> tuple[Optional[ORResult], Optional[str], float]:
+        """One request. → (result|None, error|None, cost). Raises BackendError
+        ``rate_limited`` (free tier only) so the caller can try the next chunk."""
+        s = self._s()
+        now = self._clock()
+        self.ledger.set_cap(s.llm.daily_cap_usd)
+        if tier == "free":
+            est = 0.0
+            provider = {"data_collection": s.llm.data_collection, "sort": "price"}
+        else:
+            est = self._paid_estimate(s, system, user, max_tokens)
+            provider = {"data_collection": s.llm.data_collection, "sort": "price",
+                        "max_price": {"prompt": s.llm.paid_max_price_prompt,
+                                      "completion": s.llm.paid_max_price_completion}}
+        token: Optional[int] = None
+        if tier != "free":                        # free models cost nothing: never capped
+            gate = await self._billed_gate()
+            if gate is not None:
+                return None, gate, 0.0
+            token = self.ledger.reserve(priority, now, est)
+            if token is None:
+                return None, "cost cap", 0.0
+        t0 = self._mono()
+        self._count(now)
+        label = f"{tier}:{models[0] if models else '?'}"
+        try:
+            async with self._sem:
+                r = await asyncio.wait_for(
+                    self.openrouter.chat(system, user, models=models, provider=provider,
+                                         timeout=timeout,
+                                         max_tokens=(max(max_tokens, FREE_MAX_TOKENS)
+                                                     if tier == "free" else max_tokens),
+                                         reasoning=REASONING,
+                                         max_retries=0 if tier == "free" else 1),
+                    timeout + 5.0)
+        except research.BackendError as e:
+            billed = est if e.maybe_billed else 0.0
+            self.ledger.settle(token, billed, self._clock())
+            self.errors += 1
+            await self._rec(self._row(ticker=ticker, stage=stage, priority=priority,
+                                      backend="openrouter", model=label, tokens={}, searches=0,
+                                      cost=billed, latency=self._mono() - t0, error=e.kind))
+            if tier == "free" and e.kind == "rate_limited":
+                raise
+            code = re.match(r"HTTP (\d{3})", e.detail or "")
+            tag = {"400": " (bad_request)", "401": " (auth)", "402": " (auth)",
+                   "403": " (auth)"}.get(code.group(1) if code else "", "")
+            return None, f"{tier} tier error: {e.kind}{tag}", billed
+        except asyncio.TimeoutError:
+            self.ledger.settle(token, est, self._clock())
+            self.errors += 1
+            await self._rec(self._row(ticker=ticker, stage=stage, priority=priority,
+                                      backend="openrouter", model=label, tokens={}, searches=0,
+                                      cost=est, latency=self._mono() - t0, error="timeout"))
+            return None, f"{tier} tier error: timeout", est
+        cost = r.cost_usd if r.cost_usd is not None else est
+        self.ledger.settle(token, cost, self._clock())
+        await self._rec(self._row(ticker=ticker, stage=stage, priority=priority,
+                                  backend="openrouter", model=r.model, tokens=r.tokens,
+                                  searches=0, cost=cost, latency=self._mono() - t0, error=None))
+        return r, None, cost
+
+    async def _or_raw(self, tier: str, system: str, user: str, *, ticker: str, stage: str,
+                      priority: str, timeout: Optional[float] = None,
+                      max_tokens: int = MAX_TOKENS
+                      ) -> tuple[Optional[ORResult], Optional[str], float]:
+        """Free tier: chunk by chunk, a 429 tries the next chunk; every chunk 429 →
+        raises _FreeBusy (and cools the tier off). Paid tier: one request."""
+        s = self._s()
+        if tier == "paid":
+            return await self._or_once("paid", list(s.llm.paid_models), system, user,
+                                       ticker=ticker, stage=stage, priority=priority,
+                                       timeout=timeout or s.llm.paid_timeout_s,
+                                       max_tokens=max_tokens)
+        if self.free_busy():
+            raise _FreeBusy()
+        cost_sum = 0.0
+        last_err: Optional[str] = None
+        for group in chunks(s.llm.free_models):
+            try:
+                r, err, cost = await self._or_once(
+                    "free", group, system, user, ticker=ticker, stage=stage,
+                    priority=priority, timeout=timeout or s.llm.free_timeout_s,
+                    max_tokens=max_tokens)
+            except research.BackendError as e:
+                if _DAILY_QUOTA.search(e.detail or ""):
+                    self._cool_free(max(FREE_DAILY_COOLOFF_S, float(e.retry_after or 0)))
+                    raise _FreeBusy() from None
+                continue                          # this chunk is rate-limited: next one
+            cost_sum += cost
+            if r is None and err and not _FATAL_FREE.search(err):
+                last_err = err                    # timeout / 5xx: the next chunk may answer
+                continue
+            return r, err, cost_sum
+        if last_err is not None:
+            return None, last_err, cost_sum
+        self._cool_free(FREE_COOLOFF_S)
+        raise _FreeBusy()
+
+    # ------------------------------------------------------- one Gemini call
+
+    async def _gemini_extract(self, prompt: str, schema: dict, *, ticker: str, stage: str,
+                              priority: str) -> tuple[Any, Optional[str], float, str]:
+        """→ (raw extract data|None, error|None, cost, model)."""
+        if self.gemini is None:
+            return None, "no llm", 0.0, ""
+        gate = await self._billed_gate()
+        if gate is not None:
+            return None, gate, 0.0, str(getattr(self.gemini, "model", "gemini"))
+        s = self._s()
+        now = self._clock()
+        self.ledger.set_cap(s.llm.daily_cap_usd)
+        est = self._gemini_extract_estimate(prompt)
+        token = self.ledger.reserve(priority, now, est)
+        model = str(getattr(self.gemini, "model", "gemini"))
+        if token is None:
+            return None, "cost cap", 0.0, model
+        t0 = self._mono()
+        self._count(now)
+        try:
+            async with self._sem:
+                ex = await asyncio.wait_for(self.gemini.extract(prompt, schema),
+                                            s.llm.paid_timeout_s + 5.0)
+        except Exception as e:                                    # noqa: BLE001
+            kind = e.kind if isinstance(e, research.BackendError) else (
+                "timeout" if isinstance(e, asyncio.TimeoutError) else type(e).__name__)
+            billed = est if (not isinstance(e, research.BackendError) or e.maybe_billed) else 0.0
+            self.ledger.settle(token, billed, self._clock())
+            self.errors += 1
+            await self._rec(self._row(ticker=ticker, stage=stage, priority=priority,
+                                      backend="gemini", model=model, tokens={}, searches=0,
+                                      cost=billed, latency=self._mono() - t0, error=kind))
+            return None, f"gemini error: {kind}", billed, model
+        cost = research.call_cost_usd(model, ex.tokens or {})
+        self.ledger.settle(token, cost, self._clock())
+        await self._rec(self._row(ticker=ticker, stage=stage, priority=priority,
+                                  backend="gemini", model=model, tokens=ex.tokens or {},
+                                  searches=0, cost=cost, latency=self._mono() - t0, error=None))
+        return ex.data, None, cost, model
+
+    # ------------------------------------------------------------- JudgeLLM
+
+    def _to_verdict(self, name: str, raw: Any, model: str, tier: str, err: Optional[str],
+                    cost: float, t0: float, extra: Optional[dict] = None
+                    ) -> tuple[Optional[Verdict], Step]:
+        data = {"tier": tier, "model": model, "prompt_version": prompts.PROMPT_VERSION,
+                **(extra or {})}
+        lat = self._mono() - t0
+        if err is not None:
+            return None, self._step(name, False, err, data=data, cost=cost, latency=lat)
+        v = parse_verdict(raw, model=model, tier=tier)
+        if v is None:
+            self.errors += 1
+            return None, self._step(name, False, "bad llm output", data=data, cost=cost,
+                                    latency=lat)
+        return v, self._step(name, True, f"{v.direction} s={v.sentiment:+.2f} "
+                                         f"m={v.materiality:.2f}: {v.gist}",
+                             data=data, cost=cost, latency=lat)
+
+    async def _gemini_verdict(self, name: str, system: str, user: str, *, ticker: str,
+                              stage: str, priority: str, t0: float
+                              ) -> tuple[Optional[Verdict], Step]:
+        raw, err, cost, model = await self._gemini_extract(
+            f"{system}\n\n{user}", VERDICT_SCHEMA, ticker=ticker, stage=stage,
+            priority=priority)
+        return self._to_verdict(name, raw, model, "gemini", err, cost, t0)
+
+    async def judge(self, ticker: str, company: str, item: RawItem,
+                    story: Sequence[StoryLine], now: datetime) -> tuple[Optional[Verdict], Step]:
+        t0 = self._mono()
+        try:
+            system, user = prompts.judge_prompt(ticker, company, item, story, now)
+            if not self.openrouter.has_key:
+                return await self._gemini_verdict("judge", system, user, ticker=ticker,
+                                                  stage="listen_judge", priority="normal",
+                                                  t0=t0)
+            try:
+                r, err, cost = await self._or_raw("free", system, user, ticker=ticker,
+                                                  stage="listen_judge", priority="normal")
+                return self._to_verdict("judge", r.text if r else None, r.model if r else "",
+                                        "free", err, cost, t0)
+            except _FreeBusy:
+                pass
+            # every free model busy → ONE paid attempt, only if the cap allows
+            r, err, cost = await self._or_raw("paid", system, user, ticker=ticker,
+                                              stage="listen_judge_escalated", priority="normal")
+            if err == "cost cap":
+                err = "free tier busy"
+            return self._to_verdict("judge", r.text if r else None, r.model if r else "",
+                                    "paid", err, cost, t0, {"escalated": True})
+        except Exception as e:                                    # noqa: BLE001
+            self.errors += 1
+            log.warning("listen judge failed: %s", type(e).__name__)
+            return None, self._step("judge", False, f"error: {type(e).__name__}",
+                                    latency=self._mono() - t0)
+
+    async def verdict(self, ticker: str, company: str, item: RawItem,
+                      story: Sequence[StoryLine], related: Sequence[RawItem],
+                      now: datetime) -> tuple[Optional[Verdict], Step]:
+        t0 = self._mono()
+        try:
+            system, user = prompts.verdict_prompt(ticker, company, item, story, related, now)
+            if not self.openrouter.has_key:
+                return await self._gemini_verdict("verdict", system, user, ticker=ticker,
+                                                  stage="listen_verdict", priority="breaking",
+                                                  t0=t0)
+            r, err, cost = await self._or_raw("paid", system, user, ticker=ticker,
+                                              stage="listen_verdict", priority="breaking")
+            return self._to_verdict("verdict", r.text if r else None, r.model if r else "",
+                                    "paid", err, cost, t0)
+        except Exception as e:                                    # noqa: BLE001
+            self.errors += 1
+            log.warning("listen verdict failed: %s", type(e).__name__)
+            return None, self._step("verdict", False, f"error: {type(e).__name__}",
+                                    latency=self._mono() - t0)
+
+    # ---------------------------------------------------- free-tier JSON --
+
+    async def free_json(self, ticker: str, system: str, user: str, *, stage: str,
+                        priority: str = "low", max_tokens: int = 1200
+                        ) -> tuple[Optional[dict], Optional[str], str]:
+        """A free-tier JSON call (never escalates to paid). → (data|None, error|None,
+        model). No OpenRouter key → (None, "no openrouter key", "")."""
+        if not self.openrouter.has_key:
+            return None, "no openrouter key", ""
+        try:
+            s = self._s()
+            r, err, _ = await self._or_raw("free", system, user, ticker=ticker, stage=stage,
+                                           priority=priority,
+                                           timeout=max(s.llm.free_timeout_s,
+                                                       s.llm.paid_timeout_s),
+                                           max_tokens=max_tokens)
+        except _FreeBusy:
+            return None, "free tier busy", ""
+        except Exception as e:                                    # noqa: BLE001
+            self.errors += 1
+            return None, f"error: {type(e).__name__}", ""
+        if r is None:
+            return None, err or "no answer", ""
+        d = decode_json(r.text)
+        if d is None:
+            self.errors += 1
+            return None, "bad llm output", r.model
+        return d, None, r.model
+
+    async def desk_json(self, ticker: str, system: str, user: str, schema: dict, *,
+                        stage: str, max_tokens: int = 1200
+                        ) -> tuple[Optional[dict], Optional[str], str, str, float]:
+        """The market desk's triage: the free tier, else (no OpenRouter key / free tier
+        busy) Gemini under the daily cap. Never the paid OpenRouter tier.
+        → (data|None, error|None, model, tier, cost)."""
+        data, err, model = await self.free_json(ticker, system, user, stage=stage,
+                                                priority="low", max_tokens=max_tokens)
+        if data is not None:
+            return data, None, model, "free", 0.0
+        if err in ("no openrouter key", "free tier busy") and self.gemini is not None:
+            raw, gerr, cost, gmodel = await self._gemini_extract(
+                f"{system}\n\n{user}", schema, ticker=ticker, stage=stage, priority="low")
+            if gerr is None and isinstance(raw, dict):
+                return raw, None, gmodel, "gemini", cost
+            return None, gerr or "bad llm output", gmodel, "gemini", cost
+        return None, err, model, "free", 0.0
+
+    def seed_spend(self, usd: Optional[float]) -> float:
+        """Raise today's ledger spend to at least ``usd`` (the listen spend already in
+        pa_llm_calls), so a restart doesn't reset the daily cap. Idempotent; never
+        lowers it. → today's spend."""
+        now = self._clock()
+        try:
+            want = max(0.0, float(usd or 0.0))
+        except (TypeError, ValueError):
+            want = 0.0
+        have = self.ledger.spent(now)
+        if want > have:
+            self.ledger.add(want - have, now)
+        return self.ledger.spent(now)
+
+    # ------------------------------------------------------------ grounded
+
+    async def grounded_json(self, ticker: str, prompt: str,
+                            extract_prompt_of: Callable[[str, Sequence[tuple[str, str]]], str],
+                            schema: dict, *, stage: str, priority: str = "low"
+                            ) -> tuple[Optional[dict], Optional[str], float, list]:
+        """Grounded search → strict extract. → (data|None, error|None, cost, grounding)."""
+        if self.gemini is None:
+            return None, "no llm", 0.0, []
+        gate = await self._billed_gate()
+        if gate is not None:
+            return None, gate, 0.0, []
+        try:
+            s = self._s()
+            now = self._clock()
+            self.ledger.set_cap(s.llm.daily_cap_usd)
+            est = self._gemini_grounded_estimate()
+            token = self.ledger.reserve(priority, now, est)
+            if token is None:
+                return None, "cost cap", 0.0, []
+            model = str(getattr(self.gemini, "model", "gemini"))
+            t0 = self._mono()
+            self._count(now)
+            cost, searches, tokens, sent = 0.0, 0, {}, False
+            try:
+                async with self._sem:
+                    sent = True
+                    note = await asyncio.wait_for(self.gemini.grounded(prompt),
+                                                  s.llm.paid_timeout_s + 20.0)
+                    searches = int(note.searches or 0)
+                    tokens = dict(note.tokens or {})
+                    cost = research.call_cost_usd(
+                        model, tokens, searches=searches,
+                        search_usd=float(getattr(self.gemini, "search_usd", 0.0)))
+                    ex = await asyncio.wait_for(
+                        self.gemini.extract(extract_prompt_of(note.text, note.grounding),
+                                            schema),
+                        s.llm.paid_timeout_s + 5.0)
+                    cost += research.call_cost_usd(model, ex.tokens or {})
+            except Exception as e:                                # noqa: BLE001
+                kind = e.kind if isinstance(e, research.BackendError) else (
+                    "timeout" if isinstance(e, asyncio.TimeoutError) else type(e).__name__)
+                maybe = (not isinstance(e, research.BackendError)) or e.maybe_billed
+                billed = max(cost, est if (sent and maybe) else 0.0)
+                self.ledger.settle(token, billed, self._clock())
+                self.errors += 1
+                await self._rec(self._row(ticker=ticker, stage=stage, priority=priority,
+                                          backend="gemini", model=model, tokens=tokens,
+                                          searches=searches, cost=billed,
+                                          latency=self._mono() - t0, error=kind))
+                return None, f"gemini error: {kind}", billed, []
+            self.ledger.settle(token, cost, self._clock())
+            data = decode_json(ex.data)
+            await self._rec(self._row(ticker=ticker, stage=stage, priority=priority,
+                                      backend="gemini", model=model, tokens=tokens,
+                                      searches=searches, cost=cost, latency=self._mono() - t0,
+                                      error=None if data is not None else "bad output"))
+            if data is None:
+                self.errors += 1
+                return None, "bad llm output", cost, list(note.grounding)
+            return data, None, cost, list(note.grounding)
+        except Exception as e:                                    # noqa: BLE001
+            self.errors += 1
+            log.warning("listen grounded call failed: %s", type(e).__name__)
+            return None, f"error: {type(e).__name__}", 0.0, []
+
+    async def why(self, ticker: str, company: str, move_desc: str, since: datetime,
+                  now: datetime) -> WhyResult:
+        t0 = self._mono()
+        try:
+            data, err, cost, _ = await self.grounded_json(
+                ticker, prompts.why_prompt(ticker, company, move_desc, since, now),
+                prompts.why_extract_prompt, prompts.WHY_SCHEMA, stage="listen_why",
+                priority="breaking")
+            if data is None:
+                return WhyResult(None, self._step("verdict", False, err or "no answer",
+                                                  data={"kind": "why"}, cost=cost,
+                                                  latency=self._mono() - t0))
+            raw = []
+            for src in (data.get("sources") or [])[:10]:
+                if not isinstance(src, dict) or not str(src.get("url") or "").startswith("http"):
+                    continue
+                pd = research.parse_dt(str(src.get("published_at") or ""))
+                raw.append(research.RawSource(
+                    url=str(src["url"])[:500], publisher=str(src.get("publisher") or "")[:80],
+                    claimed=pd[0] if pd else None, claimed_precise=bool(pd and pd[1]),
+                    quote=str(src.get("quote") or "")[:300]))
+            kept, dropped, flags = await research.verify_sources(raw, since, now, self._fetch)
+            fresh = [k for k in kept if k.published_at is not None and k.published_at >= since]
+            sources = [{"url": k.url, "publisher": k.publisher,
+                        "published_at": k.published_at.isoformat() if k.published_at else None,
+                        "quote": k.quote, "verified": k.verified} for k in fresh]
+            step_data = {"kind": "why", "dropped": dropped, "flags": flags,
+                         "sources": len(sources)}
+            if research._truthy(data.get("nothing_found")) or not fresh:
+                return WhyResult(None, self._step("verdict", False, "no reason found",
+                                                  data=step_data, cost=cost,
+                                                  latency=self._mono() - t0), sources)
+            payload = {"relevant": True, "is_new": True,
+                       "direction": data.get("direction") or "none",
+                       "sentiment": data.get("sentiment")
+                       if _number(data.get("sentiment")) is not None else 0.0,
+                       "materiality": data.get("materiality")
+                       if _number(data.get("materiality")) is not None else 0.0,
+                       "gist": data.get("gist") or "", "event_type": data.get("event_type"),
+                       "confidence": data.get("confidence"),
+                       "published_guess": sources[0]["published_at"]}
+            v = parse_verdict(payload, model=str(getattr(self.gemini, "model", "")),
+                              tier="gemini")
+            if v is None:
+                return WhyResult(None, self._step("verdict", False, "bad llm output",
+                                                  data=step_data, cost=cost,
+                                                  latency=self._mono() - t0), sources)
+            return WhyResult(v, self._step("verdict", True, f"why: {v.gist}", data=step_data,
+                                           cost=cost, latency=self._mono() - t0), sources)
+        except Exception as e:                                    # noqa: BLE001
+            self.errors += 1
+            log.warning("listen why failed: %s", type(e).__name__)
+            return WhyResult(None, self._step("verdict", False, f"error: {type(e).__name__}",
+                                              data={"kind": "why"},
+                                              latency=self._mono() - t0))
+
+    # -------------------------------------------------------------- health
+
+    def health(self) -> dict:
+        now = self._clock()
+        busy = max(0.0, self._free_busy_until - self._mono())
+        return {"openrouter": self.openrouter.has_key, "gemini": self.gemini is not None,
+                "spent_today": round(self.ledger.spent(now), 4), "cap": self._cap(),
+                "free_busy_until": (datetime.fromtimestamp(now.timestamp() + busy,
+                                                           tz=timezone.utc).isoformat()
+                                    if busy > 0 else None),
+                "calls_today": self.calls_today if self._calls_day == to_et(now).date() else 0,
+                "errors": self.errors}
+
+
+def build_llm(app_settings: Any, settings: Callable[[], ListenSettings], *,
+              record: Optional[Record] = None) -> TieredLLM:
+    """The live TieredLLM from app settings (keys read here, never logged)."""
+    try:
+        gemini = research.make_backend("gemini", app_settings)
+    except research.BackendError:
+        gemini = None
+    return TieredLLM(settings=settings,
+                     openrouter_key=str(getattr(app_settings, "openrouter_api_key", "") or ""),
+                     gemini=gemini, record=record)

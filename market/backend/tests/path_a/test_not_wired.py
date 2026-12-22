@@ -1,6 +1,6 @@
 """Path A is wired in exactly one place (spec §3 C2; P2 "wire"): main.py imports
-`app.path_a.wiring` (the lifespan's single start call) and `app.path_a.api` (the
-router). No route module and no other module outside app/path_a references it."""
+`app.path_a.wiring` (the lifespan's single start call), `app.path_a.api` and
+`app.path_a.listen.api` (the routers). No route module and no other module outside app/path_a references it."""
 import re
 from pathlib import Path
 
@@ -15,6 +15,7 @@ APP = Path(__file__).resolve().parents[2] / "app"
 MAIN_ALLOWED = {
     "from .path_a import wiring as path_a_wiring",
     "from .path_a import api as path_a_api  # noqa: E402",
+    "from .path_a.listen import api as path_a_listen_api  # noqa: E402",
 }
 
 

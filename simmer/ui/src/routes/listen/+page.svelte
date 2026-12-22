@@ -1,0 +1,465 @@
+<script lang="ts">
+	// Path A2 listeners — the admin flow page (spec §18.7). What every listener
+	// heard, today's story per ticker, and each item's path through the steps
+	// filter → judge → verdict → stock → options → decision. Stage 1: listen only.
+	import { errorMessage } from '$lib/api';
+	import {
+		LISTENER_LABEL,
+		LISTENER_ORDER,
+		OUTCOME_LABEL,
+		addListenSource,
+		deskRead,
+		deskTickers,
+		fmtLag,
+		getListenAccess,
+		getListenOverview,
+		getListenReport,
+		getListenTicker,
+		leadSeconds,
+		orderedSteps,
+		setListenSourceEnabled,
+		stateTone,
+		stepTone,
+		type FlowItem,
+		type ListenOverview,
+		type ListenReport,
+		type ListenSource,
+		type ListenerHealth,
+		type TickerDetail
+	} from '$lib/listen';
+
+	const PLATFORMS = ['x', 'wire', 'edgar', 'benzinga', 'ir', 'rss', 'stocktwits', 'web'];
+
+	let admin = $state<boolean | null>(null);
+	let overview = $state<ListenOverview | null>(null);
+	let detail = $state<TickerDetail | null>(null);
+	let report = $state<ListenReport | null>(null);
+	let selected = $state<string | null>(null);
+	let error = $state<string | null>(null);
+	let openStep = $state<Record<string, string>>({}); // item id → step name shown
+	let busy = $state(false);
+	let form = $state({ platform: 'x', handle: '', label: '' });
+	let formMsg = $state<string | null>(null);
+
+	const tickers = $derived(Object.keys(overview?.tickers ?? {}).sort());
+	const desk = $derived(overview?.desk ?? null);
+	const chips = $derived.by(() => {
+		const ls = overview?.listeners ?? {};
+		const names = [...LISTENER_ORDER.filter((n) => n in ls), ...Object.keys(ls).filter((n) => !(LISTENER_ORDER as readonly string[]).includes(n))];
+		const out: { name: string; h: ListenerHealth }[] = names.map((n) => ({ name: n, h: ls[n] }));
+		if (overview?.llm) out.push({ name: 'llm', h: overview.llm });
+		return out;
+	});
+
+	async function loadOverview() {
+		try {
+			overview = await getListenOverview();
+			error = null;
+			if (!selected && tickers.length) selected = tickers[0];
+		} catch (e) {
+			error = errorMessage(e);
+		}
+	}
+
+	async function loadDetail() {
+		if (!selected) return;
+		try {
+			detail = await getListenTicker(selected);
+		} catch (e) {
+			detail = null;
+			error = errorMessage(e);
+		}
+	}
+
+	async function loadReport() {
+		try {
+			report = await getListenReport(5);
+		} catch {
+			report = null;
+		}
+	}
+
+	async function refresh() {
+		if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+		await loadOverview();
+		await loadDetail();
+	}
+
+	$effect(() => {
+		getListenAccess()
+			.then((r) => (admin = r.admin))
+			.catch(() => (admin = false));
+	});
+
+	$effect(() => {
+		if (!admin) return;
+		void refresh();
+		void loadReport();
+		const id = setInterval(refresh, 10_000);
+		const rid = setInterval(loadReport, 60_000);
+		const onVis = () => {
+			if (document.visibilityState === 'visible') void refresh();
+		};
+		document.addEventListener('visibilitychange', onVis);
+		return () => {
+			clearInterval(id);
+			clearInterval(rid);
+			document.removeEventListener('visibilitychange', onVis);
+		};
+	});
+
+	function pick(t: string) {
+		selected = t;
+		detail = null;
+		void loadDetail();
+	}
+
+	function toggleStep(item: FlowItem, name: string) {
+		openStep = { ...openStep, [item.id]: openStep[item.id] === name ? '' : name };
+	}
+
+	async function toggleSource(s: ListenSource) {
+		busy = true;
+		try {
+			await setListenSourceEnabled({ ticker: s.ticker, platform: s.platform, handle: s.handle, enabled: !s.enabled });
+			await loadDetail();
+		} catch (e) {
+			formMsg = errorMessage(e);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function addSource(ev: SubmitEvent) {
+		ev.preventDefault();
+		if (!selected || !form.handle.trim()) return;
+		busy = true;
+		formMsg = null;
+		try {
+			await addListenSource({
+				ticker: selected,
+				platform: form.platform,
+				handle: form.handle.trim(),
+				label: form.label.trim() || undefined
+			});
+			form = { ...form, handle: '', label: '' };
+			formMsg = 'Added — listeners pick it up within a minute.';
+			await loadDetail();
+		} catch (e) {
+			formMsg = errorMessage(e);
+		} finally {
+			busy = false;
+		}
+	}
+
+	function time(iso?: string | null): string {
+		if (!iso) return '—';
+		const d = new Date(iso);
+		return Number.isNaN(d.getTime())
+			? '—'
+			: d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'America/New_York' });
+	}
+
+	function arrow(d?: string | null): string {
+		return d === 'up' ? '▲' : d === 'down' ? '▼' : '·';
+	}
+
+	function reportRows(r: ListenReport | null): [string, string][] {
+		if (!r) return [];
+		return Object.entries(r)
+			.filter(([k, v]) => k !== 'ok' && (typeof v === 'number' || typeof v === 'string'))
+			.map(([k, v]): [string, string] => [
+				k.replaceAll('_', ' '),
+				typeof v === 'number' ? String(Math.round(v * 100) / 100) : String(v)
+			]);
+	}
+</script>
+
+{#if admin === null}
+	<p class="text-sm text-slate-500">Loading…</p>
+{:else if !admin}
+	<p class="text-sm text-slate-400">This page is for the Simmer admin.</p>
+{:else}
+	<div class="space-y-4">
+		<div class="flex flex-wrap items-baseline gap-2">
+			<h2 class="text-lg font-semibold text-slate-100">Listeners</h2>
+			<span class="text-xs text-slate-500">
+				Stage 1 — listen only, nothing trades.
+				{#if overview && !overview.enabled}<span class="text-amber-300">Listening is off.</span>{/if}
+				{#if overview && overview.enabled && overview.lease_held === false}<span class="text-amber-300">Waiting for the engine lease.</span>{/if}
+			</span>
+		</div>
+
+		{#if error}<p class="text-sm text-rose-300">{error}</p>{/if}
+
+		<div class="flex flex-wrap gap-2">
+			{#each chips as c (c.name)}
+				<span class="pill chip chip-{stateTone(c.h?.state)}" title={c.h?.detail ?? ''}>
+					<span class="dot"></span>
+					{LISTENER_LABEL[c.name] ?? c.name}
+					<span class="opacity-70">{(c.h?.state ?? '?').replace('_', ' ')}</span>
+					{#if c.h?.items_today}<span class="opacity-70">· {c.h.items_today}</span>{/if}
+				</span>
+			{/each}
+		</div>
+
+		<div class="flex flex-wrap gap-1">
+			{#each tickers as t (t)}
+				<button type="button" class="sub-tab" class:active={t === selected} onclick={() => pick(t)}>
+					{t}
+					{#if overview?.tickers[t]?.on_demand}<span class="ml-1 text-sky-300" title="started by the market desk for today">◆</span>{/if}
+					{#if overview?.tickers[t]?.counts?.would_trade}<span class="ml-1 text-emerald-300">●</span>{/if}
+				</button>
+			{:else}
+				<p class="text-sm text-slate-500">No watched tickers yet.</p>
+			{/each}
+		</div>
+
+		{#if selected}
+			{@const d = detail}
+			<div class="grid gap-4 md:grid-cols-3">
+				<section class="card space-y-2 p-3 md:col-span-1">
+					<h3 class="text-sm font-semibold text-slate-200">
+						{selected}
+						<span class="font-normal text-slate-500">{d?.company && d.company !== selected ? d.company : ''}</span>
+					</h3>
+					<h4 class="text-xs tracking-wide text-slate-400 uppercase">Today's story</h4>
+					{#each d?.story ?? [] as line, i (i)}
+						<div class="text-xs" class:opacity-50={line.live === false}>
+							<span class="text-slate-500">{time(line.at)}</span>
+							<span class:text-emerald-300={line.direction === 'up'} class:text-rose-300={line.direction === 'down'}>{arrow(line.direction)}</span>
+							<span class="text-slate-200">{line.gist}</span>
+							<span class="text-slate-500">({line.platform}{line.live === false ? ', spent' : ''})</span>
+						</div>
+					{:else}
+						<p class="text-xs text-slate-500">Nothing new today.</p>
+					{/each}
+
+					<h4 class="pt-2 text-xs tracking-wide text-slate-400 uppercase">Sources</h4>
+					{#each d?.sources ?? [] as s (s.platform + s.handle)}
+						<div class="flex items-center gap-2 text-xs">
+							<span class="w-16 text-slate-500">{s.platform}</span>
+							<span class="min-w-0 flex-1 truncate text-slate-200" title={s.note ?? ''}>{s.platform === 'x' ? '@' : ''}{s.handle}</span>
+							{#if s.label}<span class="text-slate-500">{s.label}</span>{/if}
+							<span class="text-slate-600">{s.origin}</span>
+							<button type="button" class="btn" disabled={busy} onclick={() => toggleSource(s)}>{s.enabled ? 'on' : 'off'}</button>
+						</div>
+					{:else}
+						<p class="text-xs text-slate-500">No sources yet — the source map adds them.</p>
+					{/each}
+
+					<form class="flex flex-wrap gap-1 pt-2" onsubmit={addSource}>
+						<select bind:value={form.platform} class="text-xs">
+							{#each PLATFORMS as p (p)}<option value={p}>{p}</option>{/each}
+						</select>
+						<input class="field min-w-0 flex-1" placeholder="handle or https://…" bind:value={form.handle} maxlength="300" />
+						<input class="field w-24" placeholder="label" bind:value={form.label} maxlength="60" />
+						<button type="submit" class="btn btn-primary" disabled={busy || !form.handle.trim()}>Add</button>
+					</form>
+					{#if formMsg}<p class="text-xs text-slate-400">{formMsg}</p>{/if}
+				</section>
+
+				<section class="card space-y-2 p-3 md:col-span-2">
+					<h3 class="text-sm font-semibold text-slate-200">Heard today</h3>
+					{#each d?.items ?? [] as it (it.id)}
+						{@const lag = leadSeconds(it)}
+						<div class="item space-y-1 border-t border-slate-700/40 pt-2">
+							<div class="flex flex-wrap items-baseline gap-2 text-xs">
+								<span class="text-slate-500">{time(it.heard_at)}</span>
+								<span class="text-slate-400">{it.platform}{it.author ? ` · ${it.author}` : ''}</span>
+								<span class="text-slate-500" title="heard after published">lag {fmtLag(lag)}</span>
+								<span class="outcome outcome-{it.outcome}">{OUTCOME_LABEL[it.outcome] ?? it.outcome}</span>
+								{#if it.direction && it.direction !== 'none'}<span class:text-emerald-300={it.direction === 'up'} class:text-rose-300={it.direction === 'down'}>{arrow(it.direction)}</span>{/if}
+							</div>
+							<div class="text-sm text-slate-200">
+								{#if it.url}<a href={it.url} target="_blank" rel="noopener noreferrer" class="hover:text-emerald-300">{it.headline}</a>{:else}{it.headline}{/if}
+							</div>
+							<div class="flex flex-wrap gap-1">
+								{#each orderedSteps(it) as s (s.name)}
+									<button type="button" class="step step-{stepTone(s.step)}" class:open={openStep[it.id] === s.name} onclick={() => toggleStep(it, s.name)}>
+										{s.name}
+									</button>
+								{/each}
+							</div>
+							{#if openStep[it.id]}
+								{@const st = it.steps.find((x) => x.name === openStep[it.id])}
+								<p class="text-xs text-slate-300">
+									{st ? st.reason || (st.ok ? 'passed' : 'stopped') : 'not reached'}
+									{#if st?.latency_s}<span class="text-slate-500"> · {st.latency_s.toFixed(1)}s</span>{/if}
+									{#if st?.cost_usd}<span class="text-slate-500"> · ${st.cost_usd.toFixed(4)}</span>{/if}
+								</p>
+							{/if}
+						</div>
+					{:else}
+						<p class="text-xs text-slate-500">{d ? 'Nothing heard for this ticker today.' : 'Loading…'}</p>
+					{/each}
+				</section>
+			</div>
+		{/if}
+
+		{#if desk}
+			<section class="card space-y-2 p-3">
+				<div class="flex flex-wrap items-baseline gap-2">
+					<h3 class="text-sm font-semibold text-slate-200">Market desk</h3>
+					<span class="text-xs text-slate-500">
+						Global accounts → the tickers they move.
+						{desk.items_today} heard · {desk.triage_calls_today} judged today
+						{#if desk.publish?.state}· publish {desk.publish.state}{/if}
+						{#if !desk.enabled}<span class="text-amber-300">Off.</span>{/if}
+					</span>
+				</div>
+				{#if desk.on_demand_tickers.length}
+					<p class="text-xs text-slate-400">
+						On demand today
+						<span class="text-slate-500">({desk.on_demand_tickers.length}/{desk.on_demand_cap ?? '—'})</span>:
+						{#each desk.on_demand_tickers as t (t)}
+							<button type="button" class="sub-tab ml-1" onclick={() => pick(t)}>{t}</button>
+						{/each}
+					</p>
+				{/if}
+				{#if desk.global_handles?.length}
+					<p class="truncate text-xs text-slate-500" title={desk.global_handles.map((h) => '@' + h).join(' ')}>
+						Following {desk.global_handles.map((h) => '@' + h).join(' ')}
+					</p>
+				{/if}
+				{#each desk.items ?? [] as it (it.id)}
+					{@const r = deskRead(it)}
+					<div class="item space-y-1 border-t border-slate-700/40 pt-2">
+						<div class="flex flex-wrap items-baseline gap-2 text-xs">
+							<span class="text-slate-500">{time(it.heard_at)}</span>
+							<span class="text-slate-400">{it.author ? `@${it.author}` : it.platform}</span>
+							<span class="outcome outcome-{it.outcome}">{OUTCOME_LABEL[it.outcome] ?? it.outcome}</span>
+							{#if r.materiality !== null}<span class="text-slate-500">m {r.materiality.toFixed(2)}</span>{/if}
+							{#if r.marketWide}<span class="text-amber-200">market-wide</span>{/if}
+							{#if r.published}<span class="text-sky-300">published</span>{/if}
+						</div>
+						<div class="text-sm text-slate-200">
+							{#if it.url}<a href={it.url} target="_blank" rel="noopener noreferrer" class="hover:text-emerald-300">{it.headline}</a>{:else}{it.headline}{/if}
+						</div>
+						{#if r.gist || r.sectors.length}
+							<p class="text-xs text-slate-400">{r.gist}{#if r.sectors.length}<span class="text-slate-500"> · {r.sectors.join(', ')}</span>{/if}</p>
+						{/if}
+						<div class="flex flex-wrap gap-1 text-xs">
+							{#each deskTickers(it) as tk (tk.ticker)}
+								<span class="pill" class:text-emerald-300={tk.routed} class:text-slate-500={!tk.routed} title={tk.reason ?? tk.why ?? ''}>
+									{arrow(tk.direction)} {tk.ticker}{tk.on_demand ? ' ◆' : ''}
+								</span>
+							{/each}
+						</div>
+						{#if it.outcome === 'dropped' || it.outcome === 'error'}
+							<p class="text-xs text-slate-500">{it.steps.find((x) => x.ok === false)?.reason ?? ''}</p>
+						{/if}
+					</div>
+				{:else}
+					<p class="text-xs text-slate-500">Nothing from the global accounts today.</p>
+				{/each}
+			</section>
+		{/if}
+
+		<section class="card p-3">
+			<h3 class="mb-1 text-sm font-semibold text-slate-200">Stage 1 report <span class="font-normal text-slate-500">(last 5 days)</span></h3>
+			{#if report && report.ok}
+				<div class="grid grid-cols-2 gap-x-4 gap-y-1 text-xs md:grid-cols-4">
+					{#each reportRows(report) as [k, v] (k)}
+						<div class="flex justify-between gap-2"><span class="text-slate-500">{k}</span><span class="text-slate-200">{v}</span></div>
+					{/each}
+				</div>
+			{:else}
+				<p class="text-xs text-slate-500">{report?.error ?? 'No report yet.'}</p>
+			{/if}
+		</section>
+	</div>
+{/if}
+
+<style>
+	.field {
+		background: #0f172a;
+		border: 1px solid rgba(120, 140, 170, 0.3);
+		color: #e2e8f0;
+		padding: 0.35rem 0.6rem;
+		border-radius: 6px;
+		font-size: 0.75rem;
+	}
+	.sub-tab {
+		padding: 0.3rem 0.7rem;
+		border-radius: 6px;
+		font-size: 0.75rem;
+		font-weight: 600;
+		color: #94a3b8;
+		border: 1px solid rgba(120, 140, 170, 0.25);
+		background: transparent;
+	}
+	.sub-tab.active {
+		color: #bbf7d0;
+		border-color: rgba(34, 197, 94, 0.45);
+		background: rgba(34, 197, 94, 0.12);
+	}
+	.chip .dot {
+		width: 0.45rem;
+		height: 0.45rem;
+		border-radius: 9999px;
+		display: inline-block;
+	}
+	.chip-good {
+		color: #bbf7d0;
+		border: 1px solid rgba(34, 197, 94, 0.4);
+	}
+	.chip-good .dot {
+		background: #22c55e;
+	}
+	.chip-warn {
+		color: #fde68a;
+		border: 1px solid rgba(245, 158, 11, 0.4);
+	}
+	.chip-warn .dot {
+		background: #f59e0b;
+	}
+	.chip-bad {
+		color: #fda4af;
+		border: 1px solid rgba(244, 63, 94, 0.4);
+	}
+	.chip-bad .dot {
+		background: #f43f5e;
+	}
+	.chip-idle {
+		color: #94a3b8;
+		border: 1px solid rgba(120, 140, 170, 0.3);
+	}
+	.chip-idle .dot {
+		background: #64748b;
+	}
+	.step {
+		font-size: 0.68rem;
+		padding: 0.15rem 0.45rem;
+		border-radius: 4px;
+		border: 1px solid transparent;
+	}
+	.step.open {
+		outline: 1px solid rgba(226, 232, 240, 0.6);
+	}
+	.step-pass {
+		background: rgba(34, 197, 94, 0.18);
+		border-color: rgba(34, 197, 94, 0.45);
+		color: #bbf7d0;
+	}
+	.step-fail {
+		background: rgba(244, 63, 94, 0.15);
+		border-color: rgba(244, 63, 94, 0.45);
+		color: #fda4af;
+	}
+	.step-skip {
+		background: rgba(51, 65, 85, 0.35);
+		border-color: rgba(100, 116, 139, 0.35);
+		color: #64748b;
+	}
+	.outcome {
+		font-weight: 600;
+		color: #94a3b8;
+	}
+	.outcome-would_trade {
+		color: #4ade80;
+	}
+	.outcome-error {
+		color: #fb7185;
+	}
+</style>

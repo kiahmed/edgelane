@@ -777,6 +777,253 @@ check, then Path A v2 phases. Re-ordered for the narrow core (§5A first):
   first, LLM as evidence, tape confirmation, golden-set proof before any trade. If the
   golden set can't beat "follow the regime", Path A ships as a research brief only.
 
+## 18. Listeners redesign — news first, many ears (owner, 2026-12-21)
+
+Supersedes the move-first trigger of §5A and the X shortcut of §7.2. What carries over:
+research cost caps and ledger (§7, §11), tape checks (§5B), decision and plays (§8), paper booking,
+exits and grading.
+
+### 18.1 Goal and latency budget
+- Catch breaking-news moves of the kind where **3–5 minute candles run for 10–20 minutes**.
+  This is a momentum tool for the day, or for the moment the momentum arrives. Nothing is
+  carried overnight.
+- Latency budget:
+  - hear the item within **≤ 2 min** of the original publish time;
+  - the LLM verdict within **≤ 30 s** of hearing it;
+  - in the trade within **≤ 3 min** of the original publish time.
+- We don't aim to beat terminal / HFT feeds (they react in milliseconds). We aim to beat most
+  retail traders, and to be early enough in the 10–20 minute run.
+
+### 18.2 Where news appears first, and the listener for each platform
+| Kind of news | First appears | Listener | Cost |
+|---|---|---|---|
+| Company announcements (Reg FD) | PR wires, SEC 8-K, the company's named X / IR channel | EDGAR latest-filings poll; PR Newswire / Business Wire / GlobeNewswire feeds | free |
+| Newsroom headlines (upgrades, deals, government action) | Benzinga newsroom | Alpaca news websocket (Benzinga source, existing keys), all symbols | free |
+| CEO / executive / insider posts | X | X API filtered stream: one rule per handle, billed per post delivered | ~$30–100/mo |
+| Unreported (leak, block buyer) | price / volume | Tradier 1-min bars (tape) | existing |
+
+- Finnhub is an aggregator and too slow to trigger, so it is dropped as a trigger.
+- LinkedIn is for long-form discussion, not breaking news, and has no API for reading feeds.
+  It is not used.
+- StockTwits: API access to be verified in phase 2.
+
+**X delivery (checked 2026-12-21).** Push-to-webhook for filtered stream is Enterprise-only.
+On pay-per-use we hold **one** open filtered-stream connection (`GET /2/tweets/search/stream`)
+and X pushes each matching post down it within seconds. This is not polling.
+- Rules are `from:handle` terms packed per rule (≤ 1,024 chars, ≤ 1,000 rules), with `-is:retweet`.
+- A watched account's own posts and replies arrive. Replies *to* it don't (too noisy).
+- Rules take effect in about 20 s, without reconnecting.
+- Credentials: the existing X app shared with soljet-postiz, through an app-only bearer minted
+  from its consumer key/secret. Path A only ever adds or deletes rules tagged `pa:`.
+- With zero credit the listener reports `no_credit` and retries every 15 min.
+
+### 18.3 Per-ticker analyst and a dynamic source registry
+- **One analyst per ticker**, running concurrently: one asyncio task per watched ticker.
+  The ticker set is watchlist ∪ RQ.
+- Each analyst has **its own, variable number of sources**, held in the table `pa_sources`.
+  Columns:
+  - `ticker`, `platform` (x | wire | edgar | benzinga | ir | rss | stocktwits | …), and
+    `handle_or_url`;
+  - `origin` (auto | manual), `weight`, `enabled`;
+  - stats: hits, lead time, false alarms.
+- The **source map** auto-fills the registry. It is produced by the LLM (formerly the movers
+  map, §6) and refreshed weekly. It lists the company and executive X handles, the wire the
+  company uses, the IR page, and sector trade press. Manual rows (phase 2) always win.
+- Listeners are **per platform and shared**, not per source. For example, there is one X stream
+  whose rules are generated from every enabled X row (limit: 1,000 rules). A router hands each
+  item to the analyst(s) whose registry matches it. Adding a source is a data change, not a code
+  change.
+
+### 18.4 The day story
+- Each analyst keeps one running story per ET day. It starts empty at the 07:00 new-day reset;
+  items from 04:00 pre-market onward count toward that day.
+- One line per event: time, source, gist, direction, materiality.
+- **Novelty check.** Each new item is judged against the story. A repeat (a second outlet, a
+  repost) adds weight but never triggers; only new information can start a trade.
+- **Momentum window.** A story stays live while share volume and option flow stay above the
+  pre-story baseline. Then it is marked spent and cannot trigger again.
+- The story is wiped at 07:00. Persisted separately:
+  - the source registry (no news);
+  - the grading log (heard-at, published-at, move-at, outcome), under the 90-day roll-off,
+    never fed back into a later day's story.
+
+### 18.5 The flow per item
+1. **Code filter (free).** Dedupe, ticker match, freshness (published ≤ 15 min ago, adjustable).
+2. **Free LLM (OpenRouter `:free`).** Inputs: the item plus the day story. Outputs: relevant? new?
+   direction, sentiment, materiality. If it is not new, strong and directional, stop here.
+3. **Paid LLM, only when step 2 says material.** It assimilates the item, the story and the
+   other sources, and gives the final verdict. A grounded search corroborates when the item is
+   single-source.
+4. **Stock check.** The Tradier 1-min bars show a volume surge against the pre-story baseline,
+   with price moving in the verdict's direction.
+5. **Options check.** On the matching side, premium and volume rise against the pre-story
+   chain snapshot.
+6. **Trade.** A debit trade in each watching user's paper account. It exits on that user's
+   SL/TP, or at 15:55.
+
+Tape-only path (the tape moves with no item):
+- The paid LLM runs a grounded "why?" search.
+- If it finds no reason, there is **no trade** (it could be a fund buying).
+
+### 18.6 LLM routing — OpenRouter
+- **One client** for all calls: OpenRouter's OpenAI-compatible chat endpoint, with one key.
+  A credit limit is set on the key in OpenRouter, and our CostLedger cap applies on top.
+- **Two tiers, configured in the DB** under `simmer_engine_settings.path_a.llm` (no code change
+  to swap models):
+  - `free`: an ordered list of `:free` models, sent as OpenRouter's `models` fallback array.
+    Used for steps 2 and 5-style small judgements: relevance, novelty, sentiment,
+    direction, validation.
+  - `paid`: an ordered list of paid models, with `provider.sort = "price"` and `max_price`. Used
+    for step 3 (multi-source assimilation, final verdict) and the weekly source map.
+- **Free-tier limits.** 20 req/min. Per day: 50 req, or **1,000 req once ≥ $10 of credits have
+  been bought** (lifetime). When the free tier is rate-limited:
+  - material-priority items escalate to the paid tier;
+  - everything else is skipped and logged.
+- **Privacy.** Prompts carry only public news text, the day story and market numbers, and never
+  any user or account data. Free models may log prompts, which is acceptable for public text.
+  `provider.data_collection` is configurable.
+- **Grounded web search** stays on Gemini (§7.1), used only on fired events, never as a poller.
+  Polling search every minute per ticker would cost about $270/day and still lag the index.
+
+### 18.7 Visual manageability
+- **Live flow page per ticker** (Simmer admin). It shows:
+  - the analyst's sources and their health;
+  - today's story;
+  - every item's path through §18.5, with the reason it stopped or traded.
+  No code reading needed.
+- **n8n (optional, later)** may host the slow, non-latency jobs: the weekly source-map refresh,
+  phase-2 rehearsals, notifications. These call the backend's API.
+- The hot path (listeners → analyst → checks → trade) stays in the engine, because a second
+  runtime adds latency and failure points.
+- **CrewAI is not adopted.** It is code-only, and it is a multi-agent chat layer over what must be
+  a deterministic, sub-minute gate.
+
+### 18.8 Stages
+- **Stage 1 — listen only, about one week, no trades.** Build §18.2–§18.6 plus the flow page. Per
+  item, log heard-at vs published-at vs first price move, and the would-be trade. Pass when:
+  - most material items are heard ≤ 2 min after the original; and
+  - the volume and options checks pick moves that kept running.
+
+  **If it fails: sunset Path A2**, with the numbers.
+- **Stage 2 — paper trades**, on the owner's go after Stage 1.
+- **Phase 2 — manage and rehearse:**
+  - **Manual sources per ticker** (UI): add or remove an X account, a StockTwits handle or a
+    feed, e.g. for PANW.
+  - **Rehearsal briefs** for expected catalysts (a decision, a partnership, a ruling). Before
+    the event, the paid LLM builds the consensus expectation and a short scenario tree: "if X,
+    then likely Y". The brief is fed as context when the item lands. The market moves on the
+    *surprise* against the expectation, so the verdict judges the surprise, not the headline.
+
+### 18.9 Cost (monthly, estimate)
+| Item | Cost |
+|---|---|
+| X API pay-per-use (post reads at $0.005; capped in X billing) | ~$30–100 |
+| OpenRouter: free tier plus paid on material items only (≥ $10 one-time credit unlocks 1,000 free/day) | ~$10–25 |
+| Gemini grounded search, fired events only (5,000/mo free, then $14 per 1,000) | ~$0–15 |
+| Alpaca/Benzinga, EDGAR, wires, Tradier | $0 (existing / free) |
+
+### 18.10 Owner actions
+- X: the existing app (shared with soljet-postiz) is already wired: its consumer key/secret are
+  copied into config. **Add credits and set a spend cap** in the X developer console.
+- Create an OpenRouter key with a credit limit, and buy ≥ $10 of credits.
+- **Deploy order:** apply migration 0057 (`make db-push`) **before** deploying this engine
+  build. The Path A loop's cost-cap seed now calls `pa_llm_spend_since_excluding`, which
+  only 0057 creates. Deploy first and the live loop refuses all research (fail closed, but
+  blind) until 0057 is applied.
+- Secrets go in `edgelane_market.config` only: `OPENROUTER_API_KEY`, `X_API_KEY`, `X_API_SECRET`
+  (optionally `X_BEARER_TOKEN`). Switch Stage 1 on with the `path_a_listen` settings row
+  (`{"enabled": true}`).
+
+### 18.11 Market desk — key people, any ticker (owner, 2026-12-21)
+Some accounts move stocks whatever the ticker: Musk, the President and White House, the Fed,
+Treasury, SEC, FTC, Commerce, USTR, and a few headline accounts. They are `pa_sources` rows with
+ticker `*` (X only; 0057 seeds 12, `origin auto`). They ride the same X stream. The router sends
+their posts to the **market desk** (`listen/desk.py`), which records each as a flow item under
+ticker `*`:
+
+1. **Filter (code).** Drop a post with under 40 characters once @mentions, links and emoji are
+   removed, unless it has a $CASHTAG or a business keyword. Drop a reply to a non-global account
+   with under 80 characters. Caps: 30 triage calls per author and 120 in total per ET day. A post
+   already triaged (in memory, or saved before a restart) is never triaged again.
+2. **Triage (free tier).** If there is no OpenRouter key or the free tier is busy, Gemini is used
+   under the daily cap; the paid tier never is. The triage answers which US tickers, sectors or
+   the whole market the post moves, which way and how much. Code then validates the answer: the
+   ticker format, private companies and index ETFs dropped, at most 6 tickers, numbers clamped.
+3. **Decision.** A post at or above `min_materiality` routes every ticker named with confidence
+   ≥ 0.6:
+   - A ticker that has an analyst gets a copy of the post (`symbols=(T,)`, `meta.desk`) and runs
+     the normal flow. A ticker the router already reached through its own sources gets no second
+     copy.
+   - Any other ticker is first checked to exist (one batched Tradier quote). It then gets an
+     **on-demand analyst** for the rest of the ET day: at most 5 per post and 20 per day, inside
+     the 60-ticker budget. The flow page marks these with ◆.
+   - Market-wide or sector news at materiality ≥ 0.7 is **published once** (below).
+
+Settings: `path_a_listen.desk` holds `enabled`, `min_text_chars`, `min_reply_chars`,
+`per_author_daily`, `total_daily`, `min_ticker_confidence`, `max_tickers_per_post`,
+`max_new_per_post`, `max_on_demand_daily` (≤ 60) and `publish_min_materiality`.
+
+**X spend guards.**
+- Before an auto X row becomes a stream rule, the handle is checked with one batched user lookup
+  (`/2/users/by`, ≤ 100 names). It passes only if:
+  - the account exists and is not protected;
+  - `verified_type` is business or government, or else it has ≥ 5,000 followers (a paid blue
+    check alone proves nothing);
+  - its name and bio don't call it a parody, fan, unofficial or satire account, or "not
+    affiliated" (every row, the globals too);
+  - for rows claiming to be the company or its people, the name or bio names the company.
+    That is every label except reporter / analyst / journalist; a missing or unknown label
+    counts as a claim. With no company aliases to match, it fails ("can't confirm company").
+- A row that fails is kept but disabled, with the reason in its note. A row that passes gets an
+  `[x:ok <date> …]` note. Results are cached for 7 days. Manual rows skip the check.
+- `x_max_handles` (200) caps how many handles are followed: manual rows first, then the globals,
+  then auto rows.
+- `x_daily_post_cap` (2,000 ≈ $10/day) counts each post delivered plus 2 per user looked up. At
+  the cap the stream closes (state `cap`) and reopens the next ET day.
+- The day's usage is kept in `pa_x_usage` (0057). It is saved every 50 posts, after each
+  lookup, and at stop, and read back on start. Until it is read, the stream and the lookups
+  stay closed, retried every minute, so a restart can't grant a second 2,000.
+
+**Restart safety.** On start, billed LLM calls wait until today's `listen_%` spend has been read
+back from `pa_llm_calls` (RPC `pa_llm_spend_since_stage`, 0057). There is one shared read;
+concurrent callers wait up to 15 s for it, and the same happens at ET midnight. Free-tier calls
+never wait. Path A1's cap seed now excludes `listen_%` (RPC `pa_llm_spend_since_excluding`,
+0057), so each cap counts only its own spend, and both fail closed.
+
+**Publish — `facades.market-movers` (Pub/Sub).**
+- Off by default: `MARKET_MOVERS_ENABLED=false`. The topic is `MARKET_MOVERS_TOPIC` and the
+  project is `GCP_PROJECT`.
+- One message per desk item id: it is deduped in memory, never raises, and the result is recorded
+  on the item's decision step.
+- Attributes: `product=simmer`, `kind=market-mover`, `event_id`, `version`, `market_wide`.
+- Body (JSON, ≤ 16 KB):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string | the desk item id (stable: uuid5 of `*`, platform, post key) — dedupe on it |
+| `at` | ISO 8601 | when the post was published (else heard) |
+| `source` | `"x"` | platform |
+| `author` | string | X username, lower case |
+| `url` | string\|null | the post |
+| `headline` | string ≤ 400 | the post's first line |
+| `gist` | string ≤ 200 | the desk's ≤ 20-word reading |
+| `market_wide` | bool | moves the whole market |
+| `market_direction` | `up`\|`down`\|`none` | for the market |
+| `materiality` | number 0–1 | 2 decimals |
+| `sectors` | `[{name, direction}]` ≤ 8 | sectors / industries affected |
+| `tickers` | `[{ticker, direction, confidence, why}]` ≤ 6 | tickers named |
+| `version` | `"1"` | schema version; a new field never changes the meaning of an old one |
+
+Subscribers (Reflex, postiz) are opt-in, and their owners wire them. This repo only publishes.
+
+**Messages are untrusted.** `headline` is third-party post text, and `gist`, `sectors`,
+`tickers` and `materiality` are LLM output. A subscriber must treat every field as untrusted
+data: never render it as HTML, never follow instructions in it, and never trade on it
+directly. Use it as a prompt to look, then confirm independently. A failed publish is **not retried**, by
+design: it is logged and recorded on the item's decision step, and the message is not sent
+later.
+Listen only: the desk never places, books or sizes a trade.
+
 ---
 
 # Part II — The Simmer platform (shared by Path A and Path B)

@@ -410,7 +410,34 @@ def start_task(role: str, app_state: Any, app_settings: Any, client: Any, *,
     sb = supabase
     if sb is None:
         from app import supabase_admin as sb
-    return asyncio.create_task(
-        run_under_lease(pa, app_state, may_act,
-                        read_setup=getattr(sb, "get_simmer_tickers_setup", None)),
-        name="edgelane.path_a")
+    # Path A2 listeners (spec §18, Stage 1 listen only): their own supervisor,
+    # same lease. A build failure leaves the loop running without them.
+    listen = None
+    try:
+        from app.path_a.listen.service import build_listen
+        listen = build_listen(app_settings, client, may_act=may_act, supabase=supabase,
+                              movers=lambda: pa.movers.get("map"))
+        app_state.path_a_listen = listen
+    except Exception as e:                                        # noqa: BLE001
+        log.error("path_a: listeners not built (%s) — loop runs without them",
+                  type(e).__name__)
+    loop_run = run_under_lease(pa, app_state, may_act,
+                               read_setup=getattr(sb, "get_simmer_tickers_setup", None))
+    return asyncio.create_task(_run_all(loop_run, listen.run() if listen else None),
+                               name="edgelane.path_a")
+
+
+async def _run_all(*coros: Optional[Awaitable[Any]]) -> None:
+    """Run the loop supervisor and the listener supervisor side by side; cancelling
+    this task cancels both. One ending never stops the other."""
+    tasks = [asyncio.create_task(c) for c in coros if c is not None]
+    try:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        for t in tasks:
+            t.cancel()
+        for t in tasks:
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):           # noqa: BLE001
+                pass

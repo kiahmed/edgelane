@@ -1,0 +1,200 @@
+"""HTTP surface of the Path A2 listeners (spec §18.7). Simmer admin only.
+
+    GET  /simmer/path-a/listen/access          {"admin": bool} for the signed-in user
+                                               (the UI shows the page link off this)
+    GET  /simmer/path-a/listen/overview        listener health, tickers, stories
+    GET  /simmer/path-a/listen/ticker/{symbol} one ticker: sources, story, items + steps
+    GET  /simmer/path-a/listen/report?days=5   Stage 1 numbers (lead times, outcomes)
+    POST /simmer/path-a/listen/sources         add / overwrite a manual source
+    POST /simmer/path-a/listen/sources/enable  switch a source on / off
+
+Gate (``require_listen_admin``): the server admin token (``app.auth``), or a
+signed-in Supabase user whose id is in ``SIMMER_ADMIN_USER_IDS``. That is the
+same list Simmer's house-broker gate uses; it's read here from the config, since
+``simmer_live`` is off-limits to Path A. With AUTH_ENABLED=false it's a no-op,
+like every admin gate. 503 until the service is wired.
+"""
+from __future__ import annotations
+
+import re
+from typing import Any, Callable, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+
+from app.auth import get_current_user
+from app.config import get_settings
+from app.path_a.listen.models import DESK, PLATFORMS
+
+PREFIX = "/simmer/path-a/listen"
+
+TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
+X_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.\-]{0,59}$")
+CIK_RE = re.compile(r"^\d{1,10}$")
+URL_RE = re.compile(r"^https://[^\s<>\"'`]{4,292}$")
+MAX_URL = 300
+#: Platforms a hand-added source may use (the tape is not a source).
+SOURCE_PLATFORMS = tuple(p for p in PLATFORMS if p != "tape")
+URL_PLATFORMS = frozenset({"ir", "rss", "web"})
+
+Getter = Callable[[Request], Any]
+
+
+def admin_ids() -> set[str]:
+    return {x.strip() for x in (get_settings().simmer_admin_user_ids or "").split(",")
+            if x.strip()}
+
+
+def is_listen_admin(user: dict) -> bool:
+    if not get_settings().auth_enabled:
+        return True
+    if user.get("auth") == "admin":
+        return True
+    uid = user.get("id")
+    return bool(uid) and str(uid) in admin_ids()
+
+
+def require_listen_admin(user: dict = Depends(get_current_user)) -> dict:
+    if not is_listen_admin(user):
+        raise HTTPException(403, "Admin only")
+    return user
+
+
+def normalize_handle(platform: str, handle: str) -> str:
+    """Validated, normalised handle for ``platform`` — or ValueError with the reason."""
+    h = (handle or "").strip()
+    if platform == "x":
+        h = h.lstrip("@")
+        if not X_HANDLE_RE.match(h):
+            raise ValueError("X handle: 1–15 letters, digits or _")
+        return h.lower()
+    if platform == "edgar":
+        if CIK_RE.match(h):
+            return h.zfill(10)
+        raise ValueError("EDGAR: the company's CIK (digits)")
+    if platform in URL_PLATFORMS or h.lower().startswith("http"):
+        if len(h) > MAX_URL or not URL_RE.match(h):
+            raise ValueError("URL: https://… up to 300 characters")
+        return h
+    if platform == "stocktwits":
+        h = h.lstrip("$@")
+        if not re.match(r"^[A-Za-z0-9_]{1,30}$", h):
+            raise ValueError("StockTwits handle: letters, digits or _")
+        return h.lower()
+    if not NAME_RE.match(h):
+        raise ValueError("name: up to 60 letters, digits, space, _ . -")
+    return h
+
+
+def _clean_ticker(t: str, platform: str = "") -> str:
+    """A ticker, or ``*`` for a market-desk (global) X account."""
+    u = (t or "").strip().upper()
+    if u == DESK:
+        if platform != "x":
+            raise HTTPException(422, "'*' (market desk) is for X accounts only")
+        return u
+    if not TICKER_RE.match(u):
+        raise HTTPException(422, "bad ticker")
+    return u
+
+
+def _clean_platform(p: str) -> str:
+    p = (p or "").strip().lower()
+    if p not in SOURCE_PLATFORMS:
+        raise HTTPException(422, f"platform must be one of {', '.join(SOURCE_PLATFORMS)}")
+    return p
+
+
+def _short(v: Optional[str], cap: int) -> Optional[str]:
+    if v is None:
+        return None
+    v = " ".join(str(v).split())
+    return v[:cap] or None
+
+
+class SourceIn(BaseModel):
+    ticker: str = Field(max_length=10)
+    platform: str = Field(max_length=20)
+    handle: str = Field(max_length=MAX_URL)
+    label: Optional[str] = Field(default=None, max_length=60)
+    note: Optional[str] = Field(default=None, max_length=300)
+    weight: float = Field(default=1.0, ge=0.0, le=5.0)
+
+
+class SourceSwitch(BaseModel):
+    ticker: str = Field(max_length=10)
+    platform: str = Field(max_length=20)
+    handle: str = Field(max_length=MAX_URL)
+    enabled: bool
+
+
+def _state(request: Request) -> Any:
+    return getattr(request.app.state, "path_a_listen", None)
+
+
+def build_router(*, get_service: Getter = _state) -> APIRouter:
+    router = APIRouter()
+
+    def svc_or_503(request: Request) -> Any:
+        svc = get_service(request)
+        if svc is None:
+            raise HTTPException(503, "path a listeners are not running")
+        return svc
+
+    @router.get(f"{PREFIX}/access")
+    async def listen_access(user: dict = Depends(get_current_user)):
+        return {"admin": is_listen_admin(user)}
+
+    @router.get(f"{PREFIX}/overview", dependencies=[Depends(require_listen_admin)])
+    async def listen_overview(request: Request):
+        return svc_or_503(request).snapshot()
+
+    @router.get(f"{PREFIX}/ticker/{{symbol}}", dependencies=[Depends(require_listen_admin)])
+    async def listen_ticker(request: Request, symbol: str):
+        sym = _clean_ticker(symbol)
+        out = await svc_or_503(request).ticker_detail(sym)
+        if out is None:
+            raise HTTPException(404, f"{sym} is not watched")
+        return out
+
+    @router.get(f"{PREFIX}/report", dependencies=[Depends(require_listen_admin)])
+    async def listen_report(request: Request, days: int = Query(default=5, ge=1, le=90)):
+        return await svc_or_503(request).report(days)
+
+    @router.post(f"{PREFIX}/sources", dependencies=[Depends(require_listen_admin)])
+    async def listen_add_source(request: Request, body: SourceIn):
+        svc = svc_or_503(request)
+        platform = _clean_platform(body.platform)
+        ticker = _clean_ticker(body.ticker, platform)
+        try:
+            handle = normalize_handle(platform, body.handle)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        row = {"ticker": ticker, "platform": platform, "handle": handle,
+               "label": _short(body.label, 60), "note": _short(body.note, 300),
+               "weight": float(body.weight), "enabled": True}
+        if not await svc.store.upsert_manual_source(row):
+            raise HTTPException(503, "could not save the source")
+        svc.request_refresh()
+        return {"ok": True, "source": {**row, "origin": "manual"}}
+
+    @router.post(f"{PREFIX}/sources/enable", dependencies=[Depends(require_listen_admin)])
+    async def listen_enable_source(request: Request, body: SourceSwitch):
+        svc = svc_or_503(request)
+        platform = _clean_platform(body.platform)
+        ticker = _clean_ticker(body.ticker, platform)
+        try:
+            handle = normalize_handle(platform, body.handle)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        if not await svc.store.set_source_enabled(ticker, platform, handle, body.enabled):
+            raise HTTPException(503, "could not update the source")
+        svc.request_refresh()
+        return {"ok": True, "enabled": body.enabled}
+
+    return router
+
+
+#: Mounted next to the Path A router in main.mount_routers.
+router = build_router()

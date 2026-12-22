@@ -436,6 +436,19 @@ class Settings(BaseModel):
     path_a_relay_key: str = Field(default="", repr=False)
     path_a_tradier_stream_token: str = Field(default="", repr=False)
     path_a_stream_separate_account: bool = Field(default=False)
+    # Path A2 listeners (spec §18). All optional; a missing key turns that part off.
+    #   OPENROUTER_API_KEY  free/paid LLM tiers (no key → Gemini for every judgement)
+    #   X_API_KEY / X_API_SECRET  the X app's consumer key/secret (mints the app-only
+    #     bearer token); X_BEARER_TOKEN if one is issued directly. Filtered stream only.
+    openrouter_api_key: str = Field(default="", repr=False)
+    x_api_key: str = Field(default="", repr=False)
+    x_api_secret: str = Field(default="", repr=False)
+    x_bearer_token: str = Field(default="", repr=False)
+    # Path A2 market desk publisher (spec §18.11): one message per market/sector-moving
+    # post from a global account, to a Pub/Sub topic other apps may subscribe to.
+    # Off by default; needs GCP_PROJECT and roles/pubsub.publisher on the topic.
+    market_movers_enabled: bool = Field(default=False)
+    market_movers_topic: str = Field(default="facades.market-movers")
 
     # GEX weighting for the Tradier fallback walls (no external feed):
     #   "oi"     -> gamma × open_interest  (resting positioning; default)
@@ -747,7 +760,9 @@ def _coerce(raw: dict[str, str]) -> dict[str, Any]:
     if "SIMMER_LIVE_ORDERS" in raw:
         out["simmer_live_orders"] = raw["SIMMER_LIVE_ORDERS"].strip().lower() in ("true", "1", "yes", "on")
     for _k in ("PATH_A_WEBHOOK_SECRETS", "PATH_A_RELAY_URL", "PATH_A_RELAY_KEY",
-               "PATH_A_TRADIER_STREAM_TOKEN"):
+               "PATH_A_TRADIER_STREAM_TOKEN",
+               # Path A2 listeners (spec §18) — additive, listen team B
+               "OPENROUTER_API_KEY", "X_API_KEY", "X_API_SECRET", "X_BEARER_TOKEN"):
         if _k in raw:
             out[_k.lower()] = raw[_k].strip()
     if "PATH_A_STREAM_SOURCE" in raw:
@@ -755,6 +770,10 @@ def _coerce(raw: dict[str, str]) -> dict[str, Any]:
         out["path_a_stream_source"] = v if v in ("off", "reflex_relay", "tradier") else "off"
     if "PATH_A_STREAM_SEPARATE_ACCOUNT" in raw:
         out["path_a_stream_separate_account"] = raw["PATH_A_STREAM_SEPARATE_ACCOUNT"].strip().lower() in ("true", "1", "yes", "on")
+    if "MARKET_MOVERS_ENABLED" in raw:
+        out["market_movers_enabled"] = raw["MARKET_MOVERS_ENABLED"].strip().lower() in ("true", "1", "yes", "on")
+    if "MARKET_MOVERS_TOPIC" in raw:
+        out["market_movers_topic"] = raw["MARKET_MOVERS_TOPIC"].strip()
 
     if "GEX_SOURCE" in raw:
         v = raw["GEX_SOURCE"].strip().lower()

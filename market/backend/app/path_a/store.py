@@ -206,10 +206,13 @@ class PathAStore:
             "pa_llm_calls", shape("pa_llm_calls", row)), False))
 
     async def llm_spend_since(self, ts: datetime) -> Optional[float]:
-        """Sum of ``pa_llm_calls.cost_usd`` since ``ts`` (seeds the cost cap after a
-        restart, §11). One SECURITY DEFINER RPC (0055), so no row paging."""
+        """Sum of ``pa_llm_calls.cost_usd`` since ``ts`` for every stage except the
+        listeners' ``listen_%`` (they have their own cap) — seeds A1's cost cap after a
+        restart, §11. One SECURITY DEFINER RPC (0057), so no row paging. Fail closed:
+        a missing RPC / failed read → None (research stays refused)."""
         res = await self._guard("llm_spend_since", lambda: self._c._rpc(
-            "pa_llm_spend_since", {"p_since": _iso(ts)}), None)
+            "pa_llm_spend_since_excluding",
+            {"p_since": _iso(ts), "p_stage_like": "listen\\_%"}), None)
         if isinstance(res, list):                     # PostgREST may wrap a scalar
             res = res[0] if res else 0
             if isinstance(res, dict):

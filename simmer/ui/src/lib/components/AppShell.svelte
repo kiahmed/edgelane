@@ -12,6 +12,7 @@
 	import { page } from '$app/state';
 	import { asset, resolve } from '$app/paths';
 	import { getJSON } from '$lib/api';
+	import { getListenAccess } from '$lib/listen';
 
 	let { children }: { children: Snippet } = $props();
 
@@ -26,6 +27,13 @@
 	$effect(() => {
 		getJSON<{ version: string }>('/simmer/version')
 			.then((r) => (version = r.version ?? ''))
+			.catch(() => {});
+	});
+	// Path A2 listeners page (spec §18.7): the tab shows only for the Simmer admin.
+	let listenAdmin = $state(false);
+	$effect(() => {
+		getListenAccess()
+			.then((r) => (listenAdmin = r.admin === true))
 			.catch(() => {});
 	});
 	const initial = $derived((auth.user?.email ?? 'D')[0]?.toUpperCase() ?? 'D');
@@ -98,6 +106,11 @@
 		<a class="tab-btn" class:active={path.startsWith(resolve('/settings'))} href={resolve('/settings')}>
 			Settings
 		</a>
+		{#if listenAdmin}
+			<a class="tab-btn" class:active={path.startsWith(resolve('/listen'))} href={resolve('/listen')}>
+				Listeners
+			</a>
+		{/if}
 		<!-- Social cluster, pinned right (Matrix layout) -->
 		<div class="ml-auto pb-1.5">
 			<SocialShare />

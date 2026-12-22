@@ -307,6 +307,7 @@ from .routes import (  # noqa: E402
     strike_profiles, simmer, auth_proxy, matrix, internal_feed, levels_proxy,
 )
 from .path_a import api as path_a_api  # noqa: E402
+from .path_a.listen import api as path_a_listen_api  # noqa: E402
 
 @app.get("/healthz", include_in_schema=False)
 async def healthz():
@@ -322,7 +323,30 @@ async def healthz():
             "wired": getattr(app.state, "path_a_intake", None) is not None,
             "running": bool(pa_loop is not None and getattr(pa_loop, "_running", False)),
             "feed": getattr(app.state, "path_a_feed", None),
+            "listen": _listen_health(getattr(app.state, "path_a_listen", None)),
         }
+    return out
+
+
+def _listen_health(svc) -> "dict | None":
+    """Path A2 listeners: on/off + each listener's state label (spec §18)."""
+    if svc is None:
+        return None
+    try:
+        out = {"enabled": bool(svc.settings.enabled), "listeners": svc.listener_states()}
+    except Exception:
+        return {"enabled": False, "listeners": {}}
+    desk = getattr(svc, "desk_snapshot", None)
+    if desk is not None:                      # market desk counts (spec §18.11)
+        try:
+            d = desk(items=False)
+            pub = d.get("publish") or {}
+            out["desk"] = {"items_today": d.get("items_today", 0),
+                           "triage_calls_today": d.get("triage_calls_today", 0),
+                           "on_demand_tickers": d.get("on_demand_tickers", []),
+                           "publish": pub.get("state") if isinstance(pub, dict) else None}
+        except Exception:
+            out["desk"] = None
     return out
 
 
@@ -340,6 +364,7 @@ def mount_routers(target: FastAPI, role: str) -> None:
     if _role.runs_simmer(role):
         target.include_router(simmer.router)
         target.include_router(path_a_api.router)       # /simmer/path-a/* (503 until wired)
+        target.include_router(path_a_listen_api.router)  # /simmer/path-a/listen/* (admin)
     if role == "simmer":
         # `make db-prune ENGINE=simmer` must run inside the process that owns
         # Simmer's DuckDB file. Same handler, same token + loopback-only rule;

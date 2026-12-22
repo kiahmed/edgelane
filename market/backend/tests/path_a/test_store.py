@@ -152,11 +152,13 @@ async def test_unknown_keys_go_to_detail():
 async def test_llm_spend_since_variants():
     c = FakePostgrest()
     s = PathAStore(c)
-    for res, want in ((3.25, 3.25), ("1.5", 1.5), ([{"pa_llm_spend_since": 2}], 2.0),
+    for res, want in ((3.25, 3.25), ("1.5", 1.5), ([{"pa_llm_spend_since_excluding": 2}], 2.0),
                       ([], 0.0), (None, None), ("x", None)):
         c.rpc_result = res
         assert await s.llm_spend_since(T0) == want
-    assert c.calls[-1][:2] == ("rpc", "pa_llm_spend_since")
+    # A1's cap excludes the listeners' own listen_% spend (review batch 3, C)
+    assert c.calls[-1][:2] == ("rpc", "pa_llm_spend_since_excluding")
+    assert c.calls[-1][2]["p_stage_like"] == "listen\\_%"
 
 
 async def test_paper_and_grades_roundtrip():

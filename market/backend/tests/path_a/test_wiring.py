@@ -97,9 +97,50 @@ async def test_start_task_in_simmer_role_publishes_state_and_waits_for_the_lease
         assert state.path_a_intake is not None and state.path_a_store is not None
         assert state.path_a_feed == "off"
         assert not hasattr(state, "path_a_loop")             # no lease → no loop
+        listen = state.path_a_listen                         # §18 listeners built too
+        assert listen.held is False and listen.active is False
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_start_task_runs_without_listeners_when_they_fail_to_build(monkeypatch):
+    from app.path_a.listen import service as listen_service
+
+    def boom(*a, **kw):
+        raise RuntimeError("no")
+    monkeypatch.setattr(listen_service, "build_listen", boom)
+    state = SimpleNamespace()
+    task = wiring.start_task("simmer", state, app_settings(), NoCalendarClient(),
+                             may_act=lambda: False, supabase=FakeSupabase())
+    try:
+        await asyncio.sleep(0.05)
+        assert state.path_a_intake is not None and not hasattr(state, "path_a_listen")
+        assert not task.done()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_run_all_cancels_both():
+    import app.path_a.wiring as w
+    seen = []
+
+    async def forever(tag):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            seen.append(tag)
+            raise
+
+    async def ends():
+        return None
+    t = asyncio.create_task(w._run_all(forever("a"), ends(), None, forever("b")))
+    await asyncio.sleep(0.02)
+    assert not t.done()                                     # one ending never stops the other
+    t.cancel()
+    await asyncio.gather(t, return_exceptions=True)
+    assert sorted(seen) == ["a", "b"]
 
 
 async def test_lifespan_calls_path_a_only_in_the_simmer_role(boot, monkeypatch):  # noqa: F811
