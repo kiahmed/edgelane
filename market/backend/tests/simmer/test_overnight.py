@@ -118,6 +118,12 @@ class _FakeProvider:
         return _future_expiries(2)       # clock-relative, so _next_expiry's pin is stable
 
 
+class _NoOptions(_FakeProvider):
+    """Reading any option chain fails the test."""
+    async def chain(self, symbol, expiration):
+        raise AssertionError("an option chain was read before the open")
+
+
 async def test_capture_baseline_freezes_strikes_and_premiums():
     snap = await ov.capture_baseline(_FakeProvider(100.0), "NVDA", "2026-11-20", "down")
     assert snap["side"] == "put"
@@ -213,16 +219,16 @@ def mock_supabase(monkeypatch):
     return state
 
 
-async def test_run_import_filters_imports_and_freezes_baseline(mock_supabase, monkeypatch):
+async def test_run_import_filters_and_imports_without_reading_options(mock_supabase, monkeypatch):
     async def _fetch(base, token=None, timeout=10.0):
         assert base == "http://rq.test"
         return rq.normalize_movers(_BOARD)
     monkeypatch.setattr(ov.simmer_relativeqs, "fetch_movers", _fetch)
 
-    res = await ov.run_import(_FakeProvider(100.0))
+    res = await ov.run_import(_NoOptions(100.0))
     # NVDA + AMD imported (MSFT<2%, SPX blocked), to 2 users each
     assert res["movers"] == 2 and res["import_users"] == 2 and res["imported"] == 4
-    assert res["rows"] == 2 and res["analyzed"] == 0     # no analyze-only users here
+    assert res["placed"] == 2 and res["analyzed"] == 0     # no analyze-only users here
 
     wl = mock_supabase["watchlist"]
     assert len(wl) == 4
@@ -230,11 +236,10 @@ async def test_run_import_filters_imports_and_freezes_baseline(mock_supabase, mo
     assert all(r["source"] == "rq" for r in nvda_rows)
     assert all(r["overrides"]["overnight"]["dir"] == "down" for r in nvda_rows)
 
-    # overnight analysis row exists with a FROZEN baseline + thesis
+    # the analysis row exists, pending: no premium is read before the open
     key = ("NVDA", _PIN, ov.session_date())
     row = mock_supabase["overnight"][key]
-    assert row["baseline"] and row["side"] == "put" and row["thesis"]
-    assert row["verdict"]["call"] == "wait"            # baseline only, pre-open
+    assert not row.get("baseline") and not row.get("verdict") and row["thesis"]
 
 
 async def test_run_import_is_nondestructive_on_an_existing_user_row(mock_supabase, monkeypatch):
@@ -349,6 +354,7 @@ async def test_failed_read_never_overwrites_a_users_own_row(mock_supabase, monke
 
 
 async def test_one_broken_chain_does_not_cost_any_name(mock_supabase, monkeypatch):
+    """At the opening read, a name whose chain is odd waits; the others get their baseline."""
     real = ov.pt.pick_strikes
 
     def _pick(spot, chain, direction):
@@ -360,9 +366,16 @@ async def test_one_broken_chain_does_not_cost_any_name(mock_supabase, monkeypatc
         return rq.normalize_movers(_BOARD)
     monkeypatch.setattr(ov.simmer_relativeqs, "fetch_movers", _fetch)
     monkeypatch.setattr(ov.pt, "pick_strikes", _pick)
-    res = await ov.run_import(_FakeProvider(100.0))
-    assert res["placed"] == 2 and res["rows"] == 1                 # NVDA waits for its baseline
+    res = await ov.run_import(_NoOptions(100.0))
+    assert res["placed"] == 2
     assert {r["symbol"] for r in mock_supabase["watchlist"]} == {"NVDA", "AMD"}
+
+    async def list_simmer_overnight(session_date):
+        return [dict(r) for r in mock_supabase["overnight"].values()]
+    monkeypatch.setattr(ov.supabase_admin, "list_simmer_overnight", list_simmer_overnight)
+    assert await ov.refresh_analysis(_FakeProvider(100.0)) == 1
+    got = {r["symbol"]: bool(r.get("live_baseline_at")) for r in mock_supabase["overnight"].values()}
+    assert got == {"NVDA": False, "AMD": True}
 
 
 async def test_unreadable_user_settings_do_not_half_update_the_list(mock_supabase, monkeypatch):
@@ -395,11 +408,11 @@ async def test_run_import_second_pass_writes_nothing_when_the_board_is_unchanged
     monkeypatch.setattr(ov.simmer_relativeqs, "fetch_movers", _fetch)
 
     r1 = await ov.run_import(_FakeProvider(100.0))
-    assert r1["rows"] == 2 and r1["imported"] == 4           # first pass: NVDA+AMD × 2 users
+    assert r1["placed"] == 2 and r1["imported"] == 4           # first pass: NVDA+AMD × 2 users
     wl_count = len(mock_supabase["watchlist"])
 
     r2 = await ov.run_import(_FakeProvider(100.0))
-    assert r2["rows"] == 2                                    # baselines still present
+    assert r2["placed"] == 2
     assert r2["imported"] == 0 and r2["analyzed"] == 0       # everyone already tagged → no writes
     assert len(mock_supabase["watchlist"]) == wl_count       # no watchlist rows re-inserted
 
@@ -420,7 +433,7 @@ async def test_toggle2_analyzes_only_intersection_never_imports(mock_supabase, m
     monkeypatch.setattr(ov.simmer_relativeqs, "fetch_movers", _fetch)
 
     res = await ov.run_import(_FakeProvider(100.0))
-    assert res["imported"] == 0 and res["analyzed"] == 1 and res["rows"] == 2
+    assert res["imported"] == 0 and res["analyzed"] == 1 and res["placed"] == 2
 
     wl = mock_supabase["watchlist"]
     # NVDA (watched) got the overlay, source preserved; AMD (not watched) NOT added
@@ -676,23 +689,19 @@ async def test_reset_rq_end_of_day_deletes_rq_strips_overlay(monkeypatch):
     assert "overnight" not in stripped[0]["overrides"] and stripped[0]["overrides"]["note"] == "keep"
 
 
-async def test_refresh_mover_recaptures_baseline_on_dir_flip(mock_supabase):
-    """Pre-open, if RQ flips a name's direction, the frozen baseline (captured on the
-    old side) would read the wrong side — so the row RE-CAPTURES for the new side."""
+async def test_a_direction_flip_counts_until_the_live_baseline_exists(mock_supabase):
+    """Before the open RQ's new direction is taken over; once the live baseline is taken for
+    a direction the row keeps it, so it can never sit on the wrong side of its strikes."""
     session = ov.session_date()
-    exp = _PIN
-    mock_supabase["overnight"][("TSLA", exp, session)] = {
-        "symbol": "TSLA", "expiration": exp, "session_date": session,
-        "dir": "up", "side": "call", "strikes": [102.0, 104.0, 106.0],
-        "baseline": {"102": 1.0}, "spot_baseline": 100.0, "gap": 0.05,
-        "verdict": {"call": "wait"}}
-    await ov._refresh_overnight_mover(_FakeProvider(100.0),
-                                      {"symbol": "TSLA", "gap": -0.05, "dir": "down", "crowd": "lone"},
-                                      exp, session)
-    row = mock_supabase["overnight"][("TSLA", exp, session)]
-    assert row["dir"] == "down" and row["side"] == "put"          # re-captured for the NEW side
-    assert row["strikes"] == [98.0, 96.0, 94.0]                   # OTM puts, not the stale calls
-    assert float(row["gap"]) == -0.05
+    row = mock_supabase["overnight"][("TSLA", _PIN, session)] = {
+        "symbol": "TSLA", "expiration": _PIN, "session_date": session, "dir": "up", "gap": 0.05}
+    mover = {"symbol": "TSLA", "gap": -0.05, "dir": "down", "crowd": "lone"}
+    await ov._refresh_overnight_mover(_NoOptions(100.0), mover, _PIN, session)
+    row = mock_supabase["overnight"][("TSLA", _PIN, session)]
+    assert row["dir"] == "down" and float(row["gap"]) == -0.05
+    row.update(baseline={"98": 1.0}, live_baseline_at="2026-12-22T09:33:00-05:00")
+    await ov._refresh_overnight_mover(_NoOptions(100.0), {**mover, "dir": "up", "gap": 0.04}, _PIN, session)
+    assert mock_supabase["overnight"][("TSLA", _PIN, session)]["dir"] == "down"
 
 
 async def test_refresh_mover_same_dir_updates_gap_only(mock_supabase):
@@ -848,24 +857,14 @@ async def test_run_import_imports_name_as_pending_without_baseline(mock_supabase
     assert len(nvda) == 2 and all(r["source"] == "rq" for r in nvda)
 
 
-async def test_run_import_pending_upgrades_to_captured_without_reimport(mock_supabase, monkeypatch):
-    """First pass (no quotes) imports the name as PENDING, once. A later pass WITH quotes
-    captures the baseline and upgrades the row, with no second watchlist write."""
+async def test_a_later_import_never_reads_options_or_reimports(mock_supabase, monkeypatch):
     async def _fetch(base, token=None, **kw):
         return [{"symbol": "NVDA", "gap": -0.06, "dir": "down", "crowd": "sector_wide"}]
     monkeypatch.setattr(ov.simmer_relativeqs, "fetch_movers", _fetch)
-
-    r1 = await ov.run_import(_NoChain(100.0))
-    assert r1["imported"] == 2 and r1["rows"] == 0           # pending import
-    key = ("NVDA", _PIN, ov.session_date())
-    assert not mock_supabase["overnight"][key].get("baseline")
-    wl_count = len(mock_supabase["watchlist"])
-
-    r2 = await ov.run_import(_FakeProvider(100.0))            # quotes now live
-    assert r2["rows"] == 1 and r2["imported"] == 0           # captured, NOT re-imported
-    assert len(mock_supabase["watchlist"]) == wl_count
-    row = mock_supabase["overnight"][key]
-    assert row["baseline"] and row["side"] == "put" and row["verdict"]["call"]
+    assert (await ov.run_import(_NoOptions(100.0)))["imported"] == 2
+    r2 = await ov.run_import(_NoOptions(100.0))
+    assert r2["placed"] == 1 and r2["imported"] == 0
+    assert not mock_supabase["overnight"][("NVDA", _PIN, ov.session_date())].get("baseline")
 
 
 async def test_prune_dropped_movers_removes_rq_rows_and_strips_overlays(monkeypatch):

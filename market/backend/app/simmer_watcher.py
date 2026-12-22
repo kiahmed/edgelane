@@ -2833,11 +2833,11 @@ def _captures_due(now, *, open_: bool, readings_done) -> list[str]:
     return due
 
 
-OPENING_READ = (9, 31)          # the day's analysis starts from the first live batch
+OPENING_READ = (9, 33)          # option data counts from here: 3 min for the chains to re-quote (owner)
 
 
 def _opening_window(now) -> bool:
-    """When a name's baseline may be read from live quotes: 09:31–10:30 ET. Later it would
+    """When a name's baseline may be read from live quotes: 09:33–10:30 ET. Later it would
     measure the gap play from the middle of the session."""
     return now.weekday() < 5 and OPENING_READ <= (now.hour, now.minute) < (10, 30)
 
@@ -2855,6 +2855,8 @@ def _overnight_sleep(now, open_: bool, import_pending: bool = False) -> float:
         return 60.0
     hm = (now.hour, now.minute)
     if open_:
+        if hm < OPENING_READ:
+            return min(60.0, _seconds_until(now, *OPENING_READ))
         mins_since_open = (now.hour - 9) * 60 + (now.minute - 30)
         near_close = hm >= (15, 45)
         return 60.0 if (0 <= mins_since_open < 30 or near_close) else 180.0
@@ -3025,8 +3027,7 @@ async def overnight_loop(provider, tz_name: str) -> None:
                 except Exception:
                     log.exception("market direction readings failed")
                 try:
-                    # The first live batch (09:31 on) replaces the pre-open quotes as the
-                    # baseline; nothing is decided for a name until it has one.
+                    # The first live batch (09:33 on) is the baseline; nothing is decided for a name until it has one.
                     n = await overnight.refresh_analysis(
                         provider, capture_live=_opening_window(datetime.now(tz)))
                     if n:
@@ -3159,6 +3160,9 @@ async def simmer_loop(tradier_client, db, settings) -> None:
                 open_, reason = _is_market_open(tz_name)
                 state.market_open = open_
                 state.market_reason = reason
+                now_et = datetime.now(_EASTERN)
+                if open_ and (now_et.hour, now_et.minute) < OPENING_READ:
+                    await asyncio.sleep(_seconds_until(now_et, *OPENING_READ))   # chains re-quote first
                 # Sweep in BOTH states — closed just uses last-session data and
                 # a slower cadence. A user who adds a ticker on a weekend still
                 # gets a readiness card (stamped last-session), instead of an
@@ -3186,9 +3190,9 @@ async def simmer_loop(tradier_client, db, settings) -> None:
                     # closed cadence, so a long weekend still gets periodic
                     # last-session sweeps). One timed sleep, no polling — the last
                     # pre-open sweep already knows when the bell is, so the first
-                    # live sweep fires at 09:31 ET (the first minute re-quotes the
-                    # chains) instead of up to a full closed_interval late.
-                    wait = min(float(closed_interval), _seconds_until_open(tz_name) + 60.0)
+                    # live sweep fires at 09:30 ET + the wait above, instead of up to
+                    # a full closed_interval late.
+                    wait = min(float(closed_interval), _seconds_until_open(tz_name) + 1.0)
                     await asyncio.sleep(max(1.0, wait))
             except asyncio.CancelledError:
                 raise

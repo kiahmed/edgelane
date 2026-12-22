@@ -159,15 +159,16 @@ carry no quote time, so calls, paper prices and live limits were off. Now:
   This engine, paper and live always use it, whatever `SIMMER_DATA_PROVIDER` says.
 - **Every option quote is dated** (`quote_at` = the older of Tradier's `bid_date` /
   `ask_date`). *Live* = quoted, and the stock traded, since today's 09:30 ET.
-- **Before the open is analysis only.** The 07:00–09:30 baseline (last night's / pre-market
-  quotes) feeds the card and the 09:25 catalyst read. No call, no trade.
-- **From 09:31 the session starts over** on the first live batch: it replaces the baseline
+- **No option premiums before the open.** 07:00–09:30 is the movers list (dir, gap, crowd)
+  and the 09:25 news read only; names show as pending.
+- **Option data counts from 09:33** (owner, 2026-12-22): three minutes for the chains to
+  re-quote. The first live batch is the baseline
   (`simmer_overnight.live_baseline_at`, migration 0058), and the full analysis runs from it
   and is measured against it all day. A name with no live quotes by 10:30 sits the day out.
 - **The first sell call waits like every other one:** the day opens on `wait`, and a side
-  must hold the entry window (`flip_confirm_sec`, ~9 min), so the earliest entry is ~09:40.
+  must hold the entry window (`flip_confirm_sec`, ~9 min), so the earliest entry is ~09:42.
   Before, the first read of the day was traded at once.
-- **The readiness sweep** follows the same rule in session: first pass at 09:31, and a chain
+- **The readiness sweep** follows the same rule in session: first pass at 09:33, and a chain
   is scored only once half of it is re-quoted (`LIVE_CHAIN_MIN_SHARE`), from those quotes.
 - Paper opens and closes, and live exits, are priced from live quotes only. No live quote →
   no trade, retried next tick.
@@ -200,8 +201,7 @@ gate is a deliberately deferred exploration, not part of this.)
   the OTM puts below for the deflation read); `dir=up` → OTM **calls above**.
   Reuse the engine's strike picker / `strike_profiles`; store in
   `simmer_overnight.strikes`.
-- **Baseline:** a pre-open snapshot for the pre-open card, replaced **once**, from 09:31,
-  by the first live batch (§C3b). From then on it is never overwritten.
+- **Baseline:** the first live batch from 09:33 (§C3b), written once, never overwritten.
 - **Live:** after the open, re-fetch the **same strikes** → `simmer_overnight.latest`
   (premium + volume per strike); per strike `ratio = premium_now /
   premium_baseline`.
@@ -277,7 +277,7 @@ movers its dashboard keeps showing "since open"). Completion is tracked by
 `imported_date`: set when every mover has a row **placed** (captured *or* pending),
 and a restart-safe freeze probe re-sets it after a mid-session restart so a
 post-open boot can't re-open the import. Every name's live baseline is taken in the
-opening window only (09:31–10:30 ET, §C3b); past that a name without one sits out rather
+opening window only (09:33–10:30 ET, §C3b); past that a name without one sits out rather
 than taking a misleading mid-session baseline.
 
 **Recovery — `POST /simmer/overnight/resync`** (admin only — `X-Admin-Token:
@@ -552,8 +552,7 @@ has no timer or daily limit of its own. Failed reads touch nothing. Per-user opt
 
 ## 5c. Daily lifecycle (import / analysis / reset)
 
-- **07:00 ET — import + pre-open baseline (analysis only) + RQ crowd.** `_should_import`
-  opens at 07:00 (option quotes are last night's or pre-market), front-loading the board so it's ready before the open.
+- **07:00 ET — import + RQ crowd.** `_should_import` opens at 07:00, front-loading the board so it's ready before the open.
   The **day's first import first clears yesterday's RQ list** (`reset_rq_end_of_day`,
   analysis preserved) — gated by `_new_day_reset_action(today_rows)`: `[]` → reset, rows
   present (restart) → skip, **`None` (read error) → do nothing** (never wipe a live board).
@@ -562,7 +561,7 @@ has no timer or daily limit of its own. Failed reads touch nothing. Per-user opt
 - **09:25 — LLM catalyst starts** (`_should_catalyst` floor; an LLM read before the open
   is pointless). No 10:30 ceiling: a **late start** (backend up mid-session) still imports
   and analyzes directly; the loop winds the catalyst down on run_catalyst's `complete`.
-- **09:31 — opening read.** First live batch → the baseline → full analysis (§C3b).
+- **09:33 — opening read.** First live batch → the baseline → full analysis (§C3b).
 - **Late reads are non-predictive.** The LLM read is stamped `llm.at`; a read after ~09:45
   (late start) has its `llm_only`/`combiner_blended` close grades set to `None` + `late_llm`
   so it never contaminates the bake-off as a pre-open call (the reactive candidate is

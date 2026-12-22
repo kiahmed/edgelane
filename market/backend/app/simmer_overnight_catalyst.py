@@ -505,8 +505,9 @@ async def capture_reading(provider, label: str, session: str) -> int:
         side = row.get("side") or pt.toward_move_side(row.get("dir") or "down")
         spot = premiums = None
         try:
-            chain = await provider.chain(sym, exp)
-            premiums = pt.premium_map(chain, strikes, side) if strikes else {}
+            # No strikes before the live baseline exists: options are not read pre-open.
+            premiums = (pt.premium_map(await provider.chain(sym, exp), strikes, side)
+                        if strikes else {})
             q = await provider.quote(sym)
             spot = q.get("last") if q else None
         except Exception:                      # noqa: BLE001 — best-effort per name
