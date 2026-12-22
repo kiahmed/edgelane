@@ -15,9 +15,14 @@ Accounts:
 
 Orders: entry = one 2-leg LIMIT order at the paper credit less a cent, cancelled if not
 filled in ENTRY_WAIT_SEC (the paper trade goes on either way). Exit = one 2-leg LIMIT at
-the paper exit price plus a cent, stepped up PRICE_STEP every CLOSE_STEP_SEC, then MARKET
-after CLOSE_STEPS_LIMIT steps (and from 15:57). Only one order per position is ever
-working: a step cancels first and re-sends once the broker confirms the cancel.
+the spread's live mid, moved to the new mid every CLOSE_STEP_SEC while it is unfilled. It
+goes to MARKET only in the last MARKET_EXIT_BEFORE_MIN minutes of the session, for what the
+5-minutes-before-close exit didn't fill. Only one order per position is ever working: a
+re-price cancels first and re-sends once the broker confirms the cancel.
+
+Manual control: if the user edits or cancels one of these orders at the broker, Simmer
+leaves that position alone (`manual_at`) and only closes it, if the account still holds it,
+5 minutes before the session close.
 """
 from __future__ import annotations
 
@@ -42,8 +47,6 @@ QTY = 1
 ENTRY_WAIT_SEC = 180            # an unfilled entry is cancelled after this
 MIRROR_WINDOW_SEC = 300         # only paper opens this fresh go live (no late entries)
 CLOSE_STEP_SEC = 60             # an unfilled exit is re-priced this often
-CLOSE_STEPS_LIMIT = 3           # … this many times, then sent at market
-PRICE_STEP = 0.05
 CLOSE_TRIES_ALERT = 6           # failed exit sends before the admin is emailed
 MARKET_EXIT_BEFORE_MIN = 3      # exits go at market this long before the session close
 STUCK_SEC = 600                 # an entry/exit still unsettled this long → email the operator (once)
@@ -118,12 +121,9 @@ def entry_limit(t: dict) -> float:
     return cents_up(px + 0.01) if _is_debit(t) else cents_down(px - 0.01)
 
 
-def exit_limit(o: dict, px: float, steps: int = 0) -> float:
-    """The exit LIMIT after `steps` re-prices: a credit position buys back higher each step,
-    a debit position sells lower each step (never under 1¢)."""
-    if _is_debit(o):
-        return cents_down(px - 0.01 - PRICE_STEP * steps)
-    return cents_up(px + 0.01 + PRICE_STEP * steps)
+def exit_limit(o: dict, mid: float) -> float:
+    """The exit LIMIT: the spread's live mid, to the cent (never under 1¢)."""
+    return cents_down(mid) if _is_debit(o) else max(0.01, cents_up(mid))
 
 
 def live_pnl(o: dict, open_fill, close_fill) -> Optional[float]:
@@ -313,7 +313,15 @@ async def order_state(h: Handle, order_id: str) -> Optional[dict]:
         fill = abs(float(o["avg_fill_price"])) if o.get("avg_fill_price") not in (None, "") else None
     except (TypeError, ValueError):
         fill = None
-    return {"status": status, "raw": raw, "fill": fill}
+    return {"status": status, "raw": raw, "fill": fill, "limit": _order_limit(o)}
+
+
+def _order_limit(o: dict) -> Optional[float]:
+    """The LIMIT price a Tradier order has now (an edit at the broker keeps the order id)."""
+    try:
+        return abs(float(o["price"])) if o.get("price") not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
 
 
 def tradier_tag(send_id: str) -> str:
@@ -624,7 +632,8 @@ async def _send(o: dict, h: Handle, kind: str, limit: Optional[float], reason: s
     now = _now().isoformat()
     pre = {"send_id": send_id, "send_kind": kind, "send_at": now}
     if kind == "close":
-        pre.update(close_reason=reason, exit_started_at=o.get("exit_started_at") or now)
+        pre.update(close_reason=reason, exit_started_at=o.get("exit_started_at") or now,
+                   close_limit=limit)      # what WE asked: a different price later is the user's edit
     if not await _update(o, pre):
         return "unsaved"
     if not simmer_runner.may_act():    # lost the lease during the save: send nothing. The saved
@@ -711,20 +720,45 @@ async def _open(t: dict, sel: dict) -> bool:
         await h.close()
 
 
-async def _exit_price(o: dict, paper: Optional[dict], provider) -> Optional[float]:
-    if paper and paper.get("status") == "closed" and paper.get("exit_debit") is not None:
-        return float(paper["exit_debit"])
+async def _exit_price(o: dict, provider) -> Optional[float]:
+    """The spread's mid from live quotes right now, or None. Never the paper price: that was
+    the mid when the paper trade closed, not when this order goes out."""
     try:
         from .simmer_paper import mark
-        chain = await provider.chain(o["symbol"], str(o["expiration"])[:10])
+        chain = await provider.live_chain(o["symbol"], str(o["expiration"])[:10])
         short = o.get("short_strike")
         return mark(chain, o["structure"], None if short is None else float(short), float(o["long_strike"]))
-    except Exception:                                      # noqa: BLE001
+    except Exception as e:                                 # noqa: BLE001
+        log.warning("[live] no live quote for %s: %s", o.get("symbol"), type(e).__name__)
         return None
+
+
+MANUAL_NOTE = ("you changed or cancelled this order at the broker, so Simmer is leaving it to you; "
+               "if it is still open 5 minutes before the close, Simmer closes it")
+
+
+def _cancelled_by_user(o: dict, sent_at: Any) -> bool:
+    """A cancelled order Simmer didn't ask to cancel (our own cancel is stamped after the send)."""
+    asked, sent = _parse(o.get("cancel_at")), _parse(sent_at)
+    return asked is None or (sent is not None and asked < sent)
+
+
+def _edited(st: Optional[dict], ours: Any) -> bool:
+    """A working LIMIT order whose price is no longer the one Simmer sent."""
+    return bool(st and st.get("status") in ("working", "partial") and st.get("limit") is not None
+                and ours is not None and abs(float(st["limit"]) - float(ours)) >= 0.005)
+
+
+async def _take_manual(o: dict, now: datetime, extra: Optional[dict] = None) -> None:
+    log.info("[live] %s %s: changed at the broker by the user — hands off until the close",
+             o.get("symbol"), o.get("id"))
+    await _update(o, {"manual_at": now.isoformat(), "error": MANUAL_NOTE, **(extra or {})})
 
 
 def _stuck(o: dict, now: datetime) -> Optional[str]:
     """Why this order needs a human, if it has been unsettled too long."""
+    if o.get("manual_at"):
+        return None                        # a human has it
     if o["status"] == "opening" and _age(o.get("open_sent_at") or o.get("created_at"), now) > STUCK_SEC:
         return "the entry is still not settled (filled or cancelled)"
     if o["status"] in ("open", "closing") and o.get("exit_started_at") and \
@@ -813,30 +847,48 @@ async def _advance(o: dict, paper: Optional[dict], provider, now_et: datetime, c
             if st and st["status"] in ("cancelled", "rejected", "expired"):
                 await _update(o, {"status": "not_filled", "error": st.get("raw") or st["status"]})
                 return 1
-            if paper_closed or closing or _age(o.get("open_sent_at"), now) > ENTRY_WAIT_SEC:
+            if not o.get("manual_at") and _edited(st, o.get("open_limit")):
+                await _take_manual(o, now)                 # their price, their order
+                return 1
+            if closing or (not o.get("manual_at") and
+                           (paper_closed or _age(o.get("open_sent_at"), now) > ENTRY_WAIT_SEC)):
                 await _cancel(o, h, o["open_order_id"], now)   # next step reads cancelled (or filled → exit)
             return 0
 
+        manual = bool(o.get("manual_at"))
+
+        async def send_exit(reason: str) -> int:
+            """Send the exit at the live mid (market in the last minutes)."""
+            if past_close or (manual and not closing):
+                return 0                                   # next session / the user has it
+            if manual:                                     # they may have closed it themselves
+                held = await held_contracts(h)
+                on = [occ in held for occ, _ in spread_legs(o, True)]
+                if not any(on):
+                    await _update(o, {"status": "closed", "closed_at": now.isoformat(), "pnl": None,
+                                      "error": "closed by you at the broker (its price wasn't read)"})
+                    return 1
+                if not all(on):
+                    await _alert_once(o, "only part of the spread is still held; Simmer won't touch it")
+                    return 0
+                if not await _update(o, {"manual_at": None, "error": None}):   # Simmer's again: to close it
+                    return 0
+            px = None if at_market else await _exit_price(o, provider)
+            if px is None and not at_market:
+                return 0                                   # no live quote: next tick, never blind
+            await _send(o, h, "close", None if at_market else exit_limit(o, px), reason)
+            return 1
+
         if o["status"] == "open":
-            if (paper_closed or closing) and not past_close:
-                px = await _exit_price(o, paper, provider)
-                reason = (paper or {}).get("exit_reason") or ("close" if closing else "exit")
-                await _send(o, h, "close", None if (px is None or at_market) else exit_limit(o, px), reason)
-                return 1
+            if paper_closed or closing:
+                return await send_exit((paper or {}).get("exit_reason") or ("close" if closing else "exit"))
             return 0
 
         if o["status"] == "closing":
             if not o.get("close_order_id"):                # no exit working: send one
-                if past_close:
-                    return 0                               # the next session sends it
                 if int(o.get("send_failures") or 0) and _age(o.get("send_at"), now) < CLOSE_STEP_SEC:
                     return 0                               # the broker refused the last one: wait a step
-                px = await _exit_price(o, paper, provider)
-                steps = int(o.get("close_steps") or 0)
-                market = px is None or steps >= CLOSE_STEPS_LIMIT or at_market
-                await _send(o, h, "close", None if market else exit_limit(o, px, steps),
-                            o.get("close_reason") or "exit")
-                return 1
+                return await send_exit(o.get("close_reason") or "exit")
             st = await order_state(h, o["close_order_id"])
             if st is None and _earlier_session(o.get("close_sent_at"), now_et):
                 held = await held_contracts(h)             # gone from the list: the account decides
@@ -854,16 +906,36 @@ async def _advance(o: dict, paper: Optional[dict], provider, now_et: datetime, c
                                   "pnl": pnl, "error": None})
                 return 1
             if st and st["status"] in ("cancelled", "rejected", "expired"):
-                steps = int(o.get("close_steps") or 0) + 1  # re-send one step higher (market at the limit)
-                limit = None
-                if steps < CLOSE_STEPS_LIMIT and o.get("close_limit") is not None and not at_market:
-                    limit = (cents_down(float(o["close_limit"]) - PRICE_STEP) if _is_debit(o)
-                             else cents_up(float(o["close_limit"]) + PRICE_STEP))
-                if await _update(o, {"close_steps": steps, "close_order_id": None}) and not past_close:
-                    await _send(o, h, "close", limit, o.get("close_reason") or "exit")
+                gone = {"close_order_id": None, "close_steps": int(o.get("close_steps") or 0) + 1}
+                if st["status"] == "cancelled" and not manual and \
+                        _cancelled_by_user(o, o.get("close_sent_at")):
+                    await _take_manual(o, now, gone)
+                    return 1
+                if st["status"] == "rejected":             # like a refused send: wait a step, count it
+                    fails = int(o.get("send_failures") or 0) + 1
+                    await _update(o, {**gone, "send_failures": fails, "error": "the broker rejected the exit"})
+                    if fails >= CLOSE_TRIES_ALERT:
+                        await _alert_once(o, f"the broker rejected the exit {fails} times")
+                    return 1
+                if await _update(o, gone):                 # our own cancel: again, at the mid now
+                    await send_exit(o.get("close_reason") or "exit")
                 return 1
-            if _age(o.get("close_sent_at"), now) >= CLOSE_STEP_SEC or (at_market and o.get("close_limit") is not None):
-                await _cancel(o, h, o["close_order_id"], now)   # next step: cancelled → re-send higher
+            if not manual and _edited(st, o.get("close_limit")):
+                await _take_manual(o, now)
+                return 1
+            if st is None or past_close or (manual and not closing):
+                return 0
+            if manual and _cancelled_by_user(o, o.get("close_sent_at")):
+                await _cancel(o, h, o["close_order_id"], now)   # 5 min to go: their order → ours
+                return 0
+            if at_market:
+                if o.get("close_limit") is not None:
+                    await _cancel(o, h, o["close_order_id"], now)
+                return 0
+            if _age(o.get("close_sent_at"), now) >= CLOSE_STEP_SEC:
+                px = await _exit_price(o, provider)        # the mid moved → move the order with it
+                if px is not None and exit_limit(o, px) != round(float(o.get("close_limit") or 0), 2):
+                    await _cancel(o, h, o["close_order_id"], now)
             return 0
         return 0
     finally:

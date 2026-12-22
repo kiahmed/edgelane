@@ -31,10 +31,9 @@ Per sweep:
      readiness/outcome rows always record the ENGINE's verdict.
 
 Market data flows through the `SimmerDataProvider` abstraction
-(`simmer_data_provider.py`): Tradier by default (identical to the
-pre-abstraction behavior), or Yahoo via SIMMER_DATA_PROVIDER=yahoo to keep
-the 5-minute sweep off Tradier's 120 req/min budget that Matrix and Torque
-share. Every entry point still accepts a raw TradierClient (coerced via
+(`simmer_data_provider.py`): the shared real-time Tradier reader by default, or
+Yahoo (delayed option quotes) for the 5-minute sweep only via
+SIMMER_DATA_PROVIDER=yahoo. The overnight engine, paper and live always use Tradier. Every entry point still accepts a raw TradierClient (coerced via
 `as_provider`), so pre-abstraction call sites and tests are unchanged.
 
 Slower loops piggybacked on the sweep cadence:
@@ -76,7 +75,7 @@ from . import supabase_admin
 from .config import get_settings
 from .dealer_exposures import compute_dealer_exposures
 from .poller import _is_market_open, _seconds_until_open
-from .simmer_data_provider import as_provider, get_simmer_provider
+from .simmer_data_provider import as_provider, get_simmer_provider, trading_provider
 from .simmer_calendar import load_macro_calendar
 from .simmer_catalysts import fetch_recent_catalysts, sweep_current_filings
 from .walls import find_gex_walls_bilateral
@@ -648,11 +647,9 @@ async def _refresh_daily(db, symbol: str, row: dict, provider=None) -> dict:
              "low": r.get("low_px"), "close": r.get("close_px")}
             for r in hist if r.get("close_px") is not None]
     closes = [r.get("close_px") for r in hist]
-    # Tradier structurally has no history endpoint — its daily_bars is a
-    # guaranteed [] plus a data_quality note, so don't burn the call (and the
-    # default-path envelope stays byte-identical, which a test pins).
+    # A bare Tradier-shaped client without the history endpoint (tests, mock) has no bars.
     _bars_capable = (provider is not None and hasattr(provider, "daily_bars")
-                     and getattr(provider, "provider_name", "") != "tradier")
+                     and getattr(provider, "has_bars", True))
     if yz is None and _bars_capable:
         try:
             bars = await provider.daily_bars(symbol, 30)
@@ -2824,6 +2821,15 @@ def _captures_due(now, *, open_: bool, readings_done) -> list[str]:
     return due
 
 
+OPENING_READ = (9, 31)          # the day's analysis starts from the first live batch
+
+
+def _opening_window(now) -> bool:
+    """When a name's baseline may be read from live quotes: 09:31–10:30 ET. Later it would
+    measure the gap play from the middle of the session."""
+    return now.weekday() < 5 and OPENING_READ <= (now.hour, now.minute) < (10, 30)
+
+
 def _overnight_sleep(now, open_: bool, import_pending: bool = False) -> float:
     """Loop cadence: 60s in the first 30 min and from 15:45 (so a tick lands in the
     16:00 window), else 180s while open; pre-07:00 wake near the 07:00 import; 120s
@@ -2843,7 +2849,8 @@ def _overnight_sleep(now, open_: bool, import_pending: bool = False) -> float:
     if hm < (7, 0):
         return min(_seconds_until(now, 7, 0), 600.0)
     if now.weekday() < 5 and (7, 0) <= hm < (9, 30):
-        return 300.0                     # pre-market: re-fetch the RQ board every ~5 min
+        # pre-market: re-fetch the RQ board every ~5 min, and be awake for the opening read
+        return min(300.0, _seconds_until(now, *OPENING_READ))
     if (16, 0) <= hm <= (16, 30):
         return 120.0
     return 600.0
@@ -3006,12 +3013,10 @@ async def overnight_loop(provider, tz_name: str) -> None:
                 except Exception:
                     log.exception("market direction readings failed")
                 try:
-                    # Capture a still-PENDING baseline only in the early-open window
-                    # (~09:35–10:30 ET): skip the widest opening prints, and never take
-                    # a mid-session baseline that would misrepresent an overnight play.
-                    cap_pending = (now.weekday() < 5
-                                   and (9, 35) <= (now.hour, now.minute) < (10, 30))
-                    n = await overnight.refresh_analysis(provider, capture_pending=cap_pending)
+                    # The first live batch (09:31 on) replaces the pre-open quotes as the
+                    # baseline; nothing is decided for a name until it has one.
+                    n = await overnight.refresh_analysis(
+                        provider, capture_live=_opening_window(datetime.now(tz)))
                     if n:
                         log.info("overnight refresh updated %d row(s)", n)
                 except Exception:
@@ -3079,8 +3084,8 @@ async def simmer_loop(tradier_client, db, settings) -> None:
     except Exception as e:
         log.warning("rehydrate skipped: %s", e)
     # The sweep's market-data source is a config switch (SIMMER_DATA_PROVIDER):
-    # "tradier" (default — identical to the pre-abstraction behavior) or
-    # "yahoo" (keeps the sweep off Tradier's 120 req/min budget). Constructed
+    # "tradier" (default, real-time) or "yahoo" (delayed option quotes; keeps the
+    # sweep off Tradier's request budget). Constructed
     # ONCE here, sweep-level, so per-provider caches/sessions persist.
     #
     # ⚠️ `settings` here is main.py's `_settings_view()` SimpleNamespace — the
@@ -3092,9 +3097,10 @@ async def simmer_loop(tradier_client, db, settings) -> None:
     from .config import get_settings as _real_settings
     provider = get_simmer_provider(_real_settings(), tradier_client)
     # Publish for the routes: /simmer/analyze must run on the SAME provider as
-    # the sweep, or on-demand and scheduled results diverge (e.g. Tradier has no
-    # daily bars → no RV → veto, while the yahoo sweep scores normally).
+    # the sweep, or on-demand and scheduled results diverge.
     state.provider = provider
+    # Path B, paper and live never decide or price on delayed data, whatever the switch says.
+    trade_feed = trading_provider(provider, tradier_client)
     log.info("simmer data provider: %s", provider.provider_name)
     tz_name = getattr(settings, "market_hours_tz", "America/New_York")
     poll_when_closed = bool(getattr(settings, "should_poll_when_closed",
@@ -3122,11 +3128,11 @@ async def simmer_loop(tradier_client, db, settings) -> None:
     # the sweep cadence. Gated by the master switch; cancelled with the loop.
     ovn_task = live_task = None
     if bool(getattr(settings, "relativeqs_overnight_enabled", True)):
-        ovn_task = asyncio.create_task(overnight_loop(provider, tz_name),
+        ovn_task = asyncio.create_task(overnight_loop(trade_feed, tz_name),
                                        name="edgelane.simmer_overnight")
     # Live account exits/fills (spec §10) run even with the overnight feature off: an open
     # live position must always be closed.
-    live_task = asyncio.create_task(simmer_live.live_loop(provider, tz_name), name="edgelane.simmer_live")
+    live_task = asyncio.create_task(simmer_live.live_loop(trade_feed, tz_name), name="edgelane.simmer_live")
     try:
         while True:
             try:

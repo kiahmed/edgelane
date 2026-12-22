@@ -32,6 +32,15 @@ class Provider:
         return [{"strike": k, "side": "put", "bid": 0.1, "ask": 0.2}          # the provider's real shape
                 for k in range(540, 601, 5)]
 
+    mid: float | None = 0.20                   # any $1-wide spread's live mid (None: no live quotes)
+
+    async def live_chain(self, sym, exp):
+        """What the live exits read. Puts gain `mid` per $1 of strike, calls lose it."""
+        m = Provider.mid
+        return [] if m is None else [
+            {"strike": float(k), "side": side, "bid": round(v - 0.02, 4), "ask": round(v + 0.02, 4)}
+            for k in range(170, 201) for side, v in (("put", (k - 160) * m), ("call", (210 - k) * m))]
+
 
 class Broker:
     """Records every order call; answers with the scripted order states."""
@@ -59,6 +68,7 @@ class Broker:
 
 @pytest.fixture
 def env(monkeypatch):
+    Provider.mid = 0.20
     st = {"accounts": [], "orders": [], "paper": [], "bias": [], "fail": set(), "emails": []}
     sa = live.supabase_admin
 
@@ -335,7 +345,7 @@ async def test_the_paper_close_buys_the_spread_back_and_books_the_pnl(env):
     t.update(status="closed", exit_debit=0.20, exit_reason="exit")
     await tick(env, 11, 0)
     x = env["broker"].sent[-1]
-    assert x["closing"] and x["limit"] == 0.21
+    assert x["closing"] and x["limit"] == 0.20                         # the live mid
     assert [a for _, a in x["legs"]] == ["BUY_TO_CLOSE", "SELL_TO_CLOSE"]
     assert o["status"] == "closing" and o["close_reason"] == "exit"
     env["broker"].states[o["close_order_id"]] = {"status": "filled", "fill": 0.21}
@@ -343,19 +353,124 @@ async def test_the_paper_close_buys_the_spread_back_and_books_the_pnl(env):
     assert o["status"] == "closed" and o["pnl"] == 21.0                 # (0.42 − 0.21) × 100
 
 
-async def test_an_unfilled_exit_steps_up_then_goes_at_market(env):
+async def _reprice(env, o, mid, hh=11, mm=5):
+    """The mid moves; the working exit is a step old: Simmer cancels it and the broker confirms."""
+    Provider.mid = mid
+    o["close_sent_at"] = o["cancel_at"] = _iso(live.CLOSE_STEP_SEC + 1)
+    old = o["close_order_id"]
+    await tick(env, hh, mm)
+    assert env["broker"].cancelled[-1] == old
+    env["broker"].states[old] = {"status": "cancelled", "fill": None}
+    await tick(env, hh, mm)
+    return env["broker"].sent[-1]["limit"]
+
+
+async def test_an_unfilled_exit_follows_the_live_mid_and_never_goes_at_market_early(env):
+    t, o = await _opened(env)
+    t.update(status="closed", exit_debit=0.90, exit_reason="exit")     # the paper price is not used
+    await tick(env, 11, 0)
+    limits = [env["broker"].sent[-1]["limit"]]
+    for mid in (0.31, 0.27, 0.24, 0.22, 0.25):
+        limits.append(await _reprice(env, o, mid))
+    assert limits == [0.20, 0.31, 0.27, 0.24, 0.22, 0.25]
+    sent = len(env["broker"].cancelled)
+    o["close_sent_at"] = o["cancel_at"] = _iso(live.CLOSE_STEP_SEC + 1)
+    await tick(env, 11, 9)                                             # same mid: keeps its place
+    assert len(env["broker"].cancelled) == sent and not o.get("manual_at")
+
+
+async def test_no_live_quote_means_no_exit_order_until_the_last_minutes(env):
+    t, o = await _opened(env)
+    t.update(status="closed", exit_debit=0.20, exit_reason="exit")
+    Provider.mid = None
+    n = len(env["broker"].sent)
+    await tick(env, 11, 0)
+    assert len(env["broker"].sent) == n and o["status"] == "open"
+    await tick(env, 15, 57)
+    assert env["broker"].sent[-1]["limit"] is None
+
+
+# ---- manual control ----------------------------------------------------------------------------
+async def _exiting(env):
     t, o = await _opened(env)
     t.update(status="closed", exit_debit=0.20, exit_reason="exit")
     await tick(env, 11, 0)
-    limits = [env["broker"].sent[-1]["limit"]]
-    for _ in range(live.CLOSE_STEPS_LIMIT):
-        o["close_sent_at"] = o["cancel_at"] = _iso(live.CLOSE_STEP_SEC + 1)
-        await tick(env, 11, 5)                                         # too slow → cancel
-        assert env["broker"].cancelled[-1] == o["close_order_id"]
-        env["broker"].states[o["close_order_id"]] = {"status": "cancelled", "fill": None}
-        await tick(env, 11, 5)                                         # cancelled → re-send higher
-        limits.append(env["broker"].sent[-1]["limit"])
-    assert limits == [0.21, 0.26, 0.31, None]                          # +0.05 a step, then market
+    env["positions"] = {occ for occ, _ in live.spread_legs(o, False)}
+    return o
+
+
+@pytest.mark.parametrize("state", [{"status": "cancelled", "fill": None},
+                                   {"status": "working", "fill": None, "limit": 0.12}])
+async def test_an_exit_the_user_cancels_or_edits_is_left_alone_until_the_close(env, state):
+    o = await _exiting(env)
+    first = o["close_order_id"]
+    env["broker"].states[first] = state
+    n = len(env["broker"].sent)
+    for m in range(1, 40):
+        o["close_sent_at"] = _iso(live.CLOSE_STEP_SEC * m)
+        Provider.mid = 0.20 + m / 100
+        await tick(env, 11, m)
+    assert o["manual_at"] and len(env["broker"].sent) == n and not env["broker"].cancelled
+    assert o["status"] == "closing" and not env["emails"]
+    Provider.mid = 0.33
+    await tick(env, 15, 55)                                            # still held: Simmer closes it
+    if state["status"] == "working":
+        assert env["broker"].cancelled == [first]
+        env["broker"].states[first] = {"status": "cancelled", "fill": None}
+        await tick(env, 15, 55)
+    assert len(env["broker"].sent) == n + 1 and env["broker"].sent[-1]["limit"] == 0.33
+    await tick(env, 15, 56)
+    assert len(env["broker"].sent) == n + 1                            # its own order, not re-cancelled
+
+
+async def test_an_edited_exit_that_fills_is_booked_at_its_fill(env):
+    o = await _exiting(env)
+    env["broker"].states[o["close_order_id"]] = {"status": "working", "fill": None, "limit": 0.12}
+    await tick(env, 11, 1)
+    env["broker"].states[o["close_order_id"]] = {"status": "filled", "fill": 0.12}
+    await tick(env, 11, 2)
+    assert o["status"] == "closed" and o["pnl"] == 30.0
+
+
+async def test_a_position_the_user_closed_is_never_closed_twice(env):
+    o = await _exiting(env)
+    env["broker"].states[o["close_order_id"]] = {"status": "cancelled", "fill": None}
+    await tick(env, 11, 1)
+    n, env["positions"] = len(env["broker"].sent), set()               # they closed it themselves
+    await tick(env, 15, 55)
+    assert o["status"] == "closed" and o["pnl"] is None and len(env["broker"].sent) == n
+
+
+async def test_an_entry_the_user_reprices_is_not_cancelled_and_its_position_stays_theirs(env):
+    account(env)
+    t = paper(env)
+    await tick(env)
+    o = env["orders"][0]
+    env["broker"].states["o1"] = {"status": "working", "fill": None, "limit": 0.55}
+    o["open_sent_at"] = _iso(live.ENTRY_WAIT_SEC + 60)
+    await tick(env, 10, 5)
+    await tick(env, 10, 6)
+    assert o["manual_at"] and env["broker"].cancelled == []
+    env["broker"].states["o1"] = {"status": "filled", "fill": 0.55}
+    await tick(env, 10, 7)
+    t.update(status="closed", exit_debit=0.20, exit_reason="exit")
+    n = len(env["broker"].sent)
+    await tick(env, 11, 0)
+    assert o["status"] == "open" and len(env["broker"].sent) == n
+
+
+async def test_simmers_own_cancel_is_never_taken_for_the_users(env):
+    o = await _exiting(env)
+    await _reprice(env, o, 0.28)
+    assert not o.get("manual_at") and o["close_order_id"]
+
+
+async def test_tradier_reports_the_orders_current_limit():
+    class T:
+        async def get_order(self, acct, oid):
+            return {"status": "open", "price": "0.30"}
+    st = await live.order_state(live.Handle("tradier", "T", account="A", tradier=T()), "1")
+    assert st["status"] == "working" and st["limit"] == 0.30
 
 
 async def test_the_close_window_exits_even_while_paper_is_open(env):
@@ -383,7 +498,7 @@ async def test_a_failed_exit_send_is_retried_and_the_admin_is_told(env):
     env["broker"].refuse = None
     o["send_at"] = _iso(live.CLOSE_STEP_SEC + 1)
     await tick(env, 11, 1)
-    assert o["close_order_id"] and env["broker"].sent[-1]["limit"] == 0.21   # back on the price ladder
+    assert o["close_order_id"] and env["broker"].sent[-1]["limit"] == 0.20   # back at the mid
 
 
 async def test_an_entry_filling_after_the_paper_closed_is_bought_straight_back(env):
@@ -652,7 +767,7 @@ async def test_every_send_has_its_own_id(env):
     t, o = await _opened(env)
     t.update(status="closed", exit_debit=0.20, exit_reason="exit")
     await tick(env, 11, 0)
-    o["close_sent_at"] = _iso(live.CLOSE_STEP_SEC + 1)
+    o["close_sent_at"], Provider.mid = _iso(live.CLOSE_STEP_SEC + 1), 0.25
     await tick(env, 11, 2)
     env["broker"].states[o["close_order_id"]] = {"status": "cancelled", "fill": None}
     await tick(env, 11, 3)
@@ -1065,7 +1180,7 @@ async def test_one_live_position_per_name_across_origins(env):
     assert len(env["orders"]) == 1
 
 
-async def test_a_debit_vertical_opens_long_leg_first_and_exits_by_selling_lower(env):
+async def test_a_debit_vertical_opens_long_leg_first_and_sells_at_the_live_mid(env):
     account(env)
     env["accounts"][0]["rq_only"] = False
     t = paper(env, origin="watchlist", structure="buy_bull_call", kind="debit", short_strike=182.0,
@@ -1078,18 +1193,12 @@ async def test_a_debit_vertical_opens_long_leg_first_and_exits_by_selling_lower(
     await tick(env)
     o = env["orders"][0]
     t.update(status="closed", exit_debit=0.80, exit_reason="target")
+    Provider.mid = 0.80
     await tick(env, 11, 0)
     x = env["broker"].sent[-1]
     assert x["legs"] == [("NVDA261224C00181000", "SELL_TO_CLOSE"), ("NVDA261224C00182000", "BUY_TO_CLOSE")]
-    assert x["limit"] == 0.79                                         # sells 1¢ under paper
-    limits = [x["limit"]]
-    for _ in range(live.CLOSE_STEPS_LIMIT):
-        o["close_sent_at"] = o["cancel_at"] = _iso(live.CLOSE_STEP_SEC + 1)
-        await tick(env, 11, 5)
-        env["broker"].states[o["close_order_id"]] = {"status": "cancelled", "fill": None}
-        await tick(env, 11, 5)
-        limits.append(env["broker"].sent[-1]["limit"])
-    assert limits == [0.79, 0.74, 0.69, None]                          # −0.05 a step, then market
+    assert x["limit"] == 0.80
+    assert [await _reprice(env, o, m) for m in (0.74, 0.77)] == [0.74, 0.77]
     env["broker"].states["o9"] = {"status": "filled", "fill": 0.70}
     o["close_order_id"] = "o9"
     await tick(env, 11, 6)
@@ -1103,7 +1212,7 @@ def test_order_legs_and_prices_for_every_structure():
     assert live.spread_legs(t, True) == [("SPY261224P00600000", "SELL_TO_CLOSE")]
     assert live.pays("debit", False) and not live.pays("debit", True)
     assert live.pays("credit", True) and not live.pays("credit", False)
-    assert live.exit_limit(t, 0.03, 2) == 0.01                         # never under a cent
+    assert live.exit_limit(t, 0.004) == 0.01                         # never under a cent
     h = live.Handle("tradier", "T", account="A")
     p = live._tradier_payload(h, "SPY", live.spread_legs(t, False), 1.25, True, False, "simabc")
     assert p["class"] == "option" and p["side"] == "buy_to_open" and p["price"] == "1.25"

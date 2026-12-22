@@ -14,6 +14,8 @@ import json
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import asyncio
+
 import httpx
 import pytest
 
@@ -319,7 +321,7 @@ async def test_normalized_contract_shape_identical_across_providers():
     assert t_contracts and y_contracts
     assert len(t_contracts) == len(y_contracts) == len(CHAIN_ROWS)
 
-    t_keys = {frozenset(c.keys()) for c in t_contracts}
+    t_keys = {frozenset(c.keys()) - {"quote_at"} for c in t_contracts}   # only Tradier dates its quotes
     y_keys = {frozenset(c.keys()) for c in y_contracts}
     assert t_keys == y_keys and len(t_keys) == 1
 
@@ -347,6 +349,88 @@ async def test_normalized_contract_shape_identical_across_providers():
         expected = analytic_greeks(SPOT, yc["strike"], yc["iv"], t, yc["side"])
         assert yc["delta"] == pytest.approx(expected["delta"], abs=1e-9)
         assert yc["gamma"] == pytest.approx(expected["gamma"], abs=1e-9)
+
+
+# ── the shared real-time reader ─────────────────────────────────────────────
+class _LiveTradier:
+    """Two puts: one re-quoted in this session, one last quoted before the open."""
+
+    def __init__(self):
+        import app.simmer_data_provider as dp
+        o = self.open = dp.session_open_ts() * 1000
+        self.calls = []
+        self.chain_rows = [
+            {"strike": 95, "option_type": "put", "bid": 1.0, "ask": 1.2, "bid_date": o + 5000, "ask_date": o + 9000},
+            {"strike": 94, "option_type": "put", "bid": 0.8, "ask": 1.0, "bid_date": o - 9e6, "ask_date": o + 9000},
+            {"strike": 93, "option_type": "put", "bid": 0, "ask": 0.1, "bid_date": 0, "ask_date": o + 1000},
+            {"strike": 92, "option_type": "put", "bid": 0.4, "ask": 0.6}]
+        self.q = {"last": 100.0, "bid": 97.0, "ask": 97.2, "trade_date": o - 17.5 * 3.6e6,
+                  "bid_date": o - 60000, "ask_date": o - 50000}
+
+    async def options_chain(self, sym, exp):
+        self.calls.append(("chain", sym))
+        await asyncio.sleep(0)
+        return self.chain_rows
+
+    async def stock_quote(self, sym):
+        self.calls.append(("quote", sym))
+        return self.q
+
+    async def _get(self, path, params):
+        self.calls.append((path, params["symbol"]))
+        if path == "markets/history":
+            return {"history": {"day": {"date": "2026-12-21", "open": 1, "high": 2, "low": 1, "close": 2, "volume": 9}}}
+        return {"series": {"data": [{"timestamp": 1797944700, "open": 1, "high": 2, "low": 1, "close": 2,
+                                     "volume": 171, "price": 2}]}}
+
+
+async def test_live_chain_keeps_only_contracts_quoted_since_todays_open():
+    p = TradierDataProvider(_LiveTradier())
+    assert [c["strike"] for c in await p.chain("PANW", EXP)] == [95, 94, 93, 92]
+    assert [c["strike"] for c in await p.live_chain("PANW", EXP)] == [95, 93]     # older side / no stamp → out
+
+
+async def test_before_the_open_there_is_no_live_quote_and_last_is_the_premarket_mid():
+    c = _LiveTradier()
+    p = TradierDataProvider(c)
+    assert (await p.quote("PANW"))["last"] == 97.1                # not yesterday's close
+    assert await p.live_quote("PANW") == {}
+    c.q = {**c.q, "last": 98.0, "trade_date": c.open + 1000}
+    p = TradierDataProvider(c)
+    assert (await p.live_quote("PANW"))["last"] == 98.0           # traded in session: the trade
+
+
+async def test_every_reader_of_a_ticker_shares_one_fetch():
+    c = _LiveTradier()
+    p = TradierDataProvider(c)
+    a, b, _ = await asyncio.gather(p.chain("PANW", EXP), p.live_chain("PANW", EXP), p.chain("PANW", EXP))
+    a[0]["bid"] = 99                                             # a caller's edit stays its own
+    assert (await p.chain("PANW", EXP))[0]["bid"] == 1.0 and b
+    assert c.calls == [("chain", "PANW")]
+
+
+async def test_tradier_bars_and_earnings():
+    class Earn:
+        async def next_earnings(self, sym):
+            return {"date": "2027-01-20", "confirmed": True}
+    p = TradierDataProvider(_LiveTradier(), earnings=Earn())
+    assert p.has_bars
+    assert await p.daily_bars("PANW", 30) == [{"date": "2026-12-21", "open": 1, "high": 2, "low": 1, "close": 2}]
+    bar = (await p._timesales("PANW", "1min", "00:00", "all", "bars_1m") or [{"t": "2026-12-22T13:05", "volume": 171}])[0]
+    assert bar["t"].startswith("2026-12-22T13:05") and bar["volume"] == 171
+    import app.simmer_data_provider as dp
+    started = datetime.now(dp._ET).strftime("%H:%M") > "09:30"
+    assert len(await p.intraday_ohlc("PANW")) == (1 if started else 0)   # none before the open
+    assert (await p.next_earnings("PANW"))["date"] == "2027-01-20"
+
+
+def test_trades_never_use_a_delayed_feed():
+    from app.simmer_data_provider import trading_provider
+    client = object()
+    t = TradierDataProvider(client)
+    assert trading_provider(t, client) is t                      # one shared instance
+    got = trading_provider(YahooDataProvider(), client)
+    assert isinstance(got, TradierDataProvider) and got._tradier is client
 
 
 async def test_tradier_provider_daily_bars_empty_with_note():

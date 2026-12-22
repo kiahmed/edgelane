@@ -353,9 +353,9 @@ async def wind_down_others(provider, session: str, closing: bool, after_close: b
             if expired_only:
                 continue
             if (sym, exp_day) not in chains:
-                chains[(sym, exp_day)] = await provider.chain(sym, exp_day) or []
+                chains[(sym, exp_day)] = await provider.live_chain(sym, exp_day) or []
             if sym not in spots:
-                spots[sym] = (await provider.quote(sym) or {}).get("last")
+                spots[sym] = (await provider.live_quote(sym) or {}).get("last")
             v = mark(chains[(sym, exp_day)], t["structure"],
                      None if t.get("short_strike") is None else float(t["short_strike"]),
                      float(t["long_strike"]))
@@ -503,7 +503,7 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
             return (biases.get(uid) or {}) if active else {}
         spot = None
         try:
-            spot = (await provider.quote(sym)).get("last")
+            spot = (await provider.live_quote(sym)).get("last")
         except Exception:                                  # noqa: BLE001
             pass
         chains: dict[str, list[dict]] = {}
@@ -511,7 +511,7 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
         async def chain_for(exp: str) -> list[dict]:
             if exp not in chains:
                 try:
-                    chains[exp] = await provider.chain(sym, exp)
+                    chains[exp] = await provider.live_chain(sym, exp)
                 except Exception as e:                     # noqa: BLE001
                     log.warning("[paper] chain %s %s failed: %s", sym, exp, e)
                     chains[exp] = []

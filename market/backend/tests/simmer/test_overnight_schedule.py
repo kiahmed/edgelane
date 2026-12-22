@@ -86,6 +86,7 @@ def test_overnight_sleep_buckets():
     assert _overnight_sleep(dt(15, 50), True) == 60.0       # tighten into the close
     assert _overnight_sleep(dt(16, 10), False) == 120.0     # catch the close reading
     assert _overnight_sleep(dt(20, 0), False) == 600.0      # overnight idle
+    assert _overnight_sleep(dt(9, 29), False) == 120.0      # awake for the 09:31 opening read
     assert _overnight_sleep(dt(8, 0), False) == 300.0       # pre-market → ~5 min RQ re-fetch
     assert _overnight_sleep(dt(9, 20), False) == 300.0      # still pre-open
     assert _overnight_sleep(dt(8, 0, SAT), False) == 600.0  # weekend pre-market → idle, not 300

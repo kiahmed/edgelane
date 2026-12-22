@@ -386,9 +386,9 @@ def _decide(state: Optional[dict], premium: dict, scored: Optional[dict], *,
     bear-call only if it holds. A hole in the data longer than `max_gap_sec` restarts the
     clocks: silence is not confirmation.
 
-    The day's first call has nothing to leave, so it stands at once but `confirmed` stays
-    False until it has stood for `exit_confirm_sec` without another call taking over
-    (elapsed time, not consecutive agreement): one opening read must not cancel an older
+    The day opens on `wait`: the first sell call has to hold for `enter_confirm_sec` like
+    every later one. `confirmed` stays False until that opening wait has stood for
+    `exit_confirm_sec` (or a call is entered): one opening read must not cancel an older
     position's alert."""
     cfg = {**DRIFT_DEFAULTS, **MEMORY_DEFAULTS, **(cfg or {})}
     scored = scored if (scored or {}).get("call") else {
@@ -406,7 +406,13 @@ def _decide(state: Optional[dict], premium: dict, scored: Optional[dict], *,
         return out
 
     if not st.get("call"):
-        return {**decide(reactive_call(scored, premium, drift_cfg=cfg), stamp), "confirmed": False}
+        first = reactive_call(scored, premium, drift_cfg=cfg)
+        if first["call"] in _SIDES and cfg.get("enabled"):
+            opening = _wait("opening_read", f"first live read leans {_CALL_WORDS[first['call']]}, "
+                                            "waiting for it to hold")
+            return {**decide(opening, stamp), "confirmed": False, "off_since": None,
+                    "pending": {"call": first["call"], "since": stamp}}
+        return {**decide(first, stamp), "confirmed": False}
     if not cfg.get("enabled"):
         new = reactive_call(scored, premium, drift_cfg=cfg)
         since = (st.get("since") if new["call"] == st["call"] else None) or stamp

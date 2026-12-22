@@ -41,10 +41,10 @@ class Provider:
         self.spot = spot
         self._tradier = tradier or FakeTradier()
 
-    async def quote(self, sym):
+    async def live_quote(self, sym):
         return {"last": self.spot}
 
-    async def chain(self, sym, exp):
+    async def live_chain(self, sym, exp):
         return _chain(100.0)
 
 
@@ -222,7 +222,7 @@ async def test_no_quote_means_no_trade_and_a_retry_next_tick(db):
     db["rows"] = [_row("sell_bull_put")]
 
     class NoChain(Provider):
-        async def chain(self, sym, exp):
+        async def live_chain(self, sym, exp):
             return []
     assert await paper.run(NoChain(), SESSION, _at(10, 0), True) == 0
     assert await paper.run(Provider(), SESSION, _at(10, 1), True) == 4
@@ -232,7 +232,7 @@ async def test_a_shadow_that_could_not_be_priced_is_opened_on_the_next_tick(db):
     db["rows"] = [_row("sell_bull_put")]
 
     class NoCalls(Provider):                                   # puts only: no bull call
-        async def chain(self, sym, exp):
+        async def live_chain(self, sym, exp):
             return [c for c in _chain() if c["side"] == "put"]
     assert await paper.run(NoCalls(), SESSION, _at(10, 0), True) == 2
     assert rows(db, "debit") == []
@@ -272,7 +272,7 @@ async def test_a_flip_whose_new_side_cannot_be_priced_is_retried_even_when_weak(
     db["rows"] = [_row("sell_bear_call", conf=75)]
 
     class NoCalls(Provider):
-        async def chain(self, sym, exp):
+        async def live_chain(self, sym, exp):
             return [c for c in _chain() if c["side"] == "put"]
     await paper.run(NoCalls(), SESSION, _at(11, 0), True)                    # closed only
     db["rows"] = [_row("sell_bear_call", conf=65)]                           # weak now

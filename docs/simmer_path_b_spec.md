@@ -149,6 +149,27 @@ market-open gating), firing **once per session at 09:25 America/New_York**:
 Fetch failures are best-effort (logged; no import that session) — never block the
 sweep. Honors `setup_loaded()` fail-closed like the rest of the watcher.
 
+### C3b. Live quotes only (2026-12-22, owner's rule)
+
+Production ran on Yahoo until 2026-12-22: its option quotes are ~15 minutes delayed and
+carry no quote time, so calls, paper prices and live limits were off. Now:
+
+- **One shared Tradier reader** (`simmer_data_provider.TradierDataProvider`): the sweep, this
+  engine, paper and live exits read the same instance (10 s cache, one fetch per ticker).
+  This engine, paper and live always use it, whatever `SIMMER_DATA_PROVIDER` says.
+- **Every option quote is dated** (`quote_at` = the older of Tradier's `bid_date` /
+  `ask_date`). *Live* = quoted, and the stock traded, since today's 09:30 ET.
+- **Before the open is analysis only.** The 07:00–09:30 baseline (last night's / pre-market
+  quotes) feeds the card and the 09:25 catalyst read. No call, no trade.
+- **From 09:31 the session starts over** on the first live batch: it replaces the baseline
+  (`simmer_overnight.live_baseline_at`, migration 0058), and the full analysis runs from it
+  and is measured against it all day. A name with no live quotes by 10:30 sits the day out.
+- **The first sell call waits like every other one:** the day opens on `wait`, and a side
+  must hold the entry window (`flip_confirm_sec`, ~9 min), so the earliest entry is ~09:40.
+  Before, the first read of the day was traded at once.
+- Paper opens and closes, and live exits, are priced from live quotes only. No live quote →
+  no trade, retried next tick.
+
 ### C4. Overnight thesis — "why it moved"
 
 - At 9:25 the market is closed → chain quotes are last-night close. Run one
@@ -177,10 +198,8 @@ gate is a deliberately deferred exploration, not part of this.)
   the OTM puts below for the deflation read); `dir=up` → OTM **calls above**.
   Reuse the engine's strike picker / `strike_profiles`; store in
   `simmer_overnight.strikes`.
-- **Baseline (frozen):** ONE snapshot at 9:25 of those strikes' premiums (+ OI) =
-  last-night close. Written **once** to `simmer_overnight.baseline`; **never
-  overwritten** — this is the immutable "table 1", so a later read can't replace
-  it.
+- **Baseline:** a pre-open snapshot for the pre-open card, replaced **once**, from 09:31,
+  by the first live batch (§C3b). From then on it is never overwritten.
 - **Live:** after the open, re-fetch the **same strikes** → `simmer_overnight.latest`
   (premium + volume per strike); per strike `ratio = premium_now /
   premium_baseline`.
@@ -255,9 +274,9 @@ re-imports or prunes against RQ's live `/api/premarket` (which sheds pre-market
 movers its dashboard keeps showing "since open"). Completion is tracked by
 `imported_date`: set when every mover has a row **placed** (captured *or* pending),
 and a restart-safe freeze probe re-sets it after a mid-session restart so a
-post-open boot can't re-open the import. A still-**pending** name (no pre-open
-quotes) is captured in a bounded early-open window only (~09:35–10:30 ET); past
-that it stays pending rather than taking a misleading mid-session baseline.
+post-open boot can't re-open the import. Every name's live baseline is taken in the
+opening window only (09:31–10:30 ET, §C3b); past that a name without one sits out rather
+than taking a misleading mid-session baseline.
 
 **Recovery — `POST /simmer/overnight/resync`** (admin only — `X-Admin-Token:
 $ADMIN_API_TOKEN`, *not* the read-only `SIMMER_API_TOKEN`, since this WRITES):
@@ -340,7 +359,7 @@ prior-day overnight alerts, replaced ones included.
 **Open regular `ready` alerts** on an owned name are corrected here too, one by one: each
 becomes a regular exit with its own expiry and legs, also for `notify_overnight` opt-outs.
 The overnight engine must have an actual opinion (it has held a side, or a scored read
-exists) that contradicts the pick, and have confirmed it: the day's first call counts only
+exists) that contradicts the pick, and have confirmed it: the opening `wait` counts only
 after holding `exit_confirm_sec` (`verdict.live.confirmed`), so one opening read cannot
 cancel an older position's alert. An iron condor is only taken back by wait/skip.
 
@@ -531,8 +550,8 @@ has no timer or daily limit of its own. Failed reads touch nothing. Per-user opt
 
 ## 5c. Daily lifecycle (import / analysis / reset)
 
-- **07:00 ET — import + baseline + RQ crowd.** `_should_import` opens at 07:00 (quotes
-  are the prior close pre-open), front-loading the board so it's ready before the open.
+- **07:00 ET — import + pre-open baseline (analysis only) + RQ crowd.** `_should_import`
+  opens at 07:00 (option quotes are last night's or pre-market), front-loading the board so it's ready before the open.
   The **day's first import first clears yesterday's RQ list** (`reset_rq_end_of_day`,
   analysis preserved) — gated by `_new_day_reset_action(today_rows)`: `[]` → reset, rows
   present (restart) → skip, **`None` (read error) → do nothing** (never wipe a live board).
@@ -541,6 +560,7 @@ has no timer or daily limit of its own. Failed reads touch nothing. Per-user opt
 - **09:25 — LLM catalyst starts** (`_should_catalyst` floor; an LLM read before the open
   is pointless). No 10:30 ceiling: a **late start** (backend up mid-session) still imports
   and analyzes directly; the loop winds the catalyst down on run_catalyst's `complete`.
+- **09:31 — opening read.** First live batch → the baseline → full analysis (§C3b).
 - **Late reads are non-predictive.** The LLM read is stamped `llm.at`; a read after ~09:45
   (late start) has its `llm_only`/`combiner_blended` close grades set to `None` + `late_llm`
   so it never contaminates the bake-off as a pre-open call (the reactive candidate is
@@ -769,10 +789,17 @@ and keeps running; live copies it.
   sends twice. Not filled in `ENTRY_WAIT_SEC` (3 min), or the paper trade closed first →
   cancelled → `not_filled`. A refused entry is `failed`, not retried.
 - **Exit:** when the paper trade closes (exit, flip, 3:55 close) — or from 3:55 regardless
-  — one 2-leg LIMIT at the paper exit price plus 1¢ (rounded up); not filled in 60 s →
-  cancel, and once the broker confirms the cancel, re-send 5¢ higher; MARKET after 3
-  raises and from 3 min before the session close (15:57; 12:57 on a half day). Only one
-  order per position is ever working. A failed send retries every tick.
+  — one 2-leg LIMIT at the spread's **live mid** (Tradier, §C3b). Unfilled after 60 s and the
+  mid moved → cancel, and once the broker confirms, re-send at the new mid. No live quote →
+  wait a tick. MARKET only from 3 min before the session close (15:57; 12:57 on a half
+  day), for what the 3:55 limit didn't fill. Only one order per position is ever working.
+- **Manual control (owner, 2026-12-22):** a Simmer order whose price was changed, or that was
+  cancelled, by anyone but Simmer (`cancel_at` marks our own cancels) means the user is
+  handling it. `manual_at` is set and Simmer sends, re-prices and cancels nothing more for
+  that position. A fill of the edited order is still booked. 5 min before the session close,
+  if the account still holds the spread, Simmer takes it back and closes it; if not, the row
+  is closed with no P&L (the user's own fill isn't read). Price edits are detected on
+  Tradier (the order id stays); at SnapTrade brokers an edit replaces the order, so it shows as a cancel.
 - **One send at a time, each with its own id.** Before any order goes out, a fresh
   `send_id` (UUID) is saved on the row — no save, no send. It goes to the broker as the
   Tradier tag (`sim` + 24 hex) or SnapTrade `client_order_id`, and is cleared once the
@@ -841,8 +868,8 @@ green test.
 The broker checks a far out-of-the-money SPY put credit spread (~7% below, next expiry ≥2
 days, 0.05 credit) — Tradier `preview=true`, SnapTrade option impact; nothing is placed.
 The spread is priced from Tradier — the account's own Tradier connection (as Matrix does),
-or the backend's Tradier feed for a SnapTrade account — never from Simmer's sweep data
-(Yahoo in production), which is only the fallback (fixed 2026-12-21: a Yahoo blip failed a
+or the backend's Tradier feed for a SnapTrade account — never from Simmer's sweep data,
+which is only the fallback (fixed 2026-12-21: a Yahoo blip failed a
 working Tradier account).
 `ok` → live orders may go. Market closed → `waiting`, re-run by the live pass while the session is open (from
 9:31), at most every 5 min.
@@ -886,8 +913,8 @@ user copies them. Migration `0056_simmer_one_account.sql`.
   debit, as booked. **"RQ tickers only"** (`simmer_live_accounts.rq_only`, Broker setup
   checkbox, default **on**): on → RQ only; off → every origin. Still one live position
   per name across origins.
-- **Debit orders:** entry LIMIT at paper debit **+1¢**; exit sells at paper exit −1¢,
-  stepping **down** 5¢ (never under 1¢), then MARKET, same clock as credit. P&L =
+- **Debit orders:** entry LIMIT at paper debit **+1¢**; exit sells at the live mid (never
+  under 1¢), same rules as credit. P&L =
   (exit − entry) × 100. Single options go as one-leg orders: Tradier `class=option`,
   SnapTrade `place_force_order` (the call Reflex uses); SnapTrade has no single-option
   preview, so the connection test stays the SPY spread.

@@ -15,10 +15,12 @@ DESIGN — a deliberate hybrid, not a full abstraction:
     `provider_name` and a data_quality note channel. It is NOT a general
     brokerage abstraction — orders, streaming, and the poller stay on their
     existing clients.
-  * `TradierDataProvider` is a thin adapter over the existing `TradierClient`
-    plus `poller._normalize_tradier_contract` — no new Tradier surface, no
-    behavior change. `daily_bars` returns [] with a data_quality note because
-    TradierClient deliberately has no history endpoint.
+  * `TradierDataProvider` is the shared real-time reader (production since
+    2026-12-22): chains with a quote time per contract, `live_chain`/`live_quote`
+    for in-session decisions and prices, 1-min/5-min/daily bars, one short cache for
+    every consumer. The overnight engine, paper and live trading ALWAYS use it,
+    whatever this switch says: Yahoo's option quotes are ~15 minutes delayed and carry
+    no quote time.
   * `YahooDataProvider` speaks Yahoo Finance's public query endpoints
     (v7 options, v8 chart). Yahoo's chain carries per-contract IV and open
     interest but no greeks, so greeks are computed ANALYTICALLY from Yahoo's
@@ -54,8 +56,9 @@ import logging
 import math
 import os
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Protocol, runtime_checkable
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -64,6 +67,7 @@ from .poller import _normalize_tradier_contract
 from .simmer_engine import bs_call, bs_delta, bs_put, bs_vega, d1_d2, norm_cdf, norm_pdf
 
 log = logging.getLogger("edgelane.simmer.provider")
+_ET = ZoneInfo("America/New_York")
 
 # ── Global Yahoo request pacing ─────────────────────────────────────────────
 # Yahoo 429s under bursty load. The sweep walks every watched name back-to-back
@@ -202,40 +206,162 @@ class _NotesMixin:
 # ─────────────────────────────────────────────────────────────────────────────
 # Tradier
 # ─────────────────────────────────────────────────────────────────────────────
+def session_open_ts(now: datetime | None = None) -> float:
+    """Today's 09:30 ET as epoch seconds (half days open at 09:30 too)."""
+    et = (now or datetime.now(timezone.utc)).astimezone(_ET)
+    return et.replace(hour=9, minute=30, second=0, microsecond=0).timestamp()
+
+
+def _ms_ts(v: Any) -> float | None:
+    """Tradier's epoch-millisecond stamps → seconds; 0/missing → None."""
+    try:
+        return float(v) / 1000.0 if v and float(v) > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def option_quote_ts(o: dict) -> float | None:
+    """When this contract's bid/ask was quoted: the OLDER of the two sides, because a mid
+    is only as current as its older side. A contract with no bid is dated by its ask."""
+    bid, ask = _ms_ts(o.get("bid_date")), _ms_ts(o.get("ask_date"))
+    try:
+        no_bid = not float(o.get("bid") or 0)
+    except (TypeError, ValueError):
+        no_bid = True
+    if no_bid:
+        return ask
+    return min(bid, ask) if bid and ask else None
+
+
 class TradierDataProvider(_NotesMixin):
-    """Thin adapter over the existing TradierClient — identical data path to
-    what the watcher did before the abstraction existed."""
+    """THE shared real-time market-data reader for Simmer: the readiness sweep, the
+    overnight engine (Path B), the paper account and live exits all read through one
+    instance, so one ticker's chain is fetched once and everyone sees the same quotes.
+
+    Every contract carries `quote_at` (epoch seconds; see option_quote_ts).
+      chain() / quote()            whatever Tradier has now — before the open that is last
+                                   night's or a pre-market quote. Analysis only.
+      live_chain() / live_quote()  only what was quoted / traded since today's 09:30 ET.
+                                   Empty before the open. Every in-session decision and
+                                   every trade price uses these."""
 
     provider_name = "tradier"
+    CHAIN_TTL, QUOTE_TTL, EXP_TTL, BARS_TTL = 10.0, 5.0, 600.0, 30.0
 
-    def __init__(self, tradier_client: Any) -> None:
+    def __init__(self, tradier_client: Any, earnings: Any = None) -> None:
         super().__init__()
         self._tradier = tradier_client
+        self._earnings = earnings              # next_earnings source (Tradier has none)
+        self._cache: dict[tuple, tuple[float, Any]] = {}
+        self._locks: dict[tuple, asyncio.Lock] = {}
+
+    @property
+    def has_bars(self) -> bool:
+        return hasattr(self._tradier, "_get")
+
+    async def _shared(self, key: tuple, ttl: float, fetch) -> Any:
+        """One fetch per key per `ttl`, shared by every caller (also while in flight)."""
+        async with self._locks.setdefault(key, asyncio.Lock()):
+            hit = self._cache.get(key)
+            if hit and time.monotonic() - hit[0] < ttl:
+                return hit[1]
+            val = await fetch()
+            if len(self._cache) > 400:         # old expirations/symbols never pile up
+                cut = time.monotonic() - self.EXP_TTL
+                self._cache = {k: v for k, v in self._cache.items() if v[0] > cut}
+            self._cache[key] = (time.monotonic(), val)
+            return val
 
     async def chain(self, symbol: str, expiration: str) -> list[dict]:
-        raw = await self._tradier.options_chain(symbol, expiration)
-        return [_normalize_tradier_contract(o) for o in raw or []
-                if o.get("strike") is not None]
+        async def fetch() -> list[dict]:
+            raw = await self._tradier.options_chain(symbol, expiration)
+            return [{**_normalize_tradier_contract(o), "quote_at": option_quote_ts(o)}
+                    for o in raw or [] if o.get("strike") is not None]
+        rows = await self._shared(("chain", symbol, str(expiration)), self.CHAIN_TTL, fetch)
+        return [dict(c) for c in rows]
+
+    async def live_chain(self, symbol: str, expiration: str) -> list[dict]:
+        since = session_open_ts()
+        return [c for c in await self.chain(symbol, expiration)
+                if c["quote_at"] is not None and c["quote_at"] >= since]
 
     async def quote(self, symbol: str) -> dict:
-        return await self._tradier.stock_quote(symbol)
+        async def fetch() -> dict:
+            return await self._tradier.stock_quote(symbol) or {}
+        q = dict(await self._shared(("quote", symbol), self.QUOTE_TTL, fetch))
+        # Tradier's `last` stays at yesterday's close until the open. Pre-market, the
+        # bid/ask is the current price: use its mid while there is no trade from today.
+        traded = _ms_ts(q.get("trade_date"))
+        quoted = [t for t in (_ms_ts(q.get("bid_date")), _ms_ts(q.get("ask_date"))) if t]
+        today = datetime.now(_ET).date()
+        day = lambda t: datetime.fromtimestamp(t, _ET).date()        # noqa: E731
+        if traded and day(traded) < today and len(quoted) == 2 and day(min(quoted)) == today \
+                and q.get("bid") and q.get("ask"):
+            q["last"] = round((float(q["bid"]) + float(q["ask"])) / 2.0, 4)
+        return q
+
+    async def live_quote(self, symbol: str) -> dict:
+        """The stock quote, only once it has traded in today's session; else {}."""
+        q = await self.quote(symbol)
+        traded = _ms_ts(q.get("trade_date"))
+        return q if traded and traded >= session_open_ts() else {}
 
     async def expirations(self, symbol: str) -> list[str]:
-        return await self._tradier.option_expirations(symbol)
+        return list(await self._shared(("exp", symbol), self.EXP_TTL,
+                                       lambda: self._tradier.option_expirations(symbol)) or [])
+
+    async def next_earnings(self, symbol: str) -> dict | None:
+        return await self._earnings.next_earnings(symbol) if self._earnings else None
+
+    async def _bars(self, path: str, params: dict, outer: str, inner: str, note: str) -> list[dict]:
+        """Bars from Tradier's history/timesales; [] with a note on any failure."""
+        if not self.has_bars:
+            self._note(f"{note}:unsupported_by_tradier_client")
+            return []
+        try:
+            d = await self._shared((path, *params.values()), self.BARS_TTL,
+                                   lambda: self._tradier._get(path, params))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                             # noqa: BLE001 — soft: caller falls back
+            log.warning("tradier %s failed for %s: %s", note, params.get("symbol"), e)
+            self._note(f"tradier:{note}_unavailable:{str(params.get('symbol')).upper()}")
+            return []
+        rows = ((d or {}).get(outer) or {}).get(inner) or []
+        rows = rows if isinstance(rows, list) else [rows]
+        return [r for r in rows if None not in (r.get("open"), r.get("high"), r.get("low"), r.get("close"))]
 
     async def daily_bars(self, symbol: str, days: int) -> list[dict]:
-        # TradierClient deliberately exposes no history endpoint (and per the
-        # abstraction's ground rules we do not add one). Callers keep their
-        # pre-provider fallback behavior: close-to-close RV, touched=NULL.
-        self._note("daily_bars:unsupported_by_tradier_client")
-        return []
+        end = datetime.now(_ET).date()
+        start = end - timedelta(days=int(days * 1.6) + 10)     # trading days → calendar days
+        rows = await self._bars("markets/history", {
+            "symbol": symbol, "interval": "daily", "start": start.isoformat(),
+            "end": end.isoformat()}, "history", "day", "daily_bars")
+        return [{k: r[k] for k in ("date", "open", "high", "low", "close")} for r in rows][-int(days):]
+
+    async def _timesales(self, symbol: str, interval: str, start: str, session: str, note: str) -> list[dict]:
+        now = datetime.now(_ET)
+        if self.has_bars and now.strftime("%H:%M") <= start:
+            return []                          # not started yet (Tradier refuses a future start)
+        day = now.date().isoformat()
+        rows = await self._bars("markets/timesales", {
+            "symbol": symbol, "interval": interval, "start": f"{day} {start}",
+            "end": f"{day} 20:00", "session_filter": session}, "series", "data", note)
+        return [{"t": datetime.fromtimestamp(int(r["timestamp"]), tz=timezone.utc).isoformat(),
+                 **{k: r[k] for k in ("open", "high", "low", "close")}, "volume": r.get("volume")}
+                for r in rows if r.get("timestamp")]
 
     async def intraday_ohlc(self, symbol: str) -> list[dict]:
-        # No intraday history endpoint on TradierClient (same posture as
-        # daily_bars). The short-tier intraday branch simply falls back to the
-        # daily vol reference when this is empty — never an error.
-        self._note("intraday_ohlc:unsupported_by_tradier_client")
-        return []
+        """Today's regular-session 5-minute bars, oldest→newest."""
+        return await self._timesales(symbol, "5min", "09:30", "open", "intraday_ohlc")
+
+    async def bars_1m(self, symbol: str) -> list[dict]:
+        """Today's 1-minute price/volume bars from 04:00 ET, pre-market included."""
+        return await self._timesales(symbol, "1min", "04:00", "all", "bars_1m")
+
+    async def close(self) -> None:             # the Tradier client belongs to main.py
+        if self._earnings is not None:
+            await self._earnings.close()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -636,4 +762,10 @@ def get_simmer_provider(settings: Any, tradier_client: Any) -> Any:
     if name != "tradier":
         log.warning("SIMMER_DATA_PROVIDER=%r not recognized — falling back to tradier",
                     name)
-    return TradierDataProvider(tradier_client)
+    return TradierDataProvider(tradier_client, earnings=YahooDataProvider())
+
+
+def trading_provider(provider: Any, tradier_client: Any) -> Any:
+    """The feed for anything that decides or prices a trade: always real-time Tradier. The
+    sweep's own instance when that is Tradier (one shared cache), else a new one."""
+    return provider if isinstance(provider, TradierDataProvider) else TradierDataProvider(tradier_client)

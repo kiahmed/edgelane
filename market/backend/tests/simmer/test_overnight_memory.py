@@ -58,47 +58,47 @@ def test_gap_down_bull_put_that_keeps_diving_goes_wait_then_bear_call(crowd):
     assert t.state["call"] == "wait"                             # ~3 min → off the bull put
     t.tick(95.0, 1.5, 0.6, n=40)                                # two more hours down there
     assert t.state["call"] == "sell_bear_call"                   # held → the other side
-    assert t.log == ["sell_bull_put", "wait", "sell_bear_call"]
+    assert t.log == ["wait", "sell_bull_put", "wait", "sell_bear_call"]
     assert t.state["prev"]["call"] == "wait"
 
 
 def test_gap_up_bull_put_that_gives_it_all_back_can_reach_bear_call():
     """The tracker alone can never say bear-call here (retracing → wait/skip only)."""
     t = Tape(gap=0.04)
-    assert t.tick(100.5, 0.95, 1.1, n=3) == "sell_bull_put"
+    assert t.tick(100.5, 0.95, 1.1, n=4) == "sell_bull_put"
     t.tick(95.5, 1.6, 0.5, n=40)
-    assert t.log == ["sell_bull_put", "wait", "sell_bear_call"]
+    assert t.log == ["wait", "sell_bull_put", "wait", "sell_bear_call"]
     t.tick(99.5, 1.0, 1.0, n=3)                                 # bounces back → off again
     assert t.state["call"] != "sell_bear_call"
 
 
 def test_slow_slide_without_option_confirmation_stands_down_but_does_not_flip():
     t = Tape(gap=-0.05)
-    t.tick(100.0, 0.85, 0.95, n=2)
+    t.tick(100.0, 0.85, 0.95, n=4)
     t.tick(98.0, 0.9, 0.9, n=6)                                 # price against, options neutral
-    assert t.log == ["sell_bull_put", "wait"]
+    assert t.log == ["wait", "sell_bull_put", "wait"]
 
 
 def test_mirror_bear_call_squeezed_up_gets_off_and_can_turn():
     t = Tape(gap=-0.05, crowd="sector_wide")
-    assert t.tick(99.5, 1.2, 0.9, n=2) == "sell_bear_call"
+    assert t.tick(99.5, 1.2, 0.9, n=4) == "sell_bear_call"
     t.tick(104.5, 0.5, 1.6, n=40)
-    assert t.log == ["sell_bear_call", "wait", "sell_bull_put"]
+    assert t.log == ["wait", "sell_bear_call", "wait", "sell_bull_put"]
 
 
 def test_one_noisy_check_changes_nothing():
     t = Tape(gap=-0.05)
-    t.tick(100.0, 0.85, 0.95, n=2)
+    t.tick(100.0, 0.85, 0.95, n=4)
     t.tick(97.0, 1.2, 0.8)
     t.tick(100.0, 0.85, 0.95)
     t.tick(97.0, 1.2, 0.8)
     t.tick(100.0, 0.85, 0.95)
-    assert t.log == ["sell_bull_put"] and t.state["pending"] is None
+    assert t.log == ["wait", "sell_bull_put"] and t.state["pending"] is None
 
 
 def test_data_gap_is_not_confirmation():
     t = Tape(gap=-0.05)
-    t.tick(100.0, 0.85, 0.95, n=2)
+    t.tick(100.0, 0.85, 0.95, n=4)
     t.tick(97.0, 1.2, 0.8)
     t.now += timedelta(minutes=40)                              # feed was out
     t.tick(97.0, 1.2, 0.8)
@@ -107,17 +107,26 @@ def test_data_gap_is_not_confirmation():
     assert t.state["call"] == "wait"
 
 
-def test_first_call_is_confirmed_only_after_it_has_held():
+def test_the_first_sell_call_holds_for_the_entry_window_like_any_other():
+    """No trade on one opening read: the day opens on wait and the 9-minute window applies."""
+    t = Tape(gap=-0.05, scored={"call": "sell_bull_put", "confidence": 75})
+    for minute in range(9):
+        assert t.tick(100.0, 0.85, 0.95, step_min=1) == "wait", minute
+        assert t.state["pending"]["call"] == "sell_bull_put"
+    assert t.state["confirmed"] is False and not t.state.get("side")
+    assert t.tick(100.0, 0.85, 0.95) == "sell_bull_put"
+    assert t.state["confirmed"] is True and t.state["confidence"] == 75 and t.state["flips"] == 0
+
+
+def test_an_opening_lean_that_does_not_hold_never_becomes_a_call():
     t = Tape(gap=-0.05)
+    t.tick(100.0, 0.85, 0.95, n=3, step_min=2)
+    t.tick(97.0, 1.2, 0.8, step_min=2)                           # turns before the window is up
+    t.tick(100.0, 0.85, 0.95, n=4, step_min=2)
+    assert t.log == ["wait"]                                     # the clock started over
+    t.tick(100.0, 0.85, 0.95, step_min=2)
     t.tick(100.0, 0.85, 0.95)
-    assert t.state["call"] == "sell_bull_put" and t.state["confirmed"] is False
-    t.now += timedelta(minutes=40)                              # feed was out: not a hold
-    t.tick(100.0, 0.85, 0.95)
-    assert t.state["confirmed"] is False
-    t.tick(100.0, 0.85, 0.95)
-    assert t.state["confirmed"] is True
-    t.tick(97.0, 1.2, 0.8, n=2)
-    assert t.state["call"] == "wait" and t.state["confirmed"] is True
+    assert t.log == ["wait", "sell_bull_put"]
 
 
 async def test_one_mixed_opening_read_does_not_cancel_an_older_trade(monkeypatch):
@@ -154,7 +163,7 @@ async def test_opening_call_that_holds_still_exits_the_older_trade(monkeypatch):
 def test_memory_survives_a_json_round_trip():
     import json
     t = Tape(gap=-0.05)
-    t.tick(100.0, 0.85, 0.95, n=2)
+    t.tick(100.0, 0.85, 0.95, n=4)
     t.tick(97.0, 1.2, 0.8)
     t.state = json.loads(json.dumps(t.state))                    # restart
     t.tick(97.0, 1.2, 0.8)
@@ -185,7 +194,7 @@ def test_card_shows_the_running_decision():
 async def test_refresh_advances_and_persists_the_decision(monkeypatch):
     row = {"symbol": "MU", "expiration": "2026-12-18", "session_date": "x", "dir": "down",
            "gap": -0.05, "crowd": "lone", "strikes": [97, 95], "side": "put",
-           "baseline": PUTS, "spot_baseline": 100.0, "verdict": {},
+           "baseline": PUTS, "spot_baseline": 100.0, "verdict": {}, "live_baseline_at": "2026-12-16T09:31:00-05:00",
            "opp": {"side": "call", "strikes": [103, 105], "baseline": CALLS}}
     feed = {"live": {"latest": {"97": 2.5, "95": 1.7}, "volume": {}, "spot_now": 100.0,
                      "opp_latest": {"103": 1.9, "105": 0.95}}}
@@ -205,10 +214,10 @@ async def test_refresh_advances_and_persists_the_decision(monkeypatch):
 
     await ov.refresh_analysis(object())
     first = row["verdict"]["live"]
-    assert first["call"] == "sell_bull_put" and first["side"]["spot"] == 100.0
+    assert first["call"] == "wait" and first["pending"]["call"] == "sell_bull_put"
     # the new call is written to the call log once (spec §9.1)
     assert [(t, r["symbol"], r["call"], r["prev_call"]) for t, r in logged] == \
-        [("simmer_overnight_calls", "MU", "sell_bull_put", None)]
+        [("simmer_overnight_calls", "MU", "wait", None)]
     feed["live"] = {**feed["live"], "latest": {}, "spot_now": None}      # no usable quotes
     await ov.refresh_analysis(object())
     assert row["verdict"]["live"] == first                               # carried, not advanced
@@ -520,7 +529,7 @@ def test_llm_recall_is_reachable_after_a_confirmed_flip():
     from app.simmer_overnight_catalyst import _recall_target
     for crowd in ("lone", "sector_wide"):
         t = Tape(gap=-0.05, crowd=crowd, scored={"call": "sell_bull_put", "confidence": 80})
-        t.tick(100.0, 0.85, 0.95, n=2)
+        t.tick(100.0, 0.85, 0.95, n=4)
         t.tick(95.0, 1.5, 0.6, n=6)
         assert _recall_target({"llm": {"call": "sell_bull_put"}}, t.state) == "sell_bear_call"
 

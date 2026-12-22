@@ -109,18 +109,23 @@ async def research_thesis(symbol: str, gap: float, direction: str, crowd: str | 
     return base
 
 
-async def capture_baseline(provider, symbol: str, expiration: str, direction: str) -> dict:
-    """Snapshot the strikes toward the move + their last-night-close premiums and
-    the underlying level. Called ONCE at 9:25 (market closed → quotes are the
-    prior close). Returns {} on any data failure."""
+async def capture_baseline(provider, symbol: str, expiration: str, direction: str,
+                           *, live: bool = False) -> dict:
+    """Snapshot the strikes toward the move, their premiums and the underlying level.
+    Returns {} on any data failure.
+
+    live=False (pre-open): whatever quotes exist — last night's or pre-market. For the
+    pre-open analysis only; nothing is decided or traded from it.
+    live=True (from 09:31): only contracts quoted, and a stock traded, since today's open.
+    This is the baseline the whole session is measured against."""
     try:
-        chain = await provider.chain(symbol, expiration)
+        chain = await (provider.live_chain if live else provider.chain)(symbol, expiration)
     except Exception as e:                   # noqa: BLE001
         log.warning("[overnight] baseline chain failed for %s: %s", symbol, e)
         return {}
     spot = None
     try:
-        spot = (await provider.quote(symbol)).get("last")
+        spot = (await (provider.live_quote if live else provider.quote)(symbol)).get("last")
     except Exception:                        # noqa: BLE001
         pass
     if not spot:
@@ -139,6 +144,7 @@ async def capture_baseline(provider, symbol: str, expiration: str, direction: st
             "strikes": strikes,
             "baseline": pt.premium_map(chain, strikes, side),
             "spot_baseline": float(spot),
+            "live_baseline_at": datetime.now(_ET).isoformat() if live else None,
             "opp_side": opp_side,
             "opp_strikes": opp_strikes,
             "opp_baseline": pt.premium_map(chain, opp_strikes, opp_side) if opp_strikes else {},
@@ -152,16 +158,17 @@ async def refresh_live(provider, symbol: str, expiration: str,
                        strikes: list[float], side: str,
                        opp_strikes: list[float] | None = None,
                        opp_side: str | None = None) -> dict:
-    """Re-read the SAME strikes live (premium + volume) + the live underlying. Also
+    """Re-read the SAME strikes (premium + volume) + the underlying, from quotes stamped
+    since today's open only: a strike without one is left out, never filled in. Also
     maps the OPPOSITE-side strikes off the same chain (free) for the two-sided skew."""
     try:
-        chain = await provider.chain(symbol, expiration)
+        chain = await provider.live_chain(symbol, expiration)
     except Exception as e:                   # noqa: BLE001
         log.warning("[overnight] live chain failed for %s: %s", symbol, e)
         return {}
     spot_now = None
     try:
-        spot_now = (await provider.quote(symbol)).get("last")
+        spot_now = (await provider.live_quote(symbol)).get("last")
     except Exception:                        # noqa: BLE001
         pass
     return {
@@ -200,7 +207,8 @@ async def _ensure_overnight_row(provider, mover: dict, expiration: str, session:
     chain often has no quotes yet, so the premium baseline can't be captured. We do
     NOT drop the name for that — a PENDING row (dir/gap/crowd/thesis, empty baseline)
     is planted so the name lands on the list now, and the baseline is captured on a
-    later pass once bid/ask go live (at the open). The baseline, once set, is immutable."""
+    later pass once bid/ask go live. This pre-open baseline is analysis only: from 09:31
+    `refresh_analysis` replaces it, once, with the first live batch."""
     sym = mover["symbol"]
     existing = await supabase_admin.get_simmer_overnight(sym, expiration, session)
     if existing and existing.get("baseline"):
@@ -482,7 +490,7 @@ async def _refresh_overnight_mover(provider, mover: dict, expiration: str, sessi
             "baseline": snap["baseline"], "spot_baseline": snap["spot_baseline"],
             "opp": {"side": snap.get("opp_side"), "strikes": snap.get("opp_strikes") or [],
                     "baseline": snap.get("opp_baseline") or {}, "latest": {}},
-            "latest": {}, "verdict": verdict,
+            "latest": {}, "verdict": verdict, "live_baseline_at": None,
         })
         log.info("[overnight] %s flipped to %s pre-open — re-captured baseline for the new side",
                  sym, mover["dir"])
@@ -620,16 +628,16 @@ def _news_bad(mover_dir: str, sentiment: Optional[dict]) -> Optional[bool]:
 
 
 async def refresh_analysis(provider, *, sentiment_by_symbol: Optional[dict] = None,
-                           capture_pending: bool = True) -> int:
+                           capture_live: bool = True) -> int:
     """Each post-open sweep: re-read the same strikes for today's overnight rows
     and recompute the one verdict. Returns the number of rows updated.
 
-    `capture_pending` gates the pending→captured upgrade (below). The caller passes
-    True only inside a short post-open window (~09:35–10:30 ET): an "overnight"
-    baseline taken at, say, 14:00 would measure premium drift / the verdict / the
-    paid LLM read from the wrong starting point (the gap already happened), so past
-    that window a name with no pre-open quotes is LEFT pending rather than captured
-    against a mid-session baseline."""
+    The session is judged from LIVE quotes only. The baseline taken before the open holds
+    last night's / pre-market option quotes, so the first pass after 09:31 replaces it with
+    a fresh live batch (`live_baseline_at`) and the full analysis runs from there. Until a
+    name has that baseline nothing is decided for it. `capture_live` is True only in the
+    opening window (09:31–10:30): a baseline taken at 14:00 would measure the gap play from
+    the wrong starting point, so a name with no live quotes by then sits the day out."""
     session = session_date()
     rows = await supabase_admin.list_simmer_overnight(session)
     if not rows:
@@ -640,33 +648,24 @@ async def refresh_analysis(provider, *, sentiment_by_symbol: Optional[dict] = No
                   "enter_confirm_sec": simmer_config.overnight_alert().get("flip_confirm_sec", 540)}
     updated = 0
     for row in rows:
-        if not row.get("baseline") or not row.get("strikes"):
-            # PENDING row: its baseline couldn't be captured pre-open (empty weekly
-            # chain). The roster is frozen at the open, so we DON'T re-import or prune
-            # here — we just capture the baseline now that quotes are live, upgrading the
-            # name in place so it becomes tradable. Bounded to the early-open window
-            # (capture_pending): outside it, leave it pending (a mid-day baseline would
-            # misrepresent an overnight play). One-time per name; still no quotes → skip.
-            if not capture_pending:
+        if not row.get("live_baseline_at"):
+            if not capture_live:
                 continue
-            snap = await capture_baseline(provider, row["symbol"], row["expiration"], row["dir"])
-            if snap:
-                verdict = pt.analyze(
-                    direction=row["dir"], crowd=row.get("crowd"),
-                    gap=float(row.get("gap") or 0.0), baseline=snap["baseline"],
-                    latest=None, spot_baseline=snap["spot_baseline"])
-                await supabase_admin.upsert_simmer_overnight({
-                    "symbol": row["symbol"], "expiration": row["expiration"],
-                    "session_date": session, "dir": row["dir"],
-                    "gap": float(row.get("gap") or 0.0), "crowd": row.get("crowd"),
-                    "strikes": snap["strikes"], "side": snap["side"],
-                    "baseline": snap["baseline"], "spot_baseline": snap["spot_baseline"],
-                    "latest": {}, "verdict": verdict,
-                    "opp": {"side": snap.get("opp_side"), "strikes": snap.get("opp_strikes") or [],
-                            "baseline": snap.get("opp_baseline") or {}, "latest": {}},
-                })
-                updated += 1
-            continue
+            snap = await capture_baseline(provider, row["symbol"], row["expiration"], row["dir"],
+                                          live=True)
+            if not snap:
+                continue                       # not quoting live yet: next tick
+            fresh = {
+                "strikes": snap["strikes"], "side": snap["side"], "baseline": snap["baseline"],
+                "spot_baseline": snap["spot_baseline"], "live_baseline_at": snap["live_baseline_at"],
+                "opp": {"side": snap.get("opp_side"), "strikes": snap.get("opp_strikes") or [],
+                        "baseline": snap.get("opp_baseline") or {}, "latest": {}}}
+            if not await supabase_admin.upsert_simmer_overnight({
+                    "symbol": row["symbol"], "expiration": row["expiration"], "session_date": session,
+                    "dir": row["dir"], "gap": float(row.get("gap") or 0.0), "crowd": row.get("crowd"),
+                    "latest": {}, **fresh}):
+                continue                       # not saved: a decision must not rest on it
+            row = {**row, **fresh}             # and analyse it now, from this same batch
         opp = row.get("opp") or {}
         live = await refresh_live(provider, row["symbol"], row["expiration"],
                                   row["strikes"], row.get("side") or pt.toward_move_side(row["dir"]),

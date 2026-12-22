@@ -100,7 +100,7 @@
 		{#if showTables}
 			<div class="tables">
 				<table>
-					<caption>Last night (baseline)</caption>
+					<caption>Baseline</caption>
 					<thead><tr><th>strike</th><th>mid</th></tr></thead>
 					<tbody>
 						{#each strikes as k (k)}

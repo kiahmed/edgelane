@@ -108,6 +108,12 @@ class _FakeProvider:
     async def quote(self, symbol):
         return {"last": self._spot}
 
+    async def live_chain(self, symbol, expiration):
+        return await self.chain(symbol, expiration)
+
+    async def live_quote(self, symbol):
+        return await self.quote(symbol)
+
     async def expirations(self, symbol):
         return _future_expiries(2)       # clock-relative, so _next_expiry's pin is stable
 
@@ -434,6 +440,7 @@ async def test_refresh_analysis_updates_verdict_from_live(mock_supabase, monkeyp
         "dir": "down", "gap": -0.06, "crowd": "sector_wide", "side": "put",
         "strikes": [98.0, 96.0], "baseline": {"98": 1.0, "96": 1.0},
         "spot_baseline": 100.0, "latest": {}, "verdict": {"call": "wait"},
+        "live_baseline_at": "2026-12-22T09:31:05-05:00",
     }
 
     async def list_simmer_overnight(session_date):
@@ -475,8 +482,40 @@ async def test_refresh_analysis_captures_a_pending_row_post_open(mock_supabase, 
     assert row["verdict"]["call"]                         # a real verdict now exists
 
 
+async def test_pre_open_quotes_are_replaced_by_the_first_live_batch(mock_supabase, monkeypatch):
+    """Last night's / pre-market premiums never drive a call: until a live batch exists
+    nothing is decided; then the baseline is that batch and the analysis runs from it."""
+    session = ov.session_date()
+    key = ("NVDA", "2026-11-20", session)
+    mock_supabase["overnight"][key] = {
+        "symbol": "NVDA", "expiration": "2026-11-20", "session_date": session,
+        "dir": "down", "gap": -0.06, "crowd": "sector_wide", "side": "put",
+        "strikes": [90.0], "baseline": {"90": 9.9}, "spot_baseline": 91.0, "latest": {}, "verdict": {}}
+
+    async def list_simmer_overnight(session_date):
+        return [dict(r) for r in mock_supabase["overnight"].values()]
+    monkeypatch.setattr(ov.supabase_admin, "list_simmer_overnight", list_simmer_overnight)
+
+    class _NotLiveYet(_FakeProvider):
+        async def live_chain(self, symbol, expiration):
+            return []
+    assert await ov.refresh_analysis(_NotLiveYet(100.0)) == 0
+    assert "live" not in mock_supabase["overnight"][key]["verdict"]
+
+    assert await ov.refresh_analysis(_FakeProvider(100.0)) == 1
+    row = mock_supabase["overnight"][key]
+    assert row["live_baseline_at"] and row["spot_baseline"] == 100.0
+    assert row["baseline"] == row["latest"] == {"98": 1.1, "96": 1.1, "94": 1.1}
+    live = row["verdict"]["live"]                         # analysed at once, held for the window
+    assert live["call"] == "wait" and live["pending"]["call"] == "sell_bear_call"
+
+    row["baseline"] = {"98": 1.0, "96": 1.0, "94": 1.0}
+    await ov.refresh_analysis(_FakeProvider(100.0))       # set once: later batches are compared to it
+    assert mock_supabase["overnight"][key]["baseline"] == {"98": 1.0, "96": 1.0, "94": 1.0}
+
+
 async def test_refresh_analysis_leaves_pending_outside_capture_window(mock_supabase, monkeypatch):
-    """Past the early-open window (capture_pending=False) a still-pending name is NOT
+    """Past the opening window (capture_live=False) a still-pending name is NOT
     captured — a mid-session baseline would misrepresent an overnight play, so it stays
     pending rather than getting a bogus 14:00 'overnight' reference."""
     session = ov.session_date()
@@ -489,7 +528,7 @@ async def test_refresh_analysis_leaves_pending_outside_capture_window(mock_supab
         return list(mock_supabase["overnight"].values())
     monkeypatch.setattr(ov.supabase_admin, "list_simmer_overnight", list_simmer_overnight)
 
-    n = await ov.refresh_analysis(_FakeProvider(100.0), capture_pending=False)
+    n = await ov.refresh_analysis(_FakeProvider(100.0), capture_live=False)
     assert n == 0
     assert not mock_supabase["overnight"][("NVDA", "2026-11-20", session)].get("baseline")
 
