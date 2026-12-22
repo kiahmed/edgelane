@@ -167,6 +167,8 @@ carry no quote time, so calls, paper prices and live limits were off. Now:
 - **The first sell call waits like every other one:** the day opens on `wait`, and a side
   must hold the entry window (`flip_confirm_sec`, ~9 min), so the earliest entry is ~09:40.
   Before, the first read of the day was traded at once.
+- **The readiness sweep** follows the same rule in session: first pass at 09:31, and a chain
+  is scored only once half of it is re-quoted (`LIVE_CHAIN_MIN_SHARE`), from those quotes.
 - Paper opens and closes, and live exits, are priced from live quotes only. No live quote →
   no trade, retried next tick.
 

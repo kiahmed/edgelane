@@ -671,6 +671,27 @@ async def test_provider_notes_land_in_envelope_data_quality(fresh_db):
     assert prov_dq["notes"] == ["yahoo:chain_quality:NVDA@x:5/20_rejected"]
 
 
+@pytest.mark.parametrize("fresh,scored", [(1.0, True), (0.6, True), (0.3, False), (0.0, False)])
+async def test_in_session_the_sweep_scores_live_quotes_only(fresh_db, monkeypatch, fresh, scored):
+    import app.simmer_data_provider as dp
+    opened = dp.session_open_ts() * 1000
+
+    class Client(FakeSimmerTradier):
+        async def options_chain(self, *a, **k):
+            rows = [dict(r) for r in await super().options_chain(*a, **k)]
+            for i, r in enumerate(rows):
+                r["bid_date"] = r["ask_date"] = opened + (1000 if i < fresh * len(rows) else -1000)
+            return rows
+    monkeypatch.setattr(sw.state, "market_open", True)
+    if scored:
+        assert (await sw.analyze_symbol(Client(), fresh_db, "NVDA", EXP, persist=False))["symbol"] == "NVDA"
+    else:
+        with pytest.raises(sw.DataGap, match="not quoting live yet"):
+            await sw.analyze_symbol(Client(), fresh_db, "NVDA", EXP, persist=False)
+    monkeypatch.setattr(sw.state, "market_open", False)          # closed: last session's chain is fine
+    assert await sw.analyze_symbol(Client(), fresh_db, "NVDA", EXP, persist=False)
+
+
 async def test_tradier_default_path_adds_no_provider_block(fresh_db):
     env = await sw.analyze_symbol(FakeSimmerTradier(), fresh_db, "NVDA", EXP,
                                   persist=False)

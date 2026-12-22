@@ -271,7 +271,9 @@ class FakeSimmerTradier:
         return [self._exp]
 
     async def options_chain(self, symbol: str, expiration: str, greeks: bool = True):
-        return self._raw
+        import time
+        now = (time.time() + 86400) * 1000        # always "quoted this session", whenever tests run
+        return [{"bid_date": now, "ask_date": now, **r} for r in self._raw]
 
 
 @pytest.fixture()

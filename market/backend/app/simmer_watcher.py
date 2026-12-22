@@ -1007,6 +1007,9 @@ async def _intraday_signals(db, provider, symbol: str, atm_iv: float | None,
     return out
 
 
+LIVE_CHAIN_MIN_SHARE = 0.5      # in session: score a chain once this much of it is re-quoted
+
+
 async def analyze_symbol(tradier, db, symbol: str, expiration: str | None = None,
                          user_settings: dict | None = None,
                          regime: dict | None = None,
@@ -1046,6 +1049,15 @@ async def analyze_symbol(tradier, db, symbol: str, expiration: str | None = None
     contracts = await provider.chain(symbol, chosen_exp)
     if not contracts:
         raise DataGap(f"empty chain for {symbol}@{chosen_exp}")
+    if state.market_open and hasattr(provider, "live_chain"):
+        # In session, only quotes from this session count (docs/simmer_path_b_spec.md §C3b).
+        # In the first seconds only part of the chain is re-quoted: scoring that part would
+        # misread the walls, so wait for the next pass until most of it is live.
+        live = await provider.live_chain(symbol, chosen_exp)
+        if len(live) < LIVE_CHAIN_MIN_SHARE * len(contracts):
+            raise DataGap(f"{symbol}@{chosen_exp} not quoting live yet "
+                          f"({len(live)}/{len(contracts)} contracts)")
+        contracts = live
     if persist:
         # Keep this sweep's live book around so the erosion pass can reprice open
         # alerts' frozen legs (transient; cleared at the top of every sweep).
@@ -3174,9 +3186,9 @@ async def simmer_loop(tradier_client, db, settings) -> None:
                     # closed cadence, so a long weekend still gets periodic
                     # last-session sweeps). One timed sleep, no polling — the last
                     # pre-open sweep already knows when the bell is, so the first
-                    # live sweep fires right at 09:30 ET instead of up to a full
-                    # closed_interval late.
-                    wait = min(float(closed_interval), _seconds_until_open(tz_name) + 1.0)
+                    # live sweep fires at 09:31 ET (the first minute re-quotes the
+                    # chains) instead of up to a full closed_interval late.
+                    wait = min(float(closed_interval), _seconds_until_open(tz_name) + 60.0)
                     await asyncio.sleep(max(1.0, wait))
             except asyncio.CancelledError:
                 raise
