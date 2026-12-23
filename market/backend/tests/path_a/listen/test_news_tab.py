@@ -220,7 +220,10 @@ def test_public_fields_only():
                                    "tier", "items_n"}
     assert set(body["latest"]) == {"heard_at", "source", "gist", "direction",
                                    "materiality", "outcome", "tier", "confirm_s", "lead_s",
-                                   "url"}
+                                   "url", "paper", "path", "summary", "outcome_word", "chart"}
+    assert set(body["items"][0]) == {"heard_at", "source", "gist", "direction",
+                                     "materiality", "outcome", "tier", "confirm_s",
+                                     "lead_s", "url"}
 
 
 def test_no_third_party_text_only_our_gist():

@@ -38,6 +38,8 @@ SYMBOL_RE = re.compile(r"^[A-Z][A-Z.\-]{0,9}$")
 CACHE_S = 15.0
 CACHE_MAX = 500
 MAX_ITEMS = 10
+MAX_EARLIER = 8
+MARKET = frozenset({"tape", "options"})
 MAX_THEME = 8
 MAX_TEXT = 300
 GRADE_MINUTES = ("10", "20")
@@ -244,23 +246,92 @@ def public_paper(row: dict) -> Optional[dict]:
     out = {"booked": booked, "contract": contract_label(data.get("contract")),
            "entry": entry if booked else None, "reason": None}
     if not booked:
-        why = plain(data.get("reason"), 120) or "not booked"
-        if any(w in why.lower() for w in _PRIVATE_REASON):
-            why = "not booked"
-        out["reason"] = why
+        out["reason"] = paper_reason_words(data.get("reason"))
     return out
+
+
+def paper_reason_words(reason: Any) -> str:
+    """The trader's refusal → our own short words, never a threshold or setting value
+    (review batch 11 LOW 3)."""
+    r = str(reason or "").lower()
+    for keys, words in (
+            (("spread",), "the option spread was too wide"),
+            (("after", "count from", "market closed"), "outside paper-trading hours"),
+            (("paper trades are off",), "paper trading is off"),
+            (("0dte", "no option", "quoted", "expiration", "mid"), "no suitable option was quoted"),
+            (("excluded", "not listened"), "this ticker is not listened to"),
+            (("nobody",), "nobody is watching this ticker")):
+        if any(k in r for k in keys):
+            return words
+    return "not booked"
+
+
+def own_gist(row: dict) -> Optional[str]:
+    """Our words for a row: the model's gist, or — for the tape / options ears, whose
+    "headline" we write ourselves — that line without the ticker. None otherwise
+    (a publisher's headline or a post's text is never shown)."""
+    v = row.get("verdict") if isinstance(row.get("verdict"), dict) else {}
+    g = plain(v.get("gist"), 200)
+    if g:
+        return g
+    if row.get("platform") in MARKET:
+        h = plain(row.get("headline"), 200) or ""
+        t = str(row.get("ticker") or "")
+        if t and h.upper().startswith(t + " "):
+            h = h[len(t) + 1:]
+        label = "Volume spike" if row.get("platform") == "tape" else "Options flow"
+        return f"{label} {h}".strip() if h else label
+    return None
+
+
+def _notable(row: dict, gist_of: dict) -> bool:
+    """An earlier-today row worth a line: it has our own words to show."""
+    if is_material(row) or own_gist(row):
+        return True
+    rep = next((s for s in row.get("steps") or [] if isinstance(s, dict)
+                and s.get("name") == "filter"), None)
+    rid = ((rep or {}).get("data") or {}).get("repeat_of") if isinstance(rep, dict) else None
+    return bool(rid and gist_of.get(rid))
+
+
+def rich_item(row: dict, symbol: str, gist_of: dict, bars: Any = None,
+              now: Optional[datetime] = None, paper_on: bool = False) -> dict:
+    """public_item + its decision path, the sentence under it, the outcome word and
+    the price chart (all our own words and numbers)."""
+    from app.path_a.listen import public_path as pp
+    it = public_item(row)
+    if not it["gist"]:
+        it["gist"] = own_gist(row)
+        if not it["gist"]:
+            rep = (_step(row, "filter") or {}).get("data") or {}
+            ref = gist_of.get(rep.get("repeat_of")) if isinstance(rep, dict) else None
+            it["gist"] = f"Same story: {ref}" if ref else None
+    paper = public_paper(row)
+    path = pp.build_path(row, symbol, paper, gist_of, paper_on=paper_on)
+    it.update({"paper": paper, "path": path, "summary": pp.summary(path, row),
+               "outcome_word": pp.outcome_word(row, paper),
+               "chart": pp.build_chart(row, bars, now)})
+    return it
 
 
 def build_payload(symbol: str, day: date, state: str, opens_at: Optional[str],
                   rows: list[dict], story: Any,
                   min_materiality: float = DEFAULT_MIN_MATERIALITY,
-                  now: Optional[datetime] = None) -> dict:
-    """The response body from today's flow rows and story lines."""
+                  now: Optional[datetime] = None, *, bars: Any = None,
+                  sources: Optional[list[str]] = None, paper_on: bool = False) -> dict:
+    """The response body from today's flow rows and story lines. ``bars``: the tape's
+    cached 1-min bars for the chart (never fetched here); ``sources``: the listening
+    sources' plain labels for the pill row."""
     rows = [r for r in rows if isinstance(r, dict) and str(r.get("day") or day.isoformat())
             == day.isoformat()]
     rows.sort(key=lambda r: str(r.get("heard_at") or ""), reverse=True)
+    gist_of = {r.get("id"): g for r in rows if (g := own_gist(r))}
     material = [r for r in rows if is_material(r)]
     items = [public_item(r) for r in material[:MAX_ITEMS]]
+    latest = rich_item(material[0], symbol, gist_of, bars, now, paper_on) if material else None
+    earlier = [rich_item(r, symbol, gist_of, bars, now, paper_on) for r in
+               [r for r in rows if r is not (material[0] if material else None)
+                and _notable(r, gist_of)][:MAX_EARLIER]]
     fires = [r for r in material if r.get("outcome") == "would_trade"]
     watch = None
     grading = None
@@ -278,12 +349,67 @@ def build_payload(symbol: str, day: date, state: str, opens_at: Optional[str],
     if not theme:                     # no live story: the material items' own gists
         theme = _theme_from_story([{"at": i["heard_at"], "gist": i["gist"],
                                     "direction": i["direction"]} for i in items if i["gist"]])
+    booked = sum(1 for r in rows if (public_paper(r) or {}).get("booked"))
     return {"symbol": symbol, "day": day.isoformat(), "state": state,
             "opens_at": opens_at if state == "closed" else None,
             "has_news": bool(material), "theme": theme,
-            "latest": items[0] if items else None, "items": items,
+            "latest": latest, "items": items, "earlier": earlier,
             "watch_result": watch, "grading": grading,
+            "pills": {"sources": list(sources or []), "heard_n": len(rows),
+                      "material_n": len(material), "paper_booked_n": booked},
             "signal": public_signal(rows, now, listened=_listened(state, now))}
+
+
+def source_labels(svc: Any, sym: str) -> list[str]:
+    """What listens for this ticker, in plain words with counts (no handles)."""
+    if svc is None:
+        return []
+    def on(key: str) -> bool:
+        try:
+            return bool(svc.listener_enabled(key))
+        except Exception:                                         # noqa: BLE001
+            return False
+    rows = [s for s in (getattr(svc, "sources", None) or [])
+            if getattr(s, "enabled", True) and getattr(s, "ticker", None) in (sym, "*")]
+    def n(platform: str, ticker: str = sym) -> int:
+        return sum(1 for s in rows if s.platform == platform and s.ticker == ticker)
+    out = []
+    if on("benzinga"):
+        out.append("Benzinga")
+    if on("x") and n("x"):
+        out.append(f"X {n('x')}")
+    if on("x") and n("x", "*"):
+        out.append("Market desk")
+    if on("wires") and n("wire"):
+        out.append(f"Wires {n('wire')}")
+    if on("edgar") and n("edgar"):
+        out.append("SEC")
+    if on("tape"):
+        out.append("Volume")
+    if on("options_flow"):
+        out.append("Options flow")
+    return out
+
+
+def tape_bars(svc: Any, sym: str) -> Any:
+    """The tape's cached 1-min bars for ``sym`` (no fetch): the analyst's tape, else
+    the tape listener. None when neither has any."""
+    if svc is None:
+        return None
+    srcs = []
+    a = (getattr(svc, "analysts", None) or {}).get(sym)
+    if a is not None:
+        srcs.append(getattr(getattr(a, "d", None), "tape", None))
+    parts = getattr(svc, "parts", None)
+    srcs.append((getattr(parts, "listeners", None) or {}).get("tape"))
+    for t in srcs:
+        try:
+            b = t.bars(sym) if t is not None else None
+        except Exception:                                         # noqa: BLE001
+            b = None
+        if b:
+            return b
+    return None
 
 
 def merge_rows(memory: Optional[list], db: Optional[list]) -> Optional[list[dict]]:
@@ -376,6 +502,12 @@ def build_router(*, get_service: Getter = _service, get_store: Getter = _default
                 db = None
         return merge_rows(memory, db), (snap.get("story") if today else None)
 
+    def paper_on(svc: Any) -> bool:
+        try:
+            return bool(svc.settings.enabled) and bool(svc.settings.paper)
+        except Exception:                                         # noqa: BLE001
+            return False
+
     def min_mat(svc: Any) -> float:
         try:
             return float(svc.settings.min_materiality)
@@ -389,7 +521,9 @@ def build_router(*, get_service: Getter = _service, get_store: Getter = _default
         rows, story = await rows_and_story(request, svc, sym, day)
         if rows is None:
             raise HTTPException(503, "news is unavailable right now")
-        return build_payload(sym, day, state, opens_at, rows, story, min_mat(svc))
+        return build_payload(sym, day, state, opens_at, rows, story, min_mat(svc),
+                             clock(), bars=tape_bars(svc, sym),
+                             sources=source_labels(svc, sym), paper_on=paper_on(svc))
 
     @router.get(PATH, dependencies=[Depends(require_news_access)])
     async def news_today(request: Request, symbol: str):

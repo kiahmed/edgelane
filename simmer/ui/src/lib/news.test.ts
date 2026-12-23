@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+	chartGeo,
+	heardMeta,
+	heardPill,
+	LEGEND,
+	listeningPill,
+	nodeGlyph,
+	nodeTitle,
+	paperPill,
+	sentimentPill,
+	sourcesPill,
 	dirArrow,
 	emptyLine,
 	fmtSentiment,
@@ -134,5 +144,52 @@ describe('watch result paper line', () => {
 	it('says nothing when the move has no paper step', () => {
 		expect(paperLine(null)).toBeNull();
 		expect(paperLine(undefined)).toBeNull();
+	});
+});
+
+describe('news tab: pills, path and chart', () => {
+	it('labels the status pills', () => {
+		const p = { sources: ['Benzinga', 'X 2', 'SEC'], heard_n: 3, material_n: 1, paper_booked_n: 0 };
+		expect(sourcesPill(p.sources)).toBe('Sources · Benzinga · X 2 · SEC');
+		expect(sourcesPill([])).toBeNull();
+		expect(heardPill(p)).toBe('Heard today · 1 material / 3');
+		expect(paperPill(p)).toBe('Paper · none');
+		expect(paperPill({ ...p, paper_booked_n: 2 })).toBe('Paper · 2 booked');
+		expect(listeningPill({ state: 'listening', opens_at: null }).tone).toBe('on');
+		expect(listeningPill({ state: 'closed', opens_at: '2026-12-23T12:00:00Z' }).text).toBe('Closed until 7:00 AM ET');
+		expect(listeningPill({ state: 'off', opens_at: null }).text).toBe('Listening off');
+	});
+	it('shows the net sentiment with an arrow, none before listening', () => {
+		const sig = { state: 'material_down' as const, sentiment: -0.6, materiality: 0.6, confirmed: false, tier: null, items_n: 1 };
+		expect(sentimentPill(sig)).toEqual({ text: 'Sentiment −0.6 ▼', tone: 'down' });
+		expect(sentimentPill({ ...sig, sentiment: 0.42 })?.text).toBe('Sentiment +0.4 ▲');
+		expect(sentimentPill({ ...sig, state: 'not_listening' })).toBeNull();
+		expect(sentimentPill(null)).toBeNull();
+	});
+	it('builds the meta line and node tooltips', () => {
+		const it0 = { heard_at: '2026-12-22T17:05:35Z', source: 'X · @deitaone', gist: 'g', direction: 'down' as const,
+			materiality: 0.6, outcome: 'unconfirmed', tier: null, confirm_s: null, lead_s: 3.8 };
+		expect(heardMeta(it0)).toBe('12:05 PM ET · X · @deitaone · heard in 4 s');
+		const n = { key: 'stock' as const, label: 'Stock', state: 'stopped' as const, value: '+0.31%',
+			why: 'The price rose 0.31% instead of falling.' };
+		expect(nodeTitle(n)).toBe(
+			'Stock: did the price follow on heavy volume within 5 minutes? The price rose 0.31% instead of falling.'
+		);
+		expect(nodeTitle({ ...n, state: 'not_reached', why: '' })).toMatch(/Not reached\.$/);
+		expect(LEGEND.map((s) => nodeGlyph(s))).toEqual(['✓', '✕', '–', '…', '·']);
+	});
+	it('draws the chart geometry with the heard / move markers', () => {
+		const c = { t0: '2026-12-22T17:05:00Z', source: 'bars' as const, move_min: -2, confirm_min: null,
+			points: [[-10, 0.1], [-2, -0.5], [0, -0.4], [10, 0.3], [20, 0.2]] as [number, number][] };
+		const g = chartGeo(c, 'NVDA', 660, 80)!;
+		expect(g.heardX).toBe(220);
+		expect(g.moveX).toBe(176);
+		expect(g.confirmX).toBeNull();
+		expect(g.line.split(' ')).toHaveLength(5);
+		expect(g.heardLabel).toBe('heard 12:05');
+		expect(g.moveLabel).toBe('move 12:03');
+		expect(g.aria).toMatch(/^NVDA price from 11:55 to 12:25, up 0\.20%/);
+		expect(chartGeo({ ...c, points: [[0, 0]] }, 'NVDA')).toBeNull();
+		expect(chartGeo(null, 'NVDA')).toBeNull();
 	});
 });

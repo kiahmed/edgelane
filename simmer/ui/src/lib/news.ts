@@ -33,8 +33,12 @@ export interface NewsToday {
 	opens_at: string | null;
 	has_news: boolean;
 	theme: { at: string | null; gist: string; direction: Dir }[];
-	latest: NewsItem | null;
+	/** The newest material item, with its decision path, sentence and chart. */
+	latest: RichItem | null;
 	items: NewsItem[];
+	/** Earlier rows today with our own words to show (material or not), newest first. */
+	earlier?: RichItem[];
+	pills?: NewsPills | null;
 	watch_result: {
 		count: number;
 		direction: Dir;
@@ -55,6 +59,54 @@ export interface NewsToday {
 	} | null;
 	/** The day signal the credit-readiness board scores with (spec §18.17). */
 	signal?: DaySignal | null;
+}
+
+export type NodeState = 'passed' | 'stopped' | 'neutral' | 'checking' | 'not_reached';
+export type NodeKey = 'heard' | 'fresh' | 'relevant' | 'material' | 'stock' | 'options' | 'trade';
+
+export interface PathNode {
+	key: NodeKey;
+	label: string;
+	state: NodeState;
+	/** A short figure: "4 s", "0.6 · down", "+0.31%". */
+	value: string;
+	/** Our own plain sentence for this step. */
+	why: string;
+}
+
+export interface NewsSummary {
+	tone: 'stopped' | 'confirmed' | 'checking' | 'neutral';
+	/** The step it stopped at / is waiting on ("Stock"), or null. */
+	at: string | null;
+	text: string;
+}
+
+export interface NewsChart {
+	/** When it was heard (minute 0). */
+	t0: string;
+	/** "bars" (1-min closes) or "follow_ups" (the saved +1…+20 min prices). */
+	source: 'bars' | 'follow_ups';
+	/** [minutes from heard, % vs the price when heard] */
+	points: [number, number][];
+	move_min: number | null;
+	confirm_min: number | null;
+}
+
+export interface RichItem extends NewsItem {
+	paper?: PaperResult | null;
+	path?: PathNode[];
+	summary?: NewsSummary | null;
+	outcome_word?: string;
+	chart?: NewsChart | null;
+}
+
+export interface NewsPills {
+	/** e.g. ["Benzinga", "X 2", "SEC"] — what listens for this ticker. */
+	sources: string[];
+	heard_n: number;
+	material_n: number;
+	/** News items today a paper trade was booked for (no user data). */
+	paper_booked_n: number;
 }
 
 export interface PaperResult {
@@ -211,4 +263,156 @@ export function signalLabel(sig: DaySignal | null | undefined): string {
 export function fmtSentiment(s: number | null | undefined): string {
 	if (s == null || !Number.isFinite(s)) return '—';
 	return (s >= 0 ? '+' : '−') + Math.abs(s).toFixed(2);
+}
+
+// ------------------------------------------------------------- the path --
+
+/** One line per step for the tooltip (what the step asks). */
+export const NODE_HELP: Record<NodeKey, string> = {
+	heard: 'picked up from a watched source',
+	fresh: 'recent enough to act on',
+	relevant: 'about this company, and new today',
+	material: 'strong enough to move the stock, with a clear direction',
+	stock: 'did the price follow on heavy volume within 5 minutes?',
+	options: 'did option prices back the move?',
+	trade: 'a paper trade when everything agrees'
+};
+
+export const STATE_WORD: Record<NodeState, string> = {
+	passed: 'Passed',
+	stopped: 'Stopped here',
+	neutral: "Neutral, didn't block",
+	checking: 'Checking now',
+	not_reached: 'Not reached'
+};
+
+export const LEGEND: NodeState[] = ['passed', 'stopped', 'neutral', 'checking', 'not_reached'];
+
+export function nodeGlyph(s: NodeState): string {
+	return s === 'passed' ? '✓' : s === 'stopped' ? '✕' : s === 'neutral' ? '–' : s === 'checking' ? '…' : '·';
+}
+
+/** "Stock — did the price follow…? The price rose 0.31% instead of falling." */
+export function nodeTitle(n: PathNode): string {
+	const help = NODE_HELP[n.key] ?? '';
+	const why = n.why || (n.state === 'not_reached' ? 'Not reached.' : STATE_WORD[n.state]);
+	const lead = /[?.!]$/.test(help) ? help : `${help}.`;
+	return `${n.label}: ${lead} ${why}`;
+}
+
+// ------------------------------------------------------------- the pills --
+
+export function listeningPill(d: Pick<NewsToday, 'state' | 'opens_at'>): {
+	text: string;
+	tone: 'on' | 'idle';
+	title: string;
+} {
+	switch (d.state) {
+		case 'listening':
+			return { text: 'Listening', tone: 'on', title: 'Listening 07:00–16:00 ET on trading days' };
+		case 'closed':
+			return {
+				text: d.opens_at ? `Closed until ${hhmmET(d.opens_at)}` : 'Closed',
+				tone: 'idle',
+				title: 'Listening runs 07:00–16:00 ET on trading days'
+			};
+		case 'excluded':
+			return { text: 'Not listened to', tone: 'idle', title: 'This ticker is excluded from news listening' };
+		case 'not_watched':
+			return { text: 'Not on the watch list', tone: 'idle', title: 'Only watched tickers are listened to' };
+		default:
+			return { text: 'Listening off', tone: 'idle', title: 'News listening is switched off' };
+	}
+}
+
+export function sourcesPill(labels: string[] | null | undefined): string | null {
+	return labels && labels.length ? `Sources · ${labels.join(' · ')}` : null;
+}
+
+export function heardPill(p: NewsPills | null | undefined): string | null {
+	if (!p) return null;
+	return `Heard today · ${p.material_n} material / ${p.heard_n}`;
+}
+
+export function sentimentPill(sig: DaySignal | null | undefined): { text: string; tone: 'up' | 'down' | 'flat' } | null {
+	if (!sig || sig.sentiment == null || !Number.isFinite(sig.sentiment) || sig.state === 'not_listening')
+		return null;
+	const s = sig.sentiment;
+	const tone = s > 0.05 ? 'up' : s < -0.05 ? 'down' : 'flat';
+	const arrow = tone === 'up' ? ' ▲' : tone === 'down' ? ' ▼' : '';
+	const num = (s >= 0 ? '+' : '−') + Math.abs(s).toFixed(1);
+	return { text: `Sentiment ${num}${arrow}`, tone };
+}
+
+export function paperPill(p: NewsPills | null | undefined): string | null {
+	if (!p) return null;
+	return p.paper_booked_n > 0 ? `Paper · ${p.paper_booked_n} booked` : 'Paper · none';
+}
+
+/** "12:05 PM ET · X · @deitaone · heard in 4 s" */
+export function heardMeta(it: NewsItem): string {
+	const lag = it.lead_s != null && it.lead_s >= 0 ? `heard in ${fmtSeconds(it.lead_s)}` : '';
+	return [hhmmET(it.heard_at), it.source, lag].filter(Boolean).join(' · ');
+}
+
+// ------------------------------------------------------------- the chart --
+
+/** "12:03" in ET from an ISO time plus minutes ("" for bad input). */
+export function clockAt(iso: string | null | undefined, plusMin = 0): string {
+	if (!iso) return '';
+	const t = new Date(iso);
+	if (Number.isNaN(t.getTime())) return '';
+	return new Date(t.getTime() + plusMin * 60_000).toLocaleTimeString('en-US', {
+		timeZone: 'America/New_York',
+		hour: 'numeric',
+		minute: '2-digit',
+		hour12: true
+	}).replace(/\s?[AP]M$/, '');
+}
+
+export interface ChartGeo {
+	line: string;
+	zeroY: number;
+	heardX: number;
+	moveX: number | null;
+	confirmX: number | null;
+	heardLabel: string;
+	moveLabel: string;
+	aria: string;
+}
+
+/** The SVG geometry for a chart in a w×h box (null when it cannot be drawn). */
+export function chartGeo(c: NewsChart | null | undefined, symbol: string, w = 660, h = 80): ChartGeo | null {
+	const pts = (c?.points ?? []).filter(
+		(p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1])
+	);
+	if (!c || pts.length < 2) return null;
+	const xs = pts.map((p) => p[0]).concat([0]);
+	const ys = pts.map((p) => p[1]).concat([0]);
+	const x0 = Math.min(...xs);
+	const x1 = Math.max(...xs);
+	let y0 = Math.min(...ys);
+	let y1 = Math.max(...ys);
+	if (y1 - y0 < 0.1) {
+		y0 -= 0.05;
+		y1 += 0.05;
+	}
+	const top = 16;
+	const bottom = h - 10;
+	const sx = (x: number) => (x1 === x0 ? w / 2 : ((x - x0) / (x1 - x0)) * w);
+	const sy = (y: number) => bottom - ((y - y0) / (y1 - y0)) * (bottom - top);
+	const r = (v: number) => Math.round(v * 10) / 10;
+	const inX = (m: number | null) => (m != null && Number.isFinite(m) && m >= x0 && m <= x1 ? r(sx(m)) : null);
+	const last = pts[pts.length - 1][1];
+	const move = last >= 0 ? `up ${last.toFixed(2)}%` : `down ${Math.abs(last).toFixed(2)}%`;
+	return {
+		line: pts.map((p) => `${r(sx(p[0]))},${r(sy(p[1]))}`).join(' '),
+		zeroY: r(sy(0)),
+		heardX: r(sx(0)),
+		moveX: inX(c.move_min),
+		confirmX: inX(c.confirm_min),
+		heardLabel: `heard ${clockAt(c.t0)}`,
+		moveLabel: c.move_min != null ? `move ${clockAt(c.t0, c.move_min)}` : '',
+		aria: `${symbol} price from ${clockAt(c.t0, x0)} to ${clockAt(c.t0, x1)}, ${move} from when the news was heard`
+	};
 }

@@ -1254,9 +1254,13 @@ sweep)
 
 ### 18.15 News tab (dashboard card) (owner, 2026-12-22)
 
-The dashboard cards get a **News** tab (first tab; Path B adds the tab strip to
-`OvernightMoverCard` / `ReadinessCard` and mounts the component; Path A owns the
-component and the route). No visible text says "Path A", "A2" or "Path B".
+The dashboard cards get a **News** tab (first tab in the strip of
+`OvernightMoverCard` / `ReadinessCard`; Path A owns the component and the route).
+No visible text says "Path A", "A2" or "Path B".
+**Which tab opens (owner, 2026-12-22):** an overnight mover — and a readiness card
+with an active overnight analysis — always opens on **Overnight**, even when there is
+material news; the News tab's dot still lights. Other watchlist cards open on News when
+there is material news today.
 
 - **Route** `GET /simmer/news/{symbol}/today` (`app/path_a/listen/public_api.py`,
   mounted with the listen router). Gate: the Simmer tool (`ensure_tool(user, "simmer")`,
@@ -1269,7 +1273,7 @@ component and the route). No visible text says "Path A", "A2" or "Path B".
   watch_result: {count, direction, tier, at, listening_only: true,
                  paper: {booked, contract, entry, reason} | null} | null,
   grading: {fav_pct_10, adv_pct_10, fav_pct_20, adv_pct_20} | null}`. An item is
-  `{heard_at, source, headline, gist, direction, materiality, outcome, tier, confirm_s,
+  `{heard_at, source, gist, direction, materiality, outcome, tier, confirm_s,
   lead_s, url}`; `source` is plain words ("X · @deitaone", "Benzinga", "SEC 8-K",
   "Volume spike", "Options flow"); headlines are entity-decoded plain text.
 - **Material** = the verdict passed (a repeat of a material story counts) or a
@@ -1290,6 +1294,55 @@ component and the route). No visible text says "Path A", "A2" or "Path B".
   `readinessWorthy` and `onJumpReadiness` are set, a small "Credit spread worth a look →"
   link calls `onJumpReadiness` (the parent switches to the Credit readiness tab; no
   navigation). What sets `readinessWorthy` is not decided yet.
+
+**The visual tab (owner, 2026-12-22 — "that chart works").** The tab is the approved
+mock built for real. Everything below is ours — numbers from step data and fixed
+sentences; step reasons (thresholds, model output, exception text) are never passed
+through. Logic in `app/path_a/listen/public_path.py` (pure), UI in `NewsTab.svelte`
+with `NewsPath.svelte` (circles / dot strip) and `NewsChart.svelte` (SVG).
+
+- **Pills**: listening state (green "Listening" / "Closed until 7:00 AM ET" / off) ·
+  `Sources · Benzinga · X 2 · Market desk · Wires 1 · SEC · Volume · Options flow`
+  (enabled listeners and the ticker's enabled `pa_sources` rows, counts only, no
+  handles) · `Heard today · {material} material / {all}` · `Sentiment −0.6 ▼` (the
+  day signal's net sentiment; none before listening) · `Paper · none | N booked`
+  (news items a paper trade was booked for — never user counts). Body field
+  `pills: {sources, heard_n, material_n, paper_booked_n}`.
+- **Decision path** (`latest.path`, `earlier[].path`): seven nodes
+  `heard · fresh · relevant · material · stock · options · trade`, each
+  `{key, label, state, value, why}`, state `passed | stopped | neutral | checking |
+  not_reached` (green / red / amber / blue pulse — none with reduced motion / grey).
+  Mapping: heard ← lag heard − published ("4 s"; "live" for the tape / options ears);
+  fresh ← filter `age_min` (stale → stopped); relevant ← judge (news) or the why-search
+  (tape / options; a filter repeat or "already explained" stops here); material ←
+  verdict ("0.6 · down"); stock ← stock step (`move_pct`, `surge_x`); options ←
+  options step ("puts +30%", "quiet", "closed", contradict → stopped; "not read yet" →
+  not reached); trade ← decision + paper (contract label, "listen only", "same move"
+  neutral, "too small" stopped). After a stop everything is not reached; a pending
+  item shows its first unread node as checking; a closed-out item with no stop
+  recorded stops at its first unread node (cut off by the close says so).
+- **Sentence** (`summary: {tone, at, text}`): "Stopped at **Stock**: The move came
+  at 12:03 PM, before the news reached us at 12:05 PM. The price rose 0.31% instead
+  of falling, so no trade." / "Confirmed in 45 s — stock and options agree. Paper
+  trade booked: 134P Dec 24 at $1.10." The move-before-heard clause uses grading
+  `first_move_at` (≥ 30 s before heard).
+- **Chart** (`chart: {t0, source, points: [[min, pct]], move_min, confirm_min}` or
+  null): % vs the last close finished before heard, at bar END times, −10…+20 min,
+  never past now. Source `bars` = the tape's cached 1-min bars (the analyst's tape,
+  else the tape listener — **no Tradier call**); after a restart `follow_ups` = the
+  grader's saved +1…+20 min prices. Markers: heard (dashed blue), move start (dotted
+  grey), confirmed (green). Null with fewer than 3 points.
+- **Earlier today** (`earlier`, ≤ 8, newest first, not the latest): rows with our
+  own words — material, a model gist (also weak ones), the tape / options ears' own
+  line ("Volume spike −0.8% on 3.1× volume"), or a repeat of one ("Same story: …").
+  X posts dropped before any read have no gist of ours and are not listed (counted in
+  "Heard today"). Each row: time, the 7-dot strip, gist · source, an outcome word
+  (Traded / Confirmed / Repeat / Weak / Not confirmed / Cut off by close / Stale /
+  Skipped / Error / Checking); a click opens its full path, sentence and chart.
+- **Legend** under the rows: Passed · Stopped here · Neutral, didn't block ·
+  Checking now · Not reached. Every circle and pill has a one-line tooltip.
+- `items` (≤ 10 material, the old shape) stays for other readers. The day theme list
+  is no longer drawn (the latest item and the rows replace it); `theme` stays in the body.
 
 ### 18.16 Stage 2 — news paper trades (owner, 2026-12-22)
 

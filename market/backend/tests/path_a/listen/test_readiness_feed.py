@@ -244,7 +244,7 @@ def test_public_watch_result_paper_line():
     p = pa.build_payload("NVDA", date(2026, 12, 22), "listening", None, [spread], [],
                          now=NOW)["watch_result"]["paper"]
     assert p == {"booked": False, "contract": "134P Dec 24", "entry": None,
-                 "reason": "spread 22.0% > 15%"}
+                 "reason": "the option spread was too wide"}
     users = _paper_row({"booked": 0, "reason": "no watchlist user holds NVDA"})
     p = pa.build_payload("NVDA", date(2026, 12, 22), "listening", None, [users], [],
                          now=NOW)["watch_result"]["paper"]

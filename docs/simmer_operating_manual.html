@@ -487,11 +487,20 @@
     </ul>
 
     <h3 id="listen-newstab">The News tab on a card</h3>
-    <p>The card's first tab. It shows today's <strong>theme</strong> and the latest items as <strong>our own short
-    gist + the source + a link</strong> to the original — headlines and post text are not reprinted. When the market
-    confirmed a move it shows the result (tier, seconds to confirm, the paper trade). States: listening, closed
-    (outside 07:00–16:00), off, not listened to, not watched. If readiness finds a credit spread worth a look, a
-    <strong>Credit spread worth a look →</strong> link jumps to the Credit readiness tab.</p>
+    <p>The card's first tab. Items show <strong>our own short gist + the source + a link</strong> to the original —
+    headlines and post text are not reprinted. Hover any circle or pill for a one-line explanation.</p>
+    <table>
+      <tr><th>Part</th><th>What it shows</th></tr>
+      <tr><td>Pills</td><td><strong>Listening</strong> (or closed until 07:00 / off) · <strong>Sources</strong> (Benzinga, X accounts, market desk, wires, SEC, volume, options flow — counts only) · <strong>Heard today</strong> material / all · <strong>Sentiment</strong> −1…+1 with ▲/▼ · <strong>Paper</strong> none / N booked.</td></tr>
+      <tr><td>Latest item</td><td>Time · source · how fast we heard it, the gist with ▲/▼, and <strong>Read at …</strong>.</td></tr>
+      <tr><td>Decision path</td><td>Seven circles: <strong>Heard → Fresh → Relevant → Material → Stock → Options → Trade</strong>, each with its figure (4&nbsp;s · 0.2&nbsp;min · new · 0.6&nbsp;·&nbsp;down · +0.31% · puts +30% · 134P Dec 24).</td></tr>
+      <tr><td>Why box</td><td>Where it stopped and why ("Stopped at <strong>Stock</strong>: the move came at 12:03 PM, before the news reached us…"), or how it was confirmed ("Confirmed in 45&nbsp;s — stock and options agree. Paper trade booked…").</td></tr>
+      <tr><td>Price around the news</td><td>% move from 10&nbsp;min before to 20&nbsp;min after it was heard. Dashed blue = heard, dotted grey = when the move began, green = confirmed. From the listeners' own price cache (after a restart: the +1…+20&nbsp;min follow-ups).</td></tr>
+      <tr><td>Earlier today</td><td>One row per item with a 7-dot strip and the outcome (Traded, Confirmed, Repeat, Weak, Not confirmed, Cut off by close, Stale). Click a row to see its full path.</td></tr>
+      <tr><td>Legend</td><td><span style="color:#22c55e">●</span> Passed · <span style="color:#ef4444">●</span> Stopped here · <span style="color:#f59e0b">●</span> Neutral, didn't block · <span style="color:#3b82f6">●</span> Checking now · <span style="color:#64748b">●</span> Not reached.</td></tr>
+    </table>
+    <p>States: listening, closed (outside 07:00–16:00), off, not listened to, not watched. If readiness finds a credit
+    spread worth a look, a <strong>Credit spread worth a look →</strong> link jumps to the Credit readiness tab.</p>
 
     <h3 id="listen-paper">News paper trades</h3>
     <table>
