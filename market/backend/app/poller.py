@@ -238,8 +238,8 @@ def _seconds_until_open(tz_name: str = "America/New_York",
     return max(0.0, delta.total_seconds())
 
 
-def _utc_iso() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+def _utc_iso(ago_sec: float = 0.0) -> str:
+    return (datetime.now(timezone.utc) - timedelta(seconds=ago_sec)).isoformat().replace("+00:00", "Z")
 
 
 def _normalize_tradier_contract(o: dict) -> dict:
@@ -389,6 +389,9 @@ async def poll_symbol(symbol: str, tradier_client, db, settings, persist: bool =
         spy_quote = quotes.get("SPY")
     else:
         quote = await tradier_client.stock_quote(symbol)
+    # The shared feed may answer with a copy a few seconds old: remember how old.
+    pulled_at = getattr(tradier_client, "pulled_at", None)
+    q_at = pulled_at("quote", symbol.upper()) if pulled_at else None
     spot = _spot_from_quote(quote)
     if not spot:
         raise RuntimeError(f"no spot price for {symbol}")
@@ -414,6 +417,9 @@ async def poll_symbol(symbol: str, tradier_client, db, settings, persist: bool =
 
     # 3. chain (returns list[dict] of raw Tradier options)
     raw = await tradier_client.options_chain(symbol, chosen_exp)
+    data_age = 0.0
+    if q_at is not None and (c_at := pulled_at("chain", symbol.upper(), chosen_exp)) is not None:
+        data_age = tradier_client.now() - min(q_at, c_at)
     if not raw:
         raise RuntimeError(f"empty chain for {symbol}@{chosen_exp}")
     contracts = [_normalize_tradier_contract(o) for o in raw if o.get("strike") is not None]
@@ -432,6 +438,7 @@ async def poll_symbol(symbol: str, tradier_client, db, settings, persist: bool =
     # pick legs against THIS (later) snapshot without re-fetching the chain.
     # Engine output itself is left math-pure (parity); this is a poller add-on.
     output["_quote_by_symbol"] = _quote_map(contracts)
+    output["_data_age"] = data_age         # _poll_all turns it into the capture time
 
     # Level Engine feed: stage the chain + quotes; _poll_all commits them to
     # PollerState together with latest_by_symbol. Nothing staged when off.
@@ -643,7 +650,7 @@ async def _poll_all(symbols: list[str], tradier_client, db, settings, persist: b
     for sym in symbols:
         try:
             out = await poll_symbol(sym, tradier_client, db, settings, persist=persist)
-            now = _utc_iso()
+            now = _utc_iso(float(out.pop("_data_age", 0.0) or 0.0))
             out["ts"] = now  # capture time, for anything rendering "as of" (matrix_snap.py)
             state.latest_by_symbol[sym] = out
             feed = state._pending_feed.pop(sym, None)

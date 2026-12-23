@@ -90,8 +90,9 @@ def _retry_after_from_headers(headers) -> float:
     expiry = headers.get("X-Ratelimit-Expiry") or headers.get("x-ratelimit-expiry")
     if expiry:
         try:
-            # Tradier sends epoch seconds. Convert to "seconds until then".
-            return max(0.0, float(expiry) - time.time())
+            # Epoch MILLISECONDS on the live API (seen 2026-12-23); seconds accepted too.
+            at = float(expiry)
+            return max(0.0, (at / 1000.0 if at > 1e11 else at) - time.time())
         except (TypeError, ValueError):
             pass
     return 0.0

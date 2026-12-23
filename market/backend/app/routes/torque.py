@@ -38,6 +38,7 @@ from ..auth import get_current_user
 from ..config import get_settings
 from ..broker_resolver import resolve_broker, resolve_client_for_uid
 from ..entitlements import ensure_tool
+from .. import market_feed
 from .. import supabase_admin
 from .. import torque_guardian as guardian
 from ..logsetup import TXN, txn
@@ -230,10 +231,12 @@ _STOP_INTERVAL = 10.0
 # enforced (the modify payload carries only a price — no symbol, no strategy).
 _CLOSE_GUARD: dict[str, dict] = {}
 
-# tiny TTL cache so analyze + build hitting within one tick share a chain fetch
-_CHAIN_CACHE: dict[str, tuple[float, float, str, list[dict]]] = {}
-_CHAIN_TTL = 2.0
-_CHAIN_FAIL: dict[str, tuple[float, int, str]] = {}   # sym -> (t, status, detail)
+# Processed copy (live spot + normalized chain), stamped with when its data was pulled.
+# The pulls themselves are shared with Matrix (app/market_feed.py). Order paths accept
+# nothing older than _CHAIN_TTL; the page's own reads (display) up to market_feed.REFRESH.
+_CHAIN_CACHE: dict[tuple, tuple[float, float, str, list[dict]]] = {}    # key: (broker url, symbol)
+_CHAIN_TTL = market_feed.EXECUTION_AGE
+_CHAIN_FAIL: dict[tuple, tuple[float, int, str]] = {}   # (broker url, symbol, display) -> (t, status, detail)
 _CHAIN_FAIL_TTL = 4.0   # brief negative cache: analyze/build/price all call _get_chain,
                         # so during a Tradier blip serve the last error for this long
                         # instead of each poll re-hitting — recovers within ~4s.
@@ -901,22 +904,45 @@ async def _strike_too_far(request, symbol: str, build: dict) -> str | None:
     return None
 
 
-async def _get_chain(client, symbol: str) -> tuple[float, str, list[dict]]:
-    """Return (spot, expiration, normalized_contracts) with a 2s TTL cache."""
+async def _get_chain(client, symbol: str, *, display: bool = False) -> tuple[float, str, list[dict]]:
+    """Return (spot, expiration, normalized_contracts), at most `_CHAIN_TTL` old —
+    or, with `display=True` (what the page shows), up to the shared feed's refresh
+    interval, which also keeps the ticker refreshing while the page is asking."""
     sym = symbol.upper()
     now = time.time()
-    hit = _CHAIN_CACHE.get(sym)
-    if hit and now - hit[0] < _CHAIN_TTL:
+    feed = market_feed.current
+    if feed is not None and not feed.serves(client):
+        feed = None                        # a user's own sandbox / production connection
+    ckey = (getattr(client, "base_url", ""), sym)
+    # A user's own connection prices its own orders: it may borrow the feed's copy while that
+    # is fresh, but a slow or limited app key must never hold up that account's stop or entry.
+    own = feed is not None and not display and not feed.is_own(client)
+    # a page's failed reads never block an order's, nor one account's another's
+    fkey = (*ckey, display, getattr(client, "token", None) if not display else None)
+    max_age = _CHAIN_TTL
+    if display and feed is not None:
+        max_age = market_feed.REFRESH
+        feed.watch(sym)
+    client = feed if feed is not None and not own else client
+    hit = _CHAIN_CACHE.get(ckey)
+    if hit and now - hit[0] < max_age:
         return hit[1], hit[2], hit[3]
     # brief negative cache: serve the last error instead of re-hitting Tradier on
     # every poll during an outage (recovers after _CHAIN_FAIL_TTL).
-    fail = _CHAIN_FAIL.get(sym)
+    fail = _CHAIN_FAIL.get(fkey)
     if fail and now - fail[0] < _CHAIN_FAIL_TTL:
         raise HTTPException(fail[1], fail[2])
     try:
-        q = await client.stock_quote(sym)
+        pulled = now
+        if own:
+            q, q_at = feed.held(max_age, "quote", sym) or (None, feed.now())
+            q = q or await client.stock_quote(sym)
+        elif feed is not None:
+            q, q_at = await feed.read_quote(sym, max_age)
+        else:
+            q = await client.stock_quote(sym)
         spot = teng._f(q.get("last") or q.get("close") or q.get("prevclose"))
-        exps = await client.option_expirations(sym)
+        exps = (feed.held_expirations(sym) if own else None) or await client.option_expirations(sym)
         cands = teng.expiration_candidates(exps)
         if not cands:
             raise HTTPException(404, f"no listed option expirations for {sym}")
@@ -925,7 +951,15 @@ async def _get_chain(client, symbol: str) -> tuple[float, str, list[dict]]:
         # the excluded AM-settled root and normalize to []; skip them.
         exp, contracts = None, []
         for cand in cands:
-            raw = await client.options_chain(sym, cand)
+            if own:
+                raw, c_at = feed.held(max_age, "chain", sym, str(cand)[:10]) or (None, feed.now())
+                raw = raw or await client.options_chain(sym, cand)
+            elif feed is not None:
+                raw, c_at = await feed.read_chain(sym, cand, max_age)
+            else:
+                raw = await client.options_chain(sym, cand)
+            if feed is not None:           # stamped with the age of the data actually used
+                pulled = time.time() - (feed.now() - min(q_at, c_at))
             rows = teng.normalize_chain(raw, sym)
             if rows:
                 exp, contracts = cand, rows
@@ -933,22 +967,22 @@ async def _get_chain(client, symbol: str) -> tuple[float, str, list[dict]]:
         if not contracts:
             raise HTTPException(404, f"no tradeable option chain for {sym} in {cands}")
     except HTTPException as e:
-        _CHAIN_FAIL[sym] = (now, e.status_code, e.detail if isinstance(e.detail, str) else str(e.detail))
+        _CHAIN_FAIL[fkey] = (now, e.status_code, e.detail if isinstance(e.detail, str) else str(e.detail))
         raise
     except Exception as e:
         msg = f"Tradier chain fetch failed for {sym}: {e}"
-        _CHAIN_FAIL[sym] = (now, 502, msg)
+        _CHAIN_FAIL[fkey] = (now, 502, msg)
         raise HTTPException(502, msg)
     # Spot: the CURRENT price (see _live_spot) — never a stale `last` / prior
     # close. No fresh price at all → refuse rather than build strikes off a guess.
     spot, source = await _live_spot(client, sym, q or {}, contracts)
     if not spot:
         msg = f"no fresh price for {sym} (quote, time & sales and option parity all stale)"
-        _CHAIN_FAIL[sym] = (now, 503, msg)
+        _CHAIN_FAIL[fkey] = (now, 503, msg)
         raise HTTPException(503, msg)
     _SPOT_SOURCE[sym] = source
-    _CHAIN_CACHE[sym] = (now, spot, exp, contracts)
-    _CHAIN_FAIL.pop(sym, None)   # recovered — drop any stale negative-cache entry
+    _CHAIN_CACHE[ckey] = (pulled, spot, exp, contracts)
+    _CHAIN_FAIL.pop(fkey, None)   # recovered — drop any stale negative-cache entry
     return spot, exp, contracts
 
 
@@ -1055,7 +1089,8 @@ async def torque_clock(request: Request):
 @router.get("/torque/analyze/{symbol}", dependencies=_GATE)
 async def torque_analyze(symbol: str, request: Request):
     client = _client(request)
-    spot, exp, contracts = await _get_chain(client, symbol)
+    symbol = _require_tradeable_ticker(symbol)
+    spot, exp, contracts = await _get_chain(client, symbol, display=True)
     result = teng.analyze(spot, contracts)
     result["symbol"] = symbol.upper()
     result["expiration"] = exp
@@ -1089,6 +1124,7 @@ class BuildRequest(BaseModel):
     adjustments: dict[str, int] = Field(default_factory=dict)
     anchor_spot: float | None = None   # Lock Strikes: derive strikes from this frozen spot instead of live
     first_otm: bool = False            # Reflex: single legs take the first out-of-the-money strike
+    _for_order: bool = PrivateAttr(default=False)   # built to place an order now: execution-fresh prices
 
 
 @router.post("/torque/build", dependencies=_GATE)
@@ -1097,7 +1133,7 @@ async def torque_build(req: BuildRequest, request: Request):
     if req.strategy not in tcfg.STRATEGY_DEFS:
         raise HTTPException(400, f"unknown strategy {req.strategy!r}")
     client = _client(request)
-    spot, exp, contracts = await _get_chain(client, req.symbol)
+    spot, exp, contracts = await _get_chain(client, req.symbol, display=not req._for_order)
     # Lock Strikes: when the client sends a frozen anchor spot, derive the strikes
     # from THAT (so they stop re-centering as price moves). Prices still come from
     # the live chain below, so premiums keep updating for the locked strikes.
@@ -1161,7 +1197,7 @@ async def torque_price(req: PriceRequest, request: Request):
     if not sym:
         raise HTTPException(400, "cannot determine underlying for pricing")
     sym = _require_tradeable_ticker(sym)
-    _, _, contracts = await _get_chain(client, sym)
+    _, _, contracts = await _get_chain(client, sym, display=True)
     px = {c["symbol"]: c for c in contracts if c.get("symbol")}
     out = teng.price_structure(req.legs, px)
 
@@ -3018,7 +3054,9 @@ async def _reflex_signal_after_claim(payload: ReflexSignalPayload, request: Requ
         return {"ok": True, "accepted": False, "reason": "no accounts entitled to Reflex (news-reactor)"}
 
     try:
-        build = await torque_build(BuildRequest(symbol=symbol, strategy=strategy, first_otm=True), request)
+        breq = BuildRequest(symbol=symbol, strategy=strategy, first_otm=True)
+        breq._for_order = True
+        build = await torque_build(breq, request)
     except HTTPException as e:
         return {"ok": True, "accepted": False, "reason": f"build failed: {e.detail}"}
     if build.get("missing_legs"):

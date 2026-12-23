@@ -549,8 +549,8 @@ function App(){
   // current spot (keeping any manual ±steps in adj) and returns fresh net
   // bid/mid/ask, so spot, strikes, and prices all move together and stay in
   // sync with the chain. Paused while confirming or placing so strikes don't
-  // shift under the user. The chain itself is cached 2s server-side, so this
-  // is at most one fetch per tick.
+  // shift under the user. This never calls the broker by itself: the backend
+  // refreshes each open ticker once every 5s for all tabs and Matrix together.
   useEffect(()=>{
     if(!ticker||!strategy||confirm||placing||!mktOpen)return;let live=true;
     const t=setInterval(()=>{if(live)doBuild()},3000);
@@ -680,6 +680,10 @@ function App(){
       .then(r=>setReflexExec(!!r.reflex_enabled))
       .catch(e=>{setReflexExec(!n);setErr('Reflex switch not saved: '+e.message);})
       .finally(()=>setReflexExecBusy(false));};
+  // Orders poll: every 3s while anything is working or being watched, else every 10s
+  // (the broker call limit). A new Reflex signal refreshes it at once.
+  const ordersLive=!!(orders&&((orders.orders||[]).length||(orders.watchers||[]).length));
+  const [signalTick,setSignalTick]=useState(0);
   const seenSignals=useRef(null);   // null until primed — no alert for signals already there at load
   useEffect(()=>{let live=true;
     const run=()=>j('/torque/signals').then(r=>{
@@ -695,7 +699,7 @@ function App(){
           setLastSignal({...x,kind:'nudge'});return;}
         const kind=String(x.state||'').toLowerCase()==='cancel'||x.outcome==='cancel_processed'?'cancel'
           :x.outcome==='placed'?'accepted':'refused';
-        setLastSignal({...x,kind});
+        setLastSignal({...x,kind});setSignalTick(t=>t+1);
         if(soundOn){playAlert(kind);notifySignal(x,kind);}   // the switch silences both
       });
     }).catch(()=>{});
@@ -718,8 +722,8 @@ function App(){
     }).catch(()=>{});
     run();
     if(!sessionLive)return()=>{live=false};
-    const t=setInterval(run,4000);return()=>{live=false;clearInterval(t)};
-  },[sessionLive,focusTick]);
+    const t=setInterval(run,ordersLive?3000:10000);return()=>{live=false;clearInterval(t)};
+  },[sessionLive,focusTick,ordersLive,signalTick]);
   const refreshOrders=()=>j('/torque/orders').then(setOrders).catch(()=>{});
 
   const cancelOrder=(id)=>{setPlacing(true);

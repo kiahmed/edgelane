@@ -474,7 +474,7 @@ profit-target closes), newest-first. Each row's **limit price is click-to-edit**
 **auto-close watcher** strip shows the armed close while its entry is still
 filling ("auto-close armed — waiting for entry N to fill → ~$X GTC"); once the
 close order is actually placed it becomes a working order in the table. Polls
-`/torque/orders` every ~4s; a **busy cursor** shows during any place/modify/
+`/torque/orders` every 3s while an order or watcher is live (10s otherwise); a **busy cursor** shows during any place/modify/
 cancel.
 
 **Past Orders** — **account-wide**, newest first: every **Torque-tagged** order on
@@ -1092,6 +1092,31 @@ latency to the actual trading logic). What's built on top is a
   with outcome/reason, deleted ≥24h after `received_at`; `torque_guarded_positions`
   → deleted when the position closes. The purge runs only on an open→closed edge
   the poller observes: a backend down at the close skips that day's purge.
+
+## Shared market data
+
+Matrix's poller and Torque read prices, expirations and chains through one
+`MarketFeed` (`app/market_feed.py`), so a ticker both need is pulled once.
+
+- **One clock per ticker.** A copy younger than the reader's `max_age` is handed out;
+  otherwise the ticker is pulled then, restarting its clock for everyone.
+- **Rhythm.** A ticker on a Torque page refreshes every 5s (`REFRESH`) while the page keeps
+  asking; when the last tab closes it stops. Matrix keeps its own 15s loop and uses the
+  copy if it is under 5s old. The page still asks the backend every 3s (no broker call).
+- **Calls per pull:** one chain per ticker, one quotes call for all tickers in use.
+  Expirations are read once a day.
+- **Order paths** (Reflex builds, step-ups, holds, stop exits, the DJX spread check) accept
+  nothing older than 2s (`EXECUTION_AGE`), join a pull already on its way only for its first
+  0.5s (`ORDER_JOIN`), and ask for their own symbol alone.
+- **A user's own Tradier connection prices its own orders and stops.** It may borrow the feed's
+  copy while that is under 2s old, but never waits on, or fails with, the app's key.
+- **Matrix's capture time** is when its data was pulled, not when the poll finished.
+- **A manual order sends the limit price shown on the page**, at most about 8s old
+  (5s data + 3s page tick) and frozen while the confirm box is open.
+- **Limit reached (429 / "Quota Violation"):** page and Matrix reads pause up to 60s and show
+  an error, never an old price; order paths still try.
+- Orders, positions and the guardian stay on the raw client. Simmer has its own watcher in
+  its own container.
 
 ## Branding & assets
 

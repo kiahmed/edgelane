@@ -86,7 +86,7 @@ async def lifespan(app: FastAPI):
             raise RuntimeError("EDGELANE_ROLE=simmer needs MATRIX_DECISION_SOURCE=levels "
                                "(engine mode keeps Matrix's bias in the core process)")
     poll_task = eval_task = simmer_task = path_a_task = None
-    ticker_setup_task = simmer_setup_task = guardian_task = quotes_task = None
+    ticker_setup_task = simmer_setup_task = guardian_task = quotes_task = feed_task = None
     log.info("  symbols=%s  poll=%ss  env=%s",
              settings.symbols, settings.poll_interval_sec, settings.tradier_env)
     log.info("  db=%s", settings.db_path_expanded)
@@ -180,8 +180,14 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             log.warning("  torque watcher resume failed: %s", e)
 
+        # Matrix and Torque read prices and chains through one feed, so a ticker both
+        # need is pulled once (app/market_feed.py). Orders stay on the raw client.
+        from . import market_feed
+        market_feed.current = market_feed.MarketFeed(client)
+        feed_task = asyncio.create_task(market_feed.current.run(), name="edgelane.market_feed")
+
         poll_task = asyncio.create_task(
-            poll_loop(client, db, runtime_settings),
+            poll_loop(market_feed.current, db, runtime_settings),
             name="edgelane.poll_loop",
         )
         app.state.poll_task = poll_task
@@ -255,9 +261,9 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         log.info("EdgeLane MARKET shutting down")
-        for t in [x for x in (poll_task, eval_task, simmer_task, ticker_setup_task, simmer_setup_task, guardian_task, path_a_task, quotes_task) if x]:
+        for t in [x for x in (poll_task, eval_task, simmer_task, ticker_setup_task, simmer_setup_task, guardian_task, path_a_task, quotes_task, feed_task) if x]:
             t.cancel()
-        for t in [x for x in (poll_task, eval_task, simmer_task, ticker_setup_task, simmer_setup_task, guardian_task, path_a_task, quotes_task) if x]:
+        for t in [x for x in (poll_task, eval_task, simmer_task, ticker_setup_task, simmer_setup_task, guardian_task, path_a_task, quotes_task, feed_task) if x]:
             try:
                 await t
             except (asyncio.CancelledError, Exception):
@@ -269,6 +275,7 @@ async def lifespan(app: FastAPI):
         # transition re-fires cleanly), but losing one on every deploy restart
         # is avoidable.
         if core:
+            market_feed.current = None
             try:
                 from . import matrix_signals
                 await matrix_signals.drain(timeout=5.0)

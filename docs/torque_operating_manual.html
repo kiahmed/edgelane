@@ -843,7 +843,8 @@ format, symbols, and buying power without placing anything.</p>
 newest-first. Each row's limit price is <strong>click-to-edit</strong> (Enter or ✓ submits a
 modify), and has a <strong>cancel</strong> button. An auto-close watcher strip shows an armed close
 still waiting on its entry to fill; once the close is actually placed it becomes a normal working
-order in the table. Polls every ~4s. A price you edit snaps to the ticker's price step, the same
+order in the table. Refreshes every 3s while an order is working or being watched, every 10s
+otherwise, and at once after you place, edit or cancel. A price you edit snaps to the ticker's price step, the same
 as the Limit Price field.</p>
 <p><strong>Bracket status.</strong> A single-leg order with a profit target is one bracket (entry +
 profit target + stop). Its status shows what's actually live: <code>pending</code> (entry not
