@@ -2,7 +2,7 @@
 public fields only, entity decoding, the store fallback and the 15 s cache."""
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -321,7 +321,13 @@ def test_mounted_on_the_listen_router():
     reads the service from app.state."""
     app = FastAPI()
     app.include_router(api.router)
-    app.state.path_a_listen = FakeService(store=FakeStore([row()]))
+    # this route reads the real clock: the row is dated today, not the fixed test day
+    from zoneinfo import ZoneInfo
+    now = datetime.now(timezone.utc)
+    heard = (now - timedelta(minutes=1)).isoformat()
+    today = row(day=now.astimezone(ZoneInfo("America/New_York")).date().isoformat(),
+                published_at=heard, heard_at=heard)
+    app.state.path_a_listen = FakeService(store=FakeStore([today]))
     app.dependency_overrides[get_current_user] = lambda: {"auth": "admin"}
     r = TestClient(app).get(URL.format("NVDA"))
     assert r.status_code == 200 and r.json()["has_news"] is True

@@ -31,6 +31,7 @@ CLOSEOUT_STAGE = "listen_closeout"
 SETTINGS_TABLE = "simmer_engine_settings"
 EXCLUDE_SECTION = "path_a_listen_exclude"
 MAX_LIST = 500
+KEEP_DAYS = 90                    # the listeners' history (owner, 2026-12-23)
 PAGE = 1000                      # Supabase's per-response row cap
 MAX_PAGES = 50
 
@@ -141,6 +142,23 @@ class ListenStore:
         return bool(await self._guard("set_source_check", lambda: self._c.update_rows(
             SOURCES, {"ticker": _eq(ticker.upper()), "platform": _eq(platform),
                       "handle": _eq(handle)}, values), False))
+
+    async def roll_off(self, keep_days: int = KEEP_DAYS) -> Optional[int]:
+        """The rolling clean-up of the listeners' history (``pa_roll_off``, 0057): rows
+        older than ``keep_days`` leave pa_listen_items, pa_llm_calls, pa_runs,
+        pa_signals, pa_events, pa_grades and the *closed* pa_paper_trades. Settings and
+        sources are never touched. Never under 7 days. Returns how many rows went
+        (None = the call failed)."""
+        res = await self._guard("roll_off", lambda: self._c._rpc(
+            "pa_roll_off", {"keep_days": max(7, int(keep_days))}), None)
+        if isinstance(res, list):
+            res = res[0] if res else None
+            if isinstance(res, dict):
+                res = next(iter(res.values()), None)
+        try:
+            return int(res) if res is not None else None
+        except (TypeError, ValueError):
+            return None
 
     async def listen_spend_since(self, ts: datetime) -> Optional[float]:
         """Sum of pa_llm_calls.cost_usd for stages ``listen_%`` since ``ts`` (seeds the

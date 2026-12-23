@@ -83,6 +83,7 @@ MAX_TICKERS = 60
 RESTART_BACKOFF_S = (5.0, 15.0, 30.0, 60.0, 120.0)
 EXITS_KEY = "exits:paper"           # the news paper trades' exits loop (runs while the lease is held)
 CLOSEOUT_RETRY_S = 60.0
+ROLL_OFF_MAX_S = 60.0             # the 90-day clean-up call
 ARCHIVE_CLOSE_MAX_S = 300.0       # the closeout's last minute-data write, in all
 SESSION_ENDED = "session ended — not confirmed inside the listening window"
 SESSION_CUT = ("session ended — cut off by the close (heard within the confirm window "
@@ -290,6 +291,8 @@ class ListenService:
         self.sources: list[SourceRow] = []
         self.targets = Targets()
         self._archive_closed: Optional[date] = None   # the day whose last minute-data write ran
+        self._rolled_off: Optional[date] = None       # the day the 90-day clean-up last ran
+        self.last_roll_off: Optional[dict] = None
         self.analysts: dict[str, Any] = {}
         self.dropped_unrouted = 0
         self.dropped_unknown = 0
@@ -1054,6 +1057,7 @@ class ListenService:
                     # (a stop between the closeout's save and its last minute-data
                     # write lands here on the restart — review batch 15, LOW 3)
                     await self._archive_close(day)
+                    await self._roll_off_history(day)
                     await self._end_day_memory()
                 return True
             return False
@@ -1114,6 +1118,7 @@ class ListenService:
         # 4. the day's minute data is written out, then nothing carries to the next day
         if live:
             await self._archive_close(day)
+            await self._roll_off_history(day)
             await self._end_day_memory()
         oc = summary.get("outcomes") or {}
         log.info("path_a.listen: closeout %s — %d items, %d would_trade, %d unconfirmed "
@@ -1262,6 +1267,27 @@ class ListenService:
         except Exception as e:                                    # noqa: BLE001
             self._err("archive", e)
 
+    async def _roll_off_history(self, day: date) -> None:
+        """The 90-day clean-up of the listeners' history (owner, 2026-12-23), once per
+        ET day after the closeout. The minute data has its own (``_archive_close``).
+        Never raises; a failed run is tried again at the next closeout."""
+        roll = getattr(self.store, "roll_off", None)
+        if roll is None or self._rolled_off == day:
+            return
+        self._rolled_off = day
+        try:
+            n = await asyncio.wait_for(roll(), ROLL_OFF_MAX_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                                    # noqa: BLE001
+            self._err("roll_off", e)
+            n = None
+        self.last_roll_off = {"day": day.isoformat(), "deleted": n, "ok": n is not None}
+        if n is None:
+            log.warning("path_a.listen: the 90-day clean-up did not run for %s", day.isoformat())
+        elif n:
+            log.info("path_a.listen: the 90-day clean-up removed %d old rows", n)
+
     def _archive_health(self) -> Optional[dict]:
         arch = self.parts.archive
         try:
@@ -1377,6 +1403,7 @@ class ListenService:
                 "desk": self.desk_snapshot(),
                 "paper": self._paper_health(),
                 "minute_data": self._archive_health(),
+                "history_roll_off": self.last_roll_off,
                 "errors": dict(self.errors)}
 
     def _paper_health(self) -> Optional[dict]:

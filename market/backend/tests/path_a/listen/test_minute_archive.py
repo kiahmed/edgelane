@@ -286,3 +286,61 @@ async def test_the_closeouts_last_write_runs_once_and_is_bounded(monkeypatch):
     await sv._archive_close(DAY + timedelta(days=1))
     assert arch.calls == 2
     await sv.shutdown()
+
+
+async def test_the_90_day_clean_up_runs_once_a_day_after_the_closeout(monkeypatch):
+    """Owner, 2026-12-23: switch the listeners' 90-day clean-up on."""
+    import asyncio
+    from app.path_a.listen import service as SV
+    from app.path_a.listen.store import KEEP_DAYS, ListenStore
+    from tests.path_a.listen.test_desk import svc
+
+    class Client:
+        def __init__(self, out):
+            self.out, self.calls = out, []
+
+        async def _rpc(self, fn, payload):
+            self.calls.append((fn, payload))
+            if isinstance(self.out, Exception):
+                raise self.out
+            return self.out
+    c = Client(41)
+    assert await ListenStore(c).roll_off() == 41 and KEEP_DAYS == 90
+    assert c.calls == [("pa_roll_off", {"keep_days": 90})]
+    assert await ListenStore(Client([{"pa_roll_off": 3}])).roll_off() == 3
+    assert await ListenStore(Client(None)).roll_off() is None
+    assert await ListenStore(Client(RuntimeError("x"))).roll_off() is None
+    low = Client(0)
+    await ListenStore(low).roll_off(keep_days=1)              # never under a week
+    assert low.calls[0][1] == {"keep_days": 7}
+
+    sv, _, _, _ = svc()
+    runs = []
+
+    async def roll():
+        runs.append(1)
+        return 5
+    sv.store.roll_off = roll
+    await sv._roll_off_history(DAY)
+    await sv._roll_off_history(DAY)                           # the same day: once
+    assert len(runs) == 1
+    assert sv.snapshot()["history_roll_off"] == {"day": "2026-12-22", "deleted": 5, "ok": True}
+    await sv._roll_off_history(DAY + timedelta(days=1))
+    assert len(runs) == 2
+
+    async def slow():
+        await asyncio.sleep(5)
+    monkeypatch.setattr(SV, "ROLL_OFF_MAX_S", 0.05)
+    sv.store.roll_off = slow
+    await sv._roll_off_history(DAY + timedelta(days=2))       # bounded, never raises
+    assert sv.last_roll_off["ok"] is False and sv.errors.get("roll_off")
+    await sv.shutdown()
+
+
+def test_the_closeout_calls_the_clean_up_only_for_a_live_day():
+    import inspect
+    from app.path_a.listen.service import ListenService
+    src = inspect.getsource(ListenService.closeout)
+    assert src.count("await self._roll_off_history(day)") == 2
+    for part in src.split("await self._roll_off_history(day)")[:2]:
+        assert "if live:" in part

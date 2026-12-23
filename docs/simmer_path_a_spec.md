@@ -1619,6 +1619,14 @@ restart never shortens a saved row (the saved row is merged first). Kept **90 da
 module deletes older rows itself once a day (`roll_off`); it is not part of `pa_roll_off`
 or the paper account's roll-off. Health: `snapshot()["minute_data"]`. Market data only.
 
+**90-day clean-up of the listeners' history** (owner, 2026-12-23; switched on — the
+function existed since 0055/0057 but nothing called it). Once per ET day, after a live
+day's closeout, `ListenService._roll_off_history` calls `ListenStore.roll_off` →
+`pa_roll_off(90)`: rows older than 90 days leave `pa_listen_items`, `pa_llm_calls`,
+`pa_runs`, `pa_signals`, `pa_events`, `pa_grades` and the *closed* `pa_paper_trades`.
+Open trades, settings, sources and accounts are never touched; never under 7 days. A
+failed run is tried again at the next closeout. Health: `snapshot()["history_roll_off"]`.
+
 **Day report.** A volume move that never got a reason is not news we heard:
 `grading.volume_watch_kind` keeps those rows out of the material count, the heard-fast
 share and the `unconfirmed` count, and reports them apart as `volume_watch`
