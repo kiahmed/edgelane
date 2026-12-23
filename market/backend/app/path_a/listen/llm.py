@@ -95,6 +95,9 @@ REASONING = {"effort": "low", "exclude": True}
 FREE_CHUNK = 3                       # models per OpenRouter request (fallback array)
 FREE_COOLOFF_S = 60.0
 FREE_DAILY_COOLOFF_S = 3600.0        # the account's free-per-day quota is used up
+#: The free models answered nothing usable (slow, failing or unreadable): they are left
+#: alone this long, so the next items do not each wait out the timeout first.
+FREE_DOWN_COOLOFF_S = 300.0
 MAX_CONCURRENT = 4
 MAX_GIST_WORDS = 20
 EVENT_TYPES = frozenset(e.value for e in EventType)
@@ -289,6 +292,16 @@ class _FreeBusy(Exception):
     """Every free chunk was rate-limited (internal: the judge escalates)."""
 
 
+class _FreeDown(_FreeBusy):
+    """No free chunk gave an answer — a timeout / 5xx / unreadable reply, not a quota
+    answer. ``err`` is the last chunk's error. Callers with Gemini hand the call to
+    it; it never moves a call to the paid OpenRouter tier."""
+
+    def __init__(self, err: str):
+        super().__init__(err)
+        self.err = err
+
+
 def chunks(models: Sequence[str], n: int = FREE_CHUNK) -> list[list[str]]:
     ms = [m for m in models if m]
     return [ms[i:i + n] for i in range(0, len(ms), n)] or [[]]
@@ -338,6 +351,9 @@ class TieredLLM:
         self._calls_day: Optional[date] = None
         self.calls_today = 0
         self.errors = 0
+        self._free_down_until = 0.0        # resting after an outage (not a quota answer)
+        self.free_down = 0                 # times no free model gave a usable answer
+        self.last_free_error: Optional[str] = None
         # health (owner review 2026-12-22: the page showed "LLM ?"): which backend
         # answered last, and when the paid OpenRouter tier last refused the account
         self.last_ok: Optional[str] = None          # "free" | "paid" | "gemini"
@@ -398,6 +414,15 @@ class TieredLLM:
 
     def _cool_free(self, seconds: float) -> None:
         self._free_busy_until = max(self._free_busy_until, self._mono() + seconds)
+
+    def _rest_free(self) -> None:
+        """The free models did not answer and Gemini just did: leave them alone for
+        ``FREE_DOWN_COOLOFF_S``, so the next items do not each wait out the timeout
+        first. Only ever called after a Gemini answer — when Gemini cannot answer
+        (cap reached, spend not seeded, failing) every item still asks the free
+        models (review 2026-12-23, MED)."""
+        self._free_down_until = self._mono() + FREE_DOWN_COOLOFF_S
+        self._cool_free(FREE_DOWN_COOLOFF_S)
 
     @staticmethod
     def _prompt_tokens(*texts: str) -> int:
@@ -569,11 +594,11 @@ class TieredLLM:
                                        ticker=ticker, stage=stage, priority=priority,
                                        timeout=timeout or s.llm.paid_timeout_s,
                                        max_tokens=max_tokens)
-        if self.free_busy():
-            raise _FreeBusy()
         cost_sum = 0.0
         last_err: Optional[str] = None
         for group in chunks(s.llm.free_models):
+            if self.free_busy():                  # also set while this call was waiting
+                raise _FreeBusy()
             try:
                 r, err, cost = await self._or_once(
                     "free", group, system, user, ticker=ticker, stage=stage,
@@ -585,12 +610,19 @@ class TieredLLM:
                     raise _FreeBusy() from None
                 continue                          # this chunk is rate-limited: next one
             cost_sum += cost
-            if r is None and err and not _FATAL_FREE.search(err):
+            if r is None and err and err != CLOSED and not _FATAL_FREE.search(err):
                 last_err = err                    # timeout / 5xx: the next chunk may answer
                 continue
             return r, err, cost_sum
         if last_err is not None:
-            return None, last_err, cost_sum
+            # No chunk answered (a timeout / 5xx / unreadable reply, not a quota
+            # answer). The free tier is a saving, never the reason a call goes
+            # unanswered (2026-12-23: its models timed out all morning and 19 news
+            # items ended "error" unjudged): callers hand the call to Gemini, and rest
+            # the free tier once Gemini has answered (``_rest_free``).
+            self.free_down += 1
+            self.last_free_error = last_err
+            raise _FreeDown(last_err)
         self._cool_free(FREE_COOLOFF_S)
         raise _FreeBusy()
 
@@ -688,19 +720,32 @@ class TieredLLM:
                 return await self._gemini_verdict("judge", system, user, ticker=ticker,
                                                   stage="listen_judge", priority="normal",
                                                   t0=t0)
+            down = False                          # the free models did not answer at all
             try:
                 r, err, cost = await self._or_raw("free", system, user, ticker=ticker,
                                                   stage="listen_judge", priority="normal")
-                return self._to_verdict("judge", r.text if r else None, r.model if r else "",
-                                        "free", err, cost, t0)
+                v, step = self._to_verdict("judge", r.text if r else None,
+                                           r.model if r else "", "free", err, cost, t0)
+                if v is not None or err == CLOSED or self.gemini is None:
+                    return v, step
+                # an account error or an answer that cannot be read: Gemini judges it
+            except _FreeDown as e:
+                if self.gemini is None:           # nothing else to ask: a failed step,
+                    return self._to_verdict(      # never the paid tier (review LOW 10)
+                        "judge", None, "", "free", e.err, 0.0, t0)
+                down = True
             except _FreeBusy:
                 pass
-            # every free model busy → Gemini direct (free-vs-paid comparison,
-            # 2026-12-22); the OpenRouter paid tier only when there is no Gemini
+            # no usable free answer → Gemini direct (free-vs-paid comparison,
+            # 2026-12-22). The OpenRouter paid tier only when every free model is
+            # rate-limited and there is no Gemini.
             if self.gemini is not None:
-                return await self._gemini_verdict("judge", system, user, ticker=ticker,
-                                                  stage="listen_judge_escalated",
-                                                  priority="normal", t0=t0)
+                v, step = await self._gemini_verdict("judge", system, user, ticker=ticker,
+                                                     stage="listen_judge_escalated",
+                                                     priority="normal", t0=t0)
+                if down and v is not None:
+                    self._rest_free()
+                return v, step
             r, err, cost = await self._or_raw("paid", system, user, ticker=ticker,
                                               stage="listen_judge_escalated", priority="normal")
             if err == "cost cap":
@@ -764,6 +809,8 @@ class TieredLLM:
                                            timeout=max(s.llm.free_timeout_s,
                                                        s.llm.paid_timeout_s),
                                            max_tokens=max_tokens)
+        except _FreeDown as e:
+            return None, e.err, ""
         except _FreeBusy:
             return None, "free tier busy", ""
         except Exception as e:                                    # noqa: BLE001
@@ -787,12 +834,16 @@ class TieredLLM:
                                                 priority="low", max_tokens=max_tokens)
         if data is not None:
             return data, None, model, "free", 0.0
-        if err in ("no openrouter key", "free tier busy") and self.gemini is not None:
+        # any free-tier miss (no key, busy, slow, failing, an unreadable answer) —
+        # the triage is still done; only our own closed window ends it here
+        if err != CLOSED and self.gemini is not None:
             raw, gerr, cost, gmodel = await self._gemini_extract(
                 f"{system}\n\n{user}", schema, ticker=ticker, stage=stage, priority="low")
             if gerr is None and isinstance(raw, str):
                 raw = decode_json(raw)          # Gemini's extract hands back JSON text
             if gerr is None and isinstance(raw, dict):
+                if err and err.startswith("free tier error") and not _FATAL_FREE.search(err):
+                    self._rest_free()             # an outage, and Gemini answered
                 return raw, None, gmodel, "gemini", cost
             return None, gerr or "bad llm output", gmodel, "gemini", cost
         return None, err, model, "free", 0.0
@@ -961,6 +1012,8 @@ class TieredLLM:
         if self.gemini is not None and (not self.openrouter.has_key or self.free_busy()
                                         or self.last_fallback):
             why = ("no OpenRouter key" if not self.openrouter.has_key else
+                   f"free models not answering ({self.last_free_error or 'no answer'})"
+                   if t < self._free_down_until else
                    "free tier busy / out of today's quota" if self.free_busy() else
                    "OpenRouter paid answered the verdict (Gemini failed)"
                    if self.last_ok == "paid" else
@@ -987,6 +1040,7 @@ class TieredLLM:
                                                            tz=timezone.utc).isoformat()
                                     if busy > 0 else None),
                 "calls_today": self.calls_today if self._calls_day == to_et(now).date() else 0,
+                "free_down": self.free_down, "last_free_error": self.last_free_error,
                 "errors": self.errors}
 
 

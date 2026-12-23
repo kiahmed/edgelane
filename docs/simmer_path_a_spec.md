@@ -1627,6 +1627,18 @@ day's closeout, `ListenService._roll_off_history` calls `ListenStore.roll_off` �
 Open trades, settings, sources and accounts are never touched; never under 7 days. A
 failed run is tried again at the next closeout. Health: `snapshot()["history_roll_off"]`.
 
+**A slow free model never leaves an item unjudged** (2026-12-23: the free models timed
+out all morning — a timeout was returned as a failed step, only a rate limit was handed
+on — and 19 news items ended `error`). When no free chunk gives an answer (timeout, 5xx,
+unreadable reply) `TieredLLM._or_raw` raises `_FreeDown`: the judge and the desk triage
+hand the call to Gemini (under the daily cap), and once Gemini has answered the free
+tier is left alone for `FREE_DOWN_COOLOFF_S` (5 min) so the next items do not each wait
+out the timeout first (never when Gemini could not answer, e.g. the cap is reached).
+An account error or an unparseable judge answer goes to Gemini the same way. It never
+moves a call to the paid OpenRouter tier, and with no Gemini configured the step fails
+as before. A closed listening window is never handed on. Health: `llm.free_down`,
+`llm.last_free_error`.
+
 **A watchlist change is followed right away** (owner, 2026-12-23: a ticker added on the
 dashboard was not on the Listeners page until a refresh). The service re-reads the
 watchlist every `refresh_s` (60 s), so a new ticker could take over a minute to be

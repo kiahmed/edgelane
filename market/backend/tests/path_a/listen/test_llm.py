@@ -1,6 +1,8 @@
 """TieredLLM (listen/llm.py): OpenRouter tiers, Gemini fallback, cap, why. Hermetic."""
 from __future__ import annotations
 
+import asyncio
+
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -454,3 +456,108 @@ async def test_judge_free_busy_goes_to_gemini_not_openrouter_paid():
     assert len(post.bodies) == 2                          # the two free chunks only
     assert all(m.endswith(":free") or m == "openrouter/free"
                for b in post.bodies for m in b["models"])
+
+
+# ------------- 2026-12-23: the free models timed out all morning; 19 items went unjudged --
+
+def _slow(gemini=None, s=None):
+    """Every free request hangs past its timeout."""
+    return make([(0, httpx.ReadTimeout("slow")) for _ in range(8)], gemini=gemini, s=s)
+
+
+async def test_free_timeout_is_judged_by_gemini_and_the_free_tier_rests():
+    llm, post, _ = _slow(gemini=_gem(GOOD))
+    v, step = await llm.judge("RKLB", "Rocket Lab", item(), [], NOW)
+    assert v and v.tier == "gemini" and step.ok
+    n = len(post.bodies)
+    assert n >= 1 and llm.free_busy() and llm.health()["free_down"] == 1
+    assert "timeout" in llm.health()["last_free_error"]
+    assert "free models not answering (free tier error: timeout)" in llm.state()[1]
+    # the next item does not wait out the timeout first
+    v2, step2 = await llm.judge("RKLB", "Rocket Lab", item(), [], NOW)
+    assert v2 and v2.tier == "gemini" and len(post.bodies) == n
+
+
+async def test_free_5xx_and_unreadable_answers_are_judged_by_gemini():
+    llm, post, _ = make([(500, "boom"), (500, "boom")], gemini=_gem(GOOD))
+    v, step = await llm.judge("RKLB", "Rocket Lab", item(), [], NOW)
+    assert v and v.tier == "gemini" and len(post.bodies) == 2
+    llm, post, _ = make([ok("I think it's good news")], gemini=_gem(GOOD))
+    v, step = await llm.judge("RKLB", "Rocket Lab", item(), [], NOW)
+    assert v and v.tier == "gemini"
+    llm, post, _ = make([(401, "bad key")], gemini=_gem(GOOD))
+    v, step = await llm.judge("RKLB", "Rocket Lab", item(), [], NOW)
+    assert v and v.tier == "gemini" and len(post.bodies) == 1
+
+
+async def test_free_timeout_without_gemini_is_a_failed_step_never_the_paid_tier():
+    llm, post, _ = _slow()
+    v, step = await llm.judge("RKLB", "Rocket Lab", item(), [], NOW)
+    assert v is None and step.ok is False and step.reason == "free tier error: timeout"
+    assert all(m.endswith(":free") or m == "openrouter/free"
+               for b in post.bodies for m in b["models"])
+    assert not llm.free_busy()                      # nobody else to ask: keep trying
+
+
+async def test_a_closed_window_is_not_handed_to_gemini():
+    gem = _gem(GOOD)
+    llm, post, _ = make([ok(GOOD)], gemini=gem)
+    llm._window_open = lambda: False
+    v, step = await llm.judge("RKLB", "Rocket Lab", item(), [], NOW)
+    assert v is None and step.reason == "listening window closed" and not post.bodies
+
+
+async def test_desk_triage_goes_to_gemini_when_the_free_tier_is_slow():
+    llm, post, _ = _slow(gemini=_gem({"tickers": ["NVDA"]}))
+    data, err, model, tier, _ = await llm.desk_json("*", "sys", "user", {"type": "object"},
+                                                    stage="listen_desk")
+    assert data == {"tickers": ["NVDA"]} and err is None and tier == "gemini"
+    # the source map's free call still reports the free tier's own error
+    llm2, _, _ = _slow()
+    d, err2, _ = await llm2.free_json("RKLB", "sys", "user", stage="listen_source_map")
+    assert d is None and err2 == "free tier error: timeout"
+
+
+async def test_the_free_tier_rests_only_after_gemini_actually_answered():
+    """Review 2026-12-23, MED: with Gemini unable to answer (the cap is used up) a
+    slow free call must not stop the next items from asking the free models."""
+    slow = (0, httpx.ReadTimeout("slow"))
+    llm, post, _ = make([slow, slow, ok(GOOD)], gemini=_gem(GOOD),
+                        s=settings(daily_cap_usd=1.0))
+    llm.seed_spend(1.0)                                       # the cap is reached
+    v, step = await llm.judge("RKLB", "Rocket Lab", item(), [], NOW)
+    assert v is None and step.reason == "cost cap" and not llm.free_busy()
+    v2, step2 = await llm.judge("RKLB", "Rocket Lab", item(), [], NOW)
+    assert v2 is not None and v2.tier == "free" and len(post.bodies) == 3
+
+
+async def test_a_window_that_closes_between_chunks_is_not_counted_as_an_outage():
+    opened = [True]
+    llm, post, _ = make([(500, "boom"), ok(GOOD)], gemini=_gem(GOOD))
+    real = llm.openrouter.chat
+
+    async def chat(*a, **k):
+        try:
+            return await real(*a, **k)
+        finally:
+            opened[0] = False                                 # closes after the first chunk
+    llm.openrouter.chat = chat
+    llm._window_open = lambda: opened[0]
+    v, step = await llm.judge("RKLB", "Rocket Lab", item(), [], NOW)
+    assert v is None and step.reason == "listening window closed"
+    assert llm.free_down == 0 and not llm.free_busy() and len(post.bodies) == 1
+
+
+async def test_a_call_waiting_while_the_rest_starts_does_not_wait_out_more_timeouts():
+    slow = (0, httpx.ReadTimeout("slow"))
+    llm, post, _ = make([slow, slow, slow], gemini=_gem(GOOD))
+    real = llm.openrouter.chat
+
+    async def chat(*a, **k):
+        try:
+            return await real(*a, **k)
+        finally:
+            llm._rest_free()                                  # another item's outage, meanwhile
+    llm.openrouter.chat = chat
+    v, step = await llm.judge("RKLB", "Rocket Lab", item(), [], NOW)
+    assert v and v.tier == "gemini" and len(post.bodies) == 1  # the second chunk was skipped
