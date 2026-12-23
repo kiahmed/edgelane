@@ -370,6 +370,38 @@ async def find_by_legs(pu, secret, account_id, legs, since: datetime) -> Optiona
     return best
 
 
+def _num(v) -> Optional[float]:
+    try:
+        return None if v is None else float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+async def fills(pu, secret, account_id) -> list[dict]:
+    """The account's filled option orders of the last 24 h, whoever placed them:
+    [{placed, net, legs: [(occ, action, qty, price or None)]}]. Raises when unreadable."""
+    body = await _call("recent_orders", "account_information.get_user_account_recent_orders",
+                       account_id=account_id, only_executed=False, user_id=pu, user_secret=secret) or {}
+    rows = body.get("orders") if isinstance(body, dict) else body
+    out = []
+    for r in rows or []:
+        done = _status(r.get("status")) == "filled"
+
+        def qty(x: dict) -> float:
+            n = _num(x.get("filled_quantity"))
+            return n if n is not None else (_num(x.get("total_quantity")) or 1.0) if done else 0.0
+        net = _num(r.get("execution_price"))
+        legs = [(str(((lg or {}).get("instrument") or {}).get("symbol") or ""), str(lg.get("action") or ""),
+                 qty(lg), _num(lg.get("execution_price"))) for lg in (r.get("legs") or []) if lg]
+        if not legs and r.get("option_symbol"):                       # a single-option order record
+            os_ = r.get("option_symbol") or {}
+            legs = [(str(os_.get("ticker") or os_.get("symbol") or ""), str(r.get("action") or ""), qty(r), net)]
+        legs = [(o.replace(" ", "").upper(), a.upper(), q, p) for o, a, q, p in legs if q > 0]
+        if legs:
+            out.append({"placed": _when(r.get("time_placed")), "net": net, "legs": legs})
+    return out
+
+
 async def option_positions(pu, secret, account_id) -> set[str]:
     """OCC symbols (no spaces) of every option the account holds. Raises if unreadable."""
     body = await _call("positions", "account_information.get_all_account_positions",

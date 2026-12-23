@@ -791,6 +791,14 @@ and keeps running; live copies it.
   `simmer_live_orders` row is claimed first (unique per paper trade), so a retry never
   sends twice. Not filled in `ENTRY_WAIT_SEC` (3 min), or the paper trade closed first →
   cancelled → `not_filled`. A refused entry is `failed`, not retried.
+- **Closed by the user (owner, 2026-12-23):** a position the user closed on their own is booked
+  at their real fill. The broker's order list is searched for filled orders that closed its
+  exact contracts after our entry: both legs in one order, or each on its own
+  (`close_price`; Tradier's orders of the day, SnapTrade's last 24 h). Looked for at 15:55 for a
+  position they took over, and before **every** exit Simmer sends: if they closed it and the
+  account no longer holds it, no exit goes out. An unreadable account never counts as closed. A
+  fill not listed yet is looked up again each minute until 16:05; if it never shows, P&L stays
+  empty and the row says so.
 - **No late same-day entries (owner, 2026-12-22):** in the last 30 min of the session (from
   15:30; 12:30 on a half day) nothing that expires that day is opened: no paper trade in either
   view, no debit twin, no live copy, and a live entry still unfilled then is cancelled. It is
