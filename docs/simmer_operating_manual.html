@@ -661,6 +661,7 @@
       <tr><td><strong>Call</strong></td><td>The engine's call when the trade opened → when it closed, e.g. <code>Bull put → Wait</code>. The same call twice means it was still on and the trade was closed for the day. News trades show a dash.</td></tr>
       <tr><td><strong>Grade</strong></td><td>The A / B / C grade at open → the last grade the call had before the trade closed.</td></tr>
       <tr><td><strong>Market</strong></td><td>The overall market when the trade opened → closed (from <a href="#perf-bias">Market bias</a>). It is <em>not</em> the trade's own direction. The small line under it names the source used when the trade opened (RQ breadth, Engine bias, or set by you). <code>off</code> = no market reading was applied. News trades show a dash.</td></tr>
+      <tr><td><strong>P&amp;L, "cautious"</strong></td><td>Paper fills overnight trades at the mid, which a real order often won't get. The small cautious number fills halfway between the mid and the worst price (the bid when selling, the ask when buying), both opening and closing. The line under the cards adds them up. Trades opened before Dec 23, 2026 have none; news trades already buy at the ask and sell at the bid. The balance and win rate use the normal P&amp;L.</td></tr>
       <tr><td><strong>Why closed</strong></td><td>Exit alert, call flipped, end of day, or a news trade's stop / target.</td></tr>
     </table>
     <p class="small muted">Closing grades from Dec 17 to 22, 2026 were rebuilt afterwards from the recorded calls and
@@ -703,7 +704,7 @@
     <table>
       <tr><th>Record</th><th>Kept</th></tr>
       <tr><td><code>market_directions</code> — Matrix (each label change, and every 5 minutes) and RQ breadth every 5 minutes</td><td>90 days</td></tr>
-      <tr><td>Each paper trade — call, grade and market bias at open and close (the bias is recorded all day but acts from 10:00), auto/manual, source, changes that day before it opened</td><td>90 days</td></tr>
+      <tr><td>Each paper trade — call, grade and market bias at open and close (the bias is recorded all day but acts from 10:00), auto/manual, source, changes that day before it opened, and the spread's bid and ask at open and close</td><td>90 days</td></tr>
       <tr><td><code>simmer_overnight_calls</code> — every confirmed engine call change</td><td>90 days</td></tr>
       <tr><td>RQ alerts — bias in effect when each fired, exits and waits included</td><td>until 7:00&nbsp;AM next day</td></tr>
     </table>

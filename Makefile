@@ -214,7 +214,7 @@ simmer-engine-restart: deploy-builder ## Rebuild + recreate ONLY the Simmer engi
 	@docker ps -q -f name=^facades-simmer-engine$$ | grep -q . || { echo "facades-simmer-engine is not running — cut over first: make deploy-simmer-engine"; exit 1; }
 	@BUILDX_BUILDER=$(BUILDER) $(SMR_COMPOSE) build facades-simmer-engine
 	@$(SMR_COMPOSE) run --rm --no-deps -T facades-simmer-engine python tools/simmer_engine_db.py lease-check \
-		|| { echo "aborted: Simmer's lease (migration 0054) is not in Supabase — make db-push first"; exit 1; }
+		|| { echo "aborted: a Simmer migration (0054 or 0062, named above) is not in Supabase — make db-push first"; exit 1; }
 	@$(SMR_COMPOSE) up -d --no-deps --no-build --force-recreate facades-simmer-engine \
 		&& { python3 tools/bump_version.py || echo "version bump skipped"; }
 
@@ -242,7 +242,7 @@ deploy-be-restart: deploy-builder ## Rebuild + recreate ONLY the backend, latest
 	@bash ops/simmer_role_guard.sh deploy/.env
 	@BUILDX_BUILDER=$(BUILDER) $(COMPOSE) build edgelane-backend
 	@$(COMPOSE) run --rm --no-deps -T edgelane-backend python tools/simmer_engine_db.py lease-check \
-		|| { echo "aborted: Simmer's lease (migration 0054) is not in Supabase — make db-push first"; exit 1; }
+		|| { echo "aborted: a Simmer migration (0054 or 0062, named above) is not in Supabase — make db-push first"; exit 1; }
 	@$(COMPOSE) up -d --no-deps --no-build edgelane-backend \
 		&& { python3 tools/bump_version.py || echo "version bump skipped"; }
 

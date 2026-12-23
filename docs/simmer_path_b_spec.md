@@ -780,6 +780,16 @@ Breadth (or Matrix) acting on the engine's call itself, for everyone — not unt
   today's rows), `combiner.biased_call` (the rule), `simmer_watcher.resolve_bias`.
 
 
+### 9.6 Cautious P&L (2026-12-23)
+Paper fills RQ trades at the mid. On wide quotes that flatters the result (AMAT 292.5/290 put,
+Dec 23: mid 0.90, worst price 0.19). Every RQ trade, and any trade the 15:55 backstop closes,
+keeps the position's own bid / ask at open and close (`entry_bid/ask`, `exit_bid/ask`, migration
+0062, `simmer_paper.quote`); a settled one stores the settlement price twice. The page computes
+the cautious P&L (`cautiousPnl` in `paper.ts`): each side fills halfway from the mid to the worst
+price, held between 0 and the width. Null when quotes were not saved. News trades already fill at
+the ask / bid. Display only: `pnl`, the balance, signals and live orders are unchanged. Not
+carried into the 90-day roll-off.
+
 ## 10. Live trading (2026-12-19)
 
 One live account per user (or none), tested before it trades. Paper trading is unchanged

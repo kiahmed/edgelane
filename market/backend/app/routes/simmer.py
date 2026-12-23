@@ -1130,7 +1130,8 @@ async def get_paper(user: dict = Depends(require_simmer_access)):
         "id,symbol,session_date,structure,expiration,short_strike,long_strike,qty,"
         "entry_credit,entry_at,entry_conf,entry_spot,exit_debit,exit_at,exit_spot,"
         "exit_reason,exit_call,pnl,status,source,kind,variant,entry_grade,exit_grade,"
-        "entry_bias,exit_bias,bias_mode,bias_source,bias_changes,origin",
+        "entry_bias,exit_bias,bias_mode,bias_source,bias_changes,origin,"
+        "entry_bid,entry_ask,exit_bid,exit_ask",
         {"user_id": f"eq.{uid}"}, "entry_at.desc,id.desc")
     carried = await simmer_paper.select_all(
         "simmer_paper_carried", "kind,variant,pnl,backtest_pnl,trades,wins",

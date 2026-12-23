@@ -37,6 +37,11 @@ export interface PaperTrade {
 	exit_reason: 'exit' | 'flip' | 'close' | 'stop' | 'target' | 'expired' | null;
 	exit_call: string | null;
 	pnl: number | null;
+	/** the whole position's bid / ask per share at open and close; null = not recorded */
+	entry_bid?: number | null;
+	entry_ask?: number | null;
+	exit_bid?: number | null;
+	exit_ask?: number | null;
 	status: 'open' | 'closed';
 	source: 'live' | 'backtest';
 }
@@ -220,6 +225,40 @@ export const maxLoss = (t: PaperTrade): number => {
 			: Math.abs((t.short_strike ?? t.long_strike) - t.long_strike) - t.entry_credit;
 	return Math.round(per * 100 * (t.qty || 1) * 100) / 100;
 };
+
+/** The P&L with worse fills: each side fills halfway between the mid and the worst price (sold at
+ *  the bid, bought at the ask). Null while open or when the quotes were not saved. News trades
+ *  already buy at the ask and sell at the bid, so a price with no saved quote is kept as it is. */
+export function cautiousPnl(t: PaperTrade): number | null {
+	if (t.status !== 'closed' || t.exit_debit == null) return null;
+	const debit = (t.kind ?? 'credit') === 'debit';
+	const top = t.short_strike == null ? Infinity : Math.abs(t.short_strike - t.long_strike);
+	const fill = (px: number, bid: number | null | undefined, ask: number | null | undefined, buy: boolean) => {
+		if (bid == null || ask == null) return t.origin === 'watchlist' ? Number(px) : null;
+		const held = Math.min(Math.max(Number(buy ? ask : bid), 0), top); // never worth < 0 or > the width
+		const worst = buy ? Math.max(held, Number(px)) : Math.min(held, Number(px)); // never a better fill
+		return (Number(px) + worst) / 2;
+	};
+	const open = fill(t.entry_credit, t.entry_bid, t.entry_ask, debit);
+	const close = fill(t.exit_debit, t.exit_bid, t.exit_ask, !debit);
+	if (open == null || close == null) return null;
+	return Math.round((debit ? close - open : open - close) * 100 * (t.qty || 1) * 100) / 100;
+}
+
+/** Both results over the same trades: those whose quotes were saved. */
+export function cautiousTotal(trades: PaperTrade[]): { count: number; mid: number; cautious: number } {
+	const out = { count: 0, mid: 0, cautious: 0 };
+	for (const t of trades) {
+		const c = cautiousPnl(t);
+		if (c == null || t.pnl == null) continue;
+		out.count++;
+		out.mid += Number(t.pnl);
+		out.cautious += c;
+	}
+	out.mid = Math.round(out.mid * 100) / 100;
+	out.cautious = Math.round(out.cautious * 100) / 100;
+	return out;
+}
 
 export interface PaperSummary {
 	balance: number;

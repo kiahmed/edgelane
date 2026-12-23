@@ -4,7 +4,7 @@ Runs inside the image while BOTH backend containers are stopped (DuckDB allows
 one writing process per file):
 
   python tools/simmer_engine_db.py check      cutover pre-check: refuse if already split
-  python tools/simmer_engine_db.py lease-check cutover pre-check: lease table (0054) applied
+  python tools/simmer_engine_db.py lease-check deploy pre-check: lease table (0054) and paper quotes (0062) applied
   python tools/simmer_engine_db.py seed       cutover: copy the backend's file to
                                               Simmer's own file (a stale one is retired)
   python tools/simmer_engine_db.py trim-core  once split: empty the backend's stale simmer_* rows
@@ -200,10 +200,16 @@ def main(argv: list[str]) -> int:
         async def probe():
             ok = await supabase_admin.acquire_simmer_lease("simmer:probe", "deploy-check", 5)
             await supabase_admin.release_simmer_lease("simmer:probe", "deploy-check")
-            return ok
-        if not asyncio.run(probe()):
+            # Every paper open / close writes these; without them none of them lands.
+            quotes = await supabase_admin.select_many(
+                "simmer_paper_trades", "entry_bid,entry_ask,exit_bid,exit_ask", limit=1)
+            return ok, quotes is not None
+        lease_ok, quotes_ok = asyncio.run(probe())
+        if not lease_ok:
             raise SystemExit("Simmer lease table unreachable — apply migration 0054 first (make db-push)")
-        return "ok     simmer lease table reachable"
+        if not quotes_ok:
+            raise SystemExit("paper trades have no bid / ask columns — apply migration 0062 first (make db-push)")
+        return "ok     simmer lease table and paper quote columns reachable"
     actions = {"check": check, "lease-check": lease, "trim-core": lambda c, s: trim_core(c, s), "seed": lambda c, s: seed(c, s), "retire": lambda c, s: retire(s),
                "copy-back": lambda c, s: copy_back(c, s)}
     if len(argv) != 2 or argv[1] not in actions:

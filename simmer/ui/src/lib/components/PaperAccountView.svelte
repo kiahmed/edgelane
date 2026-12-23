@@ -6,6 +6,8 @@
 		biasEffect,
 		BIAS_LABEL,
 		callChange,
+		cautiousPnl,
+		cautiousTotal,
 		marketChange,
 		marketSource,
 		PAGE_SIZES,
@@ -75,6 +77,7 @@
 	const sum = $derived(
 		summarize(shown, account.starting_balance, source === 'watchlist' ? {} : viewCarried(carried, strategy, biased))
 	);
+	const careful = $derived(cautiousTotal(shown));
 	const weekAll = $derived(weekTrades(shown, week));
 	const weekTickers = $derived(tickersOf(weekAll));
 	const rows = $derived(
@@ -150,6 +153,15 @@
 			<div class="stat-sub">{usd(sum.atRisk)} at risk</div>
 		</div>
 	</div>
+
+	{#if careful.count}
+		<p class="px-1 text-[0.74rem] text-slate-400">
+			<strong class="text-slate-300">Cautious P&amp;L:</strong>
+			<span class="font-semibold {pnlClass(careful.cautious)}">{usd(careful.cautious, true)}</span>
+			instead of {usd(careful.mid, true)}, if fills were worse than paper assumes ({careful.count} closed
+			trade{careful.count === 1 ? '' : 's'} with saved quotes).
+		</p>
+	{/if}
 
 	<div class="card p-4">
 		<div class="mb-3 flex flex-wrap items-center gap-2">
@@ -290,6 +302,11 @@
 								<td class="pr-2 text-slate-400">{t.exit_reason ? EXIT_LABEL[t.exit_reason] : '—'}</td>
 								<td class="pr-2 text-right font-mono font-semibold {pnlClass(t.pnl)}">
 									{t.status === 'open' ? '—' : usd(t.pnl, true)}
+									{#if cautiousPnl(t) != null}
+										<span class="block text-[0.65rem] font-normal text-slate-500" title="with worse fills, halfway to the bid / ask">
+											cautious {usd(cautiousPnl(t), true)}
+										</span>
+									{/if}
 								</td>
 								<td class="text-right font-mono {pnlClass(t.pnl)}">
 									{#if returnPct(t) == null}—{:else}{(returnPct(t) ?? 0) > 0 ? '+' : ''}{returnPct(t)}%{/if}
@@ -334,6 +351,13 @@
 		wavered once, C flipped twice or more, new = too early to tell. Market is the overall market
 		direction, not the trade's. Rows marked backtest were
 		replayed from the engine's recorded calls at real traded prices.
+	</p>
+	<p class="mt-2">
+		<strong>Cautious P&amp;L:</strong> paper fills overnight trades at the mid, which a real order often
+		won't get. The cautious number fills each one halfway between the mid and the worst price (the bid when
+		selling, the ask when buying), both opening and closing. Trades opened before quotes were saved
+		(Dec 23, 2026) don't have one. News trades already buy at the ask and sell at the bid, so theirs is
+		about the same. The balance and win rate still use the normal P&amp;L.
 	</p>
 	<p class="mt-2">
 		News trades (from Dec 22, 2026): when breaking news on a watchlist ticker is confirmed by the stock

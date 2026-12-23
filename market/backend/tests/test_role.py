@@ -402,3 +402,24 @@ def test_trim_core_empties_only_simmer_tables_and_only_when_split(tmp_path):
     con = duckdb.connect(str(core))
     assert con.execute("SELECT count(*) FROM gex_snapshots").fetchone()[0] == 1   # Matrix untouched
     con.close()
+
+
+@pytest.mark.parametrize("lease,quotes,says", [(True, [], None), (False, [], "0054"), (True, None, "0062")])
+def test_the_deploy_check_names_the_missing_simmer_migration(monkeypatch, tmp_path, lease, quotes, says):
+    from app import supabase_admin
+    from tools import simmer_engine_db as tool
+
+    async def take(*a):
+        return lease
+
+    async def read(*a, **k):
+        return quotes
+    monkeypatch.setattr(supabase_admin, "acquire_simmer_lease", take)
+    monkeypatch.setattr(supabase_admin, "release_simmer_lease", take)
+    monkeypatch.setattr(supabase_admin, "select_many", read)
+    monkeypatch.setattr(tool, "db_paths", lambda: (tmp_path / "core", tmp_path / "simmer"))
+    if says is None:
+        assert tool.main(["x", "lease-check"]) == 0
+    else:
+        with pytest.raises(SystemExit, match=says):
+            tool.main(["x", "lease-check"])

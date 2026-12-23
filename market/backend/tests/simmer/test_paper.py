@@ -718,3 +718,26 @@ async def test_an_expired_other_origin_trade_settles_at_its_expiry_close(db):
     t = _other(db, expiration="2026-12-17", long_strike=95.0)
     await paper.run(Provider(tradier=FakeTradier(hist=99.0)), SESSION, _at(10, 0), True)
     assert t["status"] == "closed" and t["exit_reason"] == "expired" and t["exit_debit"] == 4.0
+
+
+def test_quote_is_what_the_whole_position_could_be_sold_and_bought_for():
+    c = [{"side": "put", "strike": 292.5, "bid": 2.70, "ask": 3.40},
+         {"side": "put", "strike": 290, "bid": 1.80, "ask": 2.51}]
+    assert paper.quote(c, "sell_bull_put", 292.5, 290.0) == {"bid": 0.19, "ask": 1.60}
+    assert paper.quote(c, "buy_bear_put", 290.0, 292.5) == {"bid": 0.19, "ask": 1.60}
+    assert paper.quote(c, "buy_put", None, 290.0) == {"bid": 1.80, "ask": 2.51}
+    assert paper.quote(c, "sell_bull_put", 292.5, 287.5) is None       # a leg with no quote
+
+
+async def test_every_rq_trade_keeps_its_bid_and_ask_at_open_and_close(db):
+    db["rows"] = [_row("sell_bull_put")]
+    now = datetime(2026, 12, 18, 11, 0, tzinfo=ET)
+    await paper.run(Provider(), SESSION, now, True)
+    opened = [t for t in db["trades"] if t["status"] == "open"]
+    assert {t["kind"] for t in opened} == {"credit", "debit"}
+    for t in opened:
+        assert t["entry_bid"] < t["entry_credit"] < t["entry_ask"]
+    await paper.run(Provider(), SESSION, now.replace(hour=15, minute=56), True)
+    assert all(t["status"] == "closed" for t in db["trades"])
+    for t in db["trades"]:
+        assert t["exit_bid"] < t["exit_debit"] < t["exit_ask"]

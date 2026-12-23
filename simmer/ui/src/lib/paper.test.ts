@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+	cautiousPnl,
+	cautiousTotal,
 	addWeeks,
 	biasEffect,
 	marketSource,
@@ -176,5 +178,34 @@ describe('what the market bias did', () => {
 		);
 		const early = [t({ variant: 'base', pnl: 10 }), t({ variant: 'bias', pnl: 4 })];
 		expect(biasEffect(early, 'credit', W, true)).toContain('closed some trades at a different time');
+	});
+});
+
+describe('cautious P&L', () => {
+	const q = { entry_bid: 0.2, entry_ask: 0.6, exit_bid: 0, exit_ask: 0.2 };
+	it('fills halfway to the worst price, both ways', () => {
+		// credit: sold 0.40 → 0.30, bought back 0.10 → 0.15
+		expect(cautiousPnl(t({ ...q, pnl: 30 }))).toBe(15);
+		// debit: bought 0.40 → 0.50, sold 0.10 → 0.05
+		expect(cautiousPnl(t({ ...q, kind: 'debit', structure: 'buy_bull_call', pnl: -30 }))).toBe(-45);
+	});
+	it('never prices a spread below zero or above its width', () => {
+		// bid −0.50 counts as 0, ask 1.80 on a $1-wide spread as 1.00
+		expect(cautiousPnl(t({ entry_bid: -0.5, entry_ask: 1.3, exit_bid: -1, exit_ask: 1.8 }))).toBe(-35);
+	});
+	it('is never better than the normal P&L, even when the mid itself is out of range', () => {
+		// $1 wide, closed at a 1.10 mid: the ask is held to 1.00, which must not cheapen the buy-back
+		expect(cautiousPnl(t({ entry_bid: 0.4, entry_ask: 0.4, exit_debit: 1.1, exit_bid: 0.4, exit_ask: 1.8 }))).toBe(-70);
+		const debit = { kind: 'debit', structure: 'buy_bull_call', entry_bid: 0.4, entry_ask: 0.4 } as const;
+		expect(cautiousPnl(t({ ...debit, exit_debit: -0.1, exit_bid: -0.5, exit_ask: 0.3 }))).toBe(-50);
+	});
+	it('has no number while open or without saved quotes, and keeps news fills as they are', () => {
+		expect(cautiousPnl(t({ ...q, status: 'open', exit_debit: null }))).toBeNull();
+		expect(cautiousPnl(t({ ...q, entry_bid: null, entry_ask: null }))).toBeNull();
+		const news = { origin: 'watchlist', kind: 'debit', structure: 'buy_call', short_strike: null } as const;
+		expect(cautiousPnl(t({ ...news, entry_credit: 1, exit_debit: 1.4 }))).toBe(40);
+	});
+	it('totals both results over the same trades', () => {
+		expect(cautiousTotal([t({ ...q, pnl: 30 }), t({ pnl: 99 })])).toEqual({ count: 1, mid: 30, cautious: 15 });
 	});
 });

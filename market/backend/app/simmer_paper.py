@@ -127,6 +127,21 @@ def mark(chain: list[dict], structure: str, short: float | None, long: float) ->
     return round((s_ - l_) if kind_of(structure) == "credit" else (l_ - s_), 2)
 
 
+def quote(chain: list[dict], structure: str, short: float | None, long: float) -> dict | None:
+    """The bid and ask of the whole position, per share (same sign as `mark`): what it could be
+    sold / bought for at once, leg by leg. A spread's bid can be negative on wide quotes."""
+    q = {float(c["strike"]): (float(c["bid"]), float(c["ask"])) for c in chain
+         if c.get("side") == _SIDE[structure] and c.get("strike") is not None
+         and c.get("bid") is not None and c.get("ask") is not None}
+    legs_ = [long] if structure in SINGLE else \
+            [short, long] if kind_of(structure) == "credit" else [long, short]
+    if any(k is None or float(k) not in q for k in legs_):
+        return None
+    got = [q[float(k)] for k in legs_]
+    bid, ask = got[0] if len(got) == 1 else (got[0][0] - got[1][1], got[0][1] - got[1][0])
+    return {"bid": round(bid, 2), "ask": round(ask, 2)}
+
+
 def spread_mid(chain: list[dict], call: str, short: float, long: float) -> float | None:
     return mark(chain, call, short, long)
 
@@ -213,12 +228,14 @@ async def roll_off() -> int | None:
 
 
 async def _close(trade: dict, price: float, spot: Any, reason: str, call: str,
-                 grade: str | None, bias: str | None = None) -> bool:
+                 grade: str | None, bias: str | None = None, q: dict | None = None) -> bool:
+    """`q` = the position's bid / ask at this price (`quote`); None = not recorded."""
     return await supabase_admin.update_rows(
         "simmer_paper_trades", {"id": f"eq.{trade['id']}", "status": "eq.open"},
         {"status": "closed", "exit_debit": price, "exit_at": datetime.now(timezone.utc).isoformat(),
          "exit_spot": spot, "exit_reason": reason, "exit_call": call, "exit_grade": grade,
          "exit_bias": bias,
+         "exit_bid": (q or {}).get("bid"), "exit_ask": (q or {}).get("ask"),
          "pnl": pnl(trade["entry_credit"], price, trade.get("qty") or 1,
                     trade.get("kind") or kind_of(trade["structure"]))})
 
@@ -372,7 +389,9 @@ async def wind_down_others(provider, session: str, closing: bool, after_close: b
         try:
             if exp_day < session:
                 px = await close_on(provider, sym, exp_day)
-                if px and await _close(t, intrinsic(t, px), px, "expired", t["structure"], None):
+                v = intrinsic(t, px) if px else None
+                if v is not None and await _close(t, v, px, "expired", t["structure"], None,
+                                                  q={"bid": v, "ask": v}):      # settled: no gap
                     done += 1
                 continue
             if expired_only:
@@ -381,15 +400,17 @@ async def wind_down_others(provider, session: str, closing: bool, after_close: b
                 chains[(sym, exp_day)] = await provider.live_chain(sym, exp_day) or []
             if sym not in spots:
                 spots[sym] = (await provider.live_quote(sym) or {}).get("last")
-            v = mark(chains[(sym, exp_day)], t["structure"],
-                     None if t.get("short_strike") is None else float(t["short_strike"]),
-                     float(t["long_strike"]))
+            at = (chains[(sym, exp_day)], t["structure"],
+                  None if t.get("short_strike") is None else float(t["short_strike"]),
+                  float(t["long_strike"]))
+            v, q = mark(*at), quote(*at)
             if v is None and exp_day == session and after_close and spots[sym]:
                 v = intrinsic(t, float(spots[sym]))
+                q = {"bid": v, "ask": v}
             if v is None:
                 log.warning("[paper] no quote to close %s %s (%s) — retrying", sym, t["structure"], t.get("origin"))
                 continue
-            if await _close(t, v, spots[sym], "close", t["structure"], None):
+            if await _close(t, v, spots[sym], "close", t["structure"], None, q=q):
                 done += 1
         except Exception as e:                             # noqa: BLE001 — one name never stops the rest
             log.warning("[paper] closing %s %s failed: %s", sym, t.get("origin"), e)
@@ -551,16 +572,20 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
                     chains[exp] = []
             return chains[exp]
 
-        async def value(t: dict) -> float | None:
+        async def value(t: dict) -> tuple[float | None, dict | None]:
+            """What it is worth now, and its bid / ask (the same price twice once settled)."""
             exp_day = str(t["expiration"])
             if exp_day < session:                          # expired: that day's close settles it
                 px = await close_on(provider, sym, exp_day)
-                return intrinsic(t, px) if px else None
-            v = mark(await chain_for(exp_day), t["structure"],
-                     float(t["short_strike"]), float(t["long_strike"]))
+                v = intrinsic(t, px) if px else None
+                return v, {"bid": v, "ask": v}
+            at = (await chain_for(exp_day), t["structure"],
+                  float(t["short_strike"]), float(t["long_strike"]))
+            v, q = mark(*at), quote(*at)
             if v is None and exp_day == session and after_close and spot:
                 v = intrinsic(t, spot)                     # expiring now: the close settles it
-            return v
+                q = {"bid": v, "ask": v}
+            return v, q
 
         async def open_new(k: Key, structure: str, exp: str | None = None) -> dict | None:
             exp = exp or str(row.get("expiration") or session)
@@ -572,10 +597,12 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
             if not pick or price is None or price <= 0:
                 log.warning("[paper] no tradeable %s on %s — retrying", structure, sym)
                 return None
+            q = quote(chain, structure, *pick) or {}
             new = {"user_id": k[0], "symbol": sym, "session_date": session,
                    "structure": structure, "kind": kind_of(structure), "variant": k[2],
                    "expiration": exp, "short_strike": pick[0], "long_strike": pick[1], "qty": 1,
                    "entry_credit": price, "entry_at": datetime.now(timezone.utc).isoformat(),
+                   "entry_bid": q.get("bid"), "entry_ask": q.get("ask"),
                    "entry_conf": round(float(live.get("confidence") or 0), 2),
                    "entry_spot": spot, "entry_grade": grade_now, "status": "open",
                    # the user's market bias at entry, stamped on both views (spec §9.5)
@@ -587,11 +614,11 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
         why_closed: dict[Key, tuple[str, str]] = {}
         for what, k, t, call in jobs:
             if what in ("close", "exit", "flip") and t:
-                px = await value(t)
+                px, q = await value(t)
                 if px is None:
                     log.warning("[paper] no quote to close %s %s — retrying", sym, t["structure"])
                     continue
-                if not await _close(t, px, spot, what, call, grade_of(t), bias_of(k[0]).get("label")):
+                if not await _close(t, px, spot, what, call, grade_of(t), bias_of(k[0]).get("label"), q):
                     continue
                 credit[k] = {**t, "status": "closed", "exit_reason": what, "exit_call": call}
                 why_closed[k] = (what, call)
@@ -608,11 +635,11 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
             c_open = c["structure"] if c and c["status"] == "open" else None
             want = TWIN.get(c_open) if c_open else None
             if d and d["structure"] != want:
-                px = await value(d)
+                px, q = await value(d)
                 if px is None:
                     continue
                 what, call = why_closed.get(k, ("close" if closing else "exit", "close"))
-                if await _close(d, px, spot, what, call, grade_of(d), bias_of(k[0]).get("label")):
+                if await _close(d, px, spot, what, call, grade_of(d), bias_of(k[0]).get("label"), q):
                     debit.pop(k, None)
                     d = None
                     done += 1
