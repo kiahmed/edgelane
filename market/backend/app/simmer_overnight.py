@@ -81,6 +81,26 @@ def eligible_movers(movers: list[dict], min_gap: float = MIN_GAP) -> list[dict]:
     return out
 
 
+_last_board: dict[str, Any] = {}        # the last list RelativeQs sent (in memory)
+
+
+def _note_board(board: list[dict], movers: list[dict]) -> None:
+    top = max(board, key=lambda m: abs(float(m.get("gap") or 0.0)), default=None)
+    _last_board.clear()
+    _last_board.update(session=session_date(), eligible=len(movers), biggest=top and {
+        "symbol": str(top["symbol"]).upper(), "gap": float(top.get("gap") or 0.0)})
+
+
+def board_view(now: Optional[datetime] = None) -> dict | None:
+    """Today's RelativeQs list for the page, so an empty RQ list explains itself: the smallest
+    move taken, how many names reached it, and the biggest one. None until it was read today."""
+    now = now or datetime.now(_ET)
+    if _last_board.get("session") != now.date().isoformat():
+        return None
+    return {"min_gap": MIN_GAP, "eligible": _last_board["eligible"], "biggest": _last_board["biggest"],
+            "final": (now.hour, now.minute) >= (10, 30)}          # no more imports today
+
+
 def _templated_thesis(symbol: str, gap: float, direction: str, crowd: str | None) -> str:
     pct = abs(gap) * 100.0
     peer = ("sector-wide" if crowd in ("sector_wide", "with_market")
@@ -348,6 +368,8 @@ async def run_import(provider, *, summarize=None) -> dict:
     token = await supabase_admin.get_app_config("relativeqs_api_token")   # optional, future
     board = await simmer_relativeqs.fetch_movers(base, token)    # the RAW normalized board
     movers = eligible_movers(board)                             # the ≥2%, tradeable subset
+    if board:                                  # an empty list may just be a failed read
+        _note_board(board, movers)
     if not movers:
         return {"movers": 0, "imported": 0, "analyzed": 0}
     # Toggle 1: import EVERY mover into these users' watchlists (adds new names).

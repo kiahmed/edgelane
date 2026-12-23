@@ -402,6 +402,7 @@ async def simmer_status():
         "outcomes": {"last_run_at": s.last_outcome_run_at,
                      "recorded": s.outcomes_recorded},
         "iv_history_last_date": s.last_iv_history_date,
+        "rq_board": overnight.board_view(),
         "engine_version": simmer_config.engine_version(),
     }
 

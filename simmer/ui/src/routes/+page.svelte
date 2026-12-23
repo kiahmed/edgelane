@@ -10,6 +10,7 @@
 	import { settingsStore } from '$lib/stores/settings.svelte';
 	import type { WatchlistRow } from '$lib/types';
 	import { cardConf, passesMinConf, rowStatus } from '$lib/watchlistFilter';
+	import { rqBoardNote } from '$lib/rqBoard';
 	import { readSnap, snapOgImage, snapHref } from '$lib/snap';
 	import { page } from '$app/state';
 
@@ -87,6 +88,7 @@
 			return 0;
 		});
 	});
+	const rqNote = $derived(rqBoardNote(watchlist.status?.rq_board, watchlist.rows));
 	const bands = $derived({
 		ready: settingsStore.config?.decision.ready ?? 70,
 		watch: settingsStore.config?.decision.watch ?? 50
@@ -136,6 +138,9 @@
 	</div>
 
 	<div class="space-y-2">
+		{#if rqNote && !selected}
+			<p class="px-1 text-xs text-violet-300/90">{rqNote}</p>
+		{/if}
 		{#if watchlist.rows.length}
 			<div class="flex items-baseline gap-2 px-1 text-sm">
 				{#if evaluated.length === 0}

@@ -979,3 +979,24 @@ def test_app_version_accessor_reads_the_section(monkeypatch):
     assert simmer_config.app_version() == "2.3.4"
     monkeypatch.delitem(simmer_config._ENGINE, "version", raising=False)
     assert simmer_config.app_version() == simmer_config.VERSION["version"]   # falls back to default
+
+
+async def test_the_page_can_say_why_there_are_no_rq_tickers(mock_supabase, monkeypatch):
+    from datetime import datetime, timedelta
+    board = [{"symbol": "GEHC", "gap": 0.0168, "dir": "up"}, {"symbol": "AMAT", "gap": -0.0183, "dir": "down"}]
+
+    async def _fetch(base, token=None, timeout=10.0):
+        return board
+    monkeypatch.setattr(ov.simmer_relativeqs, "fetch_movers", _fetch)
+    monkeypatch.setattr(ov, "_last_board", {})
+    day = datetime.now(ov._ET)
+    assert ov.board_view(day) is None                              # not read yet
+    await ov.run_import(_NoOptions(100.0))
+    early = ov.board_view(day.replace(hour=8, minute=0))
+    assert early == {"min_gap": 0.02, "eligible": 0, "final": False,
+                     "biggest": {"symbol": "AMAT", "gap": -0.0183}}
+    assert ov.board_view(day.replace(hour=10, minute=30))["final"] is True
+    assert ov.board_view(day + timedelta(days=1)) is None          # yesterday's list says nothing
+    board = []                                                     # a failed read keeps the last one
+    await ov.run_import(_NoOptions(100.0))
+    assert ov.board_view(day.replace(hour=8, minute=0)) == early

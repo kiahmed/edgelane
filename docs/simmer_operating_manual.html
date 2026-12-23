@@ -1241,6 +1241,8 @@ curl -X POST "$SUPABASE_URL/auth/v1/recover?redirect_to=https://simmer.facades.t
           <td>Stale persisted row from before earnings mode, or the sweep hasn't re-run. Earnings no longer hard-vetoes under "consider"; force it with the admin research-refresh above, or wait for the next sweep.</td></tr>
       <tr><td>A pinned expiry passed — does the card die?</td>
           <td>No. At the top of each sweep, <strong>expired pinned expirations auto-roll</strong> to the next listed date (de-duped — if you already watch that date, the expired row is removed). A pinned ticker keeps rolling forward until you remove it; the engine never runs on a dead contract.</td></tr>
+      <tr><td>No RQ tickers at all this morning</td>
+          <td>No overnight move on RelativeQs's list has reached 2%, the smallest one the overnight engine takes. The page says so and names the biggest. It keeps checking until 10:30.</td></tr>
       <tr><td>An RQ card is pending until 9:33</td>
           <td>By design. No option price from before the open is used; the baseline is taken at 9:33 and the first call can come at about 9:42.</td></tr>
       <tr><td>An RQ ticker has a call but no paper trade</td>

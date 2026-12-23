@@ -309,6 +309,11 @@ user's own auto-expiry row. A name added mid-day that is already on the roster g
 overlay at once (`attach_if_on_roster`). Until that 07:00 import the cards keep showing
 the last session's final call (`display_session`).
 
+**An empty list explains itself (2026-12-23).** `/simmer/status` carries `rq_board` (`board_view`:
+the minimum gap, how many names reached it, the biggest move, in memory), and the watchlist page
+says "No overnight mover has reached 2% yet. Biggest: GEHC +1.6%." until one does. The 2%
+minimum stays (owner, 2026-12-23).
+
 **Never ownerless.** Owned means tagged *and* readable (`can_serve`). From 09:45 a name with
 no captured baseline, or whose read is older than `max_gap_sec` while the market is open,
 goes back to the regular sweep — card, alerts and exits — until the overnight engine can

@@ -185,6 +185,15 @@ export interface SimmerStatus {
 	outcomes: { last_run_at: string | null; recorded: number };
 	iv_history_last_date: string | null;
 	engine_version: string;
+	/** Today's RelativeQs list as the overnight engine read it; null until it did. */
+	rq_board?: RqBoard | null;
+}
+
+export interface RqBoard {
+	min_gap: number;
+	eligible: number;
+	biggest: { symbol: string; gap: number } | null;
+	final: boolean;
 }
 
 export interface SimmerConfig {
