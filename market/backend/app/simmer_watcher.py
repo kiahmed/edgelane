@@ -2912,6 +2912,20 @@ def _overnight_sleep(now, open_: bool, import_pending: bool = False) -> float:
     return 600.0
 
 
+async def _trade_pass(provider, today: str, tz, open_: bool) -> None:
+    """The paper pass, then the live one. Each reads the clock itself: the analysis before it
+    can take a minute, and the entry cut-offs (15:30 same-day, 15:55) go by the real time."""
+    try:
+        await simmer_paper.run(provider, today, datetime.now(tz), open_)
+    except Exception:
+        log.exception("paper account pass failed")
+    # Live account (spec §10): the same credit spreads, for real, on a tested account.
+    try:
+        await simmer_live.run(provider, today, datetime.now(tz), open_)
+    except Exception:
+        log.exception("live account pass failed")
+
+
 async def overnight_loop(provider, tz_name: str) -> None:
     """Dedicated overnight scheduler (docs/simmer_path_b_spec.md §C).
 
@@ -3098,15 +3112,7 @@ async def overnight_loop(provider, tz_name: str) -> None:
             # Paper account: trade the same calls the alerts just reported, and buy every
             # position back from 15:55 (the 16:00–16:30 ticks pick up a close that failed).
             if open_ or (now.weekday() < 5 and (16, 0) <= (now.hour, now.minute) < (16, 30)):
-                try:
-                    await simmer_paper.run(provider, today, now, open_)
-                except Exception:
-                    log.exception("paper account pass failed")
-                # Live account (spec §10): the same credit spreads, for real, on a tested account.
-                try:
-                    await simmer_live.run(provider, today, now, open_)
-                except Exception:
-                    log.exception("live account pass failed")
+                await _trade_pass(provider, today, tz, open_)
             # Forward-test readings (read-only), gated on the analyzer being enabled so
             # nothing is written / no quote reads on days it's off. Which labels are due
             # is pure timing (see _captures_due); capture_reading is idempotent per label.

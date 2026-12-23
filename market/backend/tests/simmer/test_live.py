@@ -1282,3 +1282,27 @@ async def test_snaptrade_finds_a_single_option_by_a_plain_buy(monkeypatch):
     got = await snap.find_by_legs("pu", "sec", "acc", [("NVDA261224C00181000", "BUY_TO_OPEN")],
                                   live._now() - __import__("datetime").timedelta(minutes=5))
     assert got == "B1"
+
+
+async def test_the_trade_pass_reads_the_clock_for_each_pass(monkeypatch):
+    """A slow tick must not trade on the time it started (the 15:30 / 15:55 cut-offs)."""
+    from app import simmer_watcher as w
+    times = iter([_at(15, 29), _at(15, 30)])
+    seen = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return next(times)
+
+    async def paper_run(provider, day, now_et, open_):
+        seen.append(("paper", now_et))
+        raise RuntimeError("paper failed")                  # never stops the live pass
+
+    async def live_run(provider, day, now_et, open_):
+        seen.append(("live", now_et))
+    monkeypatch.setattr(w, "datetime", Clock)
+    monkeypatch.setattr(w.simmer_paper, "run", paper_run)
+    monkeypatch.setattr(w.simmer_live, "run", live_run)
+    await w._trade_pass(None, SESSION, ET, True)
+    assert seen == [("paper", _at(15, 29)), ("live", _at(15, 30))]
