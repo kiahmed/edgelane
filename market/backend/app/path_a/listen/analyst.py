@@ -85,6 +85,7 @@ from typing import Any, Awaitable, Callable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from app.path_a.listen.grading import Grader
+from app.path_a.listen.budget import CONFIRM_MAX_AGE_S, NOW, fresh as data_age, priority
 from app.path_a.listen.hours import DEFAULT_HOURS, options_gate
 from app.path_a.listen.listeners.base import utcnow
 from app.path_a.listen.listeners.tape import (ET as TAPE_ET, REG_CLOSE_T, REG_OPEN_T,
@@ -852,6 +853,12 @@ class TickerAnalyst:
 
     async def _confirm(self, f: FlowItem, v: Verdict, pre: Optional[OptionSnap], *,
                        flow_lead: bool = False, move_first: bool = False) -> None:
+        # market data read while a news item is confirmed is urgent and recent
+        with priority("confirm"), data_age(CONFIRM_MAX_AGE_S):
+            await self._confirm_run(f, v, pre, flow_lead=flow_lead, move_first=move_first)
+
+    async def _confirm_run(self, f: FlowItem, v: Verdict, pre: Optional[OptionSnap], *,
+                           flow_lead: bool = False, move_first: bool = False) -> None:
         s = self.d.settings()
         current = "stock"
         try:
@@ -942,7 +949,8 @@ class TickerAnalyst:
                         reread = True
                         if fresh is not None:
                             try:
-                                reread = bool(await fresh(self.ticker))
+                                with data_age(NOW):
+                                    reread = bool(await fresh(self.ticker))
                             except asyncio.CancelledError:
                                 raise
                             except Exception:                     # noqa: BLE001

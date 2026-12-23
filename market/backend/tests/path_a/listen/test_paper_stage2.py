@@ -138,6 +138,9 @@ class Opts:
     async def snapshot_shared(self, ticker, max_age_s=60.0):
         return self.snap
 
+    async def snapshot(self, ticker):                 # a booking reads its own
+        return self.snap
+
 
 class Quotes:
     def __init__(self):

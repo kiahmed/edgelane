@@ -69,8 +69,49 @@ def priority(p: str) -> Iterator[None]:
         PRIORITY.reset(tok)
 
 
+#: How old market data may be for the read in progress (seconds; None = the watcher's
+#: own default, 0 = read it now). Only the shared quote watcher acts on it.
+MAX_AGE: ContextVar[Optional[float]] = ContextVar("pa_listen_tradier_max_age", default=None)
+
+
+#: What each kind of read accepts (seconds). Routine reads take the watcher's shared
+#: data — that is what saves the duplicate calls; decision-time reads do not.
+BARS_MAX_AGE_S = 55.0                # the tape's routine 1-min poll, at most (see tape)
+#: Every option snapshot is stamped with the time it is taken, so the chain under it
+#: may be at most this old — for any reader (review 2026-12-23, HIGH 2: a 175 s old
+#: shared chain was stamped "now" and a trade was booked on it).
+SNAP_MAX_AGE_S = 10.0
+CONFIRM_MAX_AGE_S = 30.0             # checks on a news item being confirmed
+TRADE_MAX_AGE_S = 8.0                # paper entry and marks
+NOW = 0.0                            # a forced read
+
+
+@contextlib.contextmanager
+def at_most(max_age_s: float) -> Iterator[None]:
+    """Like ``fresh``, but never loosens what the caller already asked for."""
+    cur = MAX_AGE.get()
+    want = max(0.0, float(max_age_s))
+    tok = MAX_AGE.set(want if cur is None else min(cur, want))
+    try:
+        yield
+    finally:
+        MAX_AGE.reset(tok)
+
+
+@contextlib.contextmanager
+def fresh(max_age_s: float) -> Iterator[None]:
+    """Market data read inside this block is at most ``max_age_s`` old."""
+    tok = MAX_AGE.set(max(0.0, float(max_age_s)))
+    try:
+        yield
+    finally:
+        MAX_AGE.reset(tok)
+
+
 def _is_rate_limit(e: BaseException) -> Optional[float]:
-    if type(e).__name__ == "TradierRateLimitError" or "429" in str(e):
+    # Tradier also answers its limit as HTTP 400 "Quota Violation" (seen 2026-12-23)
+    if (type(e).__name__ == "TradierRateLimitError" or "429" in str(e)
+            or "quota violation" in str(e).lower()):
         try:
             return float(getattr(e, "retry_after_sec", 0.0) or 0.0)
         except (TypeError, ValueError):
@@ -226,3 +267,96 @@ class BudgetedClient:
                 raise
         call.__name__ = name
         return call
+
+
+# ---------------------------------------------------------------------------
+# The Simmer backend's shared quote watcher (owner, 2026-12-23)
+# ---------------------------------------------------------------------------
+#: the listeners' priorities → the watcher's (trade, confirm, normal, background)
+WATCHER_PRIORITY: dict[str, str] = {"trade": "trade", "confirm": "confirm", "core": "normal",
+                                    "baseline": "background", "flow": "background"}
+
+
+def is_quote_watcher(client: Any) -> bool:
+    return bool(getattr(client, "is_quote_watcher", False))
+
+
+def _is_shed(e: BaseException) -> bool:
+    """The watcher held this read back for its budget (``skipped = True``) — not a
+    failure, and not a real limit answer from Tradier (which has no such mark)."""
+    return bool(getattr(e, "skipped", False))
+
+
+class WatcherBudget:
+    """The watcher's budget as the listen service reads it (``health()``), plus the
+    listeners' own count of shed background reads ("options starved")."""
+
+    def __init__(self, watcher: Any, *, monotonic: Callable[[], float] = _time.monotonic):
+        self._w, self._mono = watcher, monotonic
+        self._skips: list[tuple[float, str]] = []
+
+    def note_skip(self, p: str) -> None:
+        now = self._mono()
+        self._skips = [(t, x) for t, x in self._skips if now - t < STARVED_WINDOW_S]
+        self._skips.append((now, p))
+
+    def health(self) -> dict:
+        try:
+            out = dict(self._w.health() or {})
+        except Exception:                                         # noqa: BLE001
+            out = {}
+        now = self._mono()
+        recent = [x for t, x in self._skips if now - t < STARVED_WINDOW_S]
+        out.update({"shared": True,
+                    "skipped_15m": {p: recent.count(p) for p in ("baseline", "flow")},
+                    "options_starved": bool(recent)})
+        return out
+
+
+class WatcherClient:
+    """The shared quote watcher as the listeners see it. The watcher owns the call
+    budget, the caches and the back-off for all of Simmer, so no token is taken
+    here (a cached answer must not spend one). Each call tells it how fresh the
+    data must be (``fresh``) and how urgent it is (``priority``); a read its budget
+    declines surfaces as ``BudgetSkipped``, as with the listeners' own bucket."""
+
+    def __init__(self, watcher: Any):
+        self._client = watcher
+        self.budget = WatcherBudget(watcher)
+
+    def __repr__(self) -> str:
+        return f"WatcherClient({type(self._client).__name__})"
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._client, name)
+        if not inspect.iscoroutinefunction(attr):
+            return attr
+        watcher, budget = self._client, self.budget
+
+        async def call(*a: Any, **kw: Any) -> Any:
+            p = PRIORITY.get()
+            how: dict[str, Any] = {"priority": WATCHER_PRIORITY.get(p, "normal")}
+            age = MAX_AGE.get()
+            if age is not None:
+                how["max_age"] = age
+            try:
+                with watcher.reading(**how):
+                    return await attr(*a, **kw)
+            except Exception as e:
+                if _is_shed(e):
+                    budget.note_skip(p)
+                    raise BudgetSkipped(f"{name} ({p})") from None
+                raise
+        call.__name__ = name
+        return call
+
+
+def wrap_client(client: Any, per_min: Callable[[], float]) -> tuple[Any, Any]:
+    """→ (the client every listener part uses, its budget for health). The shared
+    watcher when the Simmer backend runs one; else the raw Tradier client behind the
+    listeners' own bucket (dev, tests, a backend without the watcher)."""
+    if is_quote_watcher(client):
+        w = WatcherClient(client)
+        return w, w.budget
+    budget = TradierBudget(per_min)
+    return BudgetedClient(client, budget), budget

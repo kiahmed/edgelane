@@ -150,13 +150,21 @@ v1's sweep has been off since 2026-10-28 (`simmer_engine_settings.sweep.enabled=
 - **C2 — Fully separate runtime.** Own package `app/path_a/`, own asyncio task, own state,
   own tables (`pa_*`), own settings section (`simmer_engine_settings.path_a`), own kill
   switch, own paper account. The only shared-file edits: one line in `main.py` lifespan to
-  start the task, router registration, and new migrations.
+  start the task, router registration, and new migrations. **Market data is the one thing
+  that is not separate** (owner, 2026-12-23): it comes from the Simmer backend's shared
+  quote watcher (`app/simmer_quotes.py`), which belongs to neither path and keeps working
+  when either path is switched off. Findings, decisions, tables and paper accounts stay
+  separate.
 - **C3 — A ticker may be on both paths.** Each path does its own job on it; neither reads
   the other's decisions (Path A may read Path B's *market-wide* reading, RQ breadth, from
   `market_directions`, read-only — it's a market fact, not a Path B call).
-- **C4 — Shared providers, separate budgets.** Tradier, Gemini and OpenAI keys are shared
-  (Tradier's one production token also serves Matrix and live orders); Path A has its own
-  concurrency limit, 429 back-off and daily cost cap so it can never starve Path B (§11).
+- **C4 — Shared providers; one market-data budget, separate LLM budgets.** Tradier, Gemini
+  and OpenAI keys are shared (Tradier's one production token also serves Matrix and live
+  orders). **Tradier market data** has one budget for all of Simmer, owned by the shared
+  quote watcher (owner, 2026-12-23): one unique ticker list (every active watchlist plus
+  today's RQ names), one fetch per ticker and kind, one back-off. Path A no longer keeps
+  its own bucket when the watcher runs (see "Tradier budget"). **LLM** calls keep Path A's
+  own concurrency limit, back-off and daily cost cap so it can never starve Path B (§11).
   **Path A makes no OpenAI calls 09:20–09:45 ET** — Path B's only catalyst read of the day
   (~8 × 28K-token web searches at 09:25) must not hit a tokens-per-minute 429 — unless Path A
   gets its own OpenAI key. Path A also stays light on Tradier 07:00–09:30, Path B's busiest
@@ -1136,10 +1144,44 @@ These rules refine §18.4, §18.5 and §18.11.
   price heard, over a 30-minute window.
 - Its story line carries over the day roll. Grading is anchored at the release.
 
-**Tradier budget (`budget.py`)**
+**Market data: the shared quote watcher (`budget.py::wrap_client`; owner, 2026-12-23)**
+- `build_listen` receives the Simmer backend's quote watcher (`is_quote_watcher`) in place
+  of the raw Tradier client and wraps it in `WatcherClient`. The watcher owns the call
+  budget, the caches and the back-off for all of Simmer, so the listeners take no token of
+  their own (a cached answer must not spend one).
+- Every read tells the watcher how fresh the data must be (`budget.fresh`) and how urgent
+  it is (`budget.priority`):
+
+  | Read | Priority | At most this old |
+  |---|---|---|
+  | paper entry and marks (`ListenTrader.book` / `mark`) | trade | 8 s |
+  | checks while a news item is confirmed (`Analyst._confirm`) | confirm | 30 s |
+  | the tape's routine 1-min poll | normal | read since the current minute began (1–55 s) |
+  | a forced read (after a volume reason is found; the closeout) | normal | 0 (read now) |
+  | any option snapshot (baselines, options flow, confirms) | its reader's | 10 s |
+  | symbol checks, names, calendar | normal | the watcher's default |
+
+  "confirm" does not wait for the budget, so it is never used for a routine poll.
+- **A stamp is never newer than its data** (review 2026-12-23). An option snapshot is
+  stamped with the moment it is taken and is then shared between readers and compared
+  before / after news, so the chain under it may be at most `SNAP_MAX_AGE_S` (10 s) old
+  whoever reads it (`budget.at_most`). A booking reads its own snapshot
+  (`OptionsWatch.snapshot`), never one another reader took earlier. The tape accepts
+  shared bars only if they were read after the last minute ended
+  (`tape.bars_max_age`): an older copy holds that minute half-formed.
+- The options watcher reads one ticker at a time **per ticker**, never behind one lock
+  for all: a slow read on one ticker does not hold up a booking or a confirm on another.
+- A read the watcher holds back for its budget (`skipped = True`) reaches the listeners as
+  `BudgetSkipped`, and held baseline / flow reads still show as "options starved". The
+  watcher never serves data older than asked: it raises, and the read fails as before.
+- Tickers on no watchlist (the market desk's on-demand names) and option-contract quotes
+  are read on demand through the same watcher.
+
+**Tradier budget, fallback (`budget.py::TradierBudget`)** — a raw client (dev, tests, a
+backend without the watcher):
 - One bucket of `tradier_calls_per_min` (45) is shared by every call.
 - "flow" calls skip below 50 % of the bucket, and "baseline" calls below 25 %. Core calls wait.
-- A low `X-Ratelimit-Available` or a 429 backs everyone off.
+- A low `X-Ratelimit-Available`, a 429 or an HTTP 400 "Quota Violation" backs everyone off.
 - Expirations are cached per ticker per day.
 
 **Options open at 09:33 ET** (owner, 2026-12-22 — the same rule as Path B and the readiness

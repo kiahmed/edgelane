@@ -84,6 +84,7 @@ RESTART_BACKOFF_S = (5.0, 15.0, 30.0, 60.0, 120.0)
 EXITS_KEY = "exits:paper"           # the news paper trades' exits loop (runs while the lease is held)
 CLOSEOUT_RETRY_S = 60.0
 NUDGE_MIN_GAP_S = 3.0             # watchlist-changed refreshes started right away, at most
+HOURS_PREFETCH_MAX_S = 10.0       # the calendar read inside a supervisor step
 ROLL_OFF_MAX_S = 60.0             # the 90-day clean-up call
 ARCHIVE_CLOSE_MAX_S = 300.0       # the closeout's last minute-data write, in all
 SESSION_ENDED = "session ended — not confirmed inside the listening window"
@@ -1332,7 +1333,13 @@ class ListenService:
         if h is None:
             return
         try:
-            await h.prefetch(self.clock(), back=CLOSEOUT_LOOKBACK_DAYS)
+            # bounded: this runs under the supervisor's lock, and a calendar read can
+            # wait a long time behind a market-data back-off (it is tried again at
+            # the next refresh; an unread day books nothing meanwhile)
+            await asyncio.wait_for(h.prefetch(self.clock(), back=CLOSEOUT_LOOKBACK_DAYS),
+                                   HOURS_PREFETCH_MAX_S)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:                                    # noqa: BLE001
             self._err("hours", e)
 
@@ -1748,10 +1755,11 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
         svc = holder.get("svc")
         return svc.settings if svc is not None else FAIL_CLOSED
 
-    # One Tradier budget for every listener call (review batch 4, MED 3).
-    from app.path_a.listen.budget import BudgetedClient, TradierBudget
-    budget = TradierBudget(lambda: get_settings().tradier_calls_per_min)
-    client = BudgetedClient(client, budget)
+    # Market data: the Simmer backend's shared quote watcher when there is one (it
+    # owns the budget for all of Simmer — owner, 2026-12-23); else the raw client
+    # behind the listeners' own bucket (review batch 4, MED 3).
+    from app.path_a.listen.budget import wrap_client
+    client, budget = wrap_client(client, lambda: get_settings().tradier_calls_per_min)
     # Tradier's calendar (half days, holidays — LOW 6), shared by every part.
     from app.path_a.listen.hours import MarketHours
     from app.path_a.loop import TradingCalendar

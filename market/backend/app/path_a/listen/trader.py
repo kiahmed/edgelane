@@ -57,6 +57,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
+from app.path_a.listen.budget import TRADE_MAX_AGE_S, fresh as data_age, priority
 from app.path_a.listen.hours import REG_CLOSE, options_open_time, parse_hhmm
 from app.path_a.listen.ports import OptionLeg as SnapLeg, OptionSnap
 from app.path_a.listen.settings import ListenSettings
@@ -358,9 +359,11 @@ class ListenTrader:
                    heard_at: Optional[datetime] = None, item_id: Optional[str] = None) -> dict:
         """Book the would_trade. Never raises."""
         try:
-            async with self._lock:
-                return await self._book(ticker, direction, gist, confidence, tier,
-                                        heard_at, item_id)
+            # prices to trade on: urgent, and read now (never another reader's copy)
+            with priority("trade"), data_age(TRADE_MAX_AGE_S):
+                async with self._lock:
+                    return await self._book(ticker, direction, gist, confidence, tier,
+                                            heard_at, item_id)
         except asyncio.CancelledError:
             raise
         except Exception as e:                                    # noqa: BLE001
@@ -397,7 +400,8 @@ class ListenTrader:
         who, why = await self._limit(sym, who, today, s)
         if not who:
             return self._no(why or "trade limit reached")
-        snap = await self.d.options.snapshot_shared(sym, max_age_s=30.0)
+        # read for this booking — never a snapshot another reader took earlier
+        snap = await self.d.options.snapshot(sym)
         leg, why = pick_contract(snap, direction, today, min_mid=s.paper_min_mid)
         if leg is None:
             return self._no(why)
@@ -498,6 +502,10 @@ class ListenTrader:
     async def mark(self) -> dict:
         """One exit pass: mark every open position, close what its plan says; at the
         session close − 5 min everything goes. Never raises."""
+        with priority("trade"), data_age(TRADE_MAX_AGE_S):
+            return await self._mark()
+
+    async def _mark(self) -> dict:
         from app.path_a.plays import net_quote
         if not self._loaded:
             await self._load()

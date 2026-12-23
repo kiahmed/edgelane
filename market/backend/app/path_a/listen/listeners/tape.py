@@ -30,7 +30,7 @@ from typing import Any, Awaitable, Callable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from app.path_a.contracts import Bar
-from app.path_a.listen.budget import BudgetSkipped
+from app.path_a.listen.budget import BARS_MAX_AGE_S, NOW, BudgetSkipped, fresh as data_age
 from app.path_a.listen.listeners.base import Emit, Health, utcnow
 from app.path_a.listen.models import RawItem, Targets
 from app.path_a.listen.settings import DEFAULTS as LISTEN_DEFAULTS, ListenSettings
@@ -321,6 +321,13 @@ def _is_rate_limit(e: BaseException) -> Optional[float]:
 
 # ------------------------------------------------------------------ the poller --
 
+def bars_max_age(now: datetime) -> float:
+    """How old a shared copy of the 1-min bars may be for a routine poll: read since
+    the current minute began (so the last finished bar is whole), 1 s to 55 s."""
+    into = now.second + now.microsecond / 1e6
+    return min(BARS_MAX_AGE_S, max(1.0, into))
+
+
 class TapePoller:
     name = "tape"
 
@@ -475,7 +482,8 @@ class TapePoller:
         day = self._roll_day(self._clock())
         try:
             self.calls += 1
-            bars = await self._fetch(sym, day)
+            with data_age(NOW):                   # asked for on purpose: read it now
+                bars = await self._fetch(sym, day)
         except asyncio.CancelledError:
             raise
         except Exception as e:                                    # noqa: BLE001
@@ -488,7 +496,11 @@ class TapePoller:
     async def _poll_one(self, sym: str, day: date, emit: Emit) -> None:
         try:
             self.calls += 1
-            bars = await self._fetch(sym, day)
+            # Shared bars are fine, but only a copy read after the last minute ended:
+            # an older one holds that minute half-formed, and it would be checked as
+            # finished with part of its volume (review 2026-12-23, MED 2).
+            with data_age(bars_max_age(self._clock())):
+                bars = await self._fetch(sym, day)
             self._backoff_s = BACKOFF_START_S
         except asyncio.CancelledError:
             raise
