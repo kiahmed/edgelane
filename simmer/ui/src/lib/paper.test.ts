@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
 	addWeeks,
+	biasEffect,
+	marketSource,
+	pageOf,
 	callChange,
 	marketChange,
 	maxLoss,
@@ -136,5 +139,42 @@ describe('call and market columns', () => {
 		expect(marketChange(t({}))).toBe('off → off');
 		expect(marketChange(t({ origin: 'watchlist' }))).toBe('—');
 		expect(marketChange(t({ entry_bias: 'neutral', exit_bias: 'bearish' }))).toBe('Neutral → Bearish');
+	});
+});
+
+describe('paging', () => {
+	it('cuts pages and never runs past the end', () => {
+		const rows = Array.from({ length: 12 }, (_, i) => i);
+		expect(pageOf(rows, 0, 5)).toEqual({ rows: [0, 1, 2, 3, 4], page: 0, pages: 3, from: 0, to: 5 });
+		expect(pageOf(rows, 9, 5)).toMatchObject({ rows: [10, 11], page: 2, to: 12 });
+		expect(pageOf([], 0, 10)).toMatchObject({ rows: [], pages: 1, to: 0 });
+	});
+});
+
+describe('what the market bias did', () => {
+	const pair = (over: Partial<PaperTrade>) => [t({ variant: 'base', ...over }), t({ variant: 'bias', ...over })];
+	const W = '2026-12-14';
+
+	it('names the source of the reading', () => {
+		expect(marketSource(t({ bias_mode: 'auto', bias_source: 'matrix' }))).toBe('Engine bias');
+		expect(marketSource(t({ bias_mode: 'auto', bias_source: 'rq_breadth' }))).toBe('RQ breadth');
+		expect(marketSource(t({ bias_mode: 'manual' }))).toBe('set by you');
+		expect(marketSource(t({}))).toBe('');
+		expect(marketSource(t({ bias_mode: 'auto', origin: 'watchlist' }))).toBe('');
+	});
+
+	it('says so when nothing was held back, or the setting was off', () => {
+		expect(biasEffect(pair({}), 'credit', W, true)).toContain('held back no trades');
+		expect(biasEffect(pair({}), 'credit', W, false)).toContain('was off');
+		expect(biasEffect([], 'credit', W, true)).toBe('');
+	});
+
+	it('counts what was held back and both results', () => {
+		const all = [...pair({ pnl: 10 }), t({ variant: 'base', symbol: 'LRCX', pnl: 32 })];
+		expect(biasEffect(all, 'credit', W, true)).toBe(
+			'Market bias held back or delayed 1 trade this week: +$10.00 with it, +$42.00 without.'
+		);
+		const early = [t({ variant: 'base', pnl: 10 }), t({ variant: 'bias', pnl: 4 })];
+		expect(biasEffect(early, 'credit', W, true)).toContain('closed some trades at a different time');
 	});
 });

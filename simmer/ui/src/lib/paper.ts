@@ -311,6 +311,45 @@ export function marketChange(t: PaperTrade): string {
 	return t.status === 'closed' ? `${word(t.entry_bias)} → ${word(t.exit_bias)}` : word(t.entry_bias);
 }
 
+/** Where the market reading came from, for the trade that used it. */
+export function marketSource(t: PaperTrade): string {
+	if ((t.origin ?? 'rq') !== 'rq' || !t.bias_mode) return '';
+	if (t.bias_mode === 'manual') return 'set by you';
+	return t.bias_source === 'matrix' ? 'Engine bias' : 'RQ breadth';
+}
+
+/** One plain line: what the market bias changed in one week of overnight trades. */
+export function biasEffect(trades: PaperTrade[], strategy: Strategy, monday: string, on: boolean): string {
+	const base = weekTrades(viewTrades(trades, strategy, false, 'rq'), monday);
+	const bias = weekTrades(viewTrades(trades, strategy, true, 'rq'), monday);
+	if (!base.length && !bias.length) return '';
+	if (!on) return 'Market bias was off this week, so the results are the same with and without it.';
+	const total = (ts: PaperTrade[]) =>
+		Math.round(ts.reduce((s, t) => s + (t.status === 'closed' ? Number(t.pnl ?? 0) : 0), 0) * 100) / 100;
+	const near = (a: PaperTrade, b: PaperTrade) =>
+		a.symbol === b.symbol &&
+		a.structure === b.structure &&
+		Math.abs(Date.parse(a.entry_at) - Date.parse(b.entry_at)) < 60_000;
+	const held = base.filter((t) => !bias.some((x) => near(t, x))).length;
+	const [w, wo] = [total(bias), total(base)];
+	if (!held && w === wo)
+		return 'Market bias held back no trades this week: none went against a strong market after 10:00 AM. The results are the same with and without it.';
+	const what = held
+		? `held back or delayed ${held} trade${held === 1 ? '' : 's'}`
+		: 'closed some trades at a different time';
+	return `Market bias ${what} this week: ${usd(w, true)} with it, ${usd(wo, true)} without.`;
+}
+
+export const PAGE_SIZES = [5, 10, 15];
+
+/** One page of rows (0-based). A page past the end shows the last one. */
+export function pageOf<T>(rows: T[], page: number, size: number) {
+	const pages = Math.max(1, Math.ceil(rows.length / size));
+	const at = Math.min(Math.max(0, page), pages - 1);
+	const from = at * size;
+	return { rows: rows.slice(from, from + size), page: at, pages, from, to: Math.min(from + size, rows.length) };
+}
+
 export const EXIT_LABEL: Record<string, string> = {
 	exit: 'Exit alert',
 	flip: 'Call flipped',

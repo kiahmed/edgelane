@@ -615,7 +615,10 @@
       <li><strong>Sorting:</strong> click the Day, Ticker, Held, P&amp;L or Return % column header; click again to
       reverse.</li>
       <li><strong>With market bias</strong> checkbox: on by default. Both versions are always recorded, so
-      unchecking it shows the same days as the engine traded them without the bias.</li>
+      unchecking it shows the same days as the engine traded them without the bias. A line above the table says
+      how many trades the bias held back that week and both results.</li>
+      <li><strong>Rows:</strong> 5, 10 or 15 at a time, with arrows for the next page. The totals always count the
+      whole week.</li>
       <li><strong>News trade exits:</strong> stop loss / take profit % (defaults 25 / 40) on the Brokerage sub-tab.</li>
       <li><strong>Turning paper off</strong> (Brokerage sub-tab) stops new trades; open ones are still closed.
       Trades older than 90 days are folded into the totals and removed at 7:00&nbsp;AM.</li>
@@ -626,7 +629,7 @@
       <tr><th>Column</th><th>What it shows</th></tr>
       <tr><td><strong>Call</strong></td><td>The engine's call when the trade opened → when it closed, e.g. <code>Bull put → Wait</code>. The same call twice means it was still on and the trade was closed for the day. News trades show a dash.</td></tr>
       <tr><td><strong>Grade</strong></td><td>The A / B / C grade at open → the last grade the call had before the trade closed.</td></tr>
-      <tr><td><strong>Market</strong></td><td>The overall market when the trade opened → closed (from <a href="#perf-bias">Market bias</a>). It is <em>not</em> the trade's own direction. <code>off</code> = no market reading was applied. News trades show a dash.</td></tr>
+      <tr><td><strong>Market</strong></td><td>The overall market when the trade opened → closed (from <a href="#perf-bias">Market bias</a>). It is <em>not</em> the trade's own direction. The small line under it names the source used when the trade opened (RQ breadth, Engine bias, or set by you). <code>off</code> = no market reading was applied. News trades show a dash.</td></tr>
       <tr><td><strong>Why closed</strong></td><td>Exit alert, call flipped, end of day, or a news trade's stop / target.</td></tr>
     </table>
     <p class="small muted">Closing grades from Dec 17 to 22, 2026 were rebuilt afterwards from the recorded calls and

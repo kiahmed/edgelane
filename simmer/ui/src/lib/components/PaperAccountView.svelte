@@ -3,9 +3,13 @@
 	import { etTime } from '$lib/fmt';
 	import {
 		addWeeks,
+		biasEffect,
 		BIAS_LABEL,
 		callChange,
 		marketChange,
+		marketSource,
+		PAGE_SIZES,
+		pageOf,
 		EXIT_LABEL,
 		fmtHold,
 		holdMin,
@@ -75,6 +79,17 @@
 	const weekTickers = $derived(tickersOf(weekAll));
 	const rows = $derived(
 		sortTrades(ticker && weekTickers.includes(ticker) ? weekAll.filter((t) => t.symbol === ticker) : weekAll, sortKey, sortDir)
+	);
+	// Paging is display only: the week line and the cards above always count every row.
+	let pageSize = $state(10);
+	let page = $state(0);
+	const paged = $derived(pageOf(rows, page, pageSize));
+	$effect(() => {
+		void [week, strategy, source, ticker, sortKey, sortDir, biased, pageSize];
+		page = 0; // a different list starts at its first page
+	});
+	const biasLine = $derived(
+		source === 'watchlist' || !biasDays.length ? '' : biasEffect(trades, strategy, week, weekBias.length > 0)
 	);
 	const biasTip = (t: PaperTrade) =>
 		t.bias_mode === 'auto'
@@ -198,6 +213,10 @@
 			</div>
 		</div>
 
+		{#if biasLine}
+			<p class="mb-3 text-[0.72rem] text-slate-400">{biasLine}</p>
+		{/if}
+
 		{#if rows.length === 0}
 			<p class="py-6 text-center text-sm text-slate-500">
 				No {source === 'watchlist' ? 'news ' : source === 'rq' ? 'overnight ' : ''}paper trades this week{ticker ? ` on ${ticker}` : ''}.
@@ -232,7 +251,7 @@
 						</tr>
 					</thead>
 					<tbody>
-						{#each rows as t (t.id)}
+						{#each paged.rows as t (t.id)}
 							<tr class="border-t border-slate-700/40 align-top">
 								<td class="py-1.5 pr-2 whitespace-nowrap text-slate-400">{day(t.session_date)}</td>
 								<td class="pr-2 font-bold text-slate-100">
@@ -266,6 +285,7 @@
 								</td>
 								<td class="pr-2 whitespace-nowrap text-slate-400" title={biasTip(t)}>
 									{marketChange(t)}
+									{#if marketSource(t)}<span class="block text-[0.65rem] text-slate-500">{marketSource(t)}</span>{/if}
 								</td>
 								<td class="pr-2 text-slate-400">{t.exit_reason ? EXIT_LABEL[t.exit_reason] : '—'}</td>
 								<td class="pr-2 text-right font-mono font-semibold {pnlClass(t.pnl)}">
@@ -279,10 +299,32 @@
 					</tbody>
 				</table>
 			</div>
+			<div class="mt-3 flex flex-wrap items-center gap-2 text-[0.72rem] text-slate-400">
+				<label class="flex items-center gap-1.5">
+					Rows
+					<select class="week-pick" bind:value={pageSize}>
+						{#each PAGE_SIZES as n (n)}<option value={n}>{n}</option>{/each}
+					</select>
+				</label>
+				<span class="ml-auto">{paged.from + 1}–{paged.to} of {rows.length}</span>
+				<button class="btn" type="button" disabled={paged.page === 0} aria-label="Previous page"
+					onclick={() => (page = paged.page - 1)}>‹</button>
+				<button class="btn" type="button" disabled={paged.page >= paged.pages - 1} aria-label="Next page"
+					onclick={() => (page = paged.page + 1)}>›</button>
+			</div>
 		{/if}
 	</div>
 
-	<p class="px-1 text-[0.68rem] leading-relaxed text-slate-500">
+	<details class="px-1 text-[0.68rem] leading-relaxed text-slate-500">
+		<summary class="cursor-pointer text-[0.72rem] font-semibold text-slate-400">How this page works</summary>
+	<p class="mt-2">
+		<strong>With market bias:</strong> the engine makes its call on its own. The bias is a second check on
+		new overnight trades from 10:00 AM: one that goes against a strong market is held back until the market
+		eases. Checked shows your results with that check, unchecked shows the same days without it. Auto uses
+		RQ breadth (60% or more of Nasdaq-100 names up is bullish, 40% or fewer is bearish) or Engine bias (the
+		SPX direction), whichever you pick in Settings; the Market column names the one that was used.
+	</p>
+	<p class="mt-2">
 		Every overnight-mover (RelativeQs) call is traded here: one contract of the credit spread one
 		strike wide at the nearest out-of-the-money strike, filled at the mid when the alert fires. It is
 		bought back when the call turns off or flips, and every position is closed 5 minutes before the
@@ -293,7 +335,7 @@
 		direction, not the trade's. Rows marked backtest were
 		replayed from the engine's recorded calls at real traded prices.
 	</p>
-	<p class="px-1 text-[0.68rem] leading-relaxed text-slate-500">
+	<p class="mt-2">
 		News trades (from Dec 22, 2026): when breaking news on a watchlist ticker is confirmed by the stock
 		(and usually its options), one contract of a call (up) or put (down) is bought at the ask, at the
 		nearest expiration that isn't same-day and the near-the-money strike with the tightest spread
@@ -301,6 +343,7 @@
 		the premium by default), or at 3:55 PM ET at the latest — never held overnight. Return is the P&amp;L
 		over the premium paid (a credit spread's max loss).
 	</p>
+	</details>
 </div>
 
 <style>
