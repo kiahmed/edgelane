@@ -379,7 +379,7 @@ def _num(v) -> Optional[float]:
 
 async def fills(pu, secret, account_id) -> list[dict]:
     """The account's filled option orders of the last 24 h, whoever placed them:
-    [{placed, net, legs: [(occ, action, qty, price or None)]}]. Raises when unreadable."""
+    [{id, placed, net, legs: [(occ, action, qty, price or None)]}]. Raises when unreadable."""
     body = await _call("recent_orders", "account_information.get_user_account_recent_orders",
                        account_id=account_id, only_executed=False, user_id=pu, user_secret=secret) or {}
     rows = body.get("orders") if isinstance(body, dict) else body
@@ -398,7 +398,7 @@ async def fills(pu, secret, account_id) -> list[dict]:
             legs = [(str(os_.get("ticker") or os_.get("symbol") or ""), str(r.get("action") or ""), qty(r), net)]
         legs = [(o.replace(" ", "").upper(), a.upper(), q, p) for o, a, q, p in legs if q > 0]
         if legs:
-            out.append({"placed": _when(r.get("time_placed")), "net": net, "legs": legs})
+            out.append({"id": str(r.get("brokerage_order_id") or ""), "placed": _when(r.get("time_placed")), "net": net, "legs": legs})
     return out
 
 

@@ -540,18 +540,45 @@ async def test_no_closing_order_means_simmer_exits_even_if_no_position_shows(env
     assert o["status"] == "closing" and len(env["broker"].sent) == n + 1
 
 
-async def test_a_slow_price_lookup_never_holds_up_the_exits(env, monkeypatch):
+async def test_the_price_lookup_runs_after_the_exits(env, monkeypatch):
     monkeypatch.setattr(live, "_priced_at", None)
-    monkeypatch.setattr(live, "PRICE_LOOKUP_SEC", 0.01)
     t, o = await _opened(env)
     n, seen = len(env["broker"].sent), []
 
-    async def slow(session):
+    async def lookup(session):
         seen.append((len(env["broker"].sent), live._lock.locked()))
-        await live.asyncio.sleep(5)
-    monkeypatch.setattr(live, "_price_user_closes", slow)
+        raise RuntimeError("never stops the loop")
+    monkeypatch.setattr(live, "_price_user_closes", lookup)
     await live.advance(Provider(), SESSION, _at(15, 56))
     assert seen == [(n + 1, False)]                                  # the exit was already out
+
+
+async def test_one_slow_broker_never_costs_another_its_price(env, monkeypatch):
+    monkeypatch.setattr(live, "PRICE_LOOKUP_SEC", 0.05)
+    row = {"session_date": SESSION, "status": "closed", "pnl": None, "open_fill": 0.42, "user_id": "u1",
+           "target": "tradier", "structure": "sell_bull_put", "expiration": "2026-12-24", "short_strike": 180,
+           "long_strike": 179, "qty": 1}
+    env["orders"] += [{**row, "id": "A", "symbol": "SLOW"}, {**row, "id": "B", "symbol": "NVDA"}]
+
+    async def user_close(h, o):
+        if o["symbol"] == "SLOW":
+            await live.asyncio.sleep(5)
+        return True, 0.12
+    monkeypatch.setattr(live, "user_close", user_close)
+    await live._price_user_closes(SESSION)
+    assert [x["pnl"] for x in env["orders"]] == [None, 30.0]
+
+
+async def test_an_extra_lot_the_user_closes_leaves_simmers_own_exit_on(env):
+    t, o = await _opened(env)
+    more = _spread_order(o, 0.60, 0.20, when=0, id=7)
+    for lg, side in zip(more["leg"], ("sell_to_open", "buy_to_open")):
+        lg["side"] = side
+    env["tradier"] = Orders(more, _spread_order(o, 0.50, 0.38))      # opened one more, closed one
+    n = len(env["broker"].sent)
+    t.update(status="closed", exit_debit=0.20, exit_reason="exit")
+    await tick(env, 11, 0)
+    assert o["status"] == "closing" and len(env["broker"].sent) == n + 1
 
 
 async def test_a_fill_the_broker_lists_late_is_booked_at_the_end_of_the_day(env, monkeypatch):
@@ -600,6 +627,16 @@ def test_the_users_closing_price_by_order_shape():
     four = _spread_order(o, None, None, net=0.90)
     four["leg"] += [{"option_symbol": "X", "side": "sell_to_close", "exec_quantity": 1}] * 2
     assert live.close_price(o, live._tradier_fills([four])) == (True, None)     # closed, price unknown
+    # our own entry in the list is not "more of it"; a lot opened after ours was closed isn't ours
+    ours = {**o, "open_order_id": "1"}
+    entry = {**opened, "id": 1, "create_date": _iso(3500)}
+    assert price(entry, _spread_order(o, 0.50, 0.38, when=600), {**opened, "id": 2}, pos=ours) == 0.12
+    assert price(entry, {**opened, "id": 2, "create_date": _iso(900)},
+                 _spread_order(o, 0.50, 0.38, when=600), pos=ours) is None
+    # one leg closed alone, reopened, then both closed at a net only: the price can't be told
+    again_short = {**one, "id": 3, "side": "sell_to_open", "create_date": _iso(50)}
+    net_only = _spread_order(o, None, None, net=0.12)
+    assert live.close_price(ours, live._tradier_fills([entry, one, again_short, net_only])) == (True, None)
     debit = {**o, "structure": "buy_bull_call", "short_strike": 181, "long_strike": 180}
     assert price(_spread_order(debit, 0.90, 0.40), pos=debit) == 0.50    # sold the long, bought the short
 

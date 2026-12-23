@@ -795,10 +795,10 @@ and keeps running; live copies it.
   at their real fill. The broker's order list is searched for filled orders that closed its
   exact contracts after our entry: both legs in one order, or each on its own
   (`close_price`; Tradier's orders of the day, SnapTrade's last 24 h). Looked for at 15:55 for a
-  position they took over, and before **every** exit Simmer sends: once every leg shows a
-  closing fill for our quantity, the position is closed and no exit goes out, even if the price
-  or the positions can't be read. Oldest fills count first; later trades on the same contracts
-  don't. An empty positions list alone proves nothing (it can lag) unless they took the position
+  position they took over, and before **every** exit Simmer sends: each leg is followed from our
+  entry on (more bought or sold by the user adds to it), and once nothing is left the position
+  is closed and no exit goes out, even if the price or the positions can't be read. Priced at
+  the first fills covering our quantity; trades after it was closed don't count. An empty positions list alone proves nothing (it can lag) unless they took the position
   over. A price not listed yet is looked up again each minute until 16:05, after the exits; if it
   never shows, P&L stays empty and the row says so.
 - **No late same-day entries (owner, 2026-12-22):** in the last 30 min of the session (from

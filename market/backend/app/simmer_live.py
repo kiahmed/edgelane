@@ -368,44 +368,54 @@ def _tradier_fills(orders: list[dict]) -> list[dict]:
                 got.append((str(lg["option_symbol"]).replace(" ", "").upper(), str(lg.get("side") or "").upper(),
                             q, num(lg.get("avg_fill_price")) or None))
         if got:
-            out.append({"placed": _parse(x.get("create_date")), "net": num(x.get("avg_fill_price")), "legs": got})
+            out.append({"id": str(x.get("id") or ""), "placed": _parse(x.get("create_date")), "net": num(x.get("avg_fill_price")), "legs": got})
     return out
 
 
 def close_price(o: dict, orders: list[dict]) -> tuple[bool, Optional[float]]:
     """(was this position closed, at what price per share) from the account's own filled orders:
-    both legs in one order, or each on its own. Closed = every leg, after our entry, for our
-    quantity; what the user trades on the same contracts afterwards doesn't count. The price is
-    None when the broker doesn't list one."""
+    both legs in one order, or each on its own. Each leg is followed from our entry on: more of
+    it bought or sold by the user adds to what must be closed, and it is closed once nothing is
+    left. The price is that of the first fills covering our quantity; None when not listed."""
     want = {occ: act.split("_")[0] for occ, act in spread_legs(o, True)}        # occ → BUY | SELL
     first = next(iter(want))                                # its price carries the net's sign
     since = _parse(o.get("open_sent_at") or o.get("created_at"))
     if since is None:
         return False, None
     since -= timedelta(seconds=SEND_CLOCK_SLACK_SEC)
-    left = dict.fromkeys(want, float(o.get("qty") or QTY))
+    size, entry = float(o.get("qty") or QTY), str(o.get("open_order_id") or "")
+    held, left = dict.fromkeys(want, size), dict.fromkeys(want, size)
     paid = dict.fromkeys(want, 0.0)
     known = True
     for x in sorted((x for x in orders if x["placed"] and x["placed"] >= since), key=lambda x: x["placed"]):
+        if entry and x["id"] == entry:
+            continue                                        # our own entry is the starting point
         whole = len(x["legs"]) == len(want) and {lg[0] for lg in x["legs"]} == set(want)
-        no_leg_price = any(px is None for *_, px in x["legs"])
+        # an order's own price stands in for missing leg prices only when it closes all of ours
+        use_net = (x["net"] is not None and any(px is None for *_, px in x["legs"])
+                   and (len(x["legs"]) == 1 or (whole and all(v >= size for v in left.values()))))
         for occ, act, q, px in x["legs"]:
-            if occ not in want or not act.startswith(want[occ]) or "OPEN" in act or left[occ] <= 0:
+            if occ not in want or held[occ] <= 0:           # not ours, or closed already
                 continue
-            if no_leg_price and x["net"] is not None and (whole or len(x["legs"]) == 1):
-                px = x["net"] if occ == first or not whole else 0.0      # only the order's own price
+            if not act.startswith(want[occ]) or "OPEN" in act:
+                held[occ] += q if entry else 0.0            # the user added to it
+                continue
+            held[occ] -= q
             q = min(q, left[occ])
+            if q <= 0:
+                continue
             left[occ] -= q
+            if use_net:
+                px = x["net"] if occ == first or not whole else 0.0
             if px is None:
                 known = False
             else:
                 paid[occ] += q * abs(px)
-    if any(q > 0 for q in left.values()):
+    if any(v > 0 for v in held.values()):
         return False, None
     if not known:
         return True, None
-    net = paid[first] - sum(v for occ, v in paid.items() if occ != first)
-    return True, round(net / float(o.get("qty") or QTY), 4)
+    return True, round((paid[first] - sum(v for occ, v in paid.items() if occ != first)) / size, 4)
 
 
 async def user_close(h: Handle, o: dict) -> tuple[bool, Optional[float]]:
@@ -1084,14 +1094,14 @@ async def advance(provider, session: str, now_et: datetime) -> int | None:
     if closing and (_priced_at is None or (now - _priced_at).total_seconds() >= CLOSE_STEP_SEC):
         _priced_at = now
         try:
-            await asyncio.wait_for(_price_user_closes(session), PRICE_LOOKUP_SEC)
+            await _price_user_closes(session)
         except Exception as e:                             # noqa: BLE001 — the next minute tries again
             log.warning("[live] closing prices not looked up: %s", type(e).__name__)
     return done
 
 
 _priced_at: Optional[datetime] = None
-PRICE_LOOKUP_SEC = 15           # all of one look-up pass, so a slow broker never holds the loop
+PRICE_LOOKUP_SEC = 15           # one position's look-up, so a slow broker never holds the loop
 
 
 async def _price_user_closes(session: str) -> None:
@@ -1100,17 +1110,21 @@ async def _price_user_closes(session: str) -> None:
     rows = await supabase_admin.select_many("simmer_live_orders", "*", {
         "session_date": f"eq.{session}", "status": "eq.closed", "pnl": "is.null",
         "open_fill": "not.is.null"}) or []
-    for o in rows:
-        try:
-            h = await handle_for(str(o["user_id"]), o, existing=True)
-        except LiveError:
-            continue
+
+    async def one(o: dict) -> None:
+        h = await handle_for(str(o["user_id"]), o, existing=True)
         try:
             _, fill = await user_close(h, o)
             if fill is not None:
                 await _update(o, _booked(o, fill))
         finally:
             await h.close()
+    # side by side, each with its own limit: one slow or broken link never costs another its price
+    got = await asyncio.gather(*(asyncio.wait_for(one(o), PRICE_LOOKUP_SEC) for o in rows),
+                               return_exceptions=True)
+    for o, r in zip(rows, got):
+        if isinstance(r, Exception):
+            log.warning("[live] closing price of %s not looked up: %s", o.get("symbol"), type(r).__name__)
 
 
 async def _retest(provider, now_et: datetime) -> None:
