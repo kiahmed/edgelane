@@ -315,6 +315,43 @@ async def test_a_half_day_closes_everything_at_1255_and_opens_nothing_after(db):
         {("NVDA", "closed", "close")}
 
 
+def _today(call, **kw) -> dict:
+    return {**_row(call, **kw), "expiration": SESSION}          # expires this very day
+
+
+@pytest.mark.parametrize("close,before,cut", [("16:00", (15, 29), (15, 30)), ("13:00", (12, 29), (12, 30))])
+async def test_nothing_expiring_today_is_opened_in_the_last_30_minutes(db, close, before, cut):
+    p = Provider(tradier=FakeTradier(close=close))
+    db["rows"] = [_today("sell_bear_call")]
+    assert await paper.run(p, SESSION, _at(*cut), True) == 0
+    assert db["trades"] == []                                   # no trade, in either view, nor a later expiry
+    assert await paper.run(p, SESSION, _at(*before), True) == 4  # a minute earlier it trades
+
+
+async def test_a_later_expiry_still_opens_in_the_last_30_minutes(db):
+    db["rows"] = [_row("sell_bear_call")]
+    assert await paper.run(Provider(), SESSION, _at(15, 35), True) == 4
+
+
+async def test_a_same_day_trade_already_open_is_carried_to_1555(db):
+    db["rows"] = [_today("sell_bull_put")]
+    await paper.run(Provider(), SESSION, _at(15, 0), True)
+    assert await paper.run(Provider(), SESSION, _at(15, 35), True) == 0
+    assert {t["status"] for t in db["trades"]} == {"open"}
+    assert await paper.run(Provider(), SESSION, _at(15, 55), True) == 4
+    assert {t["exit_reason"] for t in db["trades"]} == {"close"}
+
+
+async def test_a_late_same_day_flip_closes_the_old_side_and_opens_nothing(db):
+    db["rows"] = [_today("sell_bull_put")]
+    await paper.run(Provider(), SESSION, _at(15, 0), True)
+    db["rows"] = [_today("sell_bear_call")]
+    assert await paper.run(Provider(), SESSION, _at(15, 35), True) == 4
+    assert {(t["status"], t["exit_reason"]) for t in db["trades"]} == {("closed", "flip")}
+    assert await paper.run(Provider(), SESSION, _at(15, 38), True) == 0
+    assert len(db["trades"]) == 4
+
+
 async def test_nothing_is_traded_on_a_holiday(db):
     db["rows"] = [_row("sell_bull_put")]
     assert await paper.run(Provider(tradier=FakeTradier(status="closed")), SESSION, _at(10, 0), True) == 0

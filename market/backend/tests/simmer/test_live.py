@@ -304,6 +304,45 @@ async def test_no_new_entries_in_the_closing_window(env):
     assert env["orders"] == []
 
 
+async def test_no_same_day_expiry_is_entered_in_the_last_30_minutes(env):
+    account(env)
+    paper(env, expiration=SESSION)                  # booked just before the cut-off
+    await tick(env, 15, 30)
+    assert env["orders"] == []
+    paper(env, sym="AMD")                           # a later expiry still goes
+    await tick(env, 15, 31)
+    assert [o["symbol"] for o in env["orders"]] == ["AMD"]
+
+
+async def test_a_half_day_moves_the_same_day_cutoff(env):
+    env["close"] = (13, 0)
+    account(env)
+    paper(env, expiration=SESSION)
+    await tick(env, 12, 30)
+    assert env["orders"] == []
+    await tick(env, 12, 29)
+    assert len(env["orders"]) == 1
+
+
+async def test_an_unfilled_same_day_entry_is_cancelled_at_the_cutoff(env):
+    account(env)
+    paper(env, expiration=SESSION)
+    await tick(env, 15, 29)
+    assert env["orders"][0]["status"] == "opening" and env["broker"].cancelled == []
+    await tick(env, 15, 30)
+    assert env["broker"].cancelled == ["o1"]
+
+
+async def test_a_same_day_position_already_open_is_kept_after_the_cutoff(env):
+    account(env)
+    paper(env, expiration=SESSION)
+    await tick(env, 15, 0)
+    env["broker"].states["o1"] = {"status": "filled", "fill": 0.42}
+    await tick(env, 15, 1)
+    await tick(env, 15, 35)
+    assert env["orders"][0]["status"] == "open" and len(env["broker"].sent) == 1
+
+
 async def test_a_refused_entry_is_recorded_and_not_retried(env):
     account(env)
     paper(env)

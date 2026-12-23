@@ -577,6 +577,7 @@
       <tr><td>09:25</td><td>One web news read per ticker: why it moved and whether the move should hold. It is repeated later in the day only if the call reverses.</td></tr>
       <tr><td>09:33</td><td>The first live batch becomes the day's <strong>baseline</strong>. Only contracts quoted since today's open count, never last night's or pre-market prices.</td></tr>
       <tr><td>09:33 on</td><td>Re-checks every minute until 10:00, then every 3 minutes. The first call must hold about 9 minutes, so the earliest trade is about 09:42.</td></tr>
+      <tr><td>15:30</td><td>No new trade is opened if the spread expires <strong>that same day</strong> (12:30 on a half day). It isn't moved to the next expiry. Alerts still come, and trades already open carry on.</td></tr>
       <tr><td>15:55</td><td>Everything still open is closed (12:55 on a half day).</td></tr>
     </table>
     <p>The engine <strong>remembers its last call</strong>. Each check asks: is
@@ -1233,7 +1234,7 @@ curl -X POST "$SUPABASE_URL/auth/v1/recover?redirect_to=https://simmer.facades.t
       <tr><td>An RQ card is pending until 9:33</td>
           <td>By design. No option price from before the open is used; the baseline is taken at 9:33 and the first call can come at about 9:42.</td></tr>
       <tr><td>An RQ ticker has a call but no paper trade</td>
-          <td>Either its confidence is under 70, or it isn't on your list: it dropped off RelativeQs's list before the open. The engine still analyzes it but doesn't trade it. A new call against the market bias is also held back after 10:00.</td></tr>
+          <td>Either its confidence is under 70, or it isn't on your list: it dropped off RelativeQs's list before the open. The engine still analyzes it but doesn't trade it. From 3:30&nbsp;PM, a spread expiring that day isn't opened either. A new call against the market bias is also held back after 10:00.</td></tr>
       <tr><td>A live order says you changed or cancelled it at the broker</td>
           <td>Simmer has left that position to you and will close it at 3:55&nbsp;PM only if the account still holds it. See <a href="#perf-live">Live trading</a>.</td></tr>
       <tr><td>Listeners: a pill is amber / red</td>

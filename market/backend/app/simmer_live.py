@@ -755,6 +755,13 @@ async def _take_manual(o: dict, now: datetime, extra: Optional[dict] = None) -> 
     await _update(o, {"manual_at": now.isoformat(), "error": MANUAL_NOTE, **(extra or {})})
 
 
+def _too_late(t: dict, now_et: datetime, market_from: tuple[int, int]) -> bool:
+    """The paper engine's own rule: nothing expiring today is entered in the last 30 min."""
+    from .simmer_paper import too_late_to_open
+    return too_late_to_open(t["expiration"], now_et.date().isoformat(), now_et.hour * 60 + now_et.minute,
+                            market_from[0] * 60 + market_from[1] + MARKET_EXIT_BEFORE_MIN)
+
+
 def _stuck(o: dict, now: datetime) -> Optional[str]:
     """Why this order needs a human, if it has been unsettled too long."""
     if o.get("manual_at"):
@@ -851,7 +858,8 @@ async def _advance(o: dict, paper: Optional[dict], provider, now_et: datetime, c
                 await _take_manual(o, now)                 # their price, their order
                 return 1
             if closing or (not o.get("manual_at") and
-                           (paper_closed or _age(o.get("open_sent_at"), now) > ENTRY_WAIT_SEC)):
+                           (paper_closed or _age(o.get("open_sent_at"), now) > ENTRY_WAIT_SEC
+                            or _too_late(o, now_et, market_from))):
                 await _cancel(o, h, o["open_order_id"], now)   # next step reads cancelled (or filled → exit)
             return 0
 
@@ -973,7 +981,7 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
         await _retest(provider, now_et)
         if done is None:
             return 0
-        return done + await _enter(session, closing)
+        return done + await _enter(session, closing, now_et, market_from)
 
 
 async def advance(provider, session: str, now_et: datetime) -> int | None:
@@ -1038,7 +1046,7 @@ def _copies(t: dict, sel: Optional[dict]) -> bool:
     return sel.get("rq_only") is False
 
 
-async def _enter(session: str, closing: bool) -> int:
+async def _enter(session: str, closing: bool, now_et: datetime, market_from: tuple[int, int]) -> int:
     """New entries from the user's one paper account (spec §10.6): RQ trades as their credit
     spread in the view the user's settings choose (never the debit twin); with "RQ tickers
     only" off, also the other origins' trades, credit or debit."""
@@ -1091,6 +1099,8 @@ async def _enter(session: str, closing: bool) -> int:
     for t in trades:
         uid = str(t["user_id"])
         if str(t["id"]) in placed or t["structure"] not in _SIDE:
+            continue
+        if _too_late(t, now_et, market_from):
             continue
         if (t.get("origin") or "rq") == "rq":
             if bias_on is None:                    # the view can't be read: RQ waits a tick

@@ -37,6 +37,7 @@ log = logging.getLogger("edgelane.simmer.paper")
 
 STARTING_BALANCE = 10_000
 CLOSE_BEFORE_MIN = 5                   # every open position is bought back 5 min before the close
+NO_NEW_SAME_DAY_MIN = 30               # …and none expiring today is opened this close to it
 # credit spread → its debit shadow (same direction, spec §9.3); option side per structure
 TWIN = {"sell_bull_put": "buy_bull_call", "sell_bear_call": "buy_bear_put"}
 CREDIT_OF = {debit: credit for credit, debit in TWIN.items()}
@@ -91,6 +92,12 @@ async def close_on(provider, sym: str, day: str) -> float | None:
     except Exception as e:                                 # noqa: BLE001
         log.warning("[paper] %s close on %s unavailable: %s", sym, day, e)
     return None
+
+
+def too_late_to_open(expiration: Any, session: str, minute: int, close_min: int) -> bool:
+    """No new trade in the last 30 min of the session when it expires that same day (owner,
+    2026-12-22). It isn't moved to the next expiry: there is just no trade."""
+    return str(expiration)[:10] <= session and minute >= close_min - NO_NEW_SAME_DAY_MIN
 
 
 def kind_of(structure: str) -> str:
@@ -557,6 +564,8 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
 
         async def open_new(k: Key, structure: str, exp: str | None = None) -> dict | None:
             exp = exp or str(row.get("expiration") or session)
+            if too_late_to_open(exp, session, minute, ch * 60 + cm):
+                return None                                # the call stands; there is just no new trade
             chain = await chain_for(exp)
             pick = legs(spot, chain, structure) if spot and structure in _SIDE else None
             price = mark(chain, structure, *pick) if pick else None

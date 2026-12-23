@@ -791,6 +791,12 @@ and keeps running; live copies it.
   `simmer_live_orders` row is claimed first (unique per paper trade), so a retry never
   sends twice. Not filled in `ENTRY_WAIT_SEC` (3 min), or the paper trade closed first →
   cancelled → `not_filled`. A refused entry is `failed`, not retried.
+- **No late same-day entries (owner, 2026-12-22):** in the last 30 min of the session (from
+  15:30; 12:30 on a half day) nothing that expires that day is opened: no paper trade in either
+  view, no debit twin, no live copy, and a live entry still unfilled then is cancelled. It is
+  not moved to the next expiry. Open positions run on to their exit or 15:55; a flip closes the
+  old side and opens nothing. The call and its alert are unchanged. Later expiries are not
+  affected. (`simmer_paper.too_late_to_open`, `NO_NEW_SAME_DAY_MIN`)
 - **Exit:** when the paper trade closes (exit, flip, 3:55 close) — or from 3:55 regardless
   — one 2-leg LIMIT at the spread's **live mid** (Tradier, §C3b). Unfilled after 60 s and the
   mid moved → cancel, and once the broker confirms, re-send at the new mid. No live quote →
