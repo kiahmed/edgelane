@@ -134,6 +134,7 @@ describe('call and market columns', () => {
 
 	it('says "off" instead of a blank when the market bias was off', () => {
 		expect(marketChange(t({}))).toBe('off → off');
+		expect(marketChange(t({ origin: 'watchlist' }))).toBe('—');
 		expect(marketChange(t({ entry_bias: 'neutral', exit_bias: 'bearish' }))).toBe('Neutral → Bearish');
 	});
 });

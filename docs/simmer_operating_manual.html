@@ -174,6 +174,7 @@
     <li><a href="#performance">Performance tab &amp; market bias</a>
       <ul>
         <li><a href="#perf-paper">The paper account</a></li>
+        <li><a href="#perf-columns">Reading the trade table</a></li>
         <li><a href="#perf-grade">The A / B / C grade</a></li>
         <li><a href="#perf-bias">Market bias today</a></li>
         <li><a href="#perf-records">What gets recorded</a></li>
@@ -199,7 +200,7 @@
 
 <main>
   <h1>Simmer</h1>
-  <p class="small muted" style="margin:0 0 6px">Last updated 2026-12-22 — news listening, the News tab, news paper trades, readiness on the listeners' day verdict.</p>
+  <p class="small muted" style="margin:0 0 6px">Last updated 2026-12-22 — news listening, the News tab, news paper trades, readiness on the listeners' day verdict; overnight (RQ) engine on real-time quotes from 09:33, live-order control, the Performance columns, market bias on by default.</p>
   <p class="lede">A premium-selling <strong>readiness engine</strong>. It watches your tickers and tells you
   <em>when</em> a name is conditioned to sell a credit spread — and, far more often, why it isn't.</p>
 
@@ -343,6 +344,7 @@
     <table>
       <tr><th>Piece</th><th>Role</th></tr>
       <tr><td><strong>Watcher sweep</strong></td><td>Background loop in the backend. Pulls the union of all watchlists from Supabase, evaluates each symbol, persists the verdict. Cadence is UI/CLI-controlled (see <a href="#config">Configuration</a>).</td></tr>
+      <tr><td><strong>Overnight engine</strong></td><td>A second loop that owns the <strong>RQ</strong> tickers for the day: the overnight movers RelativeQs lists. It reads the news once before the open, then follows live option premiums and the stock and keeps one running call. See <a href="#alerts-rq">RQ tickers</a>.</td></tr>
       <tr><td><strong>Market data</strong></td><td>Tradier, real-time (<code>SIMMER_DATA_PROVIDER=tradier</code>; Yahoo remains a fallback setting). Option data counts only from 09:33&nbsp;ET — nothing is scored on pre-open or last-night quotes. Provides the chain, IV, and bars.</td></tr>
       <tr><td><strong>News listening</strong></td><td>The listeners (X, Benzinga headlines, SEC 8-K, press wires, the volume tape, options flow) build one <strong>day verdict per ticker</strong>; readiness reads that verdict as its news input. See <a href="#listen">News listening</a>. Sentiment can pick a side or veto — never lift a score.</td></tr>
       <tr><td><strong>Calendars</strong></td><td>SEC EDGAR (hard 8-K catalyst feed), the bundled <code>macro_calendar.json</code> (CPI/FOMC/NFP…), and an optional Nasdaq earnings cross-check. See <a href="#catalysts">Catalysts</a>.</td></tr>
@@ -549,7 +551,15 @@
     again, the tag goes and the ticker is back to its normal watchlist state. If the overnight engine can't read a
     ticker (no option quotes by 9:45, or its data feed stalls), the regular sweep takes it back, so it is never left
     unwatched.</p>
-    <p>The engine re-checks every few minutes and <strong>remembers its last call</strong>. Each check asks: is
+    <table>
+      <tr><th>Time (ET)</th><th>What the overnight engine does</th></tr>
+      <tr><td>07:00–09:30</td><td>Pulls the RelativeQs movers list every 5 minutes. RelativeQs sends only its top movers, so names can drop off and come back; the last list before the open is the day's list. <strong>No option prices are read</strong>, and cards show the name as pending.</td></tr>
+      <tr><td>09:25</td><td>One web news read per ticker: why it moved and whether the move should hold. It is repeated later in the day only if the call reverses.</td></tr>
+      <tr><td>09:33</td><td>The first live batch becomes the day's <strong>baseline</strong>. Only contracts quoted since today's open count, never last night's or pre-market prices.</td></tr>
+      <tr><td>09:33 on</td><td>Re-checks every minute until 10:00, then every 3 minutes. The first call must hold about 9 minutes, so the earliest trade is about 09:42.</td></tr>
+      <tr><td>15:55</td><td>Everything still open is closed (12:55 on a half day).</td></tr>
+    </table>
+    <p>The engine <strong>remembers its last call</strong>. Each check asks: is
     that call still right? If the stock turns against it, the call drops to <code>Wait</code> after about
     3&nbsp;minutes, and turns to the other side only if the move holds for about 9&nbsp;minutes. A bull put on a
     stock that keeps diving becomes <code>Wait</code>, then possibly a bear call.</p>
@@ -593,8 +603,9 @@
     <h3 id="perf-paper">The paper account</h3>
     <ol class="body">
       <li><strong>What it trades.</strong> Every RQ call you'd get an alert for: one contract of the credit spread
-      one strike wide at the nearest out-of-the-money strike, filled at the mid. Closed when the call turns off or
-      flips, and everything is closed at 3:55&nbsp;PM ET (12:55 on a half day). No fees.</li>
+      one strike wide at the nearest out-of-the-money strike, filled at the mid of live Tradier quotes. The ticker
+      must be on your list. Closed when the call turns off or flips, and everything is closed at
+      3:55&nbsp;PM ET (12:55 on a half day). No fees.</li>
       <li><strong>Debit spreads alongside.</strong> Each credit spread also buys a debit spread the same way (bull
       call for a bull put, bear put for a bear call), nearest the money, opened and closed with it. They never touch
       the credit balance.</li>
@@ -603,15 +614,26 @@
       <strong>Ticker</strong>. Each trade is tagged <code>News</code> or <code>Overnight</code>.</li>
       <li><strong>Sorting:</strong> click the Day, Ticker, Held, P&amp;L or Return % column header; click again to
       reverse.</li>
-      <li><strong>With market bias</strong> checkbox: appears once you've set a bias on any day, on by default.
-      Unchecked shows every day as the engine traded it with no bias. Days with no bias are the same either way.</li>
+      <li><strong>With market bias</strong> checkbox: on by default. Both versions are always recorded, so
+      unchecking it shows the same days as the engine traded them without the bias.</li>
       <li><strong>News trade exits:</strong> stop loss / take profit % (defaults 25 / 40) on the Brokerage sub-tab.</li>
       <li><strong>Turning paper off</strong> (Brokerage sub-tab) stops new trades; open ones are still closed.
       Trades older than 90 days are folded into the totals and removed at 7:00&nbsp;AM.</li>
     </ol>
 
+    <h3 id="perf-columns">Reading the trade table</h3>
+    <table>
+      <tr><th>Column</th><th>What it shows</th></tr>
+      <tr><td><strong>Call</strong></td><td>The engine's call when the trade opened → when it closed, e.g. <code>Bull put → Wait</code>. The same call twice means it was still on and the trade was closed for the day. News trades show a dash.</td></tr>
+      <tr><td><strong>Grade</strong></td><td>The A / B / C grade at open → the last grade the call had before the trade closed.</td></tr>
+      <tr><td><strong>Market</strong></td><td>The overall market when the trade opened → closed (from <a href="#perf-bias">Market bias</a>). It is <em>not</em> the trade's own direction. <code>off</code> = no market reading was applied. News trades show a dash.</td></tr>
+      <tr><td><strong>Why closed</strong></td><td>Exit alert, call flipped, end of day, or a news trade's stop / target.</td></tr>
+    </table>
+    <p class="small muted">Closing grades from Dec 17 to 22, 2026 were rebuilt afterwards from the recorded calls and
+    minute prices; a few of the A's could be B's. Market readings start on Dec 21.</p>
+
     <h3 id="perf-grade">The A / B / C grade</h3>
-    <p>How steady the engine has been on a call, live on the card, every RQ alert and every paper trade (grade when
+    <p>How steady the engine has been on a call, live on the card, every RQ alert and every overnight paper trade (grade when
     opened → when closed). It's information only; trades happen the same either way.</p>
     <table>
       <tr><th>Grade</th><th>Means</th></tr>
@@ -622,10 +644,12 @@
     </table>
 
     <h3 id="perf-bias">Market bias today (Settings)</h3>
-    <p>A per-day setting — it's off again the next morning. It changes only <em>your</em> RQ alerts and the
-    "with market bias" view of your paper account; the engine's call on the card stays the same.</p>
+    <p><strong>On by default, on Auto.</strong> Every day starts that way; a change you make, including turning it
+    off, lasts for that day only. It changes only <em>your</em> RQ alerts and the
+    "with market bias" view of your paper account (which is the view live trading copies while the bias is on); the
+    engine's call on the card stays the same.</p>
     <ol class="body">
-      <li><strong>Auto</strong> (default when you turn it on) follows a live source you pick: <strong>RQ
+      <li><strong>Auto</strong> (the default) follows a live source you pick: <strong>RQ
       breadth</strong> (default — how many Nasdaq-100 names are up: 60%+ bullish, 40% or less bearish, in between
       neutral) or <strong>Matrix</strong> — the bias Matrix shows on SPX (the level engine's combined bias). A new reading counts only after it has held 15 minutes,
       so quick flips are ignored. If the source goes quiet for 20 minutes, no bias applies.</li>
@@ -645,7 +669,7 @@
     <table>
       <tr><th>Record</th><th>Kept</th></tr>
       <tr><td><code>market_directions</code> — Matrix (each label change, and every 5 minutes) and RQ breadth every 5 minutes</td><td>90 days</td></tr>
-      <tr><td>Each paper trade — bias at open and close (from 10:00), auto/manual, source, changes that day before it opened</td><td>90 days</td></tr>
+      <tr><td>Each paper trade — call, grade and market bias at open and close (the bias is recorded all day but acts from 10:00), auto/manual, source, changes that day before it opened</td><td>90 days</td></tr>
       <tr><td><code>simmer_overnight_calls</code> — every confirmed engine call change</td><td>90 days</td></tr>
       <tr><td>RQ alerts — bias in effect when each fired, exits and waits included</td><td>until 7:00&nbsp;AM next day</td></tr>
     </table>
@@ -665,7 +689,8 @@
       <tr><th>Rule</th><th>What it does</th></tr>
       <tr><td>Which trades</td><td>The same settings as paper: market bias on today → the "with market bias" trades; off → the base trades. With <strong>RQ tickers only</strong> on (default): overnight credit spreads only. Off: news trades are copied too.</td></tr>
       <tr><td>Entry</td><td>One 2-leg limit order at the paper credit less 1¢, sent within 5 minutes of the paper open (never chased later). Not filled in 3 minutes → cancelled, shown as "Not filled".</td></tr>
-      <tr><td>Exit</td><td>One 2-leg limit at the paper exit price plus 1¢, raised 5¢ a minute, at market after 3 raises — and at market from 3 minutes before the close (3:57&nbsp;PM; 12:57 on a half day). Only one order per position is ever working.</td></tr>
+      <tr><td>Exit</td><td>One 2-leg <strong>limit order at the spread's live mid</strong>, moved to the new mid each minute while it isn't filled. Never a market order, except in the last 3 minutes of the session (from 3:57&nbsp;PM; 12:57 on a half day) for whatever the 3:55 close didn't fill. Only one order per position is ever working.</td></tr>
+      <tr><td>You take over</td><td>If you <strong>cancel</strong> one of Simmer's orders at the broker, or change its price (seen on Tradier), Simmer leaves that position to you and doesn't re-send. If your account still holds it at 3:55&nbsp;PM (12:55 on a half day), Simmer closes it. If you closed it yourself, Simmer marks it closed with no P&amp;L.</td></tr>
       <tr><td>Test connection</td><td>The broker checks a far out-of-the-money SPY put spread (nothing is placed). Green = ready. Market closed = "Waiting for the open"; it re-tests itself at 9:31.</td></tr>
       <tr><td>Accounts</td><td><strong>House</strong> Tradier (admins only) · <strong>your brokers</strong> added with a key/secret (same encrypted store as Matrix, added without changing Matrix/Torque's default) · <strong>linked brokers</strong> through SnapTrade (the E*TRADE linked in Reflex shows here; "Connect another broker" opens SnapTrade's sign-in).</td></tr>
     </table>
@@ -1010,8 +1035,12 @@ python3 tools/supabase_admin.py delete simmer_engine_settings --where section=sw
     <code>overnight_llm</code> section of the Supabase <code>simmer_engine_settings</code>
     table — <strong>changeable with no restart</strong> (<code>run_catalyst</code> re-reads
     the table before each run). Only the API keys live in the config file.
-    <strong>Phase&nbsp;0 is read-only</strong>: predictions + outcomes are logged to
-    <code>simmer_overnight_analysis</code>; the user-facing verdict is never changed.</p>
+    The read is made once per ticker, from 09:25. It is the engine's <strong>starting view</strong> for the day;
+    after the open the live premiums and the stock decide whether that view stands. Every read and how it turned
+    out is logged to <code>simmer_overnight_analysis</code>.</p>
+    <p><strong>Running in production (2026-12-22):</strong> on, OpenAI <code>gpt-6-luna</code>,
+    <code>llm_only</code>, no shadow model, re-read on a reversal on. The table shows the code defaults, which
+    apply when a setting isn't in the database.</p>
     <table>
       <tr><th>Setting</th><th>Valid values</th><th>Default</th><th>Notes</th></tr>
       <tr><td><code>enabled</code></td><td><code>true</code> | <code>false</code></td><td><code>false</code></td>
@@ -1032,6 +1061,10 @@ python3 tools/supabase_admin.py delete simmer_engine_settings --where section=sw
           <td>Parallel model, logged to <code>llm_shadow</code> — never acted on. The bake-off's challenger.</td></tr>
       <tr><td><code>shadow_model</code></td><td>any provider model id (as <code>model</code> above)</td><td><code>gemini-3.8-flash</code></td>
           <td>Model for the shadow provider.</td></tr>
+      <tr><td><code>recall_enabled</code></td><td><code>true</code> | <code>false</code></td><td><code>false</code></td>
+          <td>Read the news again when a confirmed call has reversed against the 09:25 read. It updates the explanation only, never the call. At most <code>recall_cap</code> (2) per ticker a day.</td></tr>
+      <tr><td><code>call_spacing_sec</code></td><td>seconds</td><td><code>3</code></td>
+          <td>Pause between tickers, to stay under the provider's per-minute limit.</td></tr>
     </table>
     <p>API keys are <strong>not</strong> here — they stay in <code>edgelane_market.config</code>
     (<code>GEMINI_API_KEY</code>, <code>OPENAI_API_KEY</code>) and need a backend restart to change.</p>
@@ -1174,6 +1207,12 @@ curl -X POST "$SUPABASE_URL/auth/v1/recover?redirect_to=https://simmer.facades.t
           <td>Stale persisted row from before earnings mode, or the sweep hasn't re-run. Earnings no longer hard-vetoes under "consider"; force it with the admin research-refresh above, or wait for the next sweep.</td></tr>
       <tr><td>A pinned expiry passed — does the card die?</td>
           <td>No. At the top of each sweep, <strong>expired pinned expirations auto-roll</strong> to the next listed date (de-duped — if you already watch that date, the expired row is removed). A pinned ticker keeps rolling forward until you remove it; the engine never runs on a dead contract.</td></tr>
+      <tr><td>An RQ card is pending until 9:33</td>
+          <td>By design. No option price from before the open is used; the baseline is taken at 9:33 and the first call can come at about 9:42.</td></tr>
+      <tr><td>An RQ ticker has a call but no paper trade</td>
+          <td>Either its confidence is under 70, or it isn't on your list: it dropped off RelativeQs's list before the open. The engine still analyzes it but doesn't trade it. A new call against the market bias is also held back after 10:00.</td></tr>
+      <tr><td>A live order says you changed or cancelled it at the broker</td>
+          <td>Simmer has left that position to you and will close it at 3:55&nbsp;PM only if the account still holds it. See <a href="#perf-live">Live trading</a>.</td></tr>
       <tr><td>Listeners: a pill is amber / red</td>
           <td><code>up</code> (green) working · <code>starting</code> connecting · <code>no key</code> / <code>no credit</code> missing key or out of credit (check the provider account) · <code>fallback</code> (LLM) the free models failed, Gemini is answering · <code>capped</code> / <code>cap</code> a daily cap was reached, back tomorrow · <code>down</code> (red) lost the connection, it retries itself · <code>closed</code> (grey) outside 07:00–16:00. Hover the pill for the detail.</td></tr>
       <tr><td>Listeners: "LLM fallback" all day</td>

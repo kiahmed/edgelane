@@ -306,6 +306,7 @@ export function callChange(t: PaperTrade): string {
 
 /** The overall market when it opened → when it closed; "off" = the setting was off. */
 export function marketChange(t: PaperTrade): string {
+	if ((t.origin ?? 'rq') !== 'rq') return '—'; // the setting never touches news trades
 	const word = (b: string | null | undefined) => (b ? (BIAS_LABEL[b] ?? b) : 'off');
 	return t.status === 'closed' ? `${word(t.entry_bias)} → ${word(t.exit_bias)}` : word(t.entry_bias);
 }
