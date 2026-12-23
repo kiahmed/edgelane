@@ -307,7 +307,8 @@ def rich_item(row: dict, symbol: str, gist_of: dict, bars: Any = None,
             ref = gist_of.get(rep.get("repeat_of")) if isinstance(rep, dict) else None
             it["gist"] = f"Same story: {ref}" if ref else None
     paper = public_paper(row)
-    path = pp.build_path(row, symbol, paper, gist_of, paper_on=paper_on)
+    path = pp.build_path(row, symbol, paper, gist_of, paper_on=paper_on,
+                         now=now or datetime.now(timezone.utc))
     it.update({"paper": paper, "path": path, "summary": pp.summary(path, row),
                "outcome_word": pp.outcome_word(row, paper),
                "chart": pp.build_chart(row, bars, now)})

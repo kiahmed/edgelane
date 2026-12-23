@@ -391,3 +391,20 @@ def test_low4_why_search_not_run_says_not_looked_up():
     p = {n["key"]: n for n in pp.build_path(_row(platform="tape", outcome="weak", steps=st), "NVDA")}
     assert p["relevant"]["value"] == "not looked up"
     assert "No public reason found" not in p["relevant"]["why"]
+
+
+def test_booking_goes_to_not_booked_after_a_few_minutes():
+    from datetime import datetime, timedelta, timezone
+    from app.path_a.listen import public_path as pp
+    at = datetime(2026, 12, 23, 15, 0, tzinfo=timezone.utc)
+    st = [{"name": "filter", "ok": True}, {"name": "judge", "ok": True},
+          {"name": "verdict", "ok": True}, {"name": "stock", "ok": True, "data": {}},
+          {"name": "options", "ok": True, "data": {}},
+          {"name": "decision", "ok": True, "at": at.isoformat(), "data": {"tier": "strong"}}]
+    row = _row(outcome="would_trade", steps=st)
+    fresh = pp.build_path(row, "NVDA", None, paper_on=True, now=at + timedelta(seconds=20))[-1]
+    assert fresh["state"] == "checking"
+    old = pp.build_path(row, "NVDA", None, paper_on=True, now=at + timedelta(hours=3))[-1]
+    assert old["state"] == "passed" and old["why"] == "No paper trade: not booked."
+    assert pp.summary(pp.build_path(row, "NVDA", None, paper_on=True,
+                                    now=at + timedelta(hours=3)), row)["tone"] == "confirmed"

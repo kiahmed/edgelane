@@ -30,6 +30,7 @@ MARKET = frozenset({"tape", "options"})
 CHART_BEFORE_MIN = 10
 CHART_AFTER_MIN = 20
 CHART_MIN_POINTS = 3
+BOOKING_STALE_MIN = 3
 
 PASSED, STOPPED, NEUTRAL, CHECKING, NOT_REACHED = (
     "passed", "stopped", "neutral", "checking", "not_reached")
@@ -297,7 +298,7 @@ def _contract_label(c: Any) -> Optional[str]:
 
 
 def _trade(row: dict, st: dict[str, dict], paper: Optional[dict],
-           paper_on: bool = False) -> dict:
+           paper_on: bool = False, now: Optional[datetime] = None) -> dict:
     dec = st.get("decision")
     if dec is None:
         return _node("trade", None)
@@ -307,7 +308,14 @@ def _trade(row: dict, st: dict[str, dict], paper: Optional[dict],
             return _node("trade", NEUTRAL, "same move",
                          "Same move as an earlier call today — not counted again.")
         if paper is None:
-            if paper_on:                    # would_trade saved; the paper step comes next
+            # would_trade is saved first; the paper step follows within seconds. No paper
+            # step after BOOKING_STALE_MIN (e.g. a restart mid-booking) → not booked.
+            at = parse_iso(dec.get("at")) or parse_iso(row.get("heard_at"))
+            stale = now is not None and at is not None and \
+                (now - at) > timedelta(minutes=BOOKING_STALE_MIN)
+            if paper_on and stale:
+                return _node("trade", PASSED, "no paper", "No paper trade: not booked.")
+            if paper_on:
                 return _node("trade", CHECKING, "booking", "Booking the paper trade now.")
             return _node("trade", PASSED, "listen only", "Listening only — no trade placed.")
         if paper.get("booked"):
@@ -329,7 +337,8 @@ def _trade(row: dict, st: dict[str, dict], paper: Optional[dict],
 
 
 def build_path(row: dict, ticker: str, paper: Optional[dict] = None,
-               gist_of: Optional[dict] = None, *, paper_on: bool = False) -> list[dict]:
+               gist_of: Optional[dict] = None, *, paper_on: bool = False,
+               now: Optional[datetime] = None) -> list[dict]:
     """The seven nodes for one row (see the module docstring)."""
     st = _steps(row)
     heard = _heard(row)
@@ -338,7 +347,7 @@ def build_path(row: dict, ticker: str, paper: Optional[dict] = None,
     if rel_f is not None:
         rel = rel_f
     nodes = [heard, fresh, rel, mat, _stock(row, st), _options(row, st),
-             _trade(row, st, paper, paper_on)]
+             _trade(row, st, paper, paper_on, now)]
     # session ended at a stage before stock (e.g. heard at the close): the decision step
     # stops the trade node — show the stop at the first unreached node instead
     outcome = row.get("outcome") or "pending"
