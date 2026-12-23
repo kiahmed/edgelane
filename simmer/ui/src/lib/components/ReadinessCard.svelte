@@ -96,7 +96,7 @@
 				`/simmer/overnight/${encodeURIComponent(env.symbol)}`
 			);
 			overnight = res?.data ?? null;
-			if (overnight?.active && !tabPicked && tab !== 'news') tab = 'overnight'; // auto-focus the lit tab
+			if (overnight?.active && !tabPicked) tab = 'overnight'; // an overnight mover opens here, news or not
 		} catch {
 			overnight = null;
 		}
@@ -112,7 +112,7 @@
 			.then((d) => {
 				newsFirst = d;
 				newsLit = d.has_news;
-				if (d.has_news && !tabPicked) tab = 'news';
+				if (d.has_news && !tabPicked && !overnight?.active) tab = 'news';
 			})
 			.catch(() => {
 				/* the tab shows its own read-failed state */

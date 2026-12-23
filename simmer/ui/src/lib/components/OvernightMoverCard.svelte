@@ -34,10 +34,9 @@
 			clearInterval(id);
 		};
 	});
-	// News tab (spec §18.15): the default when there is material news today, else
-	// Overnight. A tab the user picks sticks.
+	// Always opens on Overnight (owner, 2026-12-22); the News dot lights when there is
+	// material news today.
 	let tab = $state<'news' | 'overnight'>('overnight');
-	let tabPicked = $state(false);
 	let newsLit = $state(false);
 	let newsFirst = $state<NewsToday | null>(null); // the first read, handed to the tab
 	$effect(() => {
@@ -48,7 +47,6 @@
 				if (!live) return;
 				newsFirst = d;
 				newsLit = d.has_news;
-				if (d.has_news && !tabPicked) tab = 'news';
 			})
 			.catch(() => {
 				/* the tab shows its own read-failed state */
@@ -57,10 +55,6 @@
 			live = false;
 		};
 	});
-	const pickTab = (t: 'news' | 'overnight') => {
-		tab = t;
-		tabPicked = true;
-	};
 	const shownExp = $derived(data?.expiration ?? expiration);
 	const preMarket = $derived(isPreMarketET());
 </script>
@@ -75,11 +69,11 @@
 	</div>
 
 	<div class="ovn-tabs mb-3">
-		<button type="button" class="ovn-tab" class:active={tab === 'news'} onclick={() => pickTab('news')}>
+		<button type="button" class="ovn-tab" class:active={tab === 'news'} onclick={() => (tab = 'news')}>
 			News<span class="ovn-dot" class:lit={newsLit} aria-hidden="true"></span>
 		</button>
 		<button type="button" class="ovn-tab" class:active={tab === 'overnight'}
-			onclick={() => pickTab('overnight')}>Overnight</button>
+			onclick={() => (tab = 'overnight')}>Overnight</button>
 	</div>
 
 	{#if tab === 'news'}
