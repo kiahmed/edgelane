@@ -137,6 +137,12 @@ class MarketHours:
                   if d < today - timedelta(days=max(3, int(back)) + 1)]:
             self._days.pop(d, None)
 
+    def day_known(self, now: datetime) -> bool:
+        """``now``'s ET day was read from the market calendar (not the weekday
+        09:30–16:00 fallback). The paper trader books only on a known day: on a
+        fallback an early close would be missed."""
+        return now.astimezone(ET).date() in self._days
+
     def is_regular(self, now: datetime) -> bool:
         et = now.astimezone(ET)
         x = self._day(et.date())

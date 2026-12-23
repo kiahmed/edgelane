@@ -1355,10 +1355,33 @@ broker by `simmer_live._enter` / `_copies` while `SIMMER_LIVE_ORDERS` is on. Cod
 `app/path_a/listen/trader.py` (`ListenTrader`), wired in `build_listen`.
 
 **When it books.** An item ends `would_trade` (tier strong, stock_only or flow_lead) between
-`options_open` (09:33) and `paper_until` (15:40) ET on a trading day. Settings `enabled` and
+`options_open` (09:33) and the booking cut-off on a trading day. Settings `enabled` and
 `paper` (default on) must both be on, and the ticker must not be excluded (§18.14). The
 25-minute same-move rule (§18.12) already stops a second booking for the same move: a repeat
 is never a would-trade.
+
+*The cut-off comes from the market calendar* (owner, 2026-12-22: the calendar is the single
+source of trading hours; no date is hardcoded). `paper_until` (15:40) is read as "this long
+before a normal 16:00 close" — 20 minutes — and that gap is taken off the day's close as the
+calendar gives it (`trader.booking_cutoff`): 15:40 on a normal day, 12:40 when the market
+closes at 13:00. While today's session has not been read from the calendar
+(`MarketHours.day_known` false — the weekday 09:30–16:00 fallback) nothing is booked, since
+an early close would be missed. The end-of-day close of open positions is 5 minutes before
+the calendar's close, or before the earlier close a position was booked with
+(`_flatten_at`).
+
+*Trade limits, per user* (review 2026-12-22; `ListenTrader._limit`): at most
+`paper_max_per_ticker_day` (2) news trades on one ticker per ET day, and at most
+`paper_max_open` (3) news trades open at once — so a choppy name is not re-entered after
+every stop, and one market-wide post can not open a trade on every watched name. Both are
+counted from the ledger (`PathAStore.paper_trades_of_day`, account "listen") plus the trades
+in memory, so a restart never resets them; a failed ledger read books nothing. A user at a
+limit is left out; the others are still booked. A trade whose ledger save failed (at the
+open or at the close) is written again on every exit pass until it is saved
+(`PaperAccount.retry_unsaved`).
+
+*Dev note:* a client with no market calendar (the mock) never has a known day, so nothing is
+booked there. That is intended, not a bug.
 
 **Who.** Every user with the ticker active on their Simmer watchlist (`watchlist_users`, the
 same reader as the older loop) whose paper account is on. A user with no account row yet gets
@@ -1427,7 +1450,12 @@ header.
 - `PaperAccount` accepts `validate_within_min=None`, which means no validation cut.
 - `AnalystDeps.on_would_trade`, and the `"paper"` step.
 - `ListenSettings` keys: `paper`, `paper_until`, `paper_max_spread_pct`, `paper_min_mid`,
-  `paper_mark_s`, `paper_sl_default_pct`, `paper_tp_default_pct`.
+  `paper_mark_s`, `paper_sl_default_pct`, `paper_tp_default_pct`,
+  `paper_max_per_ticker_day`, `paper_max_open`.
+- *RQ tickers for the listeners* (`ListenService.read_tickers`): a watchlist row RQ added
+  (`source` "rq") **or** a user's own row carrying today's RQ tag
+  (`supabase_admin.has_rq_overlay`) — both get the RQ priority (fast price polling, the
+  options-first watch, first in the source map).
 - `GET /simmer/paper` and `POST /simmer/paper/account` gain `watchlist_sl_pct` and
   `watchlist_tp_pct`.
 

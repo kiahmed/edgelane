@@ -483,6 +483,7 @@ class PaperAccount:
         self.last_reject: Optional[str] = None
         self.store_errors = 0
         self.book_errors = 0
+        self._unsaved: set[str] = set()           # trade ids whose last save failed
 
     # ---- persistence
     async def load(self, replace_open: bool = False) -> bool:
@@ -500,7 +501,10 @@ class PaperAccount:
             if rows is None:
                 self.store_errors += 1
                 return False
-            for tid in [k for k, t in self.trades.items() if t.is_open]:
+            # (a trade whose last save failed is not in the ledger as memory has it:
+            # memory's version stays and ``retry_unsaved`` writes it)
+            for tid in [k for k, t in self.trades.items()
+                        if t.is_open and k not in self._unsaved]:
                 del self.trades[tid]
         else:
             fn = getattr(self.store, "open_paper_trades", None)
@@ -515,6 +519,8 @@ class PaperAccount:
             except (KeyError, TypeError, ValueError):
                 self.store_errors += 1
                 continue
+            if t.trade_id in self._unsaved:
+                continue                          # the ledger's copy is the stale one
             self.trades[t.trade_id] = t
         return True
 
@@ -524,6 +530,21 @@ class PaperAccount:
             return
         if not await self.store.upsert_paper_trade(t.to_row()):
             self.store_errors += 1
+            self._unsaved.add(t.trade_id)         # retried by ``retry_unsaved``
+        else:
+            self._unsaved.discard(t.trade_id)
+
+    async def retry_unsaved(self, ts: datetime) -> int:
+        """Write again every trade whose last ledger save failed (open or closed) —
+        the ledger is what a restart restores from and what the trade limits count.
+        → how many are still unsaved."""
+        for tid in list(self._unsaved):
+            t = self.trades.get(tid)
+            if t is None:
+                self._unsaved.discard(tid)
+            else:
+                await self._save_trade(t, ts)
+        return len(self._unsaved)
 
     # ---- queries (for playbook.pretrade_checks)
     def open_trades(self) -> list[PaperTrade]:

@@ -14,7 +14,8 @@ import pytest
 from app.path_a.listen import settings as LS
 from app.path_a.listen.ports import OptionLeg, OptionSnap
 from app.path_a.listen.trader import (
-    ListenTrader, TraderDeps, accounts_reader, exits_for, in_booking_window, pick_contract)
+    ListenTrader, TraderDeps, accounts_reader, booking_cutoff, day_counts, exits_for,
+    in_booking_window, pick_contract)
 from app.path_a.paper import PaperAccount
 from tests.path_a.listen.fakes_analyst import Clock, et
 
@@ -72,14 +73,41 @@ def test_exits_for_defaults_and_clamps():
     assert exits_for({"watchlist_sl_pct": "x"}, S) == (25.0, 40.0)
 
 
+def close_at(h, m=0):
+    """A calendar fake: every day closes at h:m ET."""
+    return lambda now: datetime.combine(now.astimezone(LS_ET).date(),
+                                        datetime.min.time().replace(hour=h, minute=m),
+                                        tzinfo=LS_ET)
+
+
 def test_booking_window():
     reg = lambda t: True                                           # noqa: E731
-    assert not in_booking_window(et(2026, 12, 22, 9, 32), S, reg)[0]
-    assert in_booking_window(et(2026, 12, 22, 9, 33), S, reg)[0]
-    assert in_booking_window(et(2026, 12, 22, 15, 39), S, reg)[0]
-    ok, why = in_booking_window(et(2026, 12, 22, 15, 40), S, reg)
+    c16 = close_at(16)
+    assert not in_booking_window(et(2026, 12, 22, 9, 32), S, reg, c16)[0]
+    assert in_booking_window(et(2026, 12, 22, 9, 33), S, reg, c16)[0]
+    assert in_booking_window(et(2026, 12, 22, 15, 39), S, reg, c16)[0]
+    ok, why = in_booking_window(et(2026, 12, 22, 15, 40), S, reg, c16)
     assert not ok and "15:40" in why
-    assert not in_booking_window(et(2026, 12, 22, 11, 0), S, lambda t: False)[0]
+    assert not in_booking_window(et(2026, 12, 22, 11, 0), S, lambda t: False, c16)[0]
+
+
+def test_booking_cutoff_follows_the_calendars_close():
+    """No date is hardcoded: the cut-off is the day's close from the calendar minus
+    the gap paper_until keeps before a normal 16:00 close."""
+    reg = lambda t: True                                           # noqa: E731
+    half = close_at(13)                                            # e.g. Dec 24
+    now = et(2026, 12, 24, 12, 39)
+    assert booking_cutoff(now, S, half).strftime("%H:%M") == "12:40"
+    assert in_booking_window(now, S, reg, half)[0]
+    ok, why = in_booking_window(et(2026, 12, 24, 12, 40), S, reg, half)
+    assert not ok and "12:40" in why
+    # a different gap, a different close: still close − gap
+    s30 = replace(S, paper_until="15:30")
+    assert booking_cutoff(now, s30, close_at(14, 15)).strftime("%H:%M") == "13:45"
+    assert booking_cutoff(now, S, close_at(16)).strftime("%H:%M") == "15:40"
+    # the calendar has not been read for today → nothing is booked
+    ok, why = in_booking_window(now, S, reg, half, lambda t: False)
+    assert not ok and "calendar" in why
 
 
 # ------------------------------------------------------------ the trader ----
@@ -123,7 +151,7 @@ class Quotes:
 
 
 def trader(*, users=("u1", "u2", "u3"), accounts=None, snap=None, settings=S, clock=None,
-           excluded=(), book=None):
+           excluded=(), book=None, close=(16, 0), day_known=True, day_trades=None):
     clock = clock or Clock(et(2026, 12, 22, 10, 30))
     book = book or Book()
     q = Quotes()
@@ -145,10 +173,9 @@ def trader(*, users=("u1", "u2", "u3"), accounts=None, snap=None, settings=S, cl
     tr = ListenTrader(TraderDeps(
         settings=lambda: settings, paper=paper, options=Opts(snap or chain()), client=q,
         users_for=users_for, accounts=read, is_regular=lambda t: True,
-        session_close=lambda now: datetime.combine(now.astimezone(LS_ET).date(),
-                                                   datetime.min.time().replace(hour=16),
-                                                   tzinfo=LS_ET),
-        excluded=lambda t: t in excluded, clock=clock, sleep=clock.sleep))
+        session_close=close if callable(close) else close_at(*close),
+        excluded=lambda t: t in excluded, clock=clock, sleep=clock.sleep,
+        day_known=lambda now: day_known, day_trades=day_trades))
     return tr, book, q, clock
 
 
@@ -448,3 +475,237 @@ def test_api_reads_and_writes_the_news_exits(monkeypatch):
     assert len(saved) == n
     r = c.post("/simmer/paper/account", json={"paper_enabled": False})        # untouched exits
     assert saved[-1][1] == {"paper_enabled": False}
+
+
+# ------------------------------------------- half days, limits (review 2026-12-22) ----
+
+async def test_half_day_books_until_1240_and_closes_at_1255():
+    half = dict(close=(13, 0), snap=chain(exp="2026-12-28"))
+    tr, book, q, clock = trader(users=("u1",), clock=Clock(et(2026, 12, 24, 12, 41)), **half)
+    res = await tr.book("NVDA", "up", confidence=0.8)
+    assert res["booked"] == 0 and "12:40" in res["reason"] and not book.opened
+    tr, book, q, clock = trader(users=("u1",), clock=Clock(et(2026, 12, 24, 12, 30)), **half)
+    assert (await tr.book("NVDA", "up", confidence=0.8))["booked"] == 1
+    h = tr.health()
+    assert h["window"] == "09:33–12:40 ET" and h["exits"].endswith("12:55 close")
+    q.q["NVDAC99"] = (2.45, 2.55)
+    clock.t = et(2026, 12, 24, 12, 54)
+    assert (await tr.mark())["open"] == 1
+    clock.t = et(2026, 12, 24, 12, 55)
+    assert (await tr.mark())["open"] == 0 and book.closed[0][2] == "close"
+
+
+async def test_no_booking_while_the_calendar_is_unread():
+    tr, book, _, _ = trader(users=("u1",), day_known=False)
+    res = await tr.book("NVDA", "up", confidence=0.8)
+    assert res["booked"] == 0 and "calendar" in res["reason"] and not book.opened
+
+
+async def test_flatten_keeps_the_close_a_position_was_booked_with():
+    """Booked on a known half day; later the calendar read fails and the hours fall
+    back to 16:00 — the position still closes at 12:55."""
+    state = {"close": (13, 0)}
+    cal = lambda now: close_at(*state["close"])(now)               # noqa: E731
+    tr, book, q, clock = trader(users=("u1",), clock=Clock(et(2026, 12, 24, 11, 0)),
+                                close=cal, snap=chain(exp="2026-12-28"))
+    assert (await tr.book("NVDA", "up", confidence=0.8))["booked"] == 1
+    state["close"] = (16, 0)
+    q.q["NVDAC99"] = (2.45, 2.55)
+    clock.t = et(2026, 12, 24, 12, 56)
+    assert (await tr.mark())["open"] == 0 and book.closed[0][2] == "close"
+
+
+def test_day_counts_merges_ledger_and_memory():
+    from types import SimpleNamespace as NS
+    rows = [{"trade_id": "a", "ticker": "NVDA", "status": "closed",
+             "detail": {"shared": {"u1": "r1", "u2": "r2"}}},
+            {"trade_id": "b", "ticker": "NVDA", "status": "open", "detail": {"shared": {"u1": "r3"}}},
+            {"trade_id": "c", "ticker": "TSLA", "status": "open", "shared": {"u2": "r4"}},
+            {"ticker": "NVDA"}, "junk"]
+    mem = [NS(trade_id="b", ticker="NVDA", is_open=False, shared={"u1": "r3"}),   # closed since
+           NS(trade_id="d", ticker="AMD", is_open=True, shared={"u1": "r5"})]     # not saved yet
+    per, open_n = day_counts(rows, mem, "nvda")
+    assert per == {"u1": 2, "u2": 1} and open_n == {"u2": 1, "u1": 1}
+
+
+async def _stop_out(tr, q, clock, price=(1.0, 1.1)):
+    clock.t += timedelta(minutes=30)
+    q.q["NVDAC99"] = price
+    await tr.mark()
+    q.q.pop("NVDAC99", None)
+
+
+async def test_two_news_trades_per_ticker_a_day():
+    tr, book, q, clock = trader(users=("u1",))
+    for _ in range(2):
+        assert (await tr.book("NVDA", "up", confidence=0.8))["booked"] == 1
+        await _stop_out(tr, q, clock)
+    res = await tr.book("NVDA", "up", confidence=0.8)
+    assert res["booked"] == 0 and res["reason"] == "limit reached: 2 news trades on NVDA today"
+    assert len(book.opened) == 2
+    # a setting, not a constant
+    tr3, book3, q3, clock3 = trader(users=("u1",),
+                                    settings=replace(S, paper_max_per_ticker_day=1))
+    assert (await tr3.book("NVDA", "up", confidence=0.8))["booked"] == 1
+    await _stop_out(tr3, q3, clock3)
+    assert (await tr3.book("NVDA", "up", confidence=0.8))["booked"] == 0
+
+
+async def test_the_ticker_limit_survives_a_restart():
+    """Counted from the ledger: a fresh process (empty memory) still refuses."""
+    async def ledger(day):
+        assert day == TODAY
+        return [{"trade_id": f"t{i}", "ticker": "NVDA", "status": "closed",
+                 "detail": {"shared": {"u1": f"r{i}"}}} for i in range(2)]
+    tr, book, _, _ = trader(users=("u1", "u2"), day_trades=ledger,
+                            accounts=[{"user_id": "u1", "paper_enabled": True},
+                                      {"user_id": "u2", "paper_enabled": True}])
+    res = await tr.book("NVDA", "up", confidence=0.8)
+    # u1 is at the limit, u2 is not: only u2 is booked
+    assert res["booked"] == 1 and [u for u, _, _ in book.opened] == ["u2"]
+
+
+async def test_three_open_news_trades_per_user():
+    async def ledger(day):
+        return [{"trade_id": f"t{i}", "ticker": tk, "status": "open",
+                 "detail": {"shared": {"u1": f"r{i}"}}}
+                for i, tk in enumerate(("TSLA", "AMD", "MU"))]
+    tr, book, _, _ = trader(users=("u1",), day_trades=ledger)
+    res = await tr.book("NVDA", "up", confidence=0.8)
+    assert res["booked"] == 0 and res["reason"] == "limit reached: 3 news trades open"
+    assert not book.opened
+
+
+async def test_a_failed_ledger_read_books_nothing():
+    async def down(day):
+        return None
+
+    async def boom(day):
+        raise RuntimeError("x")
+    for fn in (down, boom):
+        tr, book, _, _ = trader(users=("u1",), day_trades=fn)
+        res = await tr.book("NVDA", "up", confidence=0.8)
+        assert res["booked"] == 0 and "ledger read failed" in res["reason"] and not book.opened
+
+
+def test_limit_settings_parse_and_clamp():
+    s, w = LS.parse({"enabled": True, "paper_max_per_ticker_day": 1, "paper_max_open": 5})
+    assert (s.paper_max_per_ticker_day, s.paper_max_open) == (1, 5) and not w
+    s, w = LS.parse({"enabled": True, "paper_max_per_ticker_day": 0, "paper_max_open": 999})
+    assert (s.paper_max_per_ticker_day, s.paper_max_open) == (1, 50)
+    assert (LS.DEFAULTS.paper_max_per_ticker_day, LS.DEFAULTS.paper_max_open) == (2, 3)
+
+
+def test_limit_and_calendar_refusals_have_public_words():
+    from app.path_a.listen.public_api import paper_reason_words
+    assert paper_reason_words("limit reached: 2 news trades on NVDA today") \
+        == "the trade limit was reached"
+    assert paper_reason_words("limit reached: 3 news trades open") == "the trade limit was reached"
+    assert paper_reason_words("market calendar not read yet") == "market hours were not confirmed"
+    # our own failed read is not a limit
+    assert paper_reason_words("trade limits not checked (ledger read failed)") == "not booked"
+    assert paper_reason_words("no new paper trades after 12:40 ET") == "outside paper-trading hours"
+
+
+async def test_store_reads_a_days_trades():
+    from app.path_a.store import PathAStore
+    seen = {}
+
+    class C:
+        async def select_many(self, table, select="*", filters=None, order=None, limit=None,
+                              offset=None):
+            seen.update(table=table, select=select, filters=filters)
+            return [{"trade_id": "a"}]
+
+    class Down:
+        async def select_many(self, *a, **k):
+            raise RuntimeError("down")
+    assert await PathAStore(C()).paper_trades_of_day("listen", TODAY) == [{"trade_id": "a"}]
+    assert seen["table"] == "pa_paper_trades"
+    assert seen["filters"] == {"account_key": "eq.listen", "trading_day": "eq.2026-12-22"}
+    assert await PathAStore(Down()).paper_trades_of_day("listen", TODAY) is None
+
+
+async def test_a_users_own_ticker_on_the_rq_list_is_an_rq_ticker():
+    from tests.path_a.listen.test_desk import svc
+    sv, _, _, _ = svc(watch=("TSLA",))
+
+    async def rows(table, select="*", filters=None, **kw):
+        assert "overrides" in select
+        return [{"symbol": "SNDK", "active": True, "source": "user",
+                 "overrides": {"overnight": {"sl": 20}}},
+                {"symbol": "NVDA", "active": True, "source": "user", "overrides": {}},
+                {"symbol": "AMD", "active": True, "source": "user", "overrides": None},
+                {"symbol": "TSLA", "active": True, "source": "rq"}]
+    sv._select_many = rows
+    assert await sv.read_tickers() == ["AMD", "NVDA", "SNDK", "TSLA"]
+    assert sv.rq_tickers == {"SNDK", "TSLA"}
+
+
+async def test_a_failed_ledger_save_is_retried_on_the_next_exit_pass():
+    """Open or closed: the ledger is what a restart restores from and the limits count."""
+    class Flaky:
+        def __init__(self):
+            self.ok, self.rows = True, {}
+
+        async def upsert_paper_trade(self, row):
+            if self.ok:
+                self.rows[row["trade_id"]] = row["status"]
+            return self.ok
+
+        async def open_paper_trades(self, key):
+            return []
+
+    tr, book, q, clock = trader(users=("u1",))
+    st = Flaky()
+    tr.d.paper.store = st
+    st.ok = False
+    assert (await tr.book("NVDA", "up", confidence=0.8))["booked"] == 1
+    assert st.rows == {} and tr.d.paper.store_errors == 1
+    st.ok = True
+    clock.t += timedelta(seconds=5)                   # well inside the 60 s save throttle
+    await tr.mark()
+    assert list(st.rows.values()) == ["open"]
+    # the close's save fails too → written on the next pass although nothing is open
+    st.ok = False
+    clock.t += timedelta(minutes=5)
+    q.q["NVDAC99"] = (1.0, 1.1)
+    assert (await tr.mark())["open"] == 0 and list(st.rows.values()) == ["open"]
+    st.ok = True
+    assert await tr.mark() == {"open": 0}
+    assert list(st.rows.values()) == ["closed"] and not tr.d.paper._unsaved
+
+
+async def test_a_ledger_reload_keeps_trades_whose_save_failed():
+    """A lease regained inside the retry window: the reload must not drop an unsaved
+    open trade, nor bring a closed one back as open (review batch 13 re-check)."""
+    class Flaky:
+        def __init__(self):
+            self.ok, self.rows = True, {}
+
+        async def upsert_paper_trade(self, row):
+            if self.ok:
+                self.rows[row["trade_id"]] = dict(row)
+            return self.ok
+
+        async def open_paper_trades(self, key):
+            return [r for r in self.rows.values() if r["status"] == "open"]
+
+    tr, book, q, clock = trader(users=("u1",))
+    st = Flaky()
+    acct = tr.d.paper
+    acct.store = st
+    st.ok = False
+    assert (await tr.book("NVDA", "up", confidence=0.8))["booked"] == 1
+    assert await acct.load(replace_open=True) and len(acct.open_trades()) == 1
+    st.ok = True
+    await tr.mark()
+    assert [r["status"] for r in st.rows.values()] == ["open"]
+    st.ok = False                                     # now the close's save fails
+    clock.t += timedelta(minutes=5)
+    q.q["NVDAC99"] = (1.0, 1.1)
+    await tr.mark()
+    assert await acct.load(replace_open=True) and not acct.open_trades()   # not reopened
+    st.ok = True
+    await tr.mark()
+    assert [r["status"] for r in st.rows.values()] == ["closed"] and len(book.closed) == 1

@@ -25,7 +25,7 @@ Shape of the row (every key optional):
      "listen_start": "07:00", "listen_end": "16:00",
      "paper": true, "paper_until": "15:40", "paper_max_spread_pct": 15,
      "paper_min_mid": 0.2, "paper_mark_s": 30, "paper_sl_default_pct": 25,
-     "paper_tp_default_pct": 40,
+     "paper_tp_default_pct": 40, "paper_max_per_ticker_day": 2, "paper_max_open": 3,
      "exclude": ["XOM"],     # legacy, read only — the page writes its own row,
                              # section path_a_listen_exclude {"tickers": [...]}
      "llm": {"free_models": ["…:free", …], "paid_models": ["…"],
@@ -172,8 +172,10 @@ class ListenSettings:
     # each user lookup (~$0.01, counted as 2 units). At the daily cap the stream
     # closes (state "cap") until the next ET day.
     # Stage 2 paper trades (owner, 2026-12-22): a would_trade books a debit paper trade
-    # for every watching user (paper on), from options_open to paper_until ET; exits at
-    # each user's SL / TP (defaults below, % of the entry premium) or 15:55.
+    # for every watching user (paper on), from options_open until the calendar's close
+    # minus the gap paper_until keeps before 16:00 (15:40 → 20 min; 12:40 on a half
+    # day); exits at each user's SL / TP (defaults below, % of the entry premium) or
+    # 5 min before the close.
     paper: bool = True
     paper_until: str = "15:40"
     paper_max_spread_pct: float = 15.0          # the entry contract's (ask − bid) / mid, %
@@ -181,6 +183,10 @@ class ListenSettings:
     paper_mark_s: float = 30.0                  # open positions re-marked this often
     paper_sl_default_pct: float = 25.0
     paper_tp_default_pct: float = 40.0
+    # Trade limits, per user (review 2026-12-22): news trades on one ticker per ET
+    # day, and news trades open at once. Counted from the ledger.
+    paper_max_per_ticker_day: float = 2
+    paper_max_open: float = 3
     x_max_handles: float = 200                  # stream rules follow at most this many
     x_daily_post_cap: float = 2000              # ≈ $10/day
     llm: LLMSettings = LLMSettings()
@@ -238,6 +244,8 @@ _RANGES: dict[str, tuple[float, float]] = {
     "paper_mark_s": (10, 300),
     "paper_sl_default_pct": (5.0, 90.0),
     "paper_tp_default_pct": (5.0, 500.0),
+    "paper_max_per_ticker_day": (1, 20),
+    "paper_max_open": (1, 50),
     "x_max_handles": (0, 1000),
     "x_daily_post_cap": (0, 100_000),
 }

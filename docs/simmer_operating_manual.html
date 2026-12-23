@@ -516,11 +516,11 @@
     <h3 id="listen-paper">News paper trades</h3>
     <table>
       <tr><th>Rule</th><th>What it does</th></tr>
-      <tr><td>When</td><td>A <code>would trade</code> heard 09:33–15:40&nbsp;ET books one trade for every user watching the ticker (paper on).</td></tr>
+      <tr><td>When</td><td>A <code>would trade</code> heard from 09:33&nbsp;ET until 20 minutes before the market close books one trade for every user watching the ticker (paper on). The close comes from the market calendar: 15:40 on a normal day, 12:40 when the market closes at 13:00. If the calendar could not be read, nothing is booked.</td></tr>
       <tr><td>Contract</td><td>A long call (up) or put (down) on the nearest expiry that isn't same-day. Of the 3 strikes nearest the price, the tightest spread with mid ≥ $0.20, some volume or open interest, and spread ≤ 15% of mid.</td></tr>
       <tr><td>Entry</td><td>1 contract at the <strong>ask</strong>.</td></tr>
-      <tr><td>Exit</td><td>Your stop loss / take profit (% of the premium paid, marked on the bid every 30&nbsp;s), or <strong>15:55</strong>. Defaults <strong>25% / 40%</strong>; set "News trades: stop loss % / take profit %" under <strong>Performance → Brokerage</strong>.</td></tr>
-      <tr><td>Limits</td><td>One open news trade per ticker per user. Refused (no clean contract) shows on the item's paper step.</td></tr>
+      <tr><td>Exit</td><td>Your stop loss / take profit (% of the premium paid, marked on the bid every 30&nbsp;s), or 5 minutes before the close (<strong>15:55</strong>; 12:55 on a 13:00 close). Defaults <strong>25% / 40%</strong>; set "News trades: stop loss % / take profit %" under <strong>Performance → Brokerage</strong>.</td></tr>
+      <tr><td>Limits</td><td>Per user: one open news trade per ticker, at most 2 news trades on one ticker a day, and at most 3 news trades open at once (settings <code>paper_max_per_ticker_day</code>, <code>paper_max_open</code>). A refusal shows on the item's paper step.</td></tr>
       <tr><td>Live copy</td><td>Only if <strong>RQ tickers only</strong> is <em>off</em> on the Brokerage tab. On (the default), live copies only overnight credit spreads.</td></tr>
     </table>
 
@@ -992,7 +992,7 @@
           <td><code>edgelane_market.config</code> (KEY=VALUE, gitignored) → parsed by <code>config.py</code>.</td></tr>
       <tr><td>News listening — on/off, hours, thresholds, paper rules, model caps, stop-listening list</td>
           <td>Supabase <code>simmer_engine_settings</code> rows <code>path_a_listen</code> (all settings; e.g.
-          <code>listen_start</code> 07:00, <code>listen_end</code> 16:00, <code>paper_until</code> 15:40,
+          <code>listen_start</code> 07:00, <code>listen_end</code> 16:00, <code>paper_until</code> 15:40 (20 minutes before a normal close; the same gap is kept before an early close),
           <code>llm.daily_cap_usd</code> 5, <code>source_map_budget_usd</code> 0.75, <code>x_daily_post_cap</code> 2000)
           and <code>path_a_listen_exclude</code> (the "Not listened to" list, set from the Listeners page). Live within
           a minute; no restart.</td></tr>

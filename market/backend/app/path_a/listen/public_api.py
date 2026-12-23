@@ -257,6 +257,9 @@ def paper_reason_words(reason: Any) -> str:
     for keys, words in (
             (("spread",), "the option spread was too wide"),
             (("after", "count from", "market closed"), "outside paper-trading hours"),
+            (("read failed",), "not booked"),           # ours, not a limit (before "limit")
+            (("limit",), "the trade limit was reached"),
+            (("calendar",), "market hours were not confirmed"),
             (("paper trades are off",), "paper trading is off"),
             (("0dte", "no option", "quoted", "expiration", "mid"), "no suitable option was quoted"),
             (("excluded", "not listened"), "this ticker is not listened to"),

@@ -11,8 +11,16 @@ user whose live account is set up and tested AND who turned "RQ tickers only" of
 their live broker by ``simmer_live._enter`` / ``_copies`` while live orders are on
 (``SIMMER_LIVE_ORDERS``). With the default (rq_only true) nothing is copied.
 
-- **When:** from ``options_open`` (09:33) to ``paper_until`` (15:40) ET on a trading
-  day, ``paper`` on, the ticker not excluded.
+- **When:** from ``options_open`` (09:33) until 20 min before the day's close on a
+  trading day, ``paper`` on, the ticker not excluded. The close comes from the market
+  calendar (``hours.MarketHours``), never a fixed clock time: ``paper_until`` (15:40)
+  is read as "this long before a normal 16:00 close" and taken off today's close
+  (``booking_cutoff``; 12:40 on a 13:00 half day). While today's session has not been
+  read from the calendar nothing is booked.
+- **Limits** (``_limit``): per user at most ``paper_max_per_ticker_day`` (2) news
+  trades on one ticker a day and ``paper_max_open`` (3) open at once — one market-wide
+  post can not open a trade on every name. Counted from the ledger plus memory; a
+  failed ledger read books nothing.
 - **Who:** every user with the ticker active on their Simmer watchlist and their paper
   account on. Users sharing one exit plan (stop %, take-profit %) share one position.
 - **What:** ``buy_call`` for up, ``buy_put`` for down; the nearest expiration with at
@@ -43,7 +51,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
-from app.path_a.listen.hours import options_open_time, parse_hhmm
+from app.path_a.listen.hours import REG_CLOSE, options_open_time, parse_hhmm
 from app.path_a.listen.ports import OptionLeg as SnapLeg, OptionSnap
 from app.path_a.listen.settings import ListenSettings
 
@@ -117,18 +125,70 @@ def group_key(sl: float, tp: float) -> str:
     return f"sl{sl:g}-tp{tp:g}"
 
 
-def in_booking_window(now: datetime, s: ListenSettings, is_regular: Callable[[datetime], bool]
+def booking_cutoff(now: datetime, s: ListenSettings,
+                   session_close: Callable[[datetime], datetime]) -> datetime:
+    """Today's last moment for a new paper trade (aware ET). The market calendar's
+    close for the day is the one source: ``paper_until`` only says how long before a
+    normal 16:00 close bookings stop (15:40 → 20 min), and that gap is taken off
+    whatever today's close is (13:00 on a half day → 12:40). Nothing is hardcoded per
+    date (owner, 2026-12-22)."""
+    close = session_close(now).astimezone(ET)
+    until = parse_hhmm(s.paper_until)
+    if until is None:
+        return close
+    d = close.date()
+    gap = datetime.combine(d, REG_CLOSE) - datetime.combine(d, until)
+    return close - max(gap, timedelta(0))
+
+
+def in_booking_window(now: datetime, s: ListenSettings, is_regular: Callable[[datetime], bool],
+                      session_close: Callable[[datetime], datetime],
+                      day_known: Callable[[datetime], bool] = lambda now: True
                       ) -> tuple[bool, str]:
     et = now.astimezone(ET)
+    if not day_known(now):
+        # the calendar has not been read for today: an early close would be missed
+        return False, "market calendar not read yet"
     if not is_regular(now):
         return False, "market closed"
     start = options_open_time(s.options_open)
-    until = parse_hhmm(s.paper_until)
     if et.time() < start:
         return False, f"options count from {s.options_open} ET"
-    if until is not None and et.time() >= until:
-        return False, f"no new paper trades after {s.paper_until} ET"
+    cut = booking_cutoff(now, s, session_close)
+    if et >= cut:
+        return False, f"no new paper trades after {cut:%H:%M} ET"
     return True, ""
+
+
+def _users_of(row: Any) -> set[str]:
+    """The users a ledger row (or a PaperTrade) was booked for."""
+    sh = getattr(row, "shared", None)
+    if sh is None and isinstance(row, dict):
+        sh = row.get("shared") or (row.get("detail") or {}).get("shared")
+    return {str(u) for u in (sh or {})}
+
+
+def day_counts(rows: Sequence[dict], memory: Sequence[Any], ticker: str
+               ) -> tuple[dict[str, int], dict[str, int]]:
+    """({user: news trades on ``ticker`` today}, {user: news trades open now}) from
+    today's ledger rows plus the trades in memory (memory wins for a trade in both —
+    it is the fresher of the two)."""
+    seen: dict[str, tuple[str, bool, set[str]]] = {}
+    for r in rows or []:
+        if isinstance(r, dict) and r.get("trade_id"):
+            seen[str(r["trade_id"])] = (str(r.get("ticker") or "").upper(),
+                                        str(r.get("status") or "") == "open", _users_of(r))
+    for t in memory or []:
+        seen[str(t.trade_id)] = (str(t.ticker).upper(), bool(t.is_open), _users_of(t))
+    per_ticker: dict[str, int] = {}
+    open_n: dict[str, int] = {}
+    for tk, is_open, users in seen.values():
+        for u in users:
+            if tk == ticker.upper():
+                per_ticker[u] = per_ticker.get(u, 0) + 1
+            if is_open:
+                open_n[u] = open_n.get(u, 0) + 1
+    return per_ticker, open_n
 
 
 # ----------------------------------------------------------------- trader ----
@@ -144,6 +204,9 @@ class TraderDeps:
     is_regular: Callable[[datetime], bool]
     session_close: Callable[[datetime], datetime]
     excluded: Callable[[str], bool] = lambda t: False
+    day_known: Callable[[datetime], bool] = lambda now: True      # hours.day_known
+    # today's ledger rows of this account (None = the read failed → no booking)
+    day_trades: Optional[Callable[[date], Awaitable[Optional[list]]]] = None
     clock: Callable[[], datetime] = utcnow
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
 
@@ -167,12 +230,20 @@ class ListenTrader:
             open_n = len(self.d.paper.open_trades())
         except Exception:                                         # noqa: BLE001
             open_n = None
+        try:
+            now = self.d.clock()
+            until = f"{booking_cutoff(now, s, self.d.session_close):%H:%M}"
+            flat = f"{self._flatten_at(now, ()).astimezone(ET):%H:%M}"
+        except Exception:                                         # noqa: BLE001
+            until, flat = s.paper_until, "15:55"
         return {"state": "on" if s.enabled and s.paper else "off", "open": open_n, "booked": self.booked,
                 "refused": self.refused, "closed": self.closed, "errors": self.errors,
                 "last_reason": self.last_reason, "last_error": self.last_error,
-                "window": f"{s.options_open}–{s.paper_until} ET",
+                "window": f"{s.options_open}–{until} ET",
+                "limits": f"{int(s.paper_max_per_ticker_day)} per ticker a day · "
+                          f"{int(s.paper_max_open)} open per user",
                 "exits": f"SL {s.paper_sl_default_pct:g}% / TP {s.paper_tp_default_pct:g}% "
-                         "(defaults) · 15:55 close"}
+                         f"(defaults) · {flat} close"}
 
     def _no(self, why: str, **extra: Any) -> dict:
         self.refused += 1
@@ -211,6 +282,46 @@ class ListenTrader:
             return {}, f"paper is off for every user holding {ticker}"
         return out, None
 
+    # ---- limits
+    async def _limit(self, sym: str, who: dict[str, tuple[float, float]], today: date,
+                     s: ListenSettings) -> tuple[dict[str, tuple[float, float]], Optional[str]]:
+        """Drop the users who are at a limit: ``paper_max_per_ticker_day`` news trades
+        on this ticker today, or ``paper_max_open`` news trades open at once. Counted
+        from the ledger (so a restart never resets it) plus what is in memory; a
+        failed ledger read books nothing."""
+        rows: Optional[list] = []
+        if self.d.day_trades is not None:
+            try:
+                rows = await self.d.day_trades(today)
+            except Exception:                                     # noqa: BLE001
+                rows = None
+            if rows is None:
+                return {}, "trade limits not checked (ledger read failed)"
+        memory = [t for t in self.d.paper.trades.values() if t.trading_day == today]
+        per_ticker, open_n = day_counts(rows, memory, sym)
+        cap_t, cap_o = int(s.paper_max_per_ticker_day), int(s.paper_max_open)
+        out = {u: ex for u, ex in who.items()
+               if per_ticker.get(u, 0) < cap_t and open_n.get(u, 0) < cap_o}
+        if out:
+            return out, None
+        if all(per_ticker.get(u, 0) >= cap_t for u in who):
+            return {}, f"limit reached: {cap_t} news trades on {sym} today"
+        return {}, f"limit reached: {cap_o} news trades open"
+
+    def _flatten_at(self, now: datetime, open_trades: Sequence[Any]) -> datetime:
+        """When open positions are closed for the day: 5 min before the close — the
+        calendar's close for today, or the earlier close a position was booked with
+        (so a calendar that cannot be read later never moves it past a half day's
+        early close)."""
+        close = self.d.session_close(now)
+        today = now.astimezone(ET).date()
+        for t in open_trades:
+            sc = getattr(t, "session_close", None)
+            if sc is not None and sc.astimezone(ET).date() == today:
+                close = min(close, sc)
+        mins = float(self.d.paper.s.get("flatten_before_close_min", 5.0))
+        return close - timedelta(minutes=mins)
+
     # ---- booking
     async def book(self, ticker: str, direction: Optional[str], *, gist: str = "",
                    confidence: Optional[float] = None, tier: Optional[str] = None,
@@ -243,7 +354,8 @@ class ListenTrader:
             return self._no("no direction")
         if self.d.excluded(sym):
             return self._no(f"{sym} is not listened to (excluded)")
-        ok, why = in_booking_window(now, s, self.d.is_regular)
+        ok, why = in_booking_window(now, s, self.d.is_regular, self.d.session_close,
+                                    self.d.day_known)
         if not ok:
             return self._no(why)
         if not self._loaded:
@@ -251,8 +363,11 @@ class ListenTrader:
         who, why = await self._who(sym)
         if not who:
             return self._no(why or "nobody to book for")
-        snap = await self.d.options.snapshot_shared(sym, max_age_s=30.0)
         today = now.astimezone(ET).date()
+        who, why = await self._limit(sym, who, today, s)
+        if not who:
+            return self._no(why or "trade limit reached")
+        snap = await self.d.options.snapshot_shared(sym, max_age_s=30.0)
         leg, why = pick_contract(snap, direction, today, min_mid=s.paper_min_mid)
         if leg is None:
             return self._no(why)
@@ -357,10 +472,19 @@ class ListenTrader:
         if not self._loaded:
             await self._load()
         acct = self.d.paper
+        now = self.d.clock()
+        try:
+            # a trade whose ledger save failed (open or closed) is written again: the
+            # ledger is what a restart restores from and what the limits count
+            await acct.retry_unsaved(now)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                                    # noqa: BLE001
+            self.errors += 1
+            self.last_error = f"ledger retry: {type(e).__name__}"
         open_trades = list(acct.open_trades())
         if not open_trades:
             return {"open": 0}
-        now = self.d.clock()
         try:
             quotes = await self._quotes([lg.symbol for t in open_trades for lg in t.legs])
         except asyncio.CancelledError:
@@ -369,8 +493,7 @@ class ListenTrader:
             self.errors += 1
             self.last_error = f"quotes: {type(e).__name__}"
             quotes = {}
-        close = self.d.session_close(now)
-        flat = close - timedelta(minutes=float(acct.s.get("flatten_before_close_min", 5.0)))
+        flat = self._flatten_at(now, open_trades)
         closed = 0
         if now >= flat:
             marks = {}

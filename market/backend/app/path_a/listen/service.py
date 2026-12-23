@@ -421,13 +421,15 @@ class ListenService:
         if self._select_many is None:
             return None
         try:
-            rows = await self._select_many("simmer_watchlist", "symbol,active,source",
+            rows = await self._select_many("simmer_watchlist",
+                                           "symbol,active,source,overrides",
                                            {"active": "eq.true"})
         except Exception as e:                                    # noqa: BLE001
             self._err("watchlist", e)
             return None
         if not isinstance(rows, list):
             return None
+        from app.supabase_admin import has_rq_overlay
         out: set[str] = set()
         rq: set[str] = set()
         excl = set(self.excluded)
@@ -441,7 +443,9 @@ class ListenService:
                 continue
             if TICKER_RE.match(sym) and sym not in NOT_WATCHED:
                 out.add(sym)
-                if str(r.get("source") or "") == "rq":
+                # RQ = a row RQ added, or a user's own row carrying today's RQ tag
+                # (the one rule: supabase_admin.has_rq_overlay)
+                if str(r.get("source") or "") == "rq" or has_rq_overlay(r):
                     rq.add(sym)
         self.rq_tickers = rq
         self.excluded_watched = sorted(skipped)
@@ -1610,7 +1614,9 @@ def build_trader(client: Any, get_settings: Callable[[], ListenSettings], option
     return ListenTrader(TraderDeps(
         settings=get_settings, paper=paper, options=options, client=client,
         users_for=watchlist_users(sm), accounts=accounts_reader(sm),
-        is_regular=hours.is_regular, session_close=hours.session_close, excluded=excluded))
+        is_regular=hours.is_regular, session_close=hours.session_close, excluded=excluded,
+        day_known=hours.day_known,
+        day_trades=lambda day: paper.store.paper_trades_of_day(ACCOUNT_KEY, day)))
 
 
 def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
