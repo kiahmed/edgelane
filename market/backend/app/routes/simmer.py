@@ -529,6 +529,18 @@ class WatchlistAdd(BaseModel):
     expiration: str | None = None
 
 
+def _nudge_listeners(request: Request) -> None:
+    """The news listeners follow the watchlist. Tell them it changed, so a ticker
+    added or removed here shows on the Listeners page within seconds, not at their
+    next one-minute re-read. Best effort: never fails the request."""
+    try:
+        svc = getattr(request.app.state, "path_a_listen", None)
+        if svc is not None:
+            svc.nudge()
+    except Exception:
+        log.debug("listeners nudge failed", exc_info=True)
+
+
 @router.post("/simmer/watchlist", dependencies=_SETUP_GATE)
 async def post_watchlist(body: WatchlistAdd, request: Request,
                          user: dict = Depends(require_simmer_access)):
@@ -560,11 +572,12 @@ async def post_watchlist(body: WatchlistAdd, request: Request,
         await overnight.attach_if_on_roster(uid, validated["symbol"])
     except Exception:
         log.exception("RQ overlay attach failed for %s", validated["symbol"])
+    _nudge_listeners(request)
     return {**validated, "written": True}
 
 
 @router.delete("/simmer/watchlist/{symbol}")
-async def delete_watchlist(symbol: str,
+async def delete_watchlist(symbol: str, request: Request,
                            user: dict = Depends(require_simmer_access)):
     """Remove a symbol from the caller's watchlist (service-role, scoped to the
     verified user id — a user can only ever delete their own row)."""
@@ -576,6 +589,7 @@ async def delete_watchlist(symbol: str,
         {"user_id": f"eq.{user['id']}", "symbol": f"eq.{sym}"})
     if not ok:
         raise HTTPException(502, "watchlist delete failed")
+    _nudge_listeners(request)
     return {"symbol": sym, "deleted": True}
 
 
@@ -616,6 +630,8 @@ async def patch_watchlist(symbol: str, body: WatchlistPatch, request: Request,
         {"user_id": f"eq.{user['id']}", "symbol": f"eq.{sym}"}, values)
     if not ok:
         raise HTTPException(502, "watchlist update failed")
+    if "active" in values:
+        _nudge_listeners(request)              # switched on / off: listened to or not
     return {"symbol": sym, "updated": sorted(values)}
 
 

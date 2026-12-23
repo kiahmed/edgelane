@@ -1627,6 +1627,14 @@ day's closeout, `ListenService._roll_off_history` calls `ListenStore.roll_off` â
 Open trades, settings, sources and accounts are never touched; never under 7 days. A
 failed run is tried again at the next closeout. Health: `snapshot()["history_roll_off"]`.
 
+**A watchlist change is followed right away** (owner, 2026-12-23: a ticker added on the
+dashboard was not on the Listeners page until a refresh). The service re-reads the
+watchlist every `refresh_s` (60 s), so a new ticker could take over a minute to be
+listened to. The watchlist routes (`POST`, `DELETE`, and `PATCH` when `active` changes;
+`routes/simmer.py::_nudge_listeners`) now call `ListenService.nudge()`, which starts one
+supervisor step at once (at most one per `NUDGE_MIN_GAP_S` = 3 s; the rest ride the next
+5 s tick). The Listeners page reloads every 10 s on its own.
+
 **Day report.** A volume move that never got a reason is not news we heard:
 `grading.volume_watch_kind` keeps those rows out of the material count, the heard-fast
 share and the `unconfirmed` count, and reports them apart as `volume_watch`

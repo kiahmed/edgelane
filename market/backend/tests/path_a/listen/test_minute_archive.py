@@ -344,3 +344,91 @@ def test_the_closeout_calls_the_clean_up_only_for_a_live_day():
     assert src.count("await self._roll_off_history(day)") == 2
     for part in src.split("await self._roll_off_history(day)")[:2]:
         assert "if live:" in part
+
+
+# ------------------- a watchlist change is followed right away (owner, 2026-12-23) ----
+
+async def test_a_watchlist_change_is_followed_within_seconds(monkeypatch):
+    """A ticker added on the dashboard used to reach the Listeners page only at the
+    next one-minute re-read."""
+    import asyncio
+    from types import SimpleNamespace
+    from app.path_a.listen import service as SV
+    from app.routes import simmer as R
+    from tests.path_a.listen.test_desk import svc
+
+    sv, _, _, _ = svc(watch=("TSLA",))
+    await sv.step()
+    assert sorted(sv.targets.symbols) == ["TSLA"]
+    rows = [{"symbol": "TSLA", "active": True, "source": "user"},
+            {"symbol": "SPCX", "active": True, "source": "user"}]
+
+    async def select_many(table, *a, **k):
+        return rows if table == "simmer_watchlist" else []
+    sv._select_many = select_many
+    await sv.step()                                           # inside the minute: not re-read
+    assert "SPCX" not in sv.targets.symbols
+    assert sv.nudge() is True                                 # the route's call
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if "SPCX" in sv.targets.symbols:
+            break
+    t = sv._tasks.get("once:nudge")
+    if t is not None:
+        await t
+    assert "SPCX" in sv.targets.symbols
+    # a burst starts one refresh; the rest ride the next tick (which re-reads)
+    assert sv.nudge() is False and sv._refreshed_at is None
+    rows.append({"symbol": "NVDA", "active": True, "source": "user"})
+    await sv.step()
+    assert "NVDA" in sv.targets.symbols
+
+    # the route helper: calls the service when there is one, never raises
+    calls = []
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        path_a_listen=SimpleNamespace(nudge=lambda: calls.append(1)))))
+    R._nudge_listeners(req)
+    assert calls == [1]
+    R._nudge_listeners(SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace())))
+
+    def boom():
+        raise RuntimeError("x")
+    R._nudge_listeners(SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        path_a_listen=SimpleNamespace(nudge=boom)))))
+    await sv.shutdown()
+
+
+def test_the_watchlist_routes_tell_the_listeners():
+    import inspect
+    from app.routes import simmer as R
+    for fn in (R.post_watchlist, R.delete_watchlist, R.patch_watchlist):
+        assert "_nudge_listeners(request)" in inspect.getsource(fn)
+        assert "request" in inspect.signature(fn).parameters
+
+
+async def test_a_nudged_step_never_cancels_itself_and_counts_its_failure():
+    """Review 2026-12-23, LOW: a nudged step that stops everything runs inside one of
+    the tasks it is stopping."""
+    import asyncio
+    from tests.path_a.listen.test_desk import svc
+
+    sv, _, _, _ = svc(watch=("TSLA",))
+    seen = {}
+
+    async def stop_all():
+        me = asyncio.current_task()
+        for key in list(sv._tasks):
+            await sv._cancel(key)
+        await asyncio.sleep(0)                                # a cancel would land here
+        seen["cancelled"] = me.cancelled() or me.cancelling() > 0
+    sv._tasks["once:nudge"] = t = asyncio.create_task(stop_all())
+    await t
+    assert seen == {"cancelled": False} and "once:nudge" not in sv._tasks
+
+    async def boom():
+        raise RuntimeError("x")
+    sv.step = boom
+    assert sv.nudge() is True
+    await sv._tasks["once:nudge"]                             # does not raise
+    assert sv.errors.get("nudge") == 1
+    await sv.shutdown()

@@ -83,6 +83,7 @@ MAX_TICKERS = 60
 RESTART_BACKOFF_S = (5.0, 15.0, 30.0, 60.0, 120.0)
 EXITS_KEY = "exits:paper"           # the news paper trades' exits loop (runs while the lease is held)
 CLOSEOUT_RETRY_S = 60.0
+NUDGE_MIN_GAP_S = 3.0             # watchlist-changed refreshes started right away, at most
 ROLL_OFF_MAX_S = 60.0             # the 90-day clean-up call
 ARCHIVE_CLOSE_MAX_S = 300.0       # the closeout's last minute-data write, in all
 SESSION_ENDED = "session ended — not confirmed inside the listening window"
@@ -291,6 +292,7 @@ class ListenService:
         self.sources: list[SourceRow] = []
         self.targets = Targets()
         self._archive_closed: Optional[date] = None   # the day whose last minute-data write ran
+        self._nudged_at: Optional[float] = None       # the last watchlist-changed refresh
         self._rolled_off: Optional[date] = None       # the day the 90-day clean-up last ran
         self.last_roll_off: Optional[dict] = None
         self.analysts: dict[str, Any] = {}
@@ -534,6 +536,33 @@ class ListenService:
             return bool(self._may_act()) and bool(self.settings.enabled)
         except Exception:                                         # noqa: BLE001
             return False
+
+    def nudge(self) -> bool:
+        """The watchlist just changed (a ticker added, removed or switched off): follow
+        it now instead of at the next ``refresh_s`` (up to a minute later). Called by
+        the watchlist routes; cheap and never raises. A burst of changes costs one
+        refresh per ``NUDGE_MIN_GAP_S`` — the rest ride the next supervisor tick.
+        True = a refresh was started right away."""
+        try:
+            self._refreshed_at = None             # the next tick re-reads everything
+            now = self._mono()
+            if self._nudged_at is not None and now - self._nudged_at < NUDGE_MIN_GAP_S:
+                return False
+            self._nudged_at = now
+            return self._spawn_once("once:nudge", self._nudged_step)
+        except Exception as e:                                    # noqa: BLE001
+            self._err("nudge", e)
+            return False
+
+    async def _nudged_step(self) -> None:
+        """One step outside the supervisor's own rhythm; a failure is counted like
+        the supervisor's (it must not vanish in a task nobody awaits)."""
+        try:
+            await self.step()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                                    # noqa: BLE001
+            self._err("nudge", e)
 
     def _spawn_once(self, key: str, factory: Callable[[], Awaitable[Any]]) -> bool:
         """A one-shot background job (not restarted). False if one is still running."""
@@ -886,6 +915,9 @@ class ListenService:
         t = self._tasks.pop(key, None)
         if t is None:
             return
+        if t is asyncio.current_task():
+            return                    # a step never cancels the task it is running in
+                                      # (a nudged step that finds the window closed)
         t.cancel()
         try:
             await t
