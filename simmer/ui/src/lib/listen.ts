@@ -1,9 +1,9 @@
 // Path A2 listeners — the admin flow page (backend app/path_a/listen, spec §18).
-// Stage 1 is listen only: this page shows what was heard and how each item went
-// through the steps; nothing here trades.
+// This page shows what was heard and how each item went through the steps. From Stage 2
+// (2026-12-22) a would-trade books paper trades (simulated) — its "paper" step.
 import { getJSON, postJSON } from './api';
 
-export const STEP_ORDER = ['filter', 'judge', 'verdict', 'stock', 'options', 'decision'] as const;
+export const STEP_ORDER = ['filter', 'judge', 'verdict', 'stock', 'options', 'decision', 'paper'] as const;
 export type StepName = (typeof STEP_ORDER)[number];
 
 export const LISTENER_ORDER = ['benzinga', 'x', 'edgar', 'wires', 'tape', 'options_flow'] as const;
@@ -77,6 +77,7 @@ export interface FlowItem {
 export interface TickerSummary {
 	company: string;
 	on_demand?: boolean; // started by the market desk for today, not on a watchlist
+	rq?: boolean; // imported from the overnight (RQ) board
 	sources: ListenSource[];
 	story: StoryLine[];
 	counts: Record<string, number>;
@@ -121,7 +122,30 @@ export interface ListenOverview {
 		daily_cap_units?: number | null;
 	};
 	desk?: DeskBlock | null;
+	/** Stage 2 paper trades (null = not built) */
+	paper?: {
+		state: 'on' | 'off';
+		open?: number | null;
+		booked?: number;
+		refused?: number;
+		closed?: number;
+		errors?: number;
+		last_reason?: string | null;
+		last_error?: string | null;
+		window?: string;
+		exits?: string;
+	} | null;
 	errors?: Record<string, number>;
+}
+
+/** The header line about paper trading. */
+export function paperLine(p: ListenOverview['paper']): string {
+	if (!p) return 'Paper trading not running.';
+	if (p.state !== 'on') return 'Paper trading off — would-trades are listen only.';
+	return (
+		`Would-trades book paper trades (${p.window ?? ''}; ${p.exits ?? ''})` +
+		` · since the engine started: ${p.booked ?? 0} booked, ${p.refused ?? 0} not booked, ${p.closed ?? 0} closed; ${p.open ?? 0} open now.`
+	);
 }
 
 /** One ticker the market desk named for a post (decision step data). */
@@ -219,6 +243,17 @@ export function callsForStep(calls: LlmCall[], step: string): LlmCall[] {
 	return mine.length ? mine : calls;
 }
 
+/** What each listener hears (pill tooltips). */
+export const LISTENER_HELP: Record<string, string> = {
+	benzinga: 'Benzinga news headlines for watched tickers',
+	x: 'posts from the X accounts followed (per-ticker sources + the market-wide desk accounts)',
+	edgar: 'SEC 8-K / 6-K filings',
+	wires: 'company press releases (PR Newswire, Business Wire)',
+	tape: '1-min price + volume: a sudden spike with no headline yet',
+	options_flow: 'unusual options buying while the stock is still flat (09:33–16:00)',
+	llm: 'the language models that read and judge each item'
+};
+
 /** What a pill means, for its tooltip (owner review 2026-12-22). */
 export function pillHelp(name: string, h: ListenerHealth | undefined): string {
 	const state = h?.state ?? 'unknown';
@@ -240,7 +275,7 @@ export function pillHelp(name: string, h: ListenerHealth | undefined): string {
 			: `the number is items heard today for watched tickers`;
 	const via = name === 'benzinga' ? "via Alpaca's free stream" : '';
 	const head = `${LISTENER_LABEL[name] ?? name}: ${meaning[state] ?? state}`;
-	return [head, via, what, h?.detail ?? '']
+	return [head, LISTENER_HELP[name] ?? '', via, what, h?.detail ?? '']
 		.filter(Boolean)
 		.join(' · ');
 }
@@ -264,18 +299,72 @@ export function stateTone(state: string | undefined): 'good' | 'warn' | 'bad' | 
 	}
 }
 
-/** A step box's colour: passed / stopped here / neutral (ran, neither way — e.g. options
- *  closed or not confirming) / not reached. */
-export function stepTone(step: FlowStep | undefined): 'pass' | 'fail' | 'neutral' | 'skip' {
+/** A step box's colour — the SAME meaning for every step (filter … paper):
+ *  pass = passed · fail = failed, the item stopped here · neutral = ran but counted
+ *  neither for nor against (e.g. options neutral or closed) · wait = being checked
+ *  right now (the item is still pending) · skip = not reached. */
+export type StepTone = 'pass' | 'fail' | 'neutral' | 'wait' | 'skip';
+
+export function stepTone(step: FlowStep | undefined): Exclude<StepTone, 'wait'> {
 	if (!step) return 'skip';
 	if (step.ok === null || step.ok === undefined) return 'neutral';
 	return step.ok ? 'pass' : 'fail';
 }
 
-/** Steps in display order, with gaps for steps the item never reached. */
-export function orderedSteps(item: Pick<FlowItem, 'steps'>): { name: StepName; step?: FlowStep }[] {
+/** The legend under the step boxes (one meaning per colour, for every step). */
+export const STEP_LEGEND: { tone: StepTone; label: string; help: string }[] = [
+	{ tone: 'pass', label: 'passed', help: 'this step passed; the item went on to the next one' },
+	{ tone: 'fail', label: 'failed', help: 'this step failed; the item stopped here' },
+	{ tone: 'neutral', label: 'neutral', help: 'ran, but counted neither for nor against (e.g. options neutral or closed)' },
+	{ tone: 'wait', label: 'checking', help: 'being checked right now (e.g. the stock is watched for up to 5 min)' },
+	{ tone: 'skip', label: 'not reached', help: 'the item stopped before this step, or the step does not apply' }
+];
+
+/** What each step checks, in one line (step tooltips). */
+export const STEP_HELP: Record<StepName, string> = {
+	filter: 'fresh (published ≤ 15 min before we heard it), not empty, not already explained by today\'s story',
+	judge: 'quick LLM read: is it about this company, new, and pointing up or down?',
+	verdict: 'final LLM read: direction, sentiment and how material it is — must clear the thresholds',
+	stock: 'does the stock follow? a price move on extra volume, checked every 30 s for up to 5 min',
+	options: 'do the options agree? the matching side\'s premium and volume up vs before the news (optional)',
+	decision: 'would trade (and which tier) or not, from the steps before',
+	paper: 'was a paper trade (simulated) booked for the users watching this ticker?'
+};
+
+const TONE_WORDS: Record<StepTone, string> = {
+	pass: 'passed',
+	fail: 'failed — stopped here',
+	neutral: 'neutral — did not count either way',
+	wait: 'checking now',
+	skip: 'not reached'
+};
+
+/** A step box's tooltip: "<Step>: <what it checks> — <state> — <reason>". */
+export function stepTitle(name: string, step: FlowStep | undefined, tone: StepTone): string {
+	const what = STEP_HELP[name as StepName] ?? '';
+	const head = `${name[0]?.toUpperCase() ?? ''}${name.slice(1)}: ${what}`;
+	const reason = step?.reason?.trim();
+	return [head, TONE_WORDS[tone], reason].filter(Boolean).join(' — ');
+}
+
+/** Steps in display order, with gaps for steps the item never reached. On a pending item
+ *  the first missing step is the one being worked on ("wait"). */
+export function orderedSteps(
+	item: Pick<FlowItem, 'steps'> & { outcome?: string }
+): { name: StepName; step?: FlowStep; tone: StepTone }[] {
 	const by = new Map((item.steps ?? []).map((s) => [s.name, s]));
-	return STEP_ORDER.map((name) => ({ name, step: by.get(name) }));
+	// "paper" only exists on a would-trade (Stage 2): no gap box on the rest
+	const names = STEP_ORDER.filter((name) => name !== 'paper' || by.has(name));
+	let waiting = item.outcome === 'pending';
+	return names.map((name) => {
+		const step = by.get(name);
+		let tone: StepTone = stepTone(step);
+		if (!step && waiting) {
+			tone = 'wait';
+			waiting = false;
+		}
+		return { name, step, tone };
+	});
 }
 
 /** Heard minus published, in seconds (null when either time is unknown). */
@@ -308,10 +397,63 @@ export const OUTCOME_LABEL: Record<string, string> = {
 	repeat: 'repeat',
 	weak: 'not strong',
 	unconfirmed: 'not confirmed',
+	cut_off: 'cut off by close',
+	session_ended: 'session ended',
 	would_trade: 'would trade',
 	routed: 'routed',
 	error: 'error'
 };
+
+/** What each outcome means (outcome label tooltips). */
+export const OUTCOME_HELP: Record<string, string> = {
+	pending: 'still being checked',
+	dropped: 'filtered out: stale, empty, not about this company, or already explained by today\'s story',
+	repeat: 'the same story was already heard today',
+	weak: 'not material or not directional enough to act on',
+	unconfirmed: 'the news passed, but the stock did not follow (or options pointed the other way)',
+	cut_off: 'heard too close to 16:00 to finish the 5-min stock check — not counted as a failed confirm',
+	session_ended: 'the listening window closed before it could be confirmed',
+	would_trade: 'news passed and the market confirmed it — books a paper trade (09:33–15:40)',
+	routed: 'market desk: handed to the tickers it affects',
+	error: 'something failed while checking this item'
+};
+
+/** The outcome key to show: "unconfirmed" splits into cut off by the close / session ended. */
+export function outcomeKey(item: Pick<FlowItem, 'steps' | 'outcome'>): string {
+	if (item.outcome !== 'unconfirmed') return item.outcome;
+	const dec = item.steps?.find((s) => s.name === 'decision');
+	if (dec?.data && (dec.data as Record<string, unknown>).cut_by_close) return 'cut_off';
+	const any = (item.steps ?? []).some((s) => (s.reason ?? '').startsWith('session ended'));
+	return any ? 'session_ended' : 'unconfirmed';
+}
+
+/** A ticker chip's tooltip: where the ticker came from and its marks. */
+export function tickerChipHelp(
+	t: string,
+	s: (Partial<Pick<TickerSummary, 'on_demand' | 'rq' | 'company'>> & { counts?: Record<string, number> }) | undefined
+): string {
+	const parts = [s?.company && s.company !== t ? `${t} — ${s.company}` : t];
+	if (s?.on_demand) parts.push('◆ added by the market desk for today only (not on a watchlist)');
+	else if (s?.rq) parts.push('on the overnight (RQ) board');
+	else parts.push('on a watchlist');
+	if (s?.counts?.would_trade) parts.push(`● ${s.counts.would_trade} would-trade today`);
+	return parts.join(' · ');
+}
+
+/** What a tier means (tier label tooltips). */
+export const TIER_HELP: Record<string, string> = {
+	strong: 'strong — the stock moved and the options agreed',
+	stock_only: 'stock only — a big, holding move on heavy volume; options were neutral, closed or missing',
+	flow_lead: 'options led — unusual options buying came first and the stock then broke the same way'
+};
+
+/** A source row's tooltip. */
+export function sourceHelp(s: Pick<ListenSource, 'origin' | 'enabled' | 'note' | 'platform'>): string {
+	const origin =
+		s.origin === 'manual' ? 'added by hand (never changed by the automatic lists)' : 'found automatically by the source map';
+	const state = s.enabled ? 'on — listened to' : 'off — not listened to';
+	return [`${s.platform} · ${origin}`, state, s.note ?? ''].filter(Boolean).join(' · ');
+}
 
 /** The tickers a desk item named, from its decision step (or the judge's guess). */
 export function deskTickers(item: Pick<FlowItem, 'steps'>): DeskTicker[] {
@@ -365,4 +507,25 @@ export function itemTier(item: Pick<FlowItem, 'steps'>): { tier: string; label: 
 	if (typeof tier !== 'string' || !tier) return null;
 	const c = dec?.data?.confirm_s;
 	return { tier, label: TIER_LABEL[tier] ?? tier, confirmS: typeof c === 'number' ? c : null };
+}
+
+/** A would-trade's paper booking (its "paper" step): booked for N users @ $x, or why not. */
+export function itemPaper(
+	item: Pick<FlowItem, 'steps'>
+): { booked: number; entry: number | null; contract: string | null; text: string } | null {
+	const st = item.steps.find((s) => s.name === 'paper');
+	if (!st) return null;
+	const d = (st.data ?? {}) as Record<string, unknown>;
+	const booked = typeof d.booked === 'number' ? d.booked : 0;
+	const entry = typeof d.entry === 'number' ? d.entry : null;
+	const c = (d.contract ?? null) as Record<string, unknown> | null;
+	const contract =
+		c && typeof c.strike === 'number' && typeof c.side === 'string'
+			? `${c.strike}${c.side === 'call' ? 'C' : 'P'}${typeof c.expiration === 'string' ? ` ${c.expiration.slice(5)}` : ''}`
+			: null;
+	const text =
+		booked > 0
+			? `paper trade booked for ${booked} user${booked === 1 ? '' : 's'}${entry !== null ? ` @ $${entry.toFixed(2)}` : ''}`
+			: `no paper trade: ${typeof d.reason === 'string' && d.reason ? d.reason : 'not booked'}`;
+	return { booked, entry, contract, text };
 }

@@ -153,6 +153,18 @@
         <li><a href="#card-decision">Decision &amp; takeaway</a></li>
       </ol>
     </li>
+    <li><a href="#listen">News listening</a>
+      <ul>
+        <li><a href="#listen-sources">What it listens to</a></li>
+        <li><a href="#listen-hours">Hours &amp; the nightly closeout</a></li>
+        <li><a href="#listen-steps">The steps &amp; their colours</a></li>
+        <li><a href="#listen-desk">Market desk &amp; ◆ tickers</a></li>
+        <li><a href="#listen-watch">What gets watched</a></li>
+        <li><a href="#listen-newstab">The News tab on a card</a></li>
+        <li><a href="#listen-paper">News paper trades</a></li>
+        <li><a href="#listen-llm">Models &amp; costs</a></li>
+      </ul>
+    </li>
     <li><a href="#alerts">The alerts feed</a>
       <ol>
         <li><a href="#alerts-exit">Exit alerts — when a pick turns</a></li>
@@ -187,6 +199,7 @@
 
 <main>
   <h1>Simmer</h1>
+  <p class="small muted" style="margin:0 0 6px">Last updated 2026-12-22 — news listening, the News tab, news paper trades, readiness on the listeners' day verdict.</p>
   <p class="lede">A premium-selling <strong>readiness engine</strong>. It watches your tickers and tells you
   <em>when</em> a name is conditioned to sell a credit spread — and, far more often, why it isn't.</p>
 
@@ -257,11 +270,11 @@
         <g>
           <rect class="box" x="430" y="8" width="180" height="46" rx="9"></rect>
           <text class="lbl" x="520" y="28" text-anchor="middle">Market data</text>
-          <text class="sub" x="520" y="43" text-anchor="middle">Yahoo / Tradier — chain, IV, OHLC</text>
+          <text class="sub" x="520" y="43" text-anchor="middle">Tradier (real-time) — chain, IV, OHLC</text>
 
           <rect class="box" x="430" y="62" width="180" height="46" rx="9"></rect>
-          <text class="lbl" x="520" y="82" text-anchor="middle">News + sentiment</text>
-          <text class="sub" x="520" y="97" text-anchor="middle">Alpaca headlines → Gemini</text>
+          <text class="lbl" x="520" y="82" text-anchor="middle">News listening</text>
+          <text class="sub" x="520" y="97" text-anchor="middle">listeners → day verdict</text>
 
           <rect class="box" x="430" y="116" width="180" height="60" rx="9"></rect>
           <text class="lbl" x="520" y="136" text-anchor="middle">Calendars</text>
@@ -330,8 +343,8 @@
     <table>
       <tr><th>Piece</th><th>Role</th></tr>
       <tr><td><strong>Watcher sweep</strong></td><td>Background loop in the backend. Pulls the union of all watchlists from Supabase, evaluates each symbol, persists the verdict. Cadence is UI/CLI-controlled (see <a href="#config">Configuration</a>).</td></tr>
-      <tr><td><strong>Market data</strong></td><td>Yahoo (default; keeps the sweep off Tradier's rate budget and supplies daily OHLC for IV history) or Tradier. Provides the chain, IV, and bars.</td></tr>
-      <tr><td><strong>News + sentiment</strong></td><td>Alpaca headlines deduped into clusters; Gemini scores only never-seen headlines. Sentiment can pick a side or veto — never lift a score.</td></tr>
+      <tr><td><strong>Market data</strong></td><td>Tradier, real-time (<code>SIMMER_DATA_PROVIDER=tradier</code>; Yahoo remains a fallback setting). Option data counts only from 09:33&nbsp;ET — nothing is scored on pre-open or last-night quotes. Provides the chain, IV, and bars.</td></tr>
+      <tr><td><strong>News listening</strong></td><td>The listeners (X, Benzinga headlines, SEC 8-K, press wires, the volume tape, options flow) build one <strong>day verdict per ticker</strong>; readiness reads that verdict as its news input. See <a href="#listen">News listening</a>. Sentiment can pick a side or veto — never lift a score.</td></tr>
       <tr><td><strong>Calendars</strong></td><td>SEC EDGAR (hard 8-K catalyst feed), the bundled <code>macro_calendar.json</code> (CPI/FOMC/NFP…), and an optional Nasdaq earnings cross-check. See <a href="#catalysts">Catalysts</a>.</td></tr>
       <tr><td><strong>Readiness engine</strong></td><td>Runs the 10 gates, then the composite score, regime multiplier and data-confidence. Emits the full envelope (verdict, strikes, EV, POP, management).</td></tr>
       <tr><td><strong>Supabase</strong></td><td>All <em>user</em> data (watchlist, settings, alerts) under row-level security. The browser never talks to it directly — auth and every read/write go through the backend API.</td></tr>
@@ -348,6 +361,8 @@
     <h3 id="card-anatomy">Card anatomy</h3>
     <table>
       <tr><th>Element</th><th>What it tells you</th></tr>
+      <tr><td><strong>Tabs</strong></td>
+          <td>Watchlist cards: <strong>News · Credit readiness · Overnight</strong> (Overnight only when the overnight engine has the name). RQ cards: <strong>News · Overnight</strong>. The card opens on <strong>News</strong> when there is material news today (a dot on the tab), otherwise as before. See <a href="#listen-newstab">The News tab</a>.</td></tr>
       <tr><td><strong>Decision pill</strong> (<code>READY</code> / <code>WATCH</code> / <code>VETOED</code>)</td>
           <td>The one-word verdict. <code>VETOED</code> = a gate blocked it; <code>WATCH</code> = passed gates but scored below the ready band; <code>READY</code> = sellable now.</td></tr>
       <tr><td><strong>Expiry · DTE</strong></td><td>The expiration under evaluation and days-to-expiration. A 📌 means you pinned the expiry (the engine isn't auto-picking).</td></tr>
@@ -383,6 +398,124 @@
     <div class="callout">
       <p style="margin:0"><strong>Decision bands:</strong> score ≥ <strong>70</strong> → <code>ready</code> · ≥ <strong>50</strong> → <code>watch</code> · below → <code>avoid</code>. Any hard gate failing overrides the score to <code>vetoed</code>.</p>
     </div>
+  </section>
+
+  <section id="listen">
+    <h2>News listening</h2>
+    <p>From 07:00 to 16:00&nbsp;ET on trading days Simmer <strong>listens</strong> for news on every watched ticker,
+    reads each item once, and checks whether the market actually reacts. Each ticker builds <strong>one day story</strong>
+    and <strong>one day verdict</strong> (direction and strength) that starts fresh every morning. That verdict feeds the
+    readiness score, the News tab on each card, and — when the market confirms — a <strong>news paper trade</strong>.
+    Admins see every step live on the <strong>Listeners</strong> page; users see the result on their cards.</p>
+
+    <h3 id="listen-sources">What it listens to</h3>
+    <table>
+      <tr><th>Listener (pill)</th><th>What it hears</th></tr>
+      <tr><td><strong>X</strong></td><td>Posts from each ticker's accounts (company, executives, chosen analysts) plus the <strong>market-wide desk accounts</strong> (White House, Fed, major figures). One filtered stream; replies and short posts are dropped before any model call.</td></tr>
+      <tr><td><strong>Benzinga</strong></td><td>Benzinga headlines for watched tickers, through Alpaca's free news stream.</td></tr>
+      <tr><td><strong>SEC 8-K</strong></td><td>8-K / 6-K filings from EDGAR.</td></tr>
+      <tr><td><strong>Wires</strong></td><td>Company press releases (PR Newswire, Business Wire).</td></tr>
+      <tr><td><strong>Tape</strong></td><td>1-minute price and volume. A sudden spike with no headline yet still becomes an item. Names with a live story, RQ names and desk names are polled every 60&nbsp;s, the rest every 120&nbsp;s.</td></tr>
+      <tr><td><strong>Options flow</strong></td><td>Unusual options buying while the stock is still flat (09:33–16:00).</td></tr>
+      <tr><td><strong>LLM</strong></td><td>Not a source: the models that read the items. Its number is model calls today.</td></tr>
+    </table>
+    <p><strong>Per-ticker sources.</strong> Each ticker's X accounts come from an automatic <em>source map</em>
+    (<code>auto</code>, refreshed weekly) and from accounts you add by hand (<code>manual</code>, never changed by the
+    automatic lists). To add one: Listeners page → pick the ticker → Sources → choose <code>x</code>, type the handle, Add.
+    Each row's <strong>on/off</strong> switches that source without deleting it. Index and broad-ETF symbols get no source
+    map.</p>
+
+    <h3 id="listen-hours">Hours &amp; the nightly closeout</h3>
+    <ol class="body">
+      <li><strong>07:00–16:00&nbsp;ET, trading days only.</strong> At 16:00 there is a hard stop: the X stream closes,
+      nothing is polled, billed, or sent to a model, and every pill reads <code>closed</code>. Weekends and holidays
+      stay closed.</li>
+      <li><strong>Options count from 09:33.</strong> Before that, the options step is neutral (never a failure).</li>
+      <li><strong>16:25 closeout.</strong> One summary per day: items heard, how fast, would-trades and how they worked
+      out. Items heard too late to finish the 5-minute stock check are counted as <em>cut off by the close</em>, not as
+      failures. The <strong>Stage 1 report</strong> on the Listeners page reads these.</li>
+      <li><strong>Fresh start at 07:00.</strong> Yesterday's story and verdict are not carried over; news from
+      16:00–07:00 is picked up at 07:00 if it is still fresh.</li>
+    </ol>
+
+    <h3 id="listen-steps">The steps &amp; their colours</h3>
+    <p>Every item runs the same steps in order. The page shows them as small boxes; hover one for what it checks
+    and why it ended that way, click it for the details.</p>
+    <table>
+      <tr><th>Step</th><th>What it checks</th></tr>
+      <tr><td><strong>filter</strong></td><td>Fresh (published ≤ 15&nbsp;min before it was heard), not empty, not already explained by today's story. No model call.</td></tr>
+      <tr><td><strong>judge</strong></td><td>Quick model read: about this company, new, pointing up or down?</td></tr>
+      <tr><td><strong>verdict</strong></td><td>Final model read: direction, sentiment and materiality; both must reach 0.6.</td></tr>
+      <tr><td><strong>stock</strong></td><td>Does the stock follow? A move of ≥ 0.4% the right way on ≥ 2.5× normal 1-min volume, checked every 30&nbsp;s for up to 5&nbsp;min.</td></tr>
+      <tr><td><strong>options</strong></td><td>Do the options agree? The matching side's premium and volume vs. before the news. <strong>Optional</strong>: neutral never blocks; only a surge the <em>other</em> way does.</td></tr>
+      <tr><td><strong>decision</strong></td><td>Would trade or not, and which tier.</td></tr>
+      <tr><td><strong>paper</strong></td><td>Only on a would-trade: was a paper trade booked?</td></tr>
+    </table>
+    <div class="callout key">
+      <p class="h">The colours mean the same thing on every step</p>
+      <p style="margin:0"><span style="color:#34d399">■ green</span> passed ·
+      <span style="color:#f87171">■ red</span> failed — the item stopped here ·
+      <span style="color:#fbbf24">■ amber</span> neutral — ran but counted neither way (e.g. options neutral or closed) ·
+      <span style="color:#7dd3fc">■ blue</span> being checked right now ·
+      <span style="color:#94a3b8">■ grey</span> not reached. The same legend sits above the list on the page.</p>
+    </div>
+    <p><strong>Outcomes:</strong> <code>dropped</code> (filtered out) · <code>repeat</code> (same story already heard) ·
+    <code>not strong</code> (not material or directional enough) · <code>not confirmed</code> (the stock didn't follow) ·
+    <code>cut off by close</code> · <code>session ended</code> · <code>would trade</code>.</p>
+    <p><strong>Tiers</strong> (on a would-trade): <strong>stock + options</strong> (the stock moved and the options agreed) ·
+    <strong>stock only</strong> (a big, holding move on heavy volume; options neutral, closed or missing) ·
+    <strong>options led</strong> (unusual options buying came first, then the stock broke the same way). Options are
+    no longer required to trade.</p>
+
+    <h3 id="listen-desk">Market desk &amp; ◆ tickers</h3>
+    <p>Posts from the market-wide accounts are read once by the <strong>market desk</strong>, which names the tickers
+    the post moves (a chip tariff → NVDA, SMH…) and hands the item to each. A ticker that isn't watched is started
+    <strong>for today only</strong> and marked <strong>◆</strong>; it is gone tomorrow. At most 20 a day, inside the
+    60-ticker cap. Very material desk posts are also shared once with other apps.</p>
+
+    <h3 id="listen-watch">What gets watched</h3>
+    <ul>
+      <li>Every ticker on <strong>any user's active watchlist</strong>, including RQ (overnight) tickers, up to
+      <strong>60</strong>. A ticker added on the dashboard joins within about a minute.</li>
+      <li><strong>Stop listening</strong> (button on the ticker's panel) removes a ticker from listening for everyone,
+      even if it is on a watchlist or RQ. It moves to the "Not listened to" line; <strong>listen again</strong>
+      restores it.</li>
+      <li>Index symbols (SPX, VIX…) and broad ETFs are never listened to from a watchlist; the desk may still start an
+      ETF for the day.</li>
+    </ul>
+
+    <h3 id="listen-newstab">The News tab on a card</h3>
+    <p>The card's first tab. It shows today's <strong>theme</strong> and the latest items as <strong>our own short
+    gist + the source + a link</strong> to the original — headlines and post text are not reprinted. When the market
+    confirmed a move it shows the result (tier, seconds to confirm, the paper trade). States: listening, closed
+    (outside 07:00–16:00), off, not listened to, not watched. If readiness finds a credit spread worth a look, a
+    <strong>Credit spread worth a look →</strong> link jumps to the Credit readiness tab.</p>
+
+    <h3 id="listen-paper">News paper trades</h3>
+    <table>
+      <tr><th>Rule</th><th>What it does</th></tr>
+      <tr><td>When</td><td>A <code>would trade</code> heard 09:33–15:40&nbsp;ET books one trade for every user watching the ticker (paper on).</td></tr>
+      <tr><td>Contract</td><td>A long call (up) or put (down) on the nearest expiry that isn't same-day. Of the 3 strikes nearest the price, the tightest spread with mid ≥ $0.20, some volume or open interest, and spread ≤ 15% of mid.</td></tr>
+      <tr><td>Entry</td><td>1 contract at the <strong>ask</strong>.</td></tr>
+      <tr><td>Exit</td><td>Your stop loss / take profit (% of the premium paid, marked on the bid every 30&nbsp;s), or <strong>15:55</strong>. Defaults <strong>25% / 40%</strong>; set "News trades: stop loss % / take profit %" under <strong>Performance → Brokerage</strong>.</td></tr>
+      <tr><td>Limits</td><td>One open news trade per ticker per user. Refused (no clean contract) shows on the item's paper step.</td></tr>
+      <tr><td>Live copy</td><td>Only if <strong>RQ tickers only</strong> is <em>off</em> on the Brokerage tab. On (the default), live copies only overnight credit spreads.</td></tr>
+    </table>
+
+    <h3 id="listen-llm">Models &amp; costs</h3>
+    <table>
+      <tr><th>Job</th><th>Model</th></tr>
+      <tr><td>Desk triage, judge</td><td>Free models first (GLM 5.3 → Nemotron → any free), Gemini Flash if they fail or time out (18&nbsp;s).</td></tr>
+      <tr><td>Verdict</td><td>Gemini Flash direct; a paid OpenRouter model only as backup.</td></tr>
+      <tr><td>Why it moved, source maps</td><td>Gemini with Google Search. Source maps try free first and search only when free finds fewer than 3 accounts.</td></tr>
+    </table>
+    <ul>
+      <li><strong>Daily caps:</strong> $5 a day for all listening model and search spend; grounded source maps at most
+      <strong>$0.75</strong> a day (watched and RQ names first, ETFs skipped). Desk triage is capped per author and per day.
+      At the cap the LLM pill shows <code>fallback</code>/<code>capped</code> and listening continues on what's left.</li>
+      <li><strong>X:</strong> about $0.005 a post read and $0.01 an account check; capped at 2,000 posts a day (~$10). The
+      "X today" line on the Listeners page shows posts, checks and units against the cap.</li>
+    </ul>
   </section>
 
   <section id="alerts">
@@ -453,8 +586,9 @@
 
   <section id="performance">
     <h2>Performance tab &amp; market bias</h2>
-    <p>Everything the overnight engine (RQ tickers) calls is traded on a <strong>$10,000 paper account</strong>
-    so its calls can be judged on dollars. Full design: <code>docs/simmer_path_b_spec.md</code> §9.</p>
+    <p>Everything the overnight engine (RQ tickers) calls, and every confirmed news call
+    (<a href="#listen-paper">news paper trades</a>), is traded on a <strong>$10,000 paper account</strong> so the calls
+    can be judged on dollars.</p>
 
     <h3 id="perf-paper">The paper account</h3>
     <ol class="body">
@@ -464,9 +598,14 @@
       <li><strong>Debit spreads alongside.</strong> Each credit spread also buys a debit spread the same way (bull
       call for a bull put, bear put for a bear call), nearest the money, opened and closed with it. They never touch
       the credit balance.</li>
-      <li><strong>Strategy dropdown</strong> next to the week picker: Credit spreads, Debit spreads, or All.</li>
+      <li><strong>Filters</strong> next to the week picker: <strong>Source</strong> (All · Watchlist (news) · RQ
+      (overnight)), <strong>Strategy</strong> (Credit spreads · Debit · All; hidden for news-only), and
+      <strong>Ticker</strong>. Each trade is tagged <code>News</code> or <code>Overnight</code>.</li>
+      <li><strong>Sorting:</strong> click the Day, Ticker, Held, P&amp;L or Return % column header; click again to
+      reverse.</li>
       <li><strong>With market bias</strong> checkbox: appears once you've set a bias on any day, on by default.
       Unchecked shows every day as the engine traded it with no bias. Days with no bias are the same either way.</li>
+      <li><strong>News trade exits:</strong> stop loss / take profit % (defaults 25 / 40) on the Brokerage sub-tab.</li>
       <li><strong>Turning paper off</strong> (Brokerage sub-tab) stops new trades; open ones are still closed.
       Trades older than 90 days are folded into the totals and removed at 7:00&nbsp;AM.</li>
     </ol>
@@ -524,7 +663,7 @@
     back when the paper trade closes (engine exit, flip, or 3:55&nbsp;PM). Paper keeps running either way.</p>
     <table>
       <tr><th>Rule</th><th>What it does</th></tr>
-      <tr><td>Which trades</td><td>The same settings as paper: market bias on today → the "with market bias" trades; off → the base trades. Credit spreads only (the debit shadows stay paper).</td></tr>
+      <tr><td>Which trades</td><td>The same settings as paper: market bias on today → the "with market bias" trades; off → the base trades. With <strong>RQ tickers only</strong> on (default): overnight credit spreads only. Off: news trades are copied too.</td></tr>
       <tr><td>Entry</td><td>One 2-leg limit order at the paper credit less 1¢, sent within 5 minutes of the paper open (never chased later). Not filled in 3 minutes → cancelled, shown as "Not filled".</td></tr>
       <tr><td>Exit</td><td>One 2-leg limit at the paper exit price plus 1¢, raised 5¢ a minute, at market after 3 raises — and at market from 3 minutes before the close (3:57&nbsp;PM; 12:57 on a half day). Only one order per position is ever working.</td></tr>
       <tr><td>Test connection</td><td>The broker checks a far out-of-the-money SPY put spread (nothing is placed). Green = ready. Market closed = "Waiting for the open"; it re-tests itself at 9:31.</td></tr>
@@ -753,39 +892,25 @@
     </div>
 
     <h3 id="news-page">News &amp; Sentiment page — how to read it</h3>
-    <p>Reached from the <em>“news &amp; sentiment for {SYM}”</em> link on any card. It is a <strong>read-only view</strong>
-    of already-scored data — opening it makes <strong>no new Gemini call</strong>. Headlines link out to the publisher;
-    bodies are never republished (we score, we don't reprint).</p>
+    <p>Reached from the <em>“news &amp; sentiment for {SYM}”</em> link on any card. A <strong>read-only view</strong> of
+    the listeners' day for that ticker — the same read readiness scores with. Opening it makes no model call.</p>
     <table>
       <tr><th>Element</th><th>What it is</th></tr>
-      <tr><td><strong>Per-article score</strong> (signed, right of each headline, e.g. <code>+0.62</code>)</td>
-        <td>Gemini's sentiment for <strong>this named symbol</strong> on that one headline, <code>−1.00 … +1.00</code>
-        (entity-aware: a story bullish for one company can be neutral for another it merely mentions). Green &gt; +0.15,
-        rose &lt; −0.15, else slate; <code>—</code> = unscored. The coloured dot on the left is just the sign of the
-        same number. Scored <strong>once at ingestion</strong> and cached by article id — never re-scored.</td></tr>
-      <tr><td><strong>×N breadth badge</strong></td><td>How many outlets carried the same wire story (deduped into one
-        cluster). Breadth is the signal, repetition is not; the article score shown is the mean across those N outlets.</td></tr>
-      <tr><td><strong>Top NET pill</strong> (e.g. <code>+0.43 POSITIVE&nbsp;n=65</code>)</td>
-        <td>A <strong>separate, broader trailing aggregate</strong> from the research cache over the whole scored set
-        (<code>n</code> = article count), <strong>not</strong> the mean of the rows on screen (different sample and
-        weighting) — so the visible numbers won't average to it.</td></tr>
-      <tr><td><strong>velocity chip</strong></td><td>News-flow burst test vs <em>this name's own</em> baseline
-        (negative-binomial). <code>alert</code>/<code>warn</code> = unusually heavy flow — unpriced uncertainty, which
-        suppresses the sentiment component regardless of direction.</td></tr>
+      <tr><td><strong>Signal pill</strong></td>
+        <td>Today's read in words (e.g. bullish, confirmed). Before 07:00 it reads <strong>no data</strong>, not neutral.</td></tr>
+      <tr><td><strong>sentiment</strong> (<code>−1 … +1</code>)</td>
+        <td>Net sentiment of today's <em>material</em> items; confirmed moves weigh most, unconfirmed ones half.</td></tr>
+      <tr><td><strong>Tier pill</strong></td><td>How the stock confirmed it (stock + options · stock only · options led), when it did.</td></tr>
+      <tr><td><strong>Items</strong></td><td>Arrow (direction), our own one-line gist, the source with a link out, and the time heard. Third-party headlines and post text are not shown.</td></tr>
     </table>
-    <div class="callout">
-      <p class="h">When does the NET move?</p>
-      <p class="small" style="margin:0">Only when the <strong>scored set changes</strong> — a new article gets scored,
-      or old ones age out of the trailing 24h window. No new/expiring stories → the number holds, even across sweeps.
-      The refresh is gated by the news TTL (~15&nbsp;min), independent of the readiness sweep cadence. And <strong>“no
-      news” is not neutral</strong> — an empty window is its own signal, shown distinctly from a balanced 0.0.</p>
-    </div>
+    <p class="small muted">Readiness also gets a one-shot velocity <code>alert</code> right after a confirmed news move
+    (unpriced risk, which suppresses the sentiment component either way); it does not repeat for the same move.</p>
     <div class="callout warn">
       <p class="h">Sentiment never <em>promotes</em></p>
       <p class="small" style="margin:0">However positive, sentiment cannot lift a name to “ready” — it only picks a side
       (bullish → bull put, bearish → bear call) or <strong>suppresses/vetoes</strong>. It's the smallest composite
-      weight (<code>0.05</code>, the <code>sentiment_lean</code> component). Use this page to understand <em>why</em> a
-      name leans, not as a buy signal on its own.</p>
+      weight (<code>0.05</code>, the <code>sentiment_lean</code> component). The old per-headline scoring (each headline
+      scored separately, a trailing 24&nbsp;h NET) has been removed; readiness now reads only the listeners' day verdict.</p>
     </div>
 
     <h3><code>macro_calendar.json</code></h3>
@@ -817,6 +942,15 @@
           <td><code>market/backend/app/simmer_config.py</code> (defaults), overridable per-section by the Supabase <code>simmer_engine_settings</code> table (migration 0022; refreshed in-memory per container).</td></tr>
       <tr><td>Providers &amp; keys — data source, news, Alpaca/Gemini keys, DEVMODE</td>
           <td><code>edgelane_market.config</code> (KEY=VALUE, gitignored) → parsed by <code>config.py</code>.</td></tr>
+      <tr><td>News listening — on/off, hours, thresholds, paper rules, model caps, stop-listening list</td>
+          <td>Supabase <code>simmer_engine_settings</code> rows <code>path_a_listen</code> (all settings; e.g.
+          <code>listen_start</code> 07:00, <code>listen_end</code> 16:00, <code>paper_until</code> 15:40,
+          <code>llm.daily_cap_usd</code> 5, <code>source_map_budget_usd</code> 0.75, <code>x_daily_post_cap</code> 2000)
+          and <code>path_a_listen_exclude</code> (the "Not listened to" list, set from the Listeners page). Live within
+          a minute; no restart.</td></tr>
+      <tr><td>News trade exits (per user)</td>
+          <td><code>simmer_paper_accounts.watchlist_sl_pct</code> / <code>watchlist_tp_pct</code> (migration 0059), set
+          from Performance → Brokerage. Blank = 25 / 40.</td></tr>
       <tr><td>Plain env flags — Nasdaq earnings, macro-table path, tickers-config path</td>
           <td><code>SIMMER_EARNINGS_NASDAQ</code>, <code>SIMMER_MACRO_CALENDAR</code>, <code>SIMMER_SETUP_REFRESH_SEC</code>.</td></tr>
       <tr><td>Per-user preferences — DTE/IV/delta bounds, risk profile, <strong>sweep interval</strong></td>
@@ -1040,6 +1174,20 @@ curl -X POST "$SUPABASE_URL/auth/v1/recover?redirect_to=https://simmer.facades.t
           <td>Stale persisted row from before earnings mode, or the sweep hasn't re-run. Earnings no longer hard-vetoes under "consider"; force it with the admin research-refresh above, or wait for the next sweep.</td></tr>
       <tr><td>A pinned expiry passed — does the card die?</td>
           <td>No. At the top of each sweep, <strong>expired pinned expirations auto-roll</strong> to the next listed date (de-duped — if you already watch that date, the expired row is removed). A pinned ticker keeps rolling forward until you remove it; the engine never runs on a dead contract.</td></tr>
+      <tr><td>Listeners: a pill is amber / red</td>
+          <td><code>up</code> (green) working · <code>starting</code> connecting · <code>no key</code> / <code>no credit</code> missing key or out of credit (check the provider account) · <code>fallback</code> (LLM) the free models failed, Gemini is answering · <code>capped</code> / <code>cap</code> a daily cap was reached, back tomorrow · <code>down</code> (red) lost the connection, it retries itself · <code>closed</code> (grey) outside 07:00–16:00. Hover the pill for the detail.</td></tr>
+      <tr><td>Listeners: "LLM fallback" all day</td>
+          <td>The free models are rate-limited or slow. Results still come (from Gemini) but cost more; check the OpenRouter account and the LLM pill's spend vs. the $5 cap.</td></tr>
+      <tr><td>Listeners: "options starved"</td>
+          <td>The options check isn't getting fresh quotes for that name (Tradier slow or the name has thin options). Options become neutral — trades can still go through as <em>stock only</em>.</td></tr>
+      <tr><td>Listeners: X shows <code>cap</code></td>
+          <td>The 2,000-post daily cap was reached; X stops until the next ET day, the other listeners keep going. Raise <code>x_daily_post_cap</code> only if the spend is worth it.</td></tr>
+      <tr><td>Listeners: nothing heard for a ticker</td>
+          <td>Check it isn't on the "Not listened to" line, that its Sources are on, and that it is within the 60-ticker cap. Quiet days are normal; the tape still catches spikes without a headline.</td></tr>
+      <tr><td>Everything says <code>closed</code></td>
+          <td>Outside 07:00–16:00&nbsp;ET, a weekend or a market holiday. By design: nothing is heard or billed until 07:00.</td></tr>
+      <tr><td>Admin endpoints (news listening)</td>
+          <td><code>GET /simmer/path-a/listen/overview</code> (everything on the Listeners page) · <code>/ticker/{SYM}</code> · <code>/report</code> (Stage 1) · <code>/llm/{item_id}</code> (prompt &amp; response) · <code>POST …/sources</code>, <code>…/sources/enable</code>, <code>…/exclude</code>. User side: <code>GET /simmer/news/{SYM}/today</code> (the News tab).</td></tr>
       <tr><td>Simmer prod <strong>login fails</strong> / calls its own origin</td>
           <td>The app isn't resolving the backend via <code>/api/config</code>. Confirm it's a production build, that <code>/api/config</code> returns the tunnel URL, and Edge Config has <code>api_base</code>.</td></tr>
       <tr><td>Simmer <strong>subroutes 404</strong> on refresh (<code>/settings</code>, <code>/news</code>)</td>
@@ -1051,7 +1199,8 @@ curl -X POST "$SUPABASE_URL/auth/v1/recover?redirect_to=https://simmer.facades.t
     </table>
     <p class="small muted" style="margin-top:24px">Source of truth for the engine: <code>market/backend/app/simmer_engine.py</code>,
     <code>simmer_config.py</code>, <code>simmer_calendar.py</code>; UI: <code>simmer/ui/src/lib/</code>.
-    Full design: <code>docs/simmer_path_a_spec.md</code> (platform + Path A) and <code>docs/simmer_path_b_spec.md</code> (Path B).</p>
+    News listening: <code>market/backend/app/path_a/listen/</code>. Full design: <code>docs/simmer_path_a_spec.md</code>
+    (platform, readiness, news listening) and <code>docs/simmer_path_b_spec.md</code> (overnight / RQ).</p>
   </section>
 </main>
 

@@ -7,12 +7,17 @@
 		callChange,
 		marketChange,
 		EXIT_LABEL,
+		fmtHold,
+		holdMin,
 		maxLoss,
 		mondayOf,
 		STRUCTURE_LABEL,
 		ORIGIN_LABEL,
+		returnPct,
+		sortTrades,
 		strikes,
 		summarize,
+		tickersOf,
 		todayET,
 		usd,
 		viewCarried,
@@ -23,6 +28,8 @@
 		type PaperAccount,
 		type PaperCarried,
 		type PaperTrade,
+		type SortKey,
+		type Source,
 		type Strategy
 	} from '$lib/paper';
 
@@ -37,6 +44,19 @@
 	const thisWeek = mondayOf(todayET());
 	let week = $state(thisWeek);
 	let strategy = $state<Strategy>('credit');
+	let source = $state<Source>('all');
+	let ticker = $state('');
+	let sortKey = $state<SortKey>('opened');
+	let sortDir = $state<'asc' | 'desc'>('desc');
+	const sortBy = (k: SortKey) => {
+		if (sortKey === k) sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+		else {
+			sortKey = k;
+			sortDir = k === 'ticker' ? 'asc' : 'desc';
+		}
+	};
+	const arrow = (k: SortKey) => (sortKey === k ? (sortDir === 'asc' ? ' ▲' : ' ▼') : '');
+	const ariaSort = (k: SortKey) => (sortKey === k ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none');
 	// "With market bias" is offered once any day had a bias, and is on by default;
 	// unchecked shows every day as the engine traded it without the bias. Days with no bias
 	// are the same either way. One choice for the whole account, so totals never depend on
@@ -46,9 +66,16 @@
 		biasDays.filter((d) => d.session_date >= week && d.session_date < addWeeks(week, 1))
 	);
 	const biased = $derived(withBias && biasDays.length > 0);
-	const shown = $derived(viewTrades(trades, strategy, biased));
-	const sum = $derived(summarize(shown, account.starting_balance, viewCarried(carried, strategy, biased)));
-	const rows = $derived(weekTrades(shown, week));
+	const shown = $derived(viewTrades(trades, strategy, biased, source));
+	// rolled-off totals have no source split; news trades only began in Dec 2026 (none rolled off)
+	const sum = $derived(
+		summarize(shown, account.starting_balance, source === 'watchlist' ? {} : viewCarried(carried, strategy, biased))
+	);
+	const weekAll = $derived(weekTrades(shown, week));
+	const weekTickers = $derived(tickersOf(weekAll));
+	const rows = $derived(
+		sortTrades(ticker && weekTickers.includes(ticker) ? weekAll.filter((t) => t.symbol === ticker) : weekAll, sortKey, sortDir)
+	);
 	const biasTip = (t: PaperTrade) =>
 		t.bias_mode === 'auto'
 			? `auto · ${t.bias_source === 'matrix' ? 'engine bias' : 'RQ breadth'} · ${t.bias_changes ?? 0} change(s) before entry`
@@ -136,10 +163,23 @@
 			{#if week !== thisWeek}
 				<button class="btn" type="button" onclick={() => (week = thisWeek)}>This week</button>
 			{/if}
-			<select class="week-pick" bind:value={strategy} aria-label="Strategy">
-				<option value="credit">Credit spreads</option>
-				<option value="debit">Debit spreads</option>
-				<option value="all">All</option>
+			<select class="week-pick" bind:value={source} aria-label="Source">
+				<option value="all">All sources</option>
+				<option value="watchlist">Watchlist (news)</option>
+				<option value="rq">RQ (overnight)</option>
+			</select>
+			{#if source !== 'watchlist'}
+				<select class="week-pick" bind:value={strategy} aria-label="Strategy">
+					<option value="credit">Credit spreads</option>
+					<option value="debit">Debit{source === 'all' ? ' (incl. news)' : ' spreads'}</option>
+					<option value="all">All</option>
+				</select>
+			{/if}
+			<select class="week-pick" bind:value={ticker} aria-label="Ticker">
+				<option value="">All tickers</option>
+				{#each weekTickers as s (s)}
+					<option value={s}>{s}</option>
+				{/each}
 			</select>
 			{#if biasDays.length}
 				<label
@@ -159,22 +199,36 @@
 		</div>
 
 		{#if rows.length === 0}
-			<p class="py-6 text-center text-sm text-slate-500">No paper trades this week.</p>
+			<p class="py-6 text-center text-sm text-slate-500">
+				No {source === 'watchlist' ? 'news ' : source === 'rq' ? 'overnight ' : ''}paper trades this week{ticker ? ` on ${ticker}` : ''}.
+			</p>
 		{:else}
 			<div class="overflow-x-auto">
 				<table class="w-full text-[0.74rem]">
 					<thead>
 						<tr class="text-left text-[0.65rem] tracking-wider text-slate-500 uppercase">
-							<th class="py-1.5 pr-2">Day</th>
-							<th class="pr-2">Ticker</th>
+							<th class="py-1.5 pr-2" aria-sort={ariaSort('opened')}>
+								<button class="sort" type="button" onclick={() => sortBy('opened')}>Day{arrow('opened')}</button>
+							</th>
+							<th class="pr-2" aria-sort={ariaSort('ticker')}>
+								<button class="sort" type="button" onclick={() => sortBy('ticker')}>Ticker{arrow('ticker')}</button>
+							</th>
 							<th class="pr-2">Trade</th>
 							<th class="pr-2 text-right">Opened</th>
 							<th class="pr-2 text-right">Closed</th>
+							<th class="pr-2 text-right" aria-sort={ariaSort('hold')}>
+								<button class="sort" type="button" onclick={() => sortBy('hold')}>Held{arrow('hold')}</button>
+							</th>
 							<th class="pr-2" title="the engine's call when opened → when closed">Call</th>
 							<th class="pr-2" title="consistency grade when opened → when closed">Grade</th>
 							<th class="pr-2" title="the overall market when opened → when closed (it acts on new trades from 10:00 AM)">Market</th>
 							<th class="pr-2">Why closed</th>
-							<th class="text-right">P&amp;L</th>
+							<th class="pr-2 text-right" aria-sort={ariaSort('pnl')}>
+				<button class="sort" type="button" onclick={() => sortBy('pnl')}>P&amp;L{arrow('pnl')}</button>
+			</th>
+			<th class="text-right" aria-sort={ariaSort('ret')}>
+				<button class="sort" type="button" onclick={() => sortBy('ret')}>Return{arrow('ret')}</button>
+			</th>
 						</tr>
 					</thead>
 					<tbody>
@@ -203,7 +257,8 @@
 										<span class="block text-[0.65rem] text-slate-500">{etTime(t.exit_at)}</span>
 									{/if}
 								</td>
-								<td class="pr-2 whitespace-nowrap text-slate-300">{callChange(t)}</td>
+								<td class="pr-2 text-right font-mono whitespace-nowrap text-slate-400">{fmtHold(holdMin(t))}</td>
+			<td class="pr-2 whitespace-nowrap text-slate-300">{callChange(t)}</td>
 								<td class="pr-2 whitespace-nowrap text-slate-300">
 									{#if t.entry_grade || t.exit_grade}
 										{t.entry_grade ?? '—'}{#if t.status === 'closed'} → {t.exit_grade ?? '—'}{/if}
@@ -213,8 +268,11 @@
 									{marketChange(t)}
 								</td>
 								<td class="pr-2 text-slate-400">{t.exit_reason ? EXIT_LABEL[t.exit_reason] : '—'}</td>
-								<td class="text-right font-mono font-semibold {pnlClass(t.pnl)}">
+								<td class="pr-2 text-right font-mono font-semibold {pnlClass(t.pnl)}">
 									{t.status === 'open' ? '—' : usd(t.pnl, true)}
+								</td>
+								<td class="text-right font-mono {pnlClass(t.pnl)}">
+									{#if returnPct(t) == null}—{:else}{(returnPct(t) ?? 0) > 0 ? '+' : ''}{returnPct(t)}%{/if}
 								</td>
 							</tr>
 						{/each}
@@ -234,6 +292,14 @@
 		wavered once, C flipped twice or more, new = too early to tell. Market is the overall market
 		direction, not the trade's. Rows marked backtest were
 		replayed from the engine's recorded calls at real traded prices.
+	</p>
+	<p class="px-1 text-[0.68rem] leading-relaxed text-slate-500">
+		News trades (from Dec 22, 2026): when breaking news on a watchlist ticker is confirmed by the stock
+		(and usually its options), one contract of a call (up) or put (down) is bought at the ask, at the
+		nearest expiration that isn't same-day and the near-the-money strike with the tightest spread
+		(9:33 AM–3:40 PM ET). It is sold at your stop loss or take profit (Brokerage settings; 25% / 40% of
+		the premium by default), or at 3:55 PM ET at the latest — never held overnight. Return is the P&amp;L
+		over the premium paid (a credit spread's max loss).
 	</p>
 </div>
 
@@ -264,6 +330,14 @@
 		color: #c4b5fd;
 		border: 1px solid rgba(167, 139, 250, 0.35);
 		vertical-align: middle;
+	}
+	.sort {
+		text-transform: inherit;
+		letter-spacing: inherit;
+		color: inherit;
+	}
+	.sort:hover {
+		color: #cbd5e1;
 	}
 	.week-pick {
 		background: #0f172a;

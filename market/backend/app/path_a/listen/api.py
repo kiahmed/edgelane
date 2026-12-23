@@ -236,5 +236,9 @@ def build_router(*, get_service: Getter = _state) -> APIRouter:
     return router
 
 
-#: Mounted next to the Path A router in main.mount_routers.
+#: Mounted next to the Path A router in main.mount_routers. It also carries the
+#: user-facing News tab route (public_api, any Simmer user — spec §18.15).
 router = build_router()
+from app.path_a.listen import public_api as _public_api  # noqa: E402
+
+router.include_router(_public_api.router)

@@ -251,10 +251,15 @@ class PathAStore:
 
     async def load_open_paper_trades(self, account_key: str) -> list[dict]:
         """Open trades of one account ([] when none or unknown — agreed with paper)."""
+        return list(await self.open_paper_trades(account_key) or [])
+
+    async def open_paper_trades(self, account_key: str) -> Optional[list[dict]]:
+        """Open trades of one account; None when the read failed (so a caller that
+        replaces its in-memory set can tell "none open" from "unknown")."""
         rows = await self._guard("load_open_paper_trades", lambda: self._c.select_many(
             "pa_paper_trades", filters={"account_key": _eq(account_key), "status": "eq.open"},
             order="opened_at.asc", limit=MAX_LIST), None)
-        return list(rows or [])
+        return None if rows is None else list(rows)
 
     # ---------------------------------------------------------------- grades --
 

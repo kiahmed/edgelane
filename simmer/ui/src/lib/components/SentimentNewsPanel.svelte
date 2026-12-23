@@ -1,16 +1,23 @@
 <script lang="ts">
-	// News + sentiment for one symbol (/simmer/news/{symbol}): trailing
-	// aggregate (with the crucial "0.0 balanced" vs "no news" distinction),
-	// velocity tier chip, and the deduped cluster list with breadth badges.
-	// Headlines LINK OUT to the publisher — bodies are never rendered
-	// (licensing: we score, we don't republish).
-	import { getJSON } from '$lib/api';
-	import { ago, sentimentLabel, safeHref} from '$lib/fmt';
-	import type { NewsResponse } from '$lib/types';
+	// News + sentiment for one symbol: the news listeners' day signal — the same
+	// read the credit-readiness board scores with (spec §18.17) — plus today's
+	// material items. Our own one-line gist, the source name and a link out:
+	// third-party headlines and post text are never shown here (licensing).
+	import { safeHref } from '$lib/fmt';
+	import {
+		getNewsToday,
+		signalLabel,
+		fmtSentiment,
+		dirArrow,
+		hhmmET,
+		tierLabel,
+		emptyLine,
+		type NewsToday
+	} from '$lib/news';
 
 	let { symbol }: { symbol: string } = $props();
 
-	let news = $state<NewsResponse | null>(null);
+	let news = $state<NewsToday | null>(null);
 	let error = $state<string | null>(null);
 	let loading = $state(false);
 
@@ -18,40 +25,24 @@
 		if (!symbol) return;
 		loading = true;
 		error = null;
-		getJSON<NewsResponse>(`/simmer/news/${encodeURIComponent(symbol)}`)
+		getNewsToday(symbol)
 			.then((r) => (news = r))
 			.catch((e) => (error = e instanceof Error ? e.message : String(e)))
 			.finally(() => (loading = false));
 	});
 
-	const aggClass = $derived.by(() => {
-		const s = news?.aggregate.sentiment_score;
-		const n = news?.aggregate.sentiment_n;
-		if (!n || s == null) return 'bg-slate-700 text-slate-300';
+	const sig = $derived(news?.signal ?? null);
+	const sigClass = $derived.by(() => {
+		const s = sig?.sentiment;
+		if (!sig || s == null || sig.state === 'none') return 'bg-slate-700 text-slate-300';
 		return s > 0.15
 			? 'bg-emerald-500/20 text-emerald-200'
 			: s < -0.15
 				? 'bg-rose-500/20 text-rose-200'
 				: 'bg-slate-500/20 text-slate-200';
 	});
-
-	const velocityClass = (tier: string | null) =>
-		tier === 'alert'
-			? 'bg-rose-500/20 text-rose-200'
-			: tier === 'warn'
-				? 'bg-amber-500/20 text-amber-200'
-				: 'bg-slate-700 text-slate-400';
-
-	const sentDot = (s: number | null) =>
-		s == null ? 'bg-slate-500' : s > 0.15 ? 'bg-emerald-400' : s < -0.15 ? 'bg-rose-400' : 'bg-slate-400';
-
-	// Per-article LLM score, surfaced as a signed number so the mechanics are
-	// visible (the top NET is a separate trailing aggregate, not the mean of
-	// these). Colour by sign; en-dash for a genuine negative sign.
-	const scoreClass = (s: number | null) =>
-		s == null ? 'text-slate-600' : s > 0.15 ? 'text-emerald-300' : s < -0.15 ? 'text-rose-300' : 'text-slate-400';
-	const fmtSigned = (s: number | null) =>
-		s == null ? '—' : (s >= 0 ? '+' : '−') + Math.abs(s).toFixed(2);
+	const dirClass = (d: string | null) =>
+		d === 'up' ? 'text-emerald-300' : d === 'down' ? 'text-rose-300' : 'text-slate-400';
 </script>
 
 <div class="card p-4">
@@ -60,17 +51,17 @@
 			News & Sentiment · {symbol}
 		</h2>
 		{#if news}
-			<span class="pill {aggClass}" title="Trailing sentiment aggregate over {news.window_hours}h · n = scored clusters">
-				{sentimentLabel(news.aggregate.sentiment_score, news.aggregate.sentiment_n)}
-				{#if news.aggregate.sentiment_n}<span class="text-[0.62rem] opacity-70">n={news.aggregate.sentiment_n}</span>{/if}
+			<span class="pill {sigClass}" title="Today's news read for this ticker — what credit readiness scores with">
+				{signalLabel(sig)}
 			</span>
-			<span
-				class="pill {velocityClass(news.velocity.tier)}"
-				title="News velocity vs this name's own baseline (negative-binomial burst test)"
-			>
-				velocity: {news.velocity.tier ?? 'none'}
-			</span>
-			<span class="ml-auto text-[0.65rem] text-slate-600">scored {ago(news.aggregate.news_at)}</span>
+			{#if sig && sig.sentiment != null && sig.state !== 'none'}
+				<span class="pill bg-slate-700 text-slate-300" title="Net sentiment of today's material news (−1 … +1); confirmed moves weigh most">
+					sentiment {fmtSentiment(sig.sentiment)}
+				</span>
+			{/if}
+			{#if sig?.confirmed && sig.tier}
+				<span class="pill bg-sky-500/15 text-sky-300" title="How the stock confirmed it">{tierLabel(sig.tier)}</span>
+			{/if}
 		{/if}
 	</div>
 
@@ -78,42 +69,25 @@
 		<p class="text-sm text-slate-500">Loading news…</p>
 	{:else if error}
 		<p class="text-sm text-rose-300">{error}</p>
-	{:else if news && !news.clusters.length}
-		<p class="text-sm text-slate-500">
-			No stories in the last {news.window_hours}h. That's a sentiment of "no news" — not neutral.
-		</p>
+	{:else if news && !news.items.length}
+		<p class="text-sm text-slate-500">{emptyLine(news) ?? 'Nothing material heard yet today.'}</p>
 	{:else if news}
 		<div class="space-y-1.5">
-			{#each news.clusters as c (c.cluster_key)}
+			{#each news.items as it, i (`${it.heard_at}-${i}`)}
 				<div class="flex items-baseline gap-2 text-sm">
-					<span class="dot mt-1 shrink-0 {sentDot(c.sentiment)}" title={c.sentiment == null ? 'unscored' : `sentiment ${c.sentiment.toFixed(2)}`}></span>
-					{#if safeHref(c.url)}
+					<span class="shrink-0 w-4 {dirClass(it.direction)}">{dirArrow(it.direction)}</span>
+					<span class="min-w-0 flex-1 text-slate-200">{it.gist ?? '(no summary)'}</span>
+					{#if safeHref(it.url ?? null)}
 						<a
-							class="min-w-0 flex-1 truncate text-slate-200 hover:text-emerald-200 hover:underline"
-							href={safeHref(c.url)}
+							class="shrink-0 text-[0.65rem] text-slate-400 hover:text-emerald-200 hover:underline"
+							href={safeHref(it.url ?? null)}
 							target="_blank"
-							rel="noopener noreferrer"
-							title={c.headline ?? ''}>{c.headline ?? '(untitled)'}</a
+							rel="noopener noreferrer">{it.source} →</a
 						>
 					{:else}
-						<span class="min-w-0 flex-1 truncate text-slate-200">{c.headline ?? '(untitled)'}</span>
+						<span class="shrink-0 text-[0.65rem] text-slate-500">{it.source}</span>
 					{/if}
-					{#if c.breadth > 1}
-						<span
-							class="pill bg-sky-500/15 text-sky-300"
-							title="Syndication breadth — {c.breadth} outlets carried this wire story. Breadth is the signal; repetition is not."
-							>×{c.breadth}</span
-						>
-					{/if}
-					<span
-						class="shrink-0 w-11 text-right font-mono text-[0.7rem] {scoreClass(c.sentiment)}"
-						title={c.sentiment == null
-							? 'unscored'
-							: `LLM article sentiment ${c.sentiment.toFixed(2)} (−1 … +1)${c.breadth > 1 ? ' · mean across ' + c.breadth + ' outlets' : ''}`}
-						>{fmtSigned(c.sentiment)}</span
-					>
-					<span class="shrink-0 text-[0.65rem] text-slate-500">{c.source ?? ''}</span>
-					<span class="shrink-0 text-[0.65rem] text-slate-600">{ago(c.published_at)}</span>
+					<span class="shrink-0 text-[0.65rem] text-slate-600">{hhmmET(it.heard_at)}</span>
 				</div>
 			{/each}
 		</div>

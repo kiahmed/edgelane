@@ -3,6 +3,8 @@
 	// this is the only opinion shown. It keeps re-reading: the engine re-checks every few
 	// minutes and a card that loaded once would sit on the morning's call all day.
 	import OvernightPanel from './OvernightPanel.svelte';
+	import NewsTab from './NewsTab.svelte';
+	import { getNewsToday, type NewsToday } from '$lib/news';
 	import { getJSON } from '$lib/api';
 	import { resolve } from '$app/paths';
 	import { isPreMarketET } from '$lib/fmt';
@@ -32,6 +34,33 @@
 			clearInterval(id);
 		};
 	});
+	// News tab (spec §18.15): the default when there is material news today, else
+	// Overnight. A tab the user picks sticks.
+	let tab = $state<'news' | 'overnight'>('overnight');
+	let tabPicked = $state(false);
+	let newsLit = $state(false);
+	let newsFirst = $state<NewsToday | null>(null); // the first read, handed to the tab
+	$effect(() => {
+		const sym = symbol;
+		let live = true;
+		void getNewsToday(sym)
+			.then((d) => {
+				if (!live) return;
+				newsFirst = d;
+				newsLit = d.has_news;
+				if (d.has_news && !tabPicked) tab = 'news';
+			})
+			.catch(() => {
+				/* the tab shows its own read-failed state */
+			});
+		return () => {
+			live = false;
+		};
+	});
+	const pickTab = (t: 'news' | 'overnight') => {
+		tab = t;
+		tabPicked = true;
+	};
 	const shownExp = $derived(data?.expiration ?? expiration);
 	const preMarket = $derived(isPreMarketET());
 </script>
@@ -45,7 +74,17 @@
 		<span class="ml-auto text-[0.68rem] text-slate-500">overnight mover · re-checked through the day</span>
 	</div>
 
-	{#if data?.pending}
+	<div class="ovn-tabs mb-3">
+		<button type="button" class="ovn-tab" class:active={tab === 'news'} onclick={() => pickTab('news')}>
+			News<span class="ovn-dot" class:lit={newsLit} aria-hidden="true"></span>
+		</button>
+		<button type="button" class="ovn-tab" class:active={tab === 'overnight'}
+			onclick={() => pickTab('overnight')}>Overnight</button>
+	</div>
+
+	{#if tab === 'news'}
+		<NewsTab {symbol} initial={newsFirst} onData={(d) => (newsLit = d.has_news)} />
+	{:else if data?.pending}
 		<div class="text-sm text-slate-400">
 			{#if data.dir && data.gap != null}
 				<span class="font-semibold {data.dir === 'up' ? 'text-emerald-400' : 'text-rose-400'}">
@@ -73,6 +112,39 @@
 </div>
 
 <style>
+	/* Tab strip — the same look as ReadinessCard's .ovn-tabs. */
+	.ovn-tabs {
+		display: flex;
+		gap: 0.25rem;
+		border-bottom: 1px solid rgba(100, 116, 139, 0.25);
+	}
+	.ovn-tab {
+		border: none;
+		background: transparent;
+		padding: 0.3rem 0.6rem;
+		font-size: 0.78rem;
+		font-weight: 600;
+		color: #94a3b8;
+		border-bottom: 2px solid transparent;
+		cursor: pointer;
+	}
+	.ovn-tab.active {
+		color: #e2e8f0;
+		border-bottom-color: #10b981;
+	}
+	.ovn-dot {
+		display: inline-block;
+		width: 0.42rem;
+		height: 0.42rem;
+		margin-left: 0.35rem;
+		border-radius: 9999px;
+		background: rgba(100, 116, 139, 0.6);
+		vertical-align: middle;
+	}
+	.ovn-dot.lit {
+		background: #f59e0b;
+		box-shadow: 0 0 6px rgba(245, 158, 11, 0.8);
+	}
 	.badge-premarket {
 		font-size: 0.6rem;
 		font-weight: 700;

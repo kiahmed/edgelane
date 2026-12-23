@@ -920,6 +920,21 @@ RUT, DJX, VIX and VIX3M are never listened to.
   `provider.data_collection` is configurable.
 - **Grounded web search** stays on Gemini (§7.1), used only on fired events, never as a poller.
   Polling search every minute per ticker would cost about $270/day and still lag the index.
+- **Routing after the free-vs-paid comparison (2026-12-22, 83 real prompts).** This
+  supersedes the tier use above:
+  - **Desk triage and judge:** the free list, in order `z-ai/glm-5.3:free` →
+    `nvidia/nemotron-3-ultra-550b-a55b:free` → `openrouter/free`; when every free model is
+    busy, **Gemini 3.8 Flash direct**. No OpenRouter paid escalation (paid only if there is
+    no Gemini backend at all).
+  - **Verdict** (gates a would-trade): **Gemini 3.8 Flash direct** first (best judgement;
+    Flash-Lite over-passed 8 of 31, GPT-6 Luna passed 0). OpenRouter paid
+    (`gemini-3.5-flash-lite`, then `gpt-6-luna`) only when Gemini fails (error or
+    unreadable output) — never on the cost cap or the closed window.
+  - Free timeout 12 s → **18 s** (Nemotron missed 29% of calls at 12 s). Intellect-4 and
+    Gemma 4 are dropped (every call 429); an older settings row listing them still loads,
+    with those two ignored.
+  - The LLM pill: Gemini answering the verdict is "up". "fallback" means Gemini answered a
+    desk / judge call (free tier missed) or OpenRouter paid answered the verdict.
 
 ### 18.7 Visual manageability
 - **Live flow page per ticker** (Simmer admin). It shows:
@@ -941,7 +956,7 @@ RUT, DJX, VIX and VIX3M are never listened to.
   - the volume and options checks pick moves that kept running.
 
   **If it fails: sunset Path A2**, with the numbers.
-- **Stage 2 — paper trades**, on the owner's go after Stage 1.
+- **Stage 2 — paper trades**, on the owner's go after Stage 1 — **go given 2026-12-22**, see §18.16.
 - **Phase 2 — manage and rehearse:**
   - **Manual sources per ticker** (UI): add or remove an X account, a StockTwits handle or a
     feed, e.g. for PANW.
@@ -1237,9 +1252,190 @@ sweep)
   (admin) writes the row. The page has a "stop listening" button on
   the ticker card and a "Not listened to" list with "listen again".
 
+### 18.15 News tab (dashboard card) (owner, 2026-12-22)
+
+The dashboard cards get a **News** tab (first tab; Path B adds the tab strip to
+`OvernightMoverCard` / `ReadinessCard` and mounts the component; Path A owns the
+component and the route). No visible text says "Path A", "A2" or "Path B".
+
+- **Route** `GET /simmer/news/{symbol}/today` (`app/path_a/listen/public_api.py`,
+  mounted with the listen router). Gate: the Simmer tool (`ensure_tool(user, "simmer")`,
+  the same rule as `require_simmer_access`). Symbol `^[A-Z][A-Z.\-]{0,9}$`. Only public
+  market data, never per-user rows, steps, prompts, models or costs. No LLM, no
+  Tradier: it reads the running service's analyst snapshot, else today's
+  `pa_listen_items` rows. 15 s in-process cache per symbol.
+- **Body**: `{symbol, day, state: listening|closed|off|excluded|not_watched, opens_at,
+  has_news, theme: [{at, gist, direction}], latest, items (≤ 10 material, newest first),
+  watch_result: {count, direction, tier, at, listening_only: true,
+                 paper: {booked, contract, entry, reason} | null} | null,
+  grading: {fav_pct_10, adv_pct_10, fav_pct_20, adv_pct_20} | null}`. An item is
+  `{heard_at, source, headline, gist, direction, materiality, outcome, tier, confirm_s,
+  lead_s, url}`; `source` is plain words ("X · @deitaone", "Benzinga", "SEC 8-K",
+  "Volume spike", "Options flow"); headlines are entity-decoded plain text.
+- **Material** = the verdict passed (a repeat of a material story counts) or a
+  would-trade. `has_news` = any material item today (the parent shows a dot on the tab;
+  `hasNews(symbol)` in `src/lib/news.ts`).
+- **Component** `simmer/ui/src/lib/components/NewsTab.svelte`, props
+  `{symbol, readinessWorthy?, onJumpReadiness?}`. No outer card or header, no width
+  assumptions. Refreshes every 60 s while the page is visible; timer cleared on unmount.
+  Empty states: off, closed until HH:MM ET, not listened to (excluded), not on the news
+  watch list, nothing heard yet, read failed (retry). Shows today's theme, the latest
+  material item, the **Watch result (listening only — no trade placed)** with the tier
+  in plain words and how the stock moved +10/+20 min, and earlier items. With Stage 2 the
+  watch result also carries the move's paper line from the item's `paper` step:
+  "Paper trade: 134P Dec 24 @ $1.10" or "No paper trade: <reason>" (`paperLine` in
+  `news.ts`). Only whether a trade was booked, the contract and the entry: never user
+  counts, trade ids or per-user exits; a reason that touches users or internals ("no
+  watchlist user holds …", "… failed", "… refused") reads "not booked". When
+  `readinessWorthy` and `onJumpReadiness` are set, a small "Credit spread worth a look →"
+  link calls `onJumpReadiness` (the parent switches to the Credit readiness tab; no
+  navigation). What sets `readinessWorthy` is not decided yet.
+
+### 18.16 Stage 2 — news paper trades (owner, 2026-12-22)
+
+Owner: "the quantitative value of listening comes from paper trading numbers." From Stage 2
+every confirmed news move books a **simulated** debit paper trade. The trader itself never
+calls a broker, but the trades are ordinary rows in the user's one paper account: a user
+whose live account is set up and tested **and** who turned "RQ tickers only" off
+(`simmer_live_accounts.rq_only` false — it defaults to true) gets them copied to their live
+broker by `simmer_live._enter` / `_copies` while `SIMMER_LIVE_ORDERS` is on. Code:
+`app/path_a/listen/trader.py` (`ListenTrader`), wired in `build_listen`.
+
+**When it books.** An item ends `would_trade` (tier strong, stock_only or flow_lead) between
+`options_open` (09:33) and `paper_until` (15:40) ET on a trading day. Settings `enabled` and
+`paper` (default on) must both be on, and the ticker must not be excluded (§18.14). The
+25-minute same-move rule (§18.12) already stops a second booking for the same move: a repeat
+is never a would-trade.
+
+**Who.** Every user with the ticker active on their Simmer watchlist (`watchlist_users`, the
+same reader as the older loop) whose paper account is on. A user with no account row yet gets
+one on first booking (`open_trade` creates it) and the default exits. Users with the same exit
+plan share one position in the Path A ledger. Each user still gets their own
+`simmer_paper_trades` row (origin `watchlist`, 1 contract).
+
+**The contract.** `buy_call` for up, `buy_put` for down.
+- *Expiration:* the nearest one with at least one day to go. The listener's snapshot already
+  prefers this. A snapshot that only has a same-day expiration is refused ("no 0DTE").
+- *Quotes:* option rows stamped at or after 09:33 only (`fresh_quote`, §18.12).
+- *Strike:* among the 3 strikes nearest the spot, keep those with mid ≥ `paper_min_mid`
+  ($0.20) and volume or open interest > 0. Pick the tightest (ask − bid) / mid; on a tie, the
+  one nearer the spot.
+- *Spread cap:* a spread above `paper_max_spread_pct` (15 %) means no trade.
+- *Fill:* at the ask, never better, 1 contract.
+
+**Exits** (the owner's rules only, with no "not validated" cut):
+- Each user sets their own *stop loss* and *take profit* as % of the entry premium:
+  `simmer_paper_accounts.watchlist_sl_pct` and `watchlist_tp_pct` (migration 0059; null means
+  the defaults 25 % / 40 %; bounds 5–90 / 5–500). They are set on Performance → Brokerage
+  under "News trades: stop loss % / take profit %".
+- The position is marked on the **bid** every `paper_mark_s` (30 s) from live quotes.
+- The stop sells at the marked bid. The target fills at entry × (1 + TP).
+- **Hard close at 15:55 ET** (session close − 5 min, or 12:55 on a half day) at the last
+  quote. Path B's 15:55 backstop (`wind_down_others`) also closes any `watchlist` row still
+  open, so nothing is held overnight. A position somehow left over from an earlier day is
+  closed on the first mark.
+- **Exits outlive listening** (review batch 9): the service runs the exits loop whenever it
+  holds the lease (`EXITS_KEY`), not inside the listening window. A switch-off, an early
+  `listen_end` or the window's end stop new entries only; open positions keep SL / TP and
+  the 15:55 flatten. Lease lost → the loop stops; each (re)start re-reads the open set from
+  `pa_paper_trades` (`PaperAccount.load(replace_open=True)`; a failed read keeps memory), so
+  the new holder resumes the exits and a position closed elsewhere is never closed twice.
+- Exit reasons in the shared account: `stop`, `target`, `close`.
+
+**The ledger.**
+- `PaperAccount(account_key="listen")` keeps its own partition in `pa_paper_trades`. The
+  older loop's key is `path_a`. Open positions are restored on restart.
+- Each trade's `tca` keeps `news_at`, `decided_at`, the item id, the tier, its SL / TP and its
+  group, plus the slippage fields.
+- The per-user rows in `simmer_paper_trades` are what the Performance page shows.
+
+**The item's `paper` step.** It is the new last step after `decision`. On a booking it reads
+"paper trade booked for N users @ $x" with data `{booked, entry, contract{symbol,
+expiration, strike, side, bid, ask, spread_pct, volume, open_interest, spot}, trades,
+exits}`. Otherwise it reads "no paper trade: <reason>" with `{booked: 0, reason}` and the
+contract when one was picked. The admin Listeners page shows this text next to the tier. The
+overview carries `paper` (on/off, open, booked, refused, closed, window, exits) for the
+header.
+
+**Performance page.**
+- *Source filter:* All / Watchlist (news) / RQ (overnight).
+- *Ticker filter:* tickers present that week.
+- *Sortable columns:* opened (default, newest first), ticker, P&L $, return % (P&L over the
+  premium paid, or a credit spread's max loss) and hold time.
+- The week picker and the strategy filter stay. News trades show under Debit and All, not
+  under Credit spreads.
+- The origin tag reads **News** or **Overnight**. No engine names appear.
+
+**Foundation changes.** All are additive:
+- `listen/ports.OptionLeg.open_interest`, parsed in `snap_from_chain`.
+- `MarketHours.session_close(now)`.
+- `PaperAccount.open(..., group=)`: one position per ticker per group. The default (None) is
+  unchanged.
+- `PaperAccount` accepts `validate_within_min=None`, which means no validation cut.
+- `AnalystDeps.on_would_trade`, and the `"paper"` step.
+- `ListenSettings` keys: `paper`, `paper_until`, `paper_max_spread_pct`, `paper_min_mid`,
+  `paper_mark_s`, `paper_sl_default_pct`, `paper_tp_default_pct`.
+- `GET /simmer/paper` and `POST /simmer/paper/account` gain `watchlist_sl_pct` and
+  `watchlist_tp_pct`.
+
+**Notes.**
+- The shared account holds one open `watchlist` debit per user per ticker, in either
+  direction. So an opposite-direction move on a ticker that is still open is refused until the
+  first position closes.
+- Live copy: `simmer_live` copies only RQ trades while a user's "RQ tickers only" is on (the
+  default). With it off, news trades would be placed live too.
+
 ---
 
 # Part II — The Simmer platform (shared by Path A and Path B)
+
+
+### 18.17 Credit readiness reads the listeners' day signal (owner, 2026-12-22)
+
+Owner: "scrap the old batch news sending and scoring per item … just pass the ticker analysis
+and sentiment our listener builds to the readiness scoring board." Readiness is Path A's own
+component (inherited from old Path A), so its news group now reads the listeners.
+
+- **Retired for readiness:** the Alpaca/Finnhub/RSS headline ingest, per-headline Gemini
+  scoring, clustering, the 31-day trailing aggregate and the negative-binomial velocity test
+  (`simmer_news.refresh_news`). The module stays (earnings_engine and the offline lab use its
+  helpers); the sweep no longer calls it. No tables dropped, no data deleted. The old
+  `GET /simmer/news/{symbol}` route (per-headline clusters) now serves stale rows and is no
+  longer used by the UI.
+- **New:** `app/path_a/listen/readiness_feed.py` — `day_signal(rows)` over TODAY's
+  `pa_listen_items` for the ticker (read only, 60 s cache, never caches a failed read) →
+  the same research fields the engine already reads, so the composite is unchanged:
+
+| field | mapping |
+|---|---|
+| `sentiment_score` | Σ w·m·sign / Σ w over today's material items (verdict passed or watch result); m = materiality (0.6 if missing); w = 2.0 confirmed, 1.0 still confirming, 0.5 unconfirmed; 0.0 on a quiet day; None when the read failed |
+| `sentiment_n` | material items today |
+| `sentiment_horizon_days` | 1 when anything material today, else 999 (undated → inert) |
+| `velocity_p` / `velocity_tier` | 0.0 (burst suppression) for the whole 60 min after a confirmed move; the tier is "alert" ONCE (the `velocity_burst` TTL invalidator, on the first readiness read after it), then "warn" with p still 0.0; 0.01 / "warn" when material news is live otherwise (×0.85); 1.0 / "none" on a quiet day |
+
+- **One-shot burst:** the alert is keyed by the confirmed item's id, persisted as
+  `simmer_research_cache.velocity_alert_id` (DuckDB, `ADD COLUMN IF NOT EXISTS`), so neither
+  the next read, a forced refresh nor a restart re-fires it; a new confirmed move fires once.
+- **A failed read never lifts a veto:** on a listener DB read failure the row's last
+  values stay when they are from today ET (note `news:kept_todays_last_read`; a kept
+  "alert" reads "warn"); values from an earlier ET day become None.
+- **Not listening yet = no data:** before today's window opens (`listen_start`, 07:00 ET), on
+  a closed day, with the listeners off, or for a ticker they don't listen to (excluded / not
+  watched), the feed reads `not_listening` with every field None — the engine's data quality
+  counts no news (`news_q` 0), and no DB read is made. From 07:00 a quiet day is a real 0.0
+  (also after 16:00: the day was listened to). The probe uses the live listen service
+  (`readiness_feed.attach`, wired in `path_a/wiring.py`), else the default window on the
+  weekday calendar.
+
+- **Neutral now:** the 31-day trend and the news-count baseline — the listener is per-day.
+- **TTL:** `ticker_sentiment` 900 s → 120 s (the read is one cheap DB query).
+- **UI:** the "News & Sentiment" page (`SentimentNewsPanel`, linked from every card) shows the
+  day signal (plain-words state, net sentiment, how it confirmed) and today's material items
+  as our gist + source + link — no per-headline scores, no third-party text. The public
+  `GET /simmer/news/{symbol}/today` carries `signal` {state, sentiment, materiality,
+  confirmed, tier, items_n}.
+- **Unused by the engine now** (kept; the offline lab still reads them): `SIMMER_NEWS_PROVIDER`,
+  `SIMMER_NEWS_FALLBACK`, `FINNHUB_API_KEY`. Alpaca and Gemini keys stay in use elsewhere.
 
 ## Where the code lives
 

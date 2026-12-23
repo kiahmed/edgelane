@@ -33,12 +33,23 @@ def test_main_references_path_a_only_through_wiring_and_api():
     assert set(_ref_lines((APP / "main.py").read_text())) == MAIN_ALLOWED
 
 
+# The credit-readiness sweep is Path A's own component (owner, 2026-12-22): its news
+# group reads the listeners' day signal (spec §18.17) — that one line, nothing else.
+WATCHER_ALLOWED = {"from .path_a.listen import readiness_feed"}
+
+
 def test_no_other_non_path_a_module_imports_path_a():
     offenders = []
     for f in APP.rglob("*.py"):
         if "path_a" in f.parts or f == APP / "main.py":
             continue
-        if _REF.search(f.read_text()):
+        text = f.read_text()
+        if f == APP / "simmer_watcher.py":
+            extra = set(_ref_lines(text)) - WATCHER_ALLOWED
+            if extra:
+                offenders.append(f"simmer_watcher.py: {sorted(extra)}")
+            continue
+        if _REF.search(text):
             offenders.append(str(f.relative_to(APP)))
     assert offenders == [], offenders
 

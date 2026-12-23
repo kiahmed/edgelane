@@ -418,6 +418,8 @@ def start_task(role: str, app_state: Any, app_settings: Any, client: Any, *,
         listen = build_listen(app_settings, client, may_act=may_act, supabase=supabase,
                               movers=lambda: pa.movers.get("map"))
         app_state.path_a_listen = listen
+        from app.path_a.listen import readiness_feed
+        readiness_feed.attach(listen)          # readiness reads the live window
     except Exception as e:                                        # noqa: BLE001
         log.error("path_a: listeners not built (%s) — loop runs without them",
                   type(e).__name__)

@@ -142,6 +142,10 @@ class MarketHours:
         x = self._day(et.date())
         return x.trading and x.open <= et < x.close
 
+    def session_close(self, now: datetime) -> datetime:
+        """``now``'s ET day's regular close (aware ET; a half day's early close)."""
+        return self._day(now.astimezone(ET).date()).close
+
     def options_live(self, now: datetime, hhmm: Any = OPTIONS_OPEN) -> bool:
         """Option data counts now: a trading day, ``hhmm`` (and the open) → close."""
         return options_gate(now, self.is_regular(now), hhmm)

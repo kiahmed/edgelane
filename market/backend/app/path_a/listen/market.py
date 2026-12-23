@@ -127,7 +127,8 @@ def snap_from_chain(ticker: str, at: datetime, spot: float, expiration: str,
             continue
         vol = int(_f(r.get("volume")) or 0)
         legs[kind][k] = OptionLeg(strike=k, bid=bid, ask=ask, volume=vol,
-                                  symbol=str(r.get("symbol") or ""))
+                                  symbol=str(r.get("symbol") or ""),
+                                  open_interest=int(_f(r.get("open_interest")) or 0))
     ks = near_strikes(set(legs["call"]) | set(legs["put"]), spot, KEEP_STRIKES_EACH_SIDE)
     calls = tuple(legs["call"][k] for k in ks if k in legs["call"])
     puts = tuple(legs["put"][k] for k in ks if k in legs["put"])

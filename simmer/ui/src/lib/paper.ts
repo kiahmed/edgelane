@@ -46,6 +46,29 @@ export interface PaperAccount {
 	paper_enabled: boolean;
 	broker: 'webull' | 'tradier' | 'snaptrade' | null;
 	created_at: string;
+	/** news trades' exits, % of the entry premium; null = the default (25 / 40) */
+	watchlist_sl_pct?: number | null;
+	watchlist_tp_pct?: number | null;
+}
+
+/** News trades' exit defaults and bounds (the backend's; migration 0059). */
+export const NEWS_EXITS = {
+	sl: { default: 25, min: 5, max: 90 },
+	tp: { default: 40, min: 5, max: 500 }
+} as const;
+
+/** A typed exit % → the number to save, null to clear (the default), or an error. */
+export function parseExitPct(
+	raw: string,
+	which: 'sl' | 'tp'
+): { ok: true; value: number | null } | { ok: false; error: string } {
+	const b = NEWS_EXITS[which];
+	const v = raw.trim();
+	if (v === '') return { ok: true, value: null };
+	const n = Number(v);
+	if (!Number.isFinite(n) || n < b.min || n > b.max)
+		return { ok: false, error: `${which === 'sl' ? 'Stop loss' : 'Take profit'} must be ${b.min}–${b.max}%` };
+	return { ok: true, value: Math.round(n * 100) / 100 };
 }
 
 /** Totals of trades rolled off after 90 days, per strategy and view. */
@@ -68,13 +91,70 @@ export interface BiasDay {
 export type Strategy = 'credit' | 'debit' | 'all';
 
 /** The trades one view shows: the strategy picked, with or without the market bias. */
-export function viewTrades(trades: PaperTrade[], strategy: Strategy, withBias: boolean): PaperTrade[] {
+export function viewTrades(
+	trades: PaperTrade[],
+	strategy: Strategy,
+	withBias: boolean,
+	source: Source = 'all'
+): PaperTrade[] {
 	const variant = withBias ? 'bias' : 'base';
-	return trades.filter(
-		(t) =>
-			(t.variant ?? 'base') === variant &&
-			(strategy === 'all' || (t.kind ?? 'credit') === strategy)
-	);
+	return trades.filter((t) => {
+		const origin = t.origin ?? 'rq';
+		if (source !== 'all' && origin !== source) return false;
+		// news trades have no market-bias twin (one row each) and are always long options
+		if (origin === 'watchlist') return source === 'watchlist' || strategy !== 'credit';
+		return (t.variant ?? 'base') === variant && (strategy === 'all' || (t.kind ?? 'credit') === strategy);
+	});
+}
+
+/** Where a trade came from: news (the listeners) or overnight movers (RQ). */
+export type Source = 'all' | 'watchlist' | 'rq';
+
+/** The tickers in these trades, A–Z. */
+export const tickersOf = (trades: PaperTrade[]): string[] => [...new Set(trades.map((t) => t.symbol))].sort();
+
+/** Return on the money at risk: P&L ÷ the debit paid (or a credit spread's max loss). */
+export function returnPct(t: PaperTrade): number | null {
+	if (t.status !== 'closed' || t.pnl == null) return null;
+	const basis = maxLoss(t);
+	return basis > 0 ? Math.round((Number(t.pnl) / basis) * 1000) / 10 : null;
+}
+
+/** Minutes held (to now while open). */
+export function holdMin(t: PaperTrade, now: number = Date.now()): number | null {
+	const a = Date.parse(t.entry_at);
+	const b = t.exit_at ? Date.parse(t.exit_at) : now;
+	return Number.isFinite(a) && Number.isFinite(b) ? Math.max(0, Math.round((b - a) / 60_000)) : null;
+}
+
+export const fmtHold = (m: number | null): string =>
+	m == null ? '—' : m < 60 ? `${m}m` : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
+
+export type SortKey = 'opened' | 'ticker' | 'pnl' | 'ret' | 'hold';
+
+/** Sorted copy; missing values (open trades' P&L) always last. Ties → newest first. */
+export function sortTrades(trades: PaperTrade[], key: SortKey, dir: 'asc' | 'desc', now: number = Date.now()): PaperTrade[] {
+	const val = (t: PaperTrade): number | string | null =>
+		key === 'opened'
+			? t.entry_at
+			: key === 'ticker'
+				? t.symbol
+				: key === 'pnl'
+					? t.status === 'closed' && t.pnl != null ? Number(t.pnl) : null
+					: key === 'ret'
+						? returnPct(t)
+						: holdMin(t, now);
+	const sign = dir === 'asc' ? 1 : -1;
+	return [...trades].sort((a, b) => {
+		const x = val(a);
+		const y = val(b);
+		if (x == null || y == null) {
+			if (x == null && y == null) return b.entry_at.localeCompare(a.entry_at);
+			return x == null ? 1 : -1;
+		}
+		const c = typeof x === 'string' ? x.localeCompare(y as string) : x - (y as number);
+		return c !== 0 ? sign * c : b.entry_at.localeCompare(a.entry_at);
+	});
 }
 
 /** The rolled-off totals for the same view. */
@@ -205,8 +285,8 @@ export const strikes = (t: { short_strike: number | null; long_strike: number })
 	t.short_strike == null ? `${t.long_strike}` : `${t.short_strike}/${t.long_strike}`;
 
 export const ORIGIN_LABEL: Record<string, string> = {
-	rq: 'RQ',
-	watchlist: 'Watchlist'
+	rq: 'Overnight',
+	watchlist: 'News'
 };
 
 /** The engine's call the trade was opened on → what it was when it closed. */

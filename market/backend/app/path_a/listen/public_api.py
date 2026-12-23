@@ -1,0 +1,429 @@
+"""The dashboard card's News tab: one ticker's listening result today (spec §18.15).
+
+    GET /simmer/news/{symbol}/today
+
+Any signed-in user with the Simmer tool (the same gate as every Simmer user route).
+It returns only public market data: the ticker's day theme, the news items the
+listeners judged material, and the listening-only watch result with how the stock
+moved after. Never per-user rows, never prompts, steps or settings values.
+
+Licensing (safe default, owner question pending): no verbatim third-party text. An
+item carries OUR model's gist (≤ 20 words, our wording), the source name and the link
+to the original — never the Benzinga headline or the X post text. The admin
+Listeners page is unchanged.
+
+Cheap on purpose: no LLM and no Tradier. Today's rows are the analyst's in-memory
+snapshot merged with today's ``pa_listen_items`` rows (by id, memory wins), so a
+midday restart or the in-memory cap never hides the morning's news. One 15 s cache
+entry per symbol (the payload is the same for every user), filled single-flight.
+"""
+from __future__ import annotations
+
+import asyncio
+import html
+import re
+import time
+from datetime import date, datetime, timezone
+from typing import Any, Callable, Optional
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+
+from app.auth import get_current_user
+from app.entitlements import ensure_tool
+
+ET = ZoneInfo("America/New_York")
+PATH = "/simmer/news/{symbol}/today"
+SYMBOL_RE = re.compile(r"^[A-Z][A-Z.\-]{0,9}$")
+CACHE_S = 15.0
+CACHE_MAX = 500
+MAX_ITEMS = 10
+MAX_THEME = 8
+MAX_TEXT = 300
+GRADE_MINUTES = ("10", "20")
+DB_LIMIT = 2000                   # today's rows for one ticker (store pages 1,000 at a time)
+DEFAULT_MIN_MATERIALITY = 0.6
+
+#: Plain-words source labels (no internal names).
+_PLATFORM_LABEL = {"benzinga": "Benzinga", "tape": "Volume spike", "options": "Options flow",
+                   "ir": "Investor relations", "rss": "News feed", "web": "Web"}
+
+Getter = Callable[[Request], Any]
+
+
+async def require_news_access(user: dict = Depends(get_current_user)) -> dict:
+    """The Simmer tool gate (same rule as routes.simmer.require_simmer_access)."""
+    await ensure_tool(user, "simmer")
+    return user
+
+
+# ------------------------------------------------------------- formatting --
+
+def plain(text: Any, cap: int = MAX_TEXT) -> Optional[str]:
+    """Plain text: HTML entities decoded (twice, for ``&amp;amp;``), whitespace
+    collapsed, capped. None for empty."""
+    if text is None:
+        return None
+    s = str(text)
+    for _ in range(2):
+        u = html.unescape(s)
+        if u == s:
+            break
+        s = u
+    s = " ".join(s.split())
+    return s[:cap] or None
+
+
+def source_label(platform: Optional[str], author: Optional[str]) -> str:
+    p = (platform or "").lower()
+    a = plain(author, 40)
+    if p == "x":
+        return f"X · @{a.lstrip('@')}" if a else "X"
+    if p == "stocktwits":
+        return f"StockTwits · @{a.lstrip('@')}" if a else "StockTwits"
+    if p == "edgar":
+        return f"SEC {a}" if a else "SEC filing"
+    if p == "wire":
+        return a or "Press wire"
+    return _PLATFORM_LABEL.get(p, a or p or "news")
+
+
+def _safe_url(u: Any) -> Optional[str]:
+    if not isinstance(u, str):
+        return None
+    u = u.strip()
+    return u[:500] if re.match(r"^https?://[^\s<>\"'`]+$", u) else None
+
+
+def _num(v: Any) -> Optional[float]:
+    try:
+        return None if v is None or isinstance(v, bool) else round(float(v), 4)
+    except (TypeError, ValueError):
+        return None
+
+
+def _step(row: dict, name: str) -> Optional[dict]:
+    for s in row.get("steps") or []:
+        if isinstance(s, dict) and s.get("name") == name:
+            return s
+    return None
+
+
+def is_material(row: dict) -> bool:
+    """Material = its verdict passed (incl. a repeat of a material story), or a
+    listening-only watch result."""
+    if row.get("outcome") == "would_trade":
+        return True
+    v = _step(row, "verdict")
+    return bool(v and v.get("ok") is True)
+
+
+def public_item(row: dict) -> dict:
+    """One flow row → the public fields (no steps, prompts, models, ids, and no
+    third-party text: the gist is ours, the headline is never returned)."""
+    v = row.get("verdict") if isinstance(row.get("verdict"), dict) else {}
+    dec = _step(row, "decision") or {}
+    stock = _step(row, "stock") or {}
+    dd = dec.get("data") if isinstance(dec.get("data"), dict) else {}
+    sd = stock.get("data") if isinstance(stock.get("data"), dict) else {}
+    grading = row.get("grading") if isinstance(row.get("grading"), dict) else {}
+    direction = row.get("direction") or v.get("direction")
+    return {
+        "heard_at": row.get("heard_at"),
+        "source": source_label(row.get("platform"), row.get("author")),
+        "gist": plain(v.get("gist"), 200),
+        "direction": direction if direction in ("up", "down") else None,
+        "materiality": _num(v.get("materiality")),
+        "outcome": row.get("outcome"),
+        "tier": dd.get("tier") if row.get("outcome") == "would_trade" else None,
+        "confirm_s": _num(dd.get("confirm_s") if dd.get("confirm_s") is not None
+                          else sd.get("confirm_s")),
+        "lead_s": _num(grading.get("lead_s")),
+        "url": _safe_url(row.get("url")),
+    }
+
+
+def _grading(row: dict) -> Optional[dict]:
+    g = row.get("grading") if isinstance(row.get("grading"), dict) else {}
+    fav = g.get("fav_pct") if isinstance(g.get("fav_pct"), dict) else {}
+    adv = g.get("adv_pct") if isinstance(g.get("adv_pct"), dict) else {}
+    out = {}
+    for m in GRADE_MINUTES:
+        out[f"fav_pct_{m}"] = _num(fav.get(m))
+        out[f"adv_pct_{m}"] = _num(adv.get(m))
+    return out if any(v is not None for v in out.values()) else None
+
+
+def _theme_from_story(story: Any, material_ids: Optional[set] = None,
+                     known_ids: Optional[set] = None,
+                     min_materiality: float = DEFAULT_MIN_MATERIALITY) -> list[dict]:
+    """Story lines whose item passed the verdict. A line whose item is not among
+    today's rows is kept only at materiality ≥ the setting."""
+    out = []
+    for ln in story or []:
+        if not isinstance(ln, dict):
+            continue
+        if material_ids is not None:
+            iid = ln.get("item_id")
+            if iid in material_ids:
+                pass
+            elif iid in (known_ids or set()):
+                continue                                  # its item did not pass
+            else:
+                m = _num(ln.get("materiality"))
+                if m is None or m < min_materiality:
+                    continue
+        g = plain(ln.get("gist"), 200)
+        if not g:
+            continue
+        d = ln.get("direction")
+        out.append({"at": ln.get("at"), "gist": g,
+                    "direction": d if d in ("up", "down") else None})
+    out.sort(key=lambda x: str(x.get("at") or ""))
+    return out[-MAX_THEME:]
+
+
+SIGNAL_KEYS = ("state", "sentiment", "materiality", "confirmed", "tier", "items_n")
+
+
+def public_signal(rows: list[dict], now: Optional[datetime] = None,
+                  listened: bool = True) -> dict:
+    """The day signal readiness scores with (listen.readiness_feed, spec §18.17),
+    reduced to what a user may see: state, net sentiment, confirmed, tier, count.
+    ``listened`` False (before today's window, a closed day, the ticker not
+    listened to) with nothing heard → "not_listening", the same as readiness."""
+    from app.path_a.listen.readiness_feed import day_signal, not_listening
+    sig = day_signal(rows, now or datetime.now(timezone.utc)) if (listened or rows) \
+        else not_listening()
+    return {k: sig.get(k) for k in SIGNAL_KEYS}
+
+
+def _listened(state: str, now: Optional[datetime]) -> bool:
+    if state == "listening":
+        return True
+    if state != "closed":                       # off / excluded / not_watched
+        return False
+    from app.path_a.listen.readiness_feed import listening_started
+    return listening_started(now or datetime.now(timezone.utc))   # after today's close
+
+
+#: Paper "no trade" reasons that touch users or internals → one public phrase.
+_PRIVATE_REASON = ("user", "watchlist", "account", "failed", "refused")
+
+
+def contract_label(c: Any) -> Optional[str]:
+    """{strike, side, expiration} → "134P Dec 24" (None when incomplete)."""
+    if not isinstance(c, dict):
+        return None
+    try:
+        k = float(c.get("strike"))
+        d = date.fromisoformat(str(c.get("expiration") or "")[:10])
+    except (TypeError, ValueError):
+        return None
+    side = str(c.get("side") or "").lower()
+    cp = "C" if side == "call" else "P" if side == "put" else None
+    if cp is None:
+        return None
+    return f"{k:g}{cp} {d:%b} {d.day}"
+
+
+def public_paper(row: dict) -> Optional[dict]:
+    """The item's paper step → {booked, contract, entry, reason}: whether a paper
+    trade was booked, its contract and entry. Never user counts or user data."""
+    st = _step(row, "paper")
+    if not st:
+        return None
+    data = st.get("data") if isinstance(st.get("data"), dict) else {}
+    try:
+        booked = int(data.get("booked") or 0) > 0
+    except (TypeError, ValueError):
+        booked = bool(data.get("booked"))
+    entry = data.get("entry")
+    entry = round(float(entry), 2) if isinstance(entry, (int, float)) and \
+        not isinstance(entry, bool) else None
+    out = {"booked": booked, "contract": contract_label(data.get("contract")),
+           "entry": entry if booked else None, "reason": None}
+    if not booked:
+        why = plain(data.get("reason"), 120) or "not booked"
+        if any(w in why.lower() for w in _PRIVATE_REASON):
+            why = "not booked"
+        out["reason"] = why
+    return out
+
+
+def build_payload(symbol: str, day: date, state: str, opens_at: Optional[str],
+                  rows: list[dict], story: Any,
+                  min_materiality: float = DEFAULT_MIN_MATERIALITY,
+                  now: Optional[datetime] = None) -> dict:
+    """The response body from today's flow rows and story lines."""
+    rows = [r for r in rows if isinstance(r, dict) and str(r.get("day") or day.isoformat())
+            == day.isoformat()]
+    rows.sort(key=lambda r: str(r.get("heard_at") or ""), reverse=True)
+    material = [r for r in rows if is_material(r)]
+    items = [public_item(r) for r in material[:MAX_ITEMS]]
+    fires = [r for r in material if r.get("outcome") == "would_trade"]
+    watch = None
+    grading = None
+    if fires:
+        top = fires[0]
+        dec = _step(top, "decision") or {}
+        p = public_item(top)
+        watch = {"count": len(fires), "direction": p["direction"], "tier": p["tier"],
+                 "confirm_s": p["confirm_s"], "gist": p["gist"], "source": p["source"],
+                 "at": dec.get("at") or top.get("heard_at"), "listening_only": True,
+                 "paper": public_paper(top)}
+        grading = _grading(top)
+    theme = _theme_from_story(story, {r.get("id") for r in material},
+                              {r.get("id") for r in rows}, min_materiality)
+    if not theme:                     # no live story: the material items' own gists
+        theme = _theme_from_story([{"at": i["heard_at"], "gist": i["gist"],
+                                    "direction": i["direction"]} for i in items if i["gist"]])
+    return {"symbol": symbol, "day": day.isoformat(), "state": state,
+            "opens_at": opens_at if state == "closed" else None,
+            "has_news": bool(material), "theme": theme,
+            "latest": items[0] if items else None, "items": items,
+            "watch_result": watch, "grading": grading,
+            "signal": public_signal(rows, now, listened=_listened(state, now))}
+
+
+def merge_rows(memory: Optional[list], db: Optional[list]) -> Optional[list[dict]]:
+    """Today's rows: the DB's, overridden by memory's (by id). None only when the
+    DB read failed and memory has nothing."""
+    if db is None and not memory:
+        return None
+    out: dict[str, dict] = {}
+    for r in db or []:
+        if isinstance(r, dict):
+            out[str(r.get("id"))] = r
+    for r in memory or []:
+        if isinstance(r, dict):
+            out[str(r.get("id"))] = r
+    return list(out.values())
+
+
+# ------------------------------------------------------------------ router --
+
+def _service(request: Request) -> Any:
+    return getattr(request.app.state, "path_a_listen", None)
+
+
+_fallback_store: Any = None
+
+
+def _default_store(request: Request) -> Any:
+    """The service's store, or a read-only ListenStore on the admin client."""
+    svc = _service(request)
+    st = getattr(svc, "store", None) if svc is not None else None
+    if st is not None:
+        return st
+    global _fallback_store
+    if _fallback_store is None:
+        try:
+            from app import supabase_admin
+            from app.path_a.listen.store import ListenStore
+            _fallback_store = ListenStore(supabase_admin)
+        except Exception:                                         # noqa: BLE001
+            return None
+    return _fallback_store
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def build_router(*, get_service: Getter = _service, get_store: Getter = _default_store,
+                 clock: Callable[[], datetime] = _now,
+                 monotonic: Callable[[], float] = time.monotonic) -> APIRouter:
+    router = APIRouter()
+    cache: dict[str, tuple[float, dict]] = {}
+    inflight: dict[str, asyncio.Future] = {}
+
+    def state_of(svc: Any, sym: str) -> tuple[str, Optional[str]]:
+        if svc is None:
+            return "off", None
+        try:
+            if sym in getattr(svc, "excluded", frozenset()):
+                return "excluded", None
+            if not bool(svc.settings.enabled):
+                return "off", None
+            watched = sym in (getattr(svc, "tickers", None) or {}) or \
+                sym in (getattr(svc, "on_demand", None) or {})
+            if not watched:
+                return "not_watched", None
+            if not bool(getattr(svc, "window_open", False)):
+                nxt = svc.next_start() if hasattr(svc, "next_start") else None
+                return "closed", nxt.isoformat() if nxt else None
+            return "listening", None
+        except Exception:                                         # noqa: BLE001
+            return "off", None
+
+    async def rows_and_story(request: Request, svc: Any, sym: str,
+                             day: date) -> tuple[Optional[list[dict]], Any]:
+        snap = None
+        if svc is not None:
+            try:
+                snap = svc._analyst_snapshot(sym)
+            except Exception:                                     # noqa: BLE001
+                snap = None
+        today = bool(snap) and str(snap.get("day") or "") == day.isoformat()
+        memory = list(snap.get("items") or []) if today else []
+        db = None
+        store = get_store(request)
+        if store is not None:
+            try:
+                db = await store.items(ticker=sym, day=day, limit=DB_LIMIT)
+            except Exception:                                     # noqa: BLE001
+                db = None
+        return merge_rows(memory, db), (snap.get("story") if today else None)
+
+    def min_mat(svc: Any) -> float:
+        try:
+            return float(svc.settings.min_materiality)
+        except Exception:                                         # noqa: BLE001
+            return DEFAULT_MIN_MATERIALITY
+
+    async def fill(request: Request, sym: str) -> dict:
+        svc = get_service(request)
+        day = clock().astimezone(ET).date()
+        state, opens_at = state_of(svc, sym)
+        rows, story = await rows_and_story(request, svc, sym, day)
+        if rows is None:
+            raise HTTPException(503, "news is unavailable right now")
+        return build_payload(sym, day, state, opens_at, rows, story, min_mat(svc))
+
+    @router.get(PATH, dependencies=[Depends(require_news_access)])
+    async def news_today(request: Request, symbol: str):
+        sym = (symbol or "").strip().upper()
+        if not SYMBOL_RE.match(sym):
+            raise HTTPException(422, "bad symbol")
+        hit = cache.get(sym)
+        t = monotonic()
+        if hit is not None and t - hit[0] < CACHE_S:
+            return hit[1]
+        fut = inflight.get(sym)
+        if fut is not None:                       # single-flight: share the fill in progress
+            return await asyncio.shield(fut)
+        fut = asyncio.get_running_loop().create_future()
+        inflight[sym] = fut
+        try:
+            body = await fill(request, sym)
+        except asyncio.CancelledError:
+            fut.cancel()
+            raise
+        except Exception as e:                                    # noqa: BLE001
+            fut.set_exception(e)
+            fut.exception()                       # retrieved: no "never retrieved" warning
+            raise
+        finally:
+            inflight.pop(sym, None)
+        fut.set_result(body)
+        if len(cache) >= CACHE_MAX:
+            cache.clear()
+        cache[sym] = (monotonic(), body)
+        return body
+
+    return router
+
+
+#: Mounted with the listen admin router (api.router includes it).
+router = build_router()

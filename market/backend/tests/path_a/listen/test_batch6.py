@@ -56,12 +56,27 @@ async def test_llm_health_up_after_openrouter_answers():
     assert h["state"] == "up" and h["items_today"] == 1 and "$0.00 / $5.00" in h["detail"]
 
 
-async def test_llm_health_fallback_when_paid_openrouter_refuses():
-    llm, _, _ = make_llm([NO_CREDITS], gemini=_gem(GOOD))
+async def test_llm_health_gemini_verdict_is_up_not_fallback():
+    """Gemini answering the verdict is the design since the free-vs-paid comparison
+    (2026-12-22) — the pill stays "up"; nothing is sent to OpenRouter."""
+    llm, post, _ = make_llm([], gemini=_gem(GOOD))
     v, _ = await llm.verdict("RKLB", "Rocket Lab", llm_item(), [], [], NOW)
-    assert v is not None
+    assert v is not None and v.tier == "gemini" and not post.bodies
     h = llm.health()
-    assert h["state"] == "fallback" and "no credits" in h["detail"] and h["last_ok"] == "gemini"
+    assert h["state"] == "up" and h["last_ok"] == "gemini"
+
+
+async def test_llm_health_fallback_when_paid_answers_the_verdict():
+    from app.path_a import research
+
+    gem = research.FakeBackend(fail="http")
+    llm, post, _ = make_llm([ok(GOOD, model="google/gemini-3.5-flash-lite", cost=0.001)],
+                            gemini=gem)
+    v, step = await llm.verdict("RKLB", "Rocket Lab", llm_item(), [], [], NOW)
+    assert v is not None and v.tier == "paid" and step.data.get("fallback") is True
+    assert post.bodies[0]["models"] == list(llm_s().llm.paid_models)
+    h = llm.health()
+    assert h["state"] == "fallback" and "Gemini failed" in h["detail"]
 
 
 def test_llm_health_capped_and_down():
@@ -340,5 +355,9 @@ def test_low6_llm_pill_ignores_gemini_by_design_stages():
     llm._ok("gemini", "listen_why")
     llm._ok("gemini", "listen_source_map_grounded")
     assert llm.last_ok == "free" and llm.health()["state"] == "up"
-    llm._ok("gemini", "listen_verdict")
+    llm._ok("gemini", "listen_verdict")          # the verdict's own route: still up
+    assert llm.health()["state"] == "up"
+    llm._ok("gemini", "listen_judge_escalated")  # free tier missed the judge
     assert llm.health()["state"] == "fallback"
+    llm._ok("free", "listen_desk")
+    assert llm.health()["state"] == "up"

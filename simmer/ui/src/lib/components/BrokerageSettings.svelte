@@ -5,7 +5,7 @@
 	// is on) — is also placed there for real, 1 contract, and closed when paper closes it.
 	import { getJSON, postJSON, errorMessage } from '$lib/api';
 	import { toast } from '$lib/stores/toast.svelte';
-	import { STRUCTURE_LABEL, strikes, usd, type PaperAccount } from '$lib/paper';
+	import { NEWS_EXITS, STRUCTURE_LABEL, parseExitPct, strikes, usd, type PaperAccount } from '$lib/paper';
 	import {
 		GROUP_LABEL,
 		ORDER_STATUS,
@@ -59,6 +59,34 @@
 			return false;
 		} finally {
 			saving = false;
+		}
+	}
+
+	// News trades' exits (% of the premium); blank = the default
+	let exitsSaving = $state(false);
+	let exitsRev = $state(0);
+	async function saveExit(which: 'sl' | 'tp', raw: string) {
+		const key = which === 'sl' ? 'watchlist_sl_pct' : 'watchlist_tp_pct';
+		const r = parseExitPct(raw, which);
+		if (!r.ok) {
+			toast(r.error);
+			exitsRev++;
+			return;
+		}
+		if ((account[key] ?? null) === r.value) return;
+		exitsSaving = true;
+		try {
+			await postJSON('/simmer/paper/account', { [key]: r.value });
+			onchange({ ...account, [key]: r.value });
+			toast(
+				`News trades ${which === 'sl' ? 'stop loss' : 'take profit'}: ${r.value ?? NEWS_EXITS[which].default}%` +
+					(r.value == null ? ' (default)' : '')
+			);
+		} catch (e) {
+			toast(errorMessage(e));
+			exitsRev++;
+		} finally {
+			exitsSaving = false;
 		}
 	}
 
@@ -162,7 +190,7 @@
 	<div class="card p-4">
 		<h2 class="mb-1 text-[0.7rem] font-bold tracking-wider text-slate-400 uppercase">Paper account</h2>
 		<p class="mb-3 text-[0.72rem] text-slate-500">
-			Trades every overnight-mover signal with $10,000 of play money. It keeps running next to a live
+			Trades every overnight-mover signal, and confirmed news moves on your watchlist, with $10,000 of play money. It keeps running next to a live
 			account. Live trades copy the paper account's trades, so turning paper off also stops new live
 			entries.
 		</p>
@@ -178,6 +206,43 @@
 				}}
 			/>
 		</label>
+		{#key exitsRev}
+			<div class="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+				<label class="exit-row">
+					<span>News trades: stop loss %</span>
+					<input
+						type="number"
+						inputmode="decimal"
+						min={NEWS_EXITS.sl.min}
+						max={NEWS_EXITS.sl.max}
+						step="1"
+						placeholder={String(NEWS_EXITS.sl.default)}
+						value={account.watchlist_sl_pct ?? ''}
+						disabled={exitsSaving}
+						onchange={(e) => saveExit('sl', (e.currentTarget as HTMLInputElement).value)}
+					/>
+				</label>
+				<label class="exit-row">
+					<span>News trades: take profit %</span>
+					<input
+						type="number"
+						inputmode="decimal"
+						min={NEWS_EXITS.tp.min}
+						max={NEWS_EXITS.tp.max}
+						step="1"
+						placeholder={String(NEWS_EXITS.tp.default)}
+						value={account.watchlist_tp_pct ?? ''}
+						disabled={exitsSaving}
+						onchange={(e) => saveExit('tp', (e.currentTarget as HTMLInputElement).value)}
+					/>
+				</label>
+			</div>
+		{/key}
+		<p class="mt-1.5 text-[0.68rem] text-slate-500">
+			News trades buy one call or put when breaking news on a watchlist ticker is confirmed, and sell at
+			these % of the premium paid (blank = {NEWS_EXITS.sl.default}% / {NEWS_EXITS.tp.default}%), or at
+			3:55 PM ET at the latest. Overnight-mover trades are not affected.
+		</p>
 	</div>
 
 	<div class="card p-4">
@@ -391,3 +456,24 @@
 		</div>
 	</div>
 </div>
+
+<style>
+	.exit-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.5rem;
+		font-size: 0.78rem;
+		color: #cbd5e1;
+	}
+	.exit-row input {
+		width: 5rem;
+		background: #0f172a;
+		border: 1px solid rgba(120, 140, 170, 0.3);
+		border-radius: 6px;
+		padding: 0.2rem 0.4rem;
+		font-size: 0.78rem;
+		color: #e2e8f0;
+		text-align: right;
+	}
+</style>

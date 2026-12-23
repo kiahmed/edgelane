@@ -475,6 +475,9 @@ async def test_service_on_demand_caps_and_next_day_roll():
     assert (await sv.ensure_analyst("SPX"))[0] is None
     snap = sv.snapshot()
     assert snap["tickers"]["NVDA"]["on_demand"] is True and snap["tickers"]["TSLA"]["on_demand"] is False
+    assert snap["tickers"]["TSLA"]["rq"] is False          # the page's RQ mark (tooltip)
+    sv.rq_tickers = {"TSLA"}
+    assert sv.snapshot()["tickers"]["TSLA"]["rq"] is True
     assert snap["desk"]["on_demand_tickers"] == ["AMD", "NVDA"]
     clock.now = NOW + timedelta(days=1)
     clock.t = 1000.0

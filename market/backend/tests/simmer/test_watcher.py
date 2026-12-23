@@ -230,7 +230,7 @@ async def test_pre_upgrade_row_forces_daily_refresh(fresh_db, refresh_counters):
 async def test_expired_groups_refresh_independently(fresh_db, refresh_counters):
     fresh_db.upsert_simmer_research({
         "symbol": "NVDA",
-        "news_at": _naive_utc(minutes=30),      # > 900s ticker_sentiment TTL
+        "news_at": _naive_utc(minutes=30),      # > 120s ticker_sentiment TTL
         "catalyst_at": _naive_utc(minutes=5),   # fresh (24h TTL)
         "daily_at": _naive_utc(hours=1),        # fresh (24h TTL)
         # a genuinely-fresh daily group carries its persisted vol block; a

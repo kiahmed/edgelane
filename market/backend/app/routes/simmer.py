@@ -1125,7 +1125,8 @@ async def get_paper(user: dict = Depends(require_simmer_access)):
     if account is None or trades is None or carried is None or bias_days is None:
         raise HTTPException(503, "paper account unavailable — try again shortly")
     return {"account": {k: account.get(k) for k in
-                        ("starting_balance", "paper_enabled", "broker", "created_at")},
+                        ("starting_balance", "paper_enabled", "broker", "created_at",
+                         "watchlist_sl_pct", "watchlist_tp_pct")},
             "carried": carried, "bias_days": bias_days, "trades": trades}
 
 
@@ -1188,6 +1189,12 @@ async def set_market_bias(body: MarketBiasPatch, user: dict = Depends(require_si
 class PaperAccountPatch(BaseModel):
     paper_enabled: bool | None = None
     broker: str | None = None
+    # news (watchlist) trades' exits, % of the entry premium; null = the default (25 / 40)
+    watchlist_sl_pct: float | None = None
+    watchlist_tp_pct: float | None = None
+
+
+_WATCHLIST_EXITS = {"watchlist_sl_pct": (5.0, 90.0), "watchlist_tp_pct": (5.0, 500.0)}
 
 
 @router.post("/simmer/paper/account")
@@ -1203,6 +1210,12 @@ async def set_paper_account(body: PaperAccountPatch,
         if body.broker is not None and body.broker not in _BROKERS:
             raise HTTPException(422, f"broker must be one of {', '.join(_BROKERS)}")
         values["broker"] = body.broker
+    for key, (lo, hi) in _WATCHLIST_EXITS.items():
+        if key in body.model_fields_set:
+            v = getattr(body, key)
+            if v is not None and not (lo <= v <= hi and v == v):
+                raise HTTPException(422, f"{key} must be between {lo:g} and {hi:g}")
+            values[key] = None if v is None else round(float(v), 2)
     if values and not await supabase_admin.update_rows(
             "simmer_paper_accounts", {"user_id": f"eq.{uid}"}, values):
         raise HTTPException(503, "could not save — try again shortly")

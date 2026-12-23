@@ -26,7 +26,14 @@ def item(**kw) -> RawItem:
     return RawItem(**base)
 
 
+#: Six free models (two chunks of three) so the chunking / 429 tests have a second
+#: chunk; the shipped default list is shorter (test_default_free_list below).
+SIX_FREE = ("a/one:free", "b/two:free", "c/three:free", "d/four:free", "e/five:free",
+            "openrouter/free")
+
+
 def settings(**llm_kw) -> ListenSettings:
+    llm_kw.setdefault("free_models", SIX_FREE)
     return ListenSettings(llm=LLMSettings(**llm_kw))
 
 
@@ -395,3 +402,55 @@ async def test_desk_gemini_fallback_decodes_json_text():
                         gemini=_gem(tri))
     data, err, model, tier, cost = await llm.desk_json("*", "sys", "user", {}, stage="listen_desk")
     assert err is None and tier == "gemini" and data["materiality"] == 0.8
+
+
+# --------------------------------------- free-vs-paid routing (2026-12-22) --
+
+def test_default_free_list_and_timeout():
+    from app.path_a.listen.settings import DEFAULT_FREE_MODELS, RETIRED_FREE_MODELS
+    assert DEFAULT_FREE_MODELS == ("z-ai/glm-5.3:free", "nvidia/nemotron-3-ultra-550b-a55b:free",
+                                   "openrouter/free")
+    assert not RETIRED_FREE_MODELS & set(DEFAULT_FREE_MODELS)
+    assert LLMSettings().free_timeout_s == 18.0
+
+
+def test_old_row_with_retired_models_still_loads():
+    from app.path_a.listen import settings as S
+    warn: list[str] = []
+    got = S._llm({"free_models": ["prime-intellect/intellect-4:free", "z-ai/glm-5.3:free",
+                                  "google/gemma-4-31b-it:free"]}, warn)
+    assert got.free_models == ("z-ai/glm-5.3:free",)
+    assert any("retired" in w for w in warn)
+    warn2: list[str] = []
+    only_old = S._llm({"free_models": ["google/gemma-4-31b-it:free"]}, warn2)
+    assert only_old.free_models == S.DEFAULT_FREE_MODELS
+
+
+async def test_verdict_goes_to_gemini_first_not_openrouter_paid():
+    llm, post, _ = make([ok(GOOD, model="google/gemini-3.5-flash-lite")], gemini=_gem(GOOD))
+    v, step = await llm.verdict("RKLB", "Rocket Lab", item(), [], [], NOW)
+    assert v and v.tier == "gemini" and step.ok and not post.bodies
+
+
+async def test_verdict_gemini_bad_output_falls_back_to_openrouter_paid():
+    llm, post, _ = make([ok(GOOD, model="google/gemini-3.5-flash-lite", cost=0.001)],
+                        gemini=_gem({"nonsense": True}))
+    v, step = await llm.verdict("RKLB", "Rocket Lab", item(), [], [], NOW)
+    assert v and v.tier == "paid" and step.data["fallback"] is True
+    assert post.bodies[0]["models"] == list(settings().llm.paid_models)
+
+
+async def test_verdict_cost_cap_does_not_fall_back_to_paid():
+    llm, post, _ = make([ok(GOOD)], gemini=_gem(GOOD), s=settings(daily_cap_usd=1.0))
+    llm.seed_spend(1.0)
+    v, step = await llm.verdict("RKLB", "Rocket Lab", item(), [], [], NOW)
+    assert v is None and step.reason == "cost cap" and not post.bodies
+
+
+async def test_judge_free_busy_goes_to_gemini_not_openrouter_paid():
+    llm, post, _ = make([(429, "rate"), (429, "rate")], gemini=_gem(GOOD))
+    v, step = await llm.judge("RKLB", "Rocket Lab", item(), [], NOW)
+    assert v and v.tier == "gemini" and step.ok
+    assert len(post.bodies) == 2                          # the two free chunks only
+    assert all(m.endswith(":free") or m == "openrouter/free"
+               for b in post.bodies for m in b["models"])

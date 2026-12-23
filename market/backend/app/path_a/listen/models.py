@@ -26,7 +26,8 @@ PLATFORMS: tuple[str, ...] = ("x", "benzinga", "edgar", "wire", "ir", "rss", "st
 
 #: The steps of §18.5, in order.
 StepName = Literal["filter", "judge", "verdict", "stock", "options", "decision"]
-STEPS: tuple[str, ...] = ("filter", "judge", "verdict", "stock", "options", "decision")
+STEPS: tuple[str, ...] = ("filter", "judge", "verdict", "stock", "options", "decision",
+                          "paper")
 
 #: The pseudo-ticker the market desk's items are filed under (pa_sources / pa_listen_items).
 DESK = "*"

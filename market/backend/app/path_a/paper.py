@@ -485,17 +485,38 @@ class PaperAccount:
         self.book_errors = 0
 
     # ---- persistence
-    async def load(self) -> None:
-        """Restore open positions from pa_paper_trades (after a restart)."""
+    async def load(self, replace_open: bool = False) -> bool:
+        """Restore open positions from pa_paper_trades (after a restart).
+
+        ``replace_open``: the ledger's open set becomes the in-memory one (positions
+        another lease holder closed meanwhile are dropped). Only on a read that is
+        known to have succeeded (``store.open_paper_trades`` → a list, None on
+        failure); a failed read keeps memory as it is. Returns False when the ledger
+        read failed (the caller retries), True otherwise."""
         if self.store is None:
-            return
-        for row in await self.store.load_open_paper_trades(self.account_key) or []:
+            return True
+        if replace_open and hasattr(self.store, "open_paper_trades"):
+            rows = await self.store.open_paper_trades(self.account_key)
+            if rows is None:
+                self.store_errors += 1
+                return False
+            for tid in [k for k, t in self.trades.items() if t.is_open]:
+                del self.trades[tid]
+        else:
+            fn = getattr(self.store, "open_paper_trades", None)
+            rows = (await fn(self.account_key) if fn is not None
+                    else await self.store.load_open_paper_trades(self.account_key))
+            if rows is None:
+                self.store_errors += 1
+                return False
+        for row in rows:
             try:
                 t = PaperTrade.from_row(row)
             except (KeyError, TypeError, ValueError):
                 self.store_errors += 1
                 continue
             self.trades[t.trade_id] = t
+        return True
 
     async def _save_trade(self, t: PaperTrade, ts: datetime) -> None:
         t.last_persist = ts
@@ -555,11 +576,15 @@ class PaperAccount:
                    ask: Optional[float], ts: datetime, plan: ExitPlan,
                    session_close: datetime, tca: Optional[Mapping[str, Any]] = None,
                    shadow: bool = True, event_type: Optional[EventType] = None,
-                   users: Optional[Sequence[str]] = None) -> Optional[PaperTrade]:
+                   users: Optional[Sequence[str]] = None,
+                   group: Optional[str] = None) -> Optional[PaperTrade]:
         """Paper-fill `idea` at this (net) quote into the shared account of every
         user holding the ticker (`users`, else `users_for(ticker)`), or return
         None (reason in `last_reject`) — not tradable yet, or never (the loop
-        decides whether to retry on the next quote)."""
+        decides whether to retry on the next quote).
+
+        ``group`` (the listeners' per-user exits): users sharing one exit plan form a
+        group; one position per ticker per group (default: one per ticker)."""
         s = self.s
         self.last_reject = None
         if idea is None or idea.contracts <= 0 or not idea.legs:
@@ -580,7 +605,8 @@ class PaperAccount:
             start = open_930                      # pre-market idea → window starts at 09:30
         if (ts - start).total_seconds() / 60.0 > float(s["open_window_min"]):
             return self._reject(f"no tradable quote within {s['open_window_min']:g} min — idea expired")
-        if any(t.ticker == idea.ticker for t in self.open_trades()):
+        if any(t.ticker == idea.ticker and t.tca.get("group") == group
+               for t in self.open_trades()):
             return self._reject(f"already a paper trade open on {idea.ticker}")
         shape_ = structure_for(idea)
         if shape_ is None:
@@ -614,7 +640,8 @@ class PaperAccount:
         contracts = 1                              # the shared account books 1 lot per user
         mid = (bid + ask) / 2
         hard = (cutoff - ts).total_seconds() / 60.0
-        engine = ExitEngine(fill, plan, float(s["validate_within_min"]),
+        vw = s["validate_within_min"]             # None = no "not validated" cut
+        engine = ExitEngine(fill, plan, float(vw) if vw is not None else None,
                             float(s["validate_min_gain"]), hard, contracts)
         t_info = {k: _dt(v) for k, v in dict(tca or {}).items()}
         t_info.setdefault("decided_at", decision.ts)
@@ -623,6 +650,8 @@ class PaperAccount:
         t_info["slippage_usd"] = round((fill - mid) * MULTIPLIER * contracts, 2)
         t_info["sized_contracts"] = idea.contracts         # what the risk budget would have bought
         t_info["users_booked"] = len(shared)
+        if group is not None:
+            t_info["group"] = group
         for k in ("news_at", "detected_at", "decided_at"):
             if isinstance(t_info.get(k), datetime):
                 t_info[f"{k[:-3]}_to_fill_s"] = round((ts - t_info[k]).total_seconds(), 1)

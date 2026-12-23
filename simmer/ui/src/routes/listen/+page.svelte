@@ -1,7 +1,7 @@
 <script lang="ts">
 	// Path A2 listeners — the admin flow page (spec §18.7). What every listener
 	// heard, today's story per ticker, and each item's path through the steps
-	// filter → judge → verdict → stock → options → decision. Stage 1: listen only.
+	// filter → judge → verdict → stock → options → decision. Stage 2: a would-trade books paper trades → paper.
 	import { errorMessage } from '$lib/api';
 	import {
 		LISTENER_LABEL,
@@ -25,7 +25,15 @@
 		orderedSteps,
 		setListenSourceEnabled,
 		stateTone,
-		stepTone,
+		STEP_LEGEND,
+		stepTitle,
+		OUTCOME_HELP,
+		outcomeKey,
+		tickerChipHelp,
+		TIER_HELP,
+		sourceHelp,
+		itemPaper,
+		paperLine,
 		itemTier,
 		platformLabel,
 		type FlowItem,
@@ -221,16 +229,17 @@
 	<div class="space-y-4">
 		<div class="flex flex-wrap items-baseline gap-2">
 			<h2 class="text-lg font-semibold text-slate-100">Listeners</h2>
-			<span class="text-xs text-slate-500">
-				Stage 1 — listen only, nothing trades.
-				{#if overview && !overview.enabled}<span class="text-amber-300">Listening is off.</span>{/if}
-				{#if overview && overview.enabled && overview.lease_held === false}<span class="text-amber-300">Waiting for the engine lease.</span>{/if}
+			<span class="text-xs text-slate-500" title="news paper trades are simulated; the counts are since the engine last started">
+				{overview ? paperLine(overview.paper) : ''}
+				{#if overview && !overview.enabled}<span class="text-amber-300" title="the listening switch is off (settings row path_a_listen)">Listening is off.</span>{/if}
+				{#if overview && overview.enabled && overview.lease_held === false}<span class="text-amber-300" title="only the engine holding the run lock listens; another copy holds it or it is starting">Waiting for the engine lease.</span>{/if}
 			</span>
 		</div>
 
 		{#if error}<p class="text-sm text-rose-300">{error}</p>{/if}
 		{#if windowBanner(overview?.window)}
-			<p class="rounded border border-slate-700 bg-slate-800/60 px-3 py-2 text-sm text-slate-300">
+			<p class="rounded border border-slate-700 bg-slate-800/60 px-3 py-2 text-sm text-slate-300"
+				title="listening runs 07:00–16:00 ET on trading days; outside it nothing is heard, polled, billed or sent to an LLM">
 				{windowBanner(overview?.window)}
 			</p>
 		{/if}
@@ -252,7 +261,7 @@
 		{/if}
 		{#if overview?.x_checks}
 			{@const xc = overview.x_checks}
-			<p class="text-xs text-slate-500">
+			<p class="text-xs text-slate-500" title="X bills per post read and per account check; a unit is one of either. The daily cap stops reads, not the listener.">
 				X today: {xc.posts_today ?? 0} posts read + {xc.lookups_today ?? 0} account checks
 				= {xc.units_today ?? 0}/{xc.daily_cap_units ?? '—'} units (resets at ET midnight)
 				{#if xc.last_error}<span class="text-amber-300"> · last check: {xc.last_error}</span>{/if}
@@ -261,9 +270,11 @@
 
 		<div class="flex flex-wrap gap-1">
 			{#each tickers as t (t)}
-				<button type="button" class="sub-tab" class:active={t === selected} onclick={() => pick(t)}>
+				<button type="button" class="sub-tab" class:active={t === selected} onclick={() => pick(t)}
+					title={tickerChipHelp(t, overview?.tickers[t])}>
 					{t}
-					{#if overview?.tickers[t]?.on_demand}<span class="ml-1 text-sky-300" title="started by the market desk for today">◆</span>{/if}
+					{#if overview?.tickers[t]?.on_demand}<span class="ml-1 text-sky-300">◆</span>{/if}
+					{#if overview?.tickers[t]?.rq}<span class="ml-1 text-[0.6rem] text-slate-500">RQ</span>{/if}
 					{#if overview?.tickers[t]?.counts?.would_trade}<span class="ml-1 text-emerald-300">●</span>{/if}
 				</button>
 			{:else}
@@ -271,12 +282,14 @@
 			{/each}
 		</div>
 		{#if overview?.excluded?.length}
-			<p class="flex flex-wrap items-center gap-1 text-xs text-slate-500">
+			<p class="flex flex-wrap items-center gap-1 text-xs text-slate-500"
+				title="tickers you stopped listening to — never watched, even on a watchlist or RQ">
 				Not listened to:
 				{#each overview.excluded as t (t)}
-					<span class="pill">
+					<span class="pill" title="{t} is not listened to">
 						{t}
 						<button type="button" class="ml-1 text-sky-300 hover:underline" disabled={busy}
+							title="start listening to {t} again (within a minute)"
 							onclick={() => setExcluded(t, false)}>listen again</button>
 					</span>
 				{/each}
@@ -296,7 +309,7 @@
 							title="never watch this ticker in the listeners, even on a watchlist or RQ"
 							onclick={() => selected && setExcluded(selected, true)}>stop listening</button>
 					</h3>
-					<h4 class="text-xs tracking-wide text-slate-400 uppercase">Today's story</h4>
+					<h4 class="text-xs tracking-wide text-slate-400 uppercase" title="today's news lines for this ticker; it starts fresh every morning (faded = spent)">Today's story</h4>
 					{#each d?.story ?? [] as line, i (i)}
 						<div class="text-xs" class:opacity-50={line.live === false}>
 							<span class="text-slate-500">{time(line.at)}</span>
@@ -308,32 +321,41 @@
 						<p class="text-xs text-slate-500">Nothing new today.</p>
 					{/each}
 
-					<h4 class="pt-2 text-xs tracking-wide text-slate-400 uppercase">Sources</h4>
+					<h4 class="pt-2 text-xs tracking-wide text-slate-400 uppercase" title="accounts and feeds listened to for this ticker: auto = found by the source map, manual = added by hand">Sources</h4>
 					{#each d?.sources ?? [] as s (s.platform + s.handle)}
-						<div class="flex items-center gap-2 text-xs">
+						<div class="flex items-center gap-2 text-xs" title={sourceHelp(s)}>
 							<span class="w-16 text-slate-500">{s.platform}</span>
 							<span class="min-w-0 flex-1 truncate text-slate-200" title={s.note ?? ''}>{s.platform === 'x' ? '@' : ''}{s.handle}</span>
 							{#if s.label}<span class="text-slate-500">{s.label}</span>{/if}
 							<span class="text-slate-600">{s.origin}</span>
-							<button type="button" class="btn" disabled={busy} onclick={() => toggleSource(s)}>{s.enabled ? 'on' : 'off'}</button>
+							<button type="button" class="btn" disabled={busy} onclick={() => toggleSource(s)}
+								title={s.enabled ? 'listened to — click to switch it off' : 'not listened to — click to switch it on'}>{s.enabled ? 'on' : 'off'}</button>
 						</div>
 					{:else}
 						<p class="text-xs text-slate-500">No sources yet — the source map adds them.</p>
 					{/each}
 
 					<form class="flex flex-wrap gap-1 pt-2" onsubmit={addSource}>
-						<select bind:value={form.platform} class="text-xs">
+						<select bind:value={form.platform} class="text-xs" title="where the source lives (x = an X account)">
 							{#each PLATFORMS as p (p)}<option value={p}>{p}</option>{/each}
 						</select>
 						<input class="field min-w-0 flex-1" placeholder="handle or https://…" bind:value={form.handle} maxlength="300" />
 						<input class="field w-24" placeholder="label" bind:value={form.label} maxlength="60" />
-						<button type="submit" class="btn btn-primary" disabled={busy || !form.handle.trim()}>Add</button>
+						<button type="submit" class="btn btn-primary" disabled={busy || !form.handle.trim()}
+							title="add this source for the selected ticker (manual sources are never changed by the automatic lists)">Add</button>
 					</form>
 					{#if formMsg}<p class="text-xs text-slate-400">{formMsg}</p>{/if}
 				</section>
 
 				<section class="card space-y-2 p-3 md:col-span-2">
 					<h3 class="text-sm font-semibold text-slate-200">Heard today</h3>
+					<div class="flex flex-wrap items-center gap-1 text-[0.68rem] text-slate-500" aria-label="Step colours">
+						<span>Steps:</span>
+						{#each STEP_LEGEND as l (l.tone)}
+							<span class="step step-{l.tone}" title={l.help}>{l.label}</span>
+						{/each}
+						<span class="text-slate-600">· same colours for every step · click a step for its reason</span>
+					</div>
 					{#each d?.items ?? [] as it (it.id)}
 						{@const lag = leadSeconds(it)}
 						<div class="item space-y-1 border-t border-slate-700/40 pt-2">
@@ -341,10 +363,12 @@
 								<span class="text-slate-500">{time(it.heard_at)}</span>
 								<span class="text-slate-400">{platformLabel(it.platform)}{it.author ? ` · ${it.author}` : ''}</span>
 								<span class="text-slate-500" title="heard after published">lag {fmtLag(lag)}</span>
-								<span class="outcome outcome-{it.outcome}">{OUTCOME_LABEL[it.outcome] ?? it.outcome}</span>
+								<span class="outcome outcome-{it.outcome}" title={OUTCOME_HELP[outcomeKey(it)] ?? ''}>{OUTCOME_LABEL[outcomeKey(it)] ?? it.outcome}</span>
 								{#if it.outcome === 'would_trade'}
 									{@const tr = itemTier(it)}
-									{#if tr}<span class="tier tier-{tr.tier}" title="confirm tier">{tr.label}{tr.confirmS !== null ? ` · ${Math.round(tr.confirmS)}s` : ''}</span>{/if}
+									{#if tr}<span class="tier tier-{tr.tier}" title={`${TIER_HELP[tr.tier] ?? tr.tier}${tr.confirmS !== null ? ' · confirmed in seconds after heard' : ''}`}>{tr.label}{tr.confirmS !== null ? ` · ${Math.round(tr.confirmS)}s` : ''}</span>{/if}
+					{@const pp = itemPaper(it)}
+					{#if pp}<span class="paper" class:paper-booked={pp.booked > 0} title="paper trade (simulated): 1 contract at the ask; exits at each user's stop / take-profit or 15:55">{pp.text}{pp.contract ? ` · ${pp.contract}` : ''}</span>{/if}
 								{/if}
 								{#if it.direction && it.direction !== 'none'}<span class:text-emerald-300={it.direction === 'up'} class:text-rose-300={it.direction === 'down'}>{arrow(it.direction)}</span>{/if}
 							</div>
@@ -353,7 +377,8 @@
 							</div>
 							<div class="flex flex-wrap gap-1">
 								{#each orderedSteps(it) as s (s.name)}
-									<button type="button" class="step step-{stepTone(s.step)}" class:open={openStep[it.id] === s.name} onclick={() => toggleStep(it, s.name)}>
+									<button type="button" class="step step-{s.tone}" class:open={openStep[it.id] === s.name}
+										title={stepTitle(s.name, s.step, s.tone)} onclick={() => toggleStep(it, s.name)}>
 										{s.name}
 									</button>
 								{/each}
@@ -368,7 +393,8 @@
 								{#if st && LLM_STEPS[openStep[it.id]]}
 									{@const lc = llmCalls[it.id]}
 									{#if lc === undefined}
-										<button type="button" class="btn text-xs" onclick={() => loadLlm(it)}>Show prompt &amp; response</button>
+										<button type="button" class="btn text-xs" onclick={() => loadLlm(it)}
+											title="the exact text sent to the model and its raw answer">Show prompt &amp; response</button>
 									{:else if lc === 'loading'}
 										<p class="text-xs text-slate-500">Loading the LLM calls…</p>
 									{:else if !Array.isArray(lc)}
@@ -403,7 +429,7 @@
 		{#if desk}
 			<section class="card space-y-2 p-3">
 				<div class="flex flex-wrap items-baseline gap-2">
-					<h3 class="text-sm font-semibold text-slate-200">Market desk</h3>
+					<h3 class="text-sm font-semibold text-slate-200" title="market-wide accounts (White House, Fed, Elon…): each post is judged once and handed to the tickers it moves">Market desk</h3>
 					<span class="text-xs text-slate-500">
 						Global accounts → the tickers they move.
 						{desk.items_today} heard · {desk.triage_calls_today} judged today
@@ -412,11 +438,11 @@
 					</span>
 				</div>
 				{#if desk.on_demand_tickers.length}
-					<p class="text-xs text-slate-400">
+					<p class="text-xs text-slate-400" title="tickers the desk started for today only (◆); they reset tomorrow">
 						On demand today
 						<span class="text-slate-500">({desk.on_demand_tickers.length}/{desk.on_demand_cap ?? '—'})</span>:
 						{#each desk.on_demand_tickers as t (t)}
-							<button type="button" class="sub-tab ml-1" onclick={() => pick(t)}>{t}</button>
+							<button type="button" class="sub-tab ml-1" onclick={() => pick(t)} title="show {t}">{t}</button>
 						{/each}
 					</p>
 				{/if}
@@ -431,10 +457,10 @@
 						<div class="flex flex-wrap items-baseline gap-2 text-xs">
 							<span class="text-slate-500">{time(it.heard_at)}</span>
 							<span class="text-slate-400">{it.author ? `@${it.author}` : it.platform}</span>
-							<span class="outcome outcome-{it.outcome}">{OUTCOME_LABEL[it.outcome] ?? it.outcome}</span>
-							{#if r.materiality !== null}<span class="text-slate-500">m {r.materiality.toFixed(2)}</span>{/if}
-							{#if r.marketWide}<span class="text-amber-200">market-wide</span>{/if}
-							{#if r.published}<span class="text-sky-300">published</span>{/if}
+							<span class="outcome outcome-{it.outcome}" title={OUTCOME_HELP[it.outcome] ?? ''}>{OUTCOME_LABEL[it.outcome] ?? it.outcome}</span>
+							{#if r.materiality !== null}<span class="text-slate-500" title="materiality 0–1: how much this could move prices">m {r.materiality.toFixed(2)}</span>{/if}
+							{#if r.marketWide}<span class="text-amber-200" title="judged to move the whole market, not one company">market-wide</span>{/if}
+							{#if r.published}<span class="text-sky-300" title="shared once with other apps (market-movers topic)">published</span>{/if}
 						</div>
 						<div class="text-sm text-slate-200">
 							{#if it.url}<a href={it.url} target="_blank" rel="noopener noreferrer" class="hover:text-emerald-300">{it.headline}</a>{:else}{it.headline}{/if}
@@ -444,7 +470,8 @@
 						{/if}
 						<div class="flex flex-wrap gap-1 text-xs">
 							{#each deskTickers(it) as tk (tk.ticker)}
-								<span class="pill" class:text-emerald-300={tk.routed} class:text-slate-500={!tk.routed} title={tk.reason ?? tk.why ?? ''}>
+								<span class="pill" class:text-emerald-300={tk.routed} class:text-slate-500={!tk.routed}
+									title={`${tk.routed ? 'handed to this ticker' : 'not handed on'}${tk.reason || tk.why ? ' — ' + (tk.reason ?? tk.why) : ''}${tk.on_demand ? ' · ◆ started for today' : ''}`}>
 									{arrow(tk.direction)} {tk.ticker}{tk.on_demand ? ' ◆' : ''}
 								</span>
 							{/each}
@@ -460,7 +487,7 @@
 		{/if}
 
 		<section class="card p-3">
-			<h3 class="mb-1 text-sm font-semibold text-slate-200">Stage 1 report <span class="font-normal text-slate-500">(last 5 days)</span></h3>
+			<h3 class="mb-1 text-sm font-semibold text-slate-200" title="how fast news was heard and how the would-trades worked out, from the nightly closeouts">Stage 1 report <span class="font-normal text-slate-500">(last 5 days)</span></h3>
 			{#if report && report.ok}
 				<div class="grid grid-cols-2 gap-x-4 gap-y-1 text-xs md:grid-cols-4">
 					{#each reportRows(report) as [k, v] (k)}
@@ -572,11 +599,23 @@
 		background: rgba(51, 65, 85, 0.5);
 		color: #cbd5e1;
 	}
+	.paper {
+		font-size: 0.7rem;
+		color: #94a3b8;
+	}
+	.paper-booked {
+		color: #86efac;
+	}
 	.tier-strong {
 		color: #bbf7d0;
 	}
 	.tier-flow_lead {
 		color: #c4b5fd;
+	}
+	.step-wait {
+		background: rgba(56, 189, 248, 0.12);
+		border-color: rgba(56, 189, 248, 0.45);
+		color: #bae6fd;
 	}
 	.step-skip {
 		background: rgba(51, 65, 85, 0.35);

@@ -218,6 +218,10 @@ ALTER TABLE simmer_research_cache ADD COLUMN IF NOT EXISTS rv20_cc         DOUBL
 ALTER TABLE simmer_research_cache ADD COLUMN IF NOT EXISTS iv_history_json VARCHAR;
 ALTER TABLE simmer_research_cache ADD COLUMN IF NOT EXISTS ohlc_json       VARCHAR;
 ALTER TABLE simmer_research_cache ADD COLUMN IF NOT EXISTS closes_json     VARCHAR;
+-- The listeners' one-shot burst (spec §18.17): the confirmed item whose
+-- velocity "alert" already fired, so the same move never fires it twice (a
+-- restart included).
+ALTER TABLE simmer_research_cache ADD COLUMN IF NOT EXISTS velocity_alert_id VARCHAR;
 
 -- Tier-2 readiness: keyed (symbol, expiration, ts). Recomputed EVERY sweep and
 -- never served from cache across sweeps -- the chain moves, and a stale "ready"
@@ -979,7 +983,7 @@ class Database:
         "iv_rv_ratio", "vrp_xsect_pct", "vol_oi_ratio", "oi_delta", "pcr_volume",
         "short_interest", "days_to_cover", "news_at", "catalyst_at", "daily_at",
         "flow_at", "rv20_yz", "rv20_cc", "iv_history_json", "ohlc_json",
-        "closes_json",
+        "closes_json", "velocity_alert_id",
     )
 
     def upsert_simmer_research(self, row: dict) -> None:

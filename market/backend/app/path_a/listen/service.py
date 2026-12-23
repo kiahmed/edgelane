@@ -4,7 +4,9 @@ One supervisor task (``run``) owns everything:
 
 - **Lease.** Parts run only while this process holds the Simmer lease
   (``may_act``, polled every ``poll_s``), like ``wiring.run_under_lease``.
-  Losing the lease stops every listener and analyst.
+  Losing the lease stops every listener and analyst, and the paper exits loop (the
+  new holder resumes it from the ledger). The exits loop is the one part that runs
+  outside the listening window and through a switch-off (only new entries stop).
 - **Settings.** ``listen.settings.load()`` every ``refresh_s``. ``enabled`` False
   stops the listeners and analysts but keeps their state for the API. Each
   listener also has its own toggle.
@@ -79,6 +81,7 @@ TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 NOT_WATCHED = INDEX_SYMBOLS | BROAD_ETFS
 MAX_TICKERS = 60
 RESTART_BACKOFF_S = (5.0, 15.0, 30.0, 60.0, 120.0)
+EXITS_KEY = "exits:paper"           # the news paper trades' exits loop (runs while the lease is held)
 CLOSEOUT_RETRY_S = 60.0
 SESSION_ENDED = "session ended — not confirmed inside the listening window"
 SESSION_CUT = ("session ended — cut off by the close (heard within the confirm window "
@@ -242,6 +245,8 @@ class Parts:
     budget: Any = None                # budget.TradierBudget (health only)
     hours: Any = None                 # hours.MarketHours (``prefetch`` each refresh)
     grader: Any = None                # grading.Grader (closeout)
+    trader: Any = None                # trader.ListenTrader (Stage 2 paper): its exits loop
+                                      # ``run()`` runs whenever the lease is held (EXITS_KEY)
 
 
 SelectMany = Callable[..., Awaitable[Optional[list]]]
@@ -872,8 +877,23 @@ class ListenService:
         except (asyncio.CancelledError, Exception):               # noqa: BLE001
             pass
 
+    async def _apply_exits(self) -> None:
+        """The news paper trades' exits (SL / TP / 15:55 flatten) run whenever this
+        process holds the lease: a switch-off, an early ``listen_end`` or the window's
+        end stop NEW entries only (review batch 9 MED 2). Lease lost → stopped here;
+        the new holder's loop re-reads the open positions from the ledger."""
+        tr = self.parts.trader
+        run = getattr(tr, "run", None) if tr is not None else None
+        if run is None:
+            return
+        if self.held:
+            self._spawn(EXITS_KEY, run)
+        else:
+            await self._cancel(EXITS_KEY)
+
     async def _apply(self) -> None:
         """Bring the running parts in line with held / enabled / the window / toggles."""
+        await self._apply_exits()
         run_ok = self.held and self.settings.enabled
         should = run_ok and self.window_open
         if should and not self.active:
@@ -890,7 +910,7 @@ class ListenService:
             log.info("path_a.listen: started (%d tickers)", len(self.tickers))
         elif not should and self.active:
             self.active = False
-            for key in [k for k in self._tasks]:
+            for key in [k for k in self._tasks if k != EXITS_KEY]:   # exits outlive listening
                 await self._cancel(key)
             for t, a in self.analysts.items():
                 await self._stop_analyst(t, a)
@@ -1265,6 +1285,7 @@ class ListenService:
         for t, company in sorted(all_t.items()):
             snap = self._analyst_snapshot(t) or {}
             tickers[t] = {"company": company, "on_demand": t not in self.tickers,
+                          "rq": t in self.rq_tickers,
                           "sources": [source_dict(s) for s in self.sources if s.ticker == t],
                           "story": snap.get("story") or [],
                           "counts": snap.get("counts") or snap.get("counters") or {}}
@@ -1293,7 +1314,17 @@ class ListenService:
                 "dropped_handles": list(self.dropped_handles),
                 "x_checks": self._x_checks(),
                 "desk": self.desk_snapshot(),
+                "paper": self._paper_health(),
                 "errors": dict(self.errors)}
+
+    def _paper_health(self) -> Optional[dict]:
+        t = self.parts.trader
+        if t is None:
+            return None
+        try:
+            return t.health()
+        except Exception:                                         # noqa: BLE001
+            return None
 
     def _budget_health(self) -> Optional[dict]:
         b = self.parts.budget
@@ -1552,6 +1583,25 @@ class _NullRouter:
         return sorted(set(item.symbols) & self.targets.symbols)
 
 
+def build_trader(client: Any, get_settings: Callable[[], ListenSettings], options: Any,
+                 hours: Any, supabase: Any, excluded: Callable[[str], bool]) -> Any:
+    """Stage 2's paper trader over Path A's PaperAccount (its own ledger partition,
+    "listen"; no "not validated" cut — the owner's exits are SL / TP / 15:55 only)."""
+    from app.path_a.listen.trader import ACCOUNT_KEY, ListenTrader, TraderDeps, accounts_reader
+    from app.path_a.paper import PaperAccount
+    from app.path_a.store import PathAStore
+    from app.path_a.wiring import watchlist_users
+    sm = getattr(supabase, "select_many", None)
+    paper = PaperAccount(PathAStore(supabase), account_key=ACCOUNT_KEY,
+                         settings={"account_key": ACCOUNT_KEY, "validate_within_min": None,
+                                   "max_slippage_pct": 0.25},
+                         users_for=watchlist_users(sm))
+    return ListenTrader(TraderDeps(
+        settings=get_settings, paper=paper, options=options, client=client,
+        users_for=watchlist_users(sm), accounts=accounts_reader(sm),
+        is_regular=hours.is_regular, session_close=hours.session_close, excluded=excluded))
+
+
 def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
                  supabase: Any = None, movers: Callable[[], Any] = lambda: None) -> ListenService:
     """Assemble the real ListenService (nothing starts here). Never raises for a part:
@@ -1618,10 +1668,19 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
         if flow is not None:
             listeners["options_flow"] = flow
 
+    # Stage 2 (owner, 2026-12-22): would_trades book debit paper trades (spec §18.16).
+    trader = None
+    if options is not None:
+        trader = _try("paper", lambda: build_trader(client, get_settings, options, hours,
+                                                     supabase,
+                                                     lambda t: (t.upper() in holder["svc"].excluded
+                                                                if holder.get("svc") else False)))
+
     make_analyst = None
     if llm is not None and tape is not None and options is not None:
         from app.path_a.listen.analyst import AnalystDeps, DailyBudget, TickerAnalyst
         deps = AnalystDeps(settings=get_settings, llm=llm, tape=tape, options=options,
+                           on_would_trade=trader.book if trader is not None else None,
                            store=store, grader=grader, is_regular=hours.is_regular,
                            in_session=hours.in_session,
                            in_window=lambda now: (holder["svc"].in_window(now)
@@ -1636,6 +1695,8 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
     background: dict[str, Callable[[], Awaitable[Any]]] = {}
     if options is not None:
         background["options"] = options.run
+    # (the trader's exits loop is NOT a background part: the service runs it whenever
+    # the lease is held, through switch-off and after the window — EXITS_KEY)
     stoppers: list[Callable[[], Awaitable[Any]]] = []
     if grader is not None:
         stoppers.append(grader.stop)
@@ -1697,7 +1758,7 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
                   target_sinks=[p for p in (options,) if p is not None],
                   source_map_tick=source_map_tick, summarize=summarize, stoppers=stoppers,
                   desk=desk, publisher=publisher, x_verify=x_verify, budget=budget,
-                  hours=hours, grader=grader)
+                  hours=hours, grader=grader, trader=trader)
     select_many = getattr(supabase, "select_many", None)
 
     async def fetch_settings() -> Optional[list]:

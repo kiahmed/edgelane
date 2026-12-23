@@ -429,7 +429,7 @@ TTL: dict[str, int] = {
     "chain":             0,        # sweep only — the one thing that must never be stale
     "walls":             0,        # pure math over the chain already in hand
     "headline_sentiment": -1,      # permanent, keyed by article id (Gemini cost control)
-    "ticker_sentiment":  900,
+    "ticker_sentiment":  120,      # listener day signal (one DB read; spec §18.17)
     "velocity":          900,
     "catalysts":         86_400,   # but see MANDATORY invalidation below
     "iv_rank":           86_400,

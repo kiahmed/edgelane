@@ -432,53 +432,126 @@ async def test_refresh_writes_research_cache_fields(fresh_db):
 # ═══════════════════════════════════════════════════════════════════════════
 # Watcher wiring
 # ═══════════════════════════════════════════════════════════════════════════
-async def test_watcher_news_group_calls_refresh_news_on_its_ttl(fresh_db,
-                                                                monkeypatch):
+async def test_watcher_news_group_reads_the_listener_on_its_ttl(fresh_db,
+                                                                 monkeypatch):
+    """Readiness's news group reads the listeners' day signal (spec §18.17) —
+    never the retired headline ingest/scoring (simmer_news.refresh_news)."""
+    from app.path_a.listen import readiness_feed as rf
     calls = []
 
-    async def fake_refresh(db, symbols, settings, **kw):
-        calls.append((tuple(symbols), kw.get("persist_research")))
-        return {"NVDA": {"news_at": _now(), "sentiment_score": 0.2,
-                         "sentiment_n": 3, "velocity_p": 0.4,
-                         "velocity_tier": "none", "_news_notes": []}}
+    async def no_refresh(*a, **kw):
+        raise AssertionError("readiness must not call simmer_news.refresh_news")
 
-    monkeypatch.setattr(sn, "refresh_news", fake_refresh)
+    async def fake_signal(symbol, **kw):
+        calls.append(symbol)
+        return {"state": "material_up", "sentiment": 0.2, "items_n": 3,
+                "horizon_days": 1, "velocity_p": 1.0, "velocity_tier": "none",
+                "confirmed": False}
+
+    monkeypatch.setattr(sn, "refresh_news", no_refresh)
+    monkeypatch.setattr(rf, "signal_for", fake_signal)
     row = await sw.load_research(fresh_db, "NVDA")
-    # the watcher hands persistence to load_research (single write path)
-    assert calls == [(("NVDA",), False)]
+    assert calls == ["NVDA"]
     assert row["sentiment_score"] == 0.2
+    assert row["sentiment_horizon_days"] == 1
     persisted = fresh_db.get_simmer_research("NVDA")
     assert persisted["sentiment_n"] == 3
     assert persisted["velocity_tier"] == "none"
 
-    # fresh TTL → no second provider call
+    # fresh TTL → no second read
     await sw.load_research(fresh_db, "NVDA")
     assert len(calls) == 1
 
 
-async def test_velocity_alert_feeds_the_mandatory_invalidator(fresh_db,
-                                                              monkeypatch):
-    async def fake_refresh(db, symbols, settings, **kw):
-        return {"NVDA": {"news_at": _now(), "sentiment_score": -0.6,
-                         "sentiment_n": 9, "velocity_p": 0.0004,
-                         "velocity_tier": "alert", "_news_notes": []}}
+async def test_confirmed_listener_move_fires_the_invalidator_once(fresh_db,
+                                                                  monkeypatch):
+    """One-shot burst: a confirmed move's "alert" fires the velocity_burst
+    invalidator on ONE read; the rest of the hour it reads "warn" — across a
+    forced refresh and a restart too (the fired item id is persisted). A new
+    confirmed move fires again, once."""
+    from app.path_a.listen import readiness_feed as rf
+    burst = {"id": "item-1"}
 
-    monkeypatch.setattr(sn, "refresh_news", fake_refresh)
+    async def fake_signal(symbol, **kw):
+        return {"state": "material_down", "sentiment": -0.6, "items_n": 2,
+                "horizon_days": 1, "velocity_p": 0.0, "velocity_tier": "alert",
+                "alert_id": burst["id"], "confirmed": True}
+
+    monkeypatch.setattr(rf, "signal_for", fake_signal)
     await sw.load_research(fresh_db, "NVDA")
-    assert fresh_db.get_simmer_research("NVDA")["velocity_tier"] == "alert"
+    first = fresh_db.get_simmer_research("NVDA")
+    assert first["velocity_tier"] == "alert" and first["velocity_alert_id"] == "item-1"
     # next tier-1 read: the persisted "alert" trips the velocity_burst
-    # invalidator, voiding every TTL regardless of age
+    # invalidator, voiding every TTL regardless of age — and only this once
     row = await sw.load_research(fresh_db, "NVDA")
     assert "velocity_burst" in row["_invalidated"]
+    assert row["velocity_tier"] == "warn" and row["velocity_p"] == rf.ALERT_P   # still suppressed
+    row = await sw.load_research(fresh_db, "NVDA")
+    assert "velocity_burst" not in (row.get("_invalidated") or [])
+    # a forced refresh (or a restart: the id lives in the DuckDB row) never re-fires
+    row = await sw.load_research(fresh_db, "NVDA", force=True)
+    assert row["velocity_tier"] == "warn"
+    assert fresh_db.get_simmer_research("NVDA")["velocity_alert_id"] == "item-1"
+    # a NEW confirmed move fires once more
+    burst["id"] = "item-2"
+    row = await sw.load_research(fresh_db, "NVDA", force=True)
+    assert row["velocity_tier"] == "alert"
+    row = await sw.load_research(fresh_db, "NVDA")
+    assert "velocity_burst" in row["_invalidated"] and row["velocity_tier"] == "warn"
+
+
+async def test_failed_listener_read_keeps_todays_values_so_the_veto_holds(fresh_db,
+                                                                          monkeypatch):
+    """Review batch 9 MED 1: a DB read failure ("unknown") must not write None over
+    today's bearish read — that would lift the bull-put veto."""
+    from datetime import timedelta
+    from app.path_a.listen import readiness_feed as rf
+    state = {"sig": {"state": "material_down", "sentiment": -0.6, "items_n": 2,
+                     "horizon_days": 1, "velocity_p": 0.0, "velocity_tier": "alert",
+                     "alert_id": "item-9", "confirmed": True}}
+
+    async def fake_signal(symbol, **kw):
+        return state["sig"]
+
+    monkeypatch.setattr(rf, "signal_for", fake_signal)
+    await sw.load_research(fresh_db, "NVDA")
+    state["sig"] = rf.day_signal(None, sw._now_naive_utc())          # the read fails
+    row = await sw.load_research(fresh_db, "NVDA", force=True)
+    assert row["sentiment_score"] == -0.6 and row["sentiment_n"] == 2
+    assert row["sentiment_horizon_days"] == 1 and row["velocity_p"] == 0.0
+    assert row["velocity_tier"] == "warn"            # its invalidation already fired
+    assert "news:kept_todays_last_read" in row["_news_notes"]
+    kept = fresh_db.get_simmer_research("NVDA")
+    assert kept["sentiment_score"] == -0.6 and kept["velocity_alert_id"] == "item-9"
+
+    # an EARLIER ET day's values are stale: None ("no news data"), as before
+    old = dict(kept, news_at=sw._now_naive_utc() - timedelta(days=2))
+    fresh_db.upsert_simmer_research(old)
+    row = await sw.load_research(fresh_db, "NVDA", force=True)
+    assert row["sentiment_score"] is None and row["velocity_p"] is None
+    assert row["sentiment_horizon_days"] == 999
+    assert "news:kept_todays_last_read" not in row["_news_notes"]
+
+
+def test_keep_todays_news_compares_et_days():
+    from datetime import datetime
+    # 03:30 UTC = 22:30 ET the day before: not "today" for an 14:00 UTC read
+    row = {"news_at": datetime(2026, 12, 22, 3, 30), "sentiment_score": -0.5}
+    out = sw._keep_todays_news(row, now=datetime(2026, 12, 22, 14, 0))
+    assert out["sentiment_score"] is None
+    row["news_at"] = datetime(2026, 12, 22, 12, 5)                    # 07:05 ET
+    out = sw._keep_todays_news(row, now=datetime(2026, 12, 22, 14, 0))
+    assert "sentiment_score" not in out                               # row left alone
 
 
 async def test_news_failure_never_kills_the_sweep(fresh_db, monkeypatch):
     from .conftest import FakeSimmerTradier
+    from app.path_a.listen import readiness_feed as rf
 
     async def boom(*a, **kw):
-        raise RuntimeError("synthetic news outage")
+        raise RuntimeError("synthetic listener outage")
 
-    monkeypatch.setattr(sn, "refresh_news", boom)
+    monkeypatch.setattr(rf, "signal_for", boom)
 
     async def _union():
         return [("NVDA", None)]
@@ -492,8 +565,10 @@ async def test_news_failure_never_kills_the_sweep(fresh_db, monkeypatch):
 
 async def test_sweep_with_default_settings_runs_news_as_clean_noop(fresh_db,
                                                                    monkeypatch):
-    """The real (unmonkeypatched) path with no news keys configured: the sweep
-    completes and the research row carries NULL sentiment fields."""
+    """The real (unmonkeypatched) path with no Supabase configured: the listener
+    read fails cleanly (or, before 07:00 ET / on a weekend, the listeners have
+    not listened yet), the sweep completes and the research row carries NULL
+    sentiment fields ("no news data", never an invented 0.0)."""
     from .conftest import FakeSimmerTradier
 
     async def _union():

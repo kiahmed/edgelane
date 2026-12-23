@@ -26,6 +26,8 @@
 		structureName
 	} from '$lib/fmt';
 	import OvernightPanel from './OvernightPanel.svelte';
+	import NewsTab from './NewsTab.svelte';
+	import { getNewsToday, type NewsToday } from '$lib/news';
 	import { getJSON } from '$lib/api';
 	import type {
 		OvernightData,
@@ -75,7 +77,16 @@
 	// Overnight tab (docs/simmer_path_b_spec.md §C). Lazy-loaded from the
 	// backend when the card expands; the tab only appears when there's an
 	// analysis for this name, and lights up when the call is decisive.
-	let tab = $state<'readiness' | 'overnight'>('readiness');
+	let tab = $state<'news' | 'readiness' | 'overnight'>('readiness');
+	// News tab (spec §18.15): first tab; the default when there is material news
+	// today, else the tabs fall back as before. A tab the user picks sticks.
+	let tabPicked = $state(false);
+	let newsLit = $state(false);
+	let newsFirst = $state<NewsToday | null>(null); // the first read, handed to the tab
+	const pickTab = (t: 'news' | 'readiness' | 'overnight') => {
+		tab = t;
+		tabPicked = true;
+	};
 	let overnight = $state<OvernightData | null>(null);
 	let overnightLoaded = $state(false);
 	async function loadOvernight() {
@@ -85,13 +96,27 @@
 				`/simmer/overnight/${encodeURIComponent(env.symbol)}`
 			);
 			overnight = res?.data ?? null;
-			if (overnight?.active) tab = 'overnight'; // auto-focus the lit tab
+			if (overnight?.active && !tabPicked && tab !== 'news') tab = 'overnight'; // auto-focus the lit tab
 		} catch {
 			overnight = null;
 		}
 	}
 	$effect(() => {
 		if (expanded && !overnightLoaded) loadOvernight();
+	});
+	let newsChecked = $state(false);
+	$effect(() => {
+		if (!expanded || newsChecked) return;
+		newsChecked = true;
+		void getNewsToday(env.symbol)
+			.then((d) => {
+				newsFirst = d;
+				newsLit = d.has_news;
+				if (d.has_news && !tabPicked) tab = 'news';
+			})
+			.catch(() => {
+				/* the tab shows its own read-failed state */
+			});
 	});
 	const ovnLit = $derived(
 		!!overnight?.active && !!overnight?.verdict && overnight.verdict.call !== 'wait'
@@ -207,19 +232,26 @@
 	</div>
 
 	{#if expanded}
-	<!-- Tabs: the standard readiness view + the Overnight tab (only when there is
-	     an overnight analysis for this name; lit when the call is decisive). -->
-	{#if overnight?.active}
-		<div class="ovn-tabs mb-3">
-			<button type="button" class="ovn-tab" class:active={tab === 'readiness'}
-				onclick={() => (tab = 'readiness')}>Readiness</button>
+	<!-- Tabs: News, the credit readiness view, and the Overnight tab (only when there
+	     is an overnight analysis for this name; lit when the call is decisive). -->
+	<div class="ovn-tabs mb-3">
+		<button type="button" class="ovn-tab" class:active={tab === 'news'}
+			onclick={() => pickTab('news')}>
+			News<span class="ovn-dot" class:lit={newsLit} aria-hidden="true"></span>
+		</button>
+		<button type="button" class="ovn-tab" class:active={tab === 'readiness'}
+			onclick={() => pickTab('readiness')}>Credit readiness</button>
+		{#if overnight?.active}
 			<button type="button" class="ovn-tab" class:active={tab === 'overnight'}
-				onclick={() => (tab = 'overnight')}>
+				onclick={() => pickTab('overnight')}>
 				Overnight<span class="ovn-dot" class:lit={ovnLit} aria-hidden="true"></span>
 			</button>
-		</div>
-	{/if}
-	{#if tab === 'overnight' && overnight?.active}
+		{/if}
+	</div>
+	{#if tab === 'news'}
+		<NewsTab symbol={env.symbol} initial={newsFirst} readinessWorthy={isReady}
+			onJumpReadiness={() => pickTab('readiness')} onData={(d) => (newsLit = d.has_news)} />
+	{:else if tab === 'overnight' && overnight?.active}
 		<OvernightPanel data={overnight} />
 	{:else}
 	<!-- Active override warnings — a guard is down; say so where the user looks -->

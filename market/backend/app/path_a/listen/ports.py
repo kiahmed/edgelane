@@ -24,6 +24,7 @@ class OptionLeg:
     ask: float
     volume: int
     symbol: str = ""
+    open_interest: int = 0              # Stage 2 entry filter (volume or OI > 0)
 
     @property
     def mid(self) -> float:

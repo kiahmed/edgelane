@@ -341,6 +341,10 @@ class TieredLLM:
         # health (owner review 2026-12-22: the page showed "LLM ?"): which backend
         # answered last, and when the paid OpenRouter tier last refused the account
         self.last_ok: Optional[str] = None          # "free" | "paid" | "gemini"
+        # the last judge / verdict / desk answer came from a fallback route: Gemini
+        # for judge / desk (free tier busy), or OpenRouter paid for the verdict
+        # (Gemini failed). Gemini answering the verdict is the design (2026-12-22).
+        self.last_fallback = False
         self.last_ok_at: Optional[float] = None
         self._paid_refused_at: Optional[float] = None
 
@@ -364,6 +368,10 @@ class TieredLLM:
         if stage and not stage.startswith(_ROUTED_STAGES):
             return
         self.last_ok, self.last_ok_at = backend, self._mono()
+        if stage.startswith("listen_verdict"):
+            self.last_fallback = backend == "paid"
+        elif stage:
+            self.last_fallback = backend == "gemini"
 
     def __repr__(self) -> str:
         return f"TieredLLM(openrouter={self.openrouter.has_key}, gemini={self.gemini is not None})"
@@ -687,15 +695,16 @@ class TieredLLM:
                                         "free", err, cost, t0)
             except _FreeBusy:
                 pass
-            # every free model busy → ONE paid attempt, only if the cap allows
+            # every free model busy → Gemini direct (free-vs-paid comparison,
+            # 2026-12-22); the OpenRouter paid tier only when there is no Gemini
+            if self.gemini is not None:
+                return await self._gemini_verdict("judge", system, user, ticker=ticker,
+                                                  stage="listen_judge_escalated",
+                                                  priority="normal", t0=t0)
             r, err, cost = await self._or_raw("paid", system, user, ticker=ticker,
                                               stage="listen_judge_escalated", priority="normal")
             if err == "cost cap":
                 err = "free tier busy"
-            elif r is None and self._paid_unusable(err):
-                return await self._gemini_verdict("judge", system, user, ticker=ticker,
-                                                  stage="listen_judge_escalated",
-                                                  priority="normal", t0=t0)
             return self._to_verdict("judge", r.text if r else None, r.model if r else "",
                                     "paid", err, cost, t0, {"escalated": True})
         except Exception as e:                                    # noqa: BLE001
@@ -710,18 +719,29 @@ class TieredLLM:
         t0 = self._mono()
         try:
             system, user = prompts.verdict_prompt(ticker, company, item, story, related, now)
+            # Gemini 3.8 Flash direct first — the best judgement in the free-vs-paid
+            # comparison (2026-12-22). OpenRouter paid only when Gemini fails (an
+            # error or unreadable output), never on the cap or the closed window.
+            gerr: Optional[str] = "no llm"
+            if self.gemini is not None:
+                raw, gerr, gcost, gmodel = await self._gemini_extract(
+                    f"{system}\n\n{user}", VERDICT_SCHEMA, ticker=ticker,
+                    stage="listen_verdict", priority="breaking")
+                if gerr is None and parse_verdict(raw, model=gmodel, tier="gemini") is not None:
+                    return self._to_verdict("verdict", raw, gmodel, "gemini", None, gcost, t0)
+                if gerr is not None and not gerr.startswith("gemini error") or \
+                        not self.openrouter.has_key:
+                    return self._to_verdict("verdict", raw, gmodel, "gemini", gerr, gcost, t0)
             if not self.openrouter.has_key:
-                return await self._gemini_verdict("verdict", system, user, ticker=ticker,
-                                                  stage="listen_verdict", priority="breaking",
-                                                  t0=t0)
+                return None, self._step("verdict", False, gerr or "no llm",
+                                        latency=self._mono() - t0)
             r, err, cost = await self._or_raw("paid", system, user, ticker=ticker,
                                               stage="listen_verdict", priority="breaking")
-            if r is None and self._paid_unusable(err):
-                return await self._gemini_verdict("verdict", system, user, ticker=ticker,
-                                                  stage="listen_verdict", priority="breaking",
-                                                  t0=t0)
+            if r is None:
+                self._paid_unusable(err)
             return self._to_verdict("verdict", r.text if r else None, r.model if r else "",
-                                    "paid", err, cost, t0)
+                                    "paid", err, cost, t0,
+                                    {"fallback": True} if self.gemini is not None else None)
         except Exception as e:                                    # noqa: BLE001
             self.errors += 1
             log.warning("listen verdict failed: %s", type(e).__name__)
@@ -923,9 +943,10 @@ class TieredLLM:
 
     def state(self) -> tuple[str, str]:
         """(state, detail) for the page's LLM pill:
-        up        OpenRouter (free / paid) answering as designed
-        fallback  free tier busy or out of quota and/or paid OpenRouter refused (no
-                  credits) — Gemini is answering instead, billed, under the cap
+        up        answering as designed: free models for desk / judge, Gemini direct
+                  for the verdict (2026-12-22)
+        fallback  free tier busy / out of quota so Gemini answers desk / judge, or
+                  Gemini failed so OpenRouter paid answered the verdict
         capped    today's listen spend reached the daily cap: billed calls refused
         down      no backend configured, or nothing has answered today"""
         now = self._clock()
@@ -938,15 +959,18 @@ class TieredLLM:
         t = self._mono()
         refused = self._paid_refused_at is not None and t - self._paid_refused_at < recent
         if self.gemini is not None and (not self.openrouter.has_key or self.free_busy()
-                                        or refused or self.last_ok == "gemini"):
+                                        or self.last_fallback):
             why = ("no OpenRouter key" if not self.openrouter.has_key else
                    "free tier busy / out of today's quota" if self.free_busy() else
-                   "OpenRouter paid tier refused (no credits)" if refused else
-                   "Gemini answered last")
-            return "fallback", f"{why} — Gemini (billed) is answering"
+                   "OpenRouter paid answered the verdict (Gemini failed)"
+                   if self.last_ok == "paid" else
+                   "free tier missed — Gemini answered the desk / judge")
+            return "fallback", f"{why} (billed, under the cap)"
         if self.last_ok is None and self.calls_today and self.errors:
             return "down", "no LLM call has succeeded today"
-        return "up", f"OpenRouter answering (last: {self.last_ok or 'none yet'})"
+        if refused and self.gemini is None:
+            return "fallback", "OpenRouter paid tier refused (no credits)"
+        return "up", f"answering as designed (last: {self.last_ok or 'none yet'})"
 
     def health(self) -> dict:
         now = self._clock()

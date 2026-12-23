@@ -23,12 +23,15 @@ Shape of the row (every key optional):
      "momentum_quiet_min": 10,
      "source_map_days": 7, "source_map_budget_usd": 0.75, "tape_slow_poll_s": 120,
      "listen_start": "07:00", "listen_end": "16:00",
+     "paper": true, "paper_until": "15:40", "paper_max_spread_pct": 15,
+     "paper_min_mid": 0.2, "paper_mark_s": 30, "paper_sl_default_pct": 25,
+     "paper_tp_default_pct": 40,
      "exclude": ["XOM"],     # legacy, read only — the page writes its own row,
                              # section path_a_listen_exclude {"tickers": [...]}
      "llm": {"free_models": ["…:free", …], "paid_models": ["…"],
              "paid_max_price_prompt": 1.0, "paid_max_price_completion": 4.0,
              "data_collection": "allow", "daily_cap_usd": 5.0,
-             "free_timeout_s": 12, "paid_timeout_s": 25},
+             "free_timeout_s": 18, "paid_timeout_s": 25},
      "desk": {"enabled": true, "per_author_daily": 30, "total_daily": 120,
               "min_ticker_confidence": 0.6, "max_on_demand_daily": 20,
               "publish_min_materiality": 0.7}}
@@ -49,15 +52,21 @@ LISTENERS = ("benzinga", "x", "edgar", "wires", "tape", "options_flow")
 #: Default OpenRouter models. Free ones are tried in order (OpenRouter ``models``
 #: fallback array); swap them in the DB row without a code change.
 DEFAULT_FREE_MODELS: tuple[str, ...] = (
-    # best quality first (owner, 2026-12-21); openrouter/free (auto-picks a free model) last
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    # free-vs-paid comparison on real items (2026-12-22): GLM 5.3 matched every desk
+    # call and 94% of judges; Nemotron next; openrouter/free (auto-picks) last.
     "z-ai/glm-5.3:free",
-    "prime-intellect/intellect-4:free",
-    "google/gemma-4-31b-it:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
     "openrouter/free",
 )
+#: Dropped 2026-12-22: 0 answers out of 28 (every call 429). Listed in an older
+#: settings row → ignored with a warning, never sent.
+RETIRED_FREE_MODELS: frozenset[str] = frozenset({
+    "prime-intellect/intellect-4:free",
+    "google/gemma-4-31b-it:free",
+})
 DEFAULT_PAID_MODELS: tuple[str, ...] = (
-    # cheap + fast (OpenRouter list 2026-12-21, USD per 1M in/out)
+    # OpenRouter paid: only the verdict's fallback when Gemini direct fails (2026-12-22)
+    # (OpenRouter list 2026-12-21, USD per 1M in/out)
     "google/gemini-3.5-flash-lite",   # 0.30 / 2.50
     "openai/gpt-6-luna",              # 0.10 / 0.50
 )
@@ -71,7 +80,7 @@ class LLMSettings:
     paid_max_price_completion: float = 4.0      # USD per 1M completion tokens
     data_collection: str = "allow"              # OpenRouter provider.data_collection
     daily_cap_usd: float = 5.0                  # listen-pipeline LLM + search spend per ET day
-    free_timeout_s: float = 12.0
+    free_timeout_s: float = 18.0               # Nemotron misses 29% of calls at 12 s
     paid_timeout_s: float = 25.0
 
 
@@ -157,6 +166,16 @@ class ListenSettings:
     # X spend caps (review MED 4). Pay-per-use bills each post delivered ($0.005) and
     # each user lookup (~$0.01, counted as 2 units). At the daily cap the stream
     # closes (state "cap") until the next ET day.
+    # Stage 2 paper trades (owner, 2026-12-22): a would_trade books a debit paper trade
+    # for every watching user (paper on), from options_open to paper_until ET; exits at
+    # each user's SL / TP (defaults below, % of the entry premium) or 15:55.
+    paper: bool = True
+    paper_until: str = "15:40"
+    paper_max_spread_pct: float = 15.0          # the entry contract's (ask − bid) / mid, %
+    paper_min_mid: float = 0.20                 # $ per share
+    paper_mark_s: float = 30.0                  # open positions re-marked this often
+    paper_sl_default_pct: float = 25.0
+    paper_tp_default_pct: float = 40.0
     x_max_handles: float = 200                  # stream rules follow at most this many
     x_daily_post_cap: float = 2000              # ≈ $10/day
     llm: LLMSettings = LLMSettings()
@@ -209,6 +228,11 @@ _RANGES: dict[str, tuple[float, float]] = {
     "source_map_days": (1, 60),
     "source_map_budget_usd": (0.0, 10.0),
     "tape_slow_poll_s": (60, 1800),
+    "paper_max_spread_pct": (1.0, 50.0),
+    "paper_min_mid": (0.01, 20.0),
+    "paper_mark_s": (10, 300),
+    "paper_sl_default_pct": (5.0, 90.0),
+    "paper_tp_default_pct": (5.0, 500.0),
     "x_max_handles": (0, 1000),
     "x_daily_post_cap": (0, 100_000),
 }
@@ -280,6 +304,10 @@ def _llm(v: Any, warn: list[str]) -> LLMSettings:
                 if bad:
                     warn.append(f"llm.free_models: not free, ignored {bad}")
                 ms = tuple(m for m in ms if _is_free_model(m)) or d.free_models
+                old = [m for m in ms if m in RETIRED_FREE_MODELS]
+                if old:
+                    warn.append(f"llm.free_models: retired (always 429), ignored {old}")
+                ms = tuple(m for m in ms if m not in RETIRED_FREE_MODELS) or d.free_models
             vals[k] = ms
         elif k in _LLM_RANGES:
             vals[k] = _num(f"llm.{k}", x, getattr(d, k), _LLM_RANGES[k], warn)
@@ -298,6 +326,7 @@ OPTIONS_OPEN_RANGE = ("09:30", "11:00")
 #: item heard in it can always be checked on the tape — nothing is ever held overnight.
 LISTEN_START_RANGE = ("04:00", "15:00")
 LISTEN_END_RANGE = ("09:30", "20:00")
+PAPER_UNTIL_RANGE = ("09:40", "15:50")
 MAX_EXCLUDE = 200
 
 
@@ -397,6 +426,14 @@ def parse(raw: Any) -> tuple[ListenSettings, list[str]]:
             vals[k] = _hhmm(k, v, LISTEN_END_RANGE, DEFAULTS.listen_end, warn)
         elif k == "exclude":
             vals[k] = _exclude(v, warn)
+        elif k == "paper":
+            if isinstance(v, bool):
+                vals[k] = v
+            else:
+                warn.append(f"paper: not a bool ({v!r}) — paper off")
+                vals[k] = False
+        elif k == "paper_until":
+            vals[k] = _hhmm(k, v, PAPER_UNTIL_RANGE, DEFAULTS.paper_until, warn)
         elif k in _RANGES:
             vals[k] = _num(k, v, getattr(DEFAULTS, k), _RANGES[k], warn)
         elif k == "llm":

@@ -253,6 +253,10 @@ class AnalystDeps:
     in_session: Callable[[datetime], bool] = DEFAULT_HOURS.in_session
     flow_whys: Optional["DailyBudget"] = None     # shared across analysts
     in_window: Optional[Callable[[datetime], bool]] = None   # the listening window
+    # Stage 2 (owner, 2026-12-22): a would_trade books paper trades. Called as
+    # on_would_trade(ticker, direction, gist=, confidence=, tier=, heard_at=, item_id=)
+    # → {"booked": n, "entry": $, "contract": {...}} or {"booked": 0, "reason": ...}.
+    on_would_trade: Optional[Callable[..., Awaitable[dict]]] = None
 
 
 class DailyBudget:
@@ -796,7 +800,9 @@ class TickerAnalyst:
             if tier is not None:
                 play = "long call" if v.direction == "up" else "long put"
                 data: dict = {"play": play, "tier": tier,
-                              "note": "Stage 1 — listen only, not traded",
+                              "note": ("paper trade (simulated)"
+                                       if self.d.on_would_trade is not None
+                                       else "Stage 1 — listen only, not traded"),
                               "confirm_s": data_s["confirm_s"]}
                 entry = pick_entry(snap_now, v.direction)
                 if entry:
@@ -814,6 +820,10 @@ class TickerAnalyst:
                     self._fires.append((now, v.direction, f.id, v.gist or f.item.headline))
                     self._step(f, "decision", True, f"would trade ({tier}): {play}", data)
                     self._finish(f, "would_trade")
+                    if self.d.on_would_trade is not None:
+                        current = "paper"
+                        await self._save(f)
+                        await self._paper(f, v, tier)
             else:
                 if ok_s and contradict:
                     why = "options contradict the stock move (checked twice)"
@@ -830,6 +840,27 @@ class TickerAnalyst:
             self._step(f, current, False, f"{type(e).__name__}: {e}")
             self._finish(f, "error")
             await self._save(f)
+
+    async def _paper(self, f: FlowItem, v: Verdict, tier: str) -> None:
+        """Stage 2: book the would_trade's paper trades; the result is the item's
+        ``paper`` step (booked or why not). Never raises past here."""
+        try:
+            res = await self.d.on_would_trade(
+                self.ticker, v.direction, gist=v.gist or f.item.headline,
+                confidence=v.confidence, tier=tier, heard_at=f.item.heard_at, item_id=f.id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                                    # noqa: BLE001
+            res = {"booked": 0, "reason": f"booking failed ({type(e).__name__})"}
+        res = dict(res or {})
+        n = int(res.get("booked") or 0)
+        if n > 0:
+            entry = res.get("entry")
+            at = f" @ ${float(entry):.2f}" if isinstance(entry, (int, float)) else ""
+            why = f"paper trade booked for {n} user{'s' if n != 1 else ''}{at}"
+        else:
+            why = f"no paper trade: {res.get('reason') or 'not booked'}"
+        self._step(f, "paper", n > 0, why, res)
 
     # ------------------------------------------------------------------ API --
 

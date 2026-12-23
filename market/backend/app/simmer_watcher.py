@@ -500,30 +500,67 @@ def _latest_earnings_date(cats: Sequence[dict]) -> str | None:
     return max(dates) if dates else None
 
 
+_NEWS_FIELDS = ("sentiment_score", "sentiment_n", "sentiment_horizon_days",
+                "velocity_p", "velocity_tier")
+
+
+def _keep_todays_news(row: dict | None, now: datetime | None = None) -> dict:
+    """The listener read failed: today's last news values stay (the row is left
+    alone, with a note); values from an earlier ET day become None. A kept "alert"
+    already fired its invalidation, so it reads "warn" (velocity_p unchanged)."""
+    row = row or {}
+    prev = _as_naive(row.get("news_at"))
+    now = now or _now_naive_utc()
+
+    def et_day(ts: datetime):
+        return ts.replace(tzinfo=timezone.utc).astimezone(_EASTERN).date()
+    if prev is not None and et_day(prev) == et_day(now):
+        out: dict[str, Any] = {"_news_notes": ["news:listener_read_failed",
+                                               "news:kept_todays_last_read"]}
+        if str(row.get("velocity_tier") or "").lower() == "alert":
+            out["velocity_tier"] = "warn"
+        return out
+    return {**{k: None for k in _NEWS_FIELDS},
+            "sentiment_horizon_days": 999,
+            "_news_notes": ["news:listener_read_failed"]}
+
+
 async def _refresh_news(db, symbol: str, row: dict) -> dict:
-    """News group (Phase 3a): Alpaca/RSS ingest + Gemini scoring + trailing
-    sentiment/velocity aggregates, all via `simmer_news.refresh_news` — the
-    same entry point an operator call uses. Runs on the existing
-    `ticker_sentiment` TTL (15 min, simmer_config.TTL).
+    """News group: the news listeners' day signal for this ticker (spec §18.17).
 
-    The updates carry `velocity_tier`, which `load_research` persists to the
-    research row — the exact field `_mandatory_invalidation` reads for the
-    `velocity_burst` invalidator, so an "alert" tier voids every tier-1 TTL on
-    the NEXT sweep by construction.
+    Readiness no longer ingests or scores headlines itself (the old
+    Alpaca/Finnhub/RSS ingest + per-headline Gemini scoring + 31-day trailing
+    aggregate via `simmer_news.refresh_news` is retired, owner 2026-12-22). The
+    listeners already judge every item for the watched tickers; this reads
+    TODAY's material items for the ticker and maps them onto the same research
+    fields the engine consumes (`listen.readiness_feed` documents the mapping):
+    sentiment_score / sentiment_n / sentiment_horizon_days / velocity_p /
+    velocity_tier. A newly confirmed move reads as `velocity_tier` "alert" ONCE
+    (the first read after it), so the `velocity_burst` invalidator voids every
+    tier-1 TTL once per move; the fired item id is persisted
+    (`velocity_alert_id`) and the rest of the hour reads "warn" (the burst
+    suppression, velocity_p 0.0, lasts the whole hour). Before the listeners have
+    listened today the fields are None ("no news data"). A failed read keeps
+    today's last values (an earlier day's become None).
 
-    Missing config keys → simmer_news returns a clean no-op (None fields +
-    note); any failure here is swallowed so a news problem NEVER kills the
-    sweep. news_at is always stamped so the TTL machinery keeps cycling."""
-    from . import simmer_news
-    from .config import get_settings
+    Runs on the `ticker_sentiment` TTL (simmer_config.TTL). Read only, no LLM;
+    any failure is swallowed (None fields = "no news data") so a news problem
+    NEVER kills the sweep. news_at is always stamped so the TTL keeps cycling."""
+    from .path_a.listen import readiness_feed
     try:
-        out = await simmer_news.refresh_news(
-            db, [symbol], get_settings(), persist_research=False)
-        updates = out.get(str(symbol).upper()) or {}
+        sig = await readiness_feed.signal_for(symbol)
+        if sig.get("state") == "unknown":
+            # A failed read must never lift a veto (review batch 9 MED 1): keep the
+            # row's last values when they are from today ET; an earlier day's are
+            # stale → None ("no news data"), as before.
+            updates = _keep_todays_news(row)
+        else:
+            updates = readiness_feed.research_updates(
+                sig, fired_id=(row or {}).get("velocity_alert_id"))
     except asyncio.CancelledError:
         raise
     except Exception as e:
-        log.warning("news refresh failed for %s: %s", symbol, e)
+        log.warning("listener news read failed for %s: %s", symbol, e)
         updates = {"_news_notes": [f"news:refresh_failed:{type(e).__name__}"]}
     updates.setdefault("news_at", _now_naive_utc())
     return updates
