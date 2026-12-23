@@ -256,6 +256,7 @@ def paper_reason_words(reason: Any) -> str:
     r = str(reason or "").lower()
     for keys, words in (
             (("spread",), "the option spread was too wide"),
+            (("late in the day",), "only the strongest calls trade this late in the day"),
             (("after", "count from", "market closed"), "outside paper-trading hours"),
             (("read failed",), "not booked"),           # ours, not a limit (before "limit")
             (("limit",), "the trade limit was reached"),

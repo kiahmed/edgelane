@@ -14,8 +14,8 @@ import pytest
 from app.path_a.listen import settings as LS
 from app.path_a.listen.ports import OptionLeg, OptionSnap
 from app.path_a.listen.trader import (
-    ListenTrader, TraderDeps, accounts_reader, booking_cutoff, day_counts, exits_for,
-    in_booking_window, pick_contract)
+    ListenTrader, TraderDeps, accounts_reader, booking_cutoff, booking_stop, day_counts,
+    exits_for, in_booking_window, pick_contract)
 from app.path_a.paper import PaperAccount
 from tests.path_a.listen.fakes_analyst import Clock, et
 
@@ -487,7 +487,8 @@ async def test_half_day_books_until_1240_and_closes_at_1255():
     tr, book, q, clock = trader(users=("u1",), clock=Clock(et(2026, 12, 24, 12, 30)), **half)
     assert (await tr.book("NVDA", "up", confidence=0.8))["booked"] == 1
     h = tr.health()
-    assert h["window"] == "09:33–12:40 ET" and h["exits"].endswith("12:55 close")
+    assert h["window"] == "09:33–12:40 ET, strongest calls to 12:50 ET"
+    assert h["exits"].endswith("12:55 close")
     q.q["NVDAC99"] = (2.45, 2.55)
     clock.t = et(2026, 12, 24, 12, 54)
     assert (await tr.mark())["open"] == 1
@@ -709,3 +710,58 @@ async def test_a_ledger_reload_keeps_trades_whose_save_failed():
     st.ok = True
     await tr.mark()
     assert [r["status"] for r in st.rows.values()] == ["closed"] and len(book.closed) == 1
+
+
+# ----------------------------- the last 20 minutes (owner, 2026-12-22) ----
+
+def test_last_20_minutes_only_the_strongest_calls():
+    reg = lambda t: True                                           # noqa: E731
+    c16, known = close_at(16), (lambda t: True)
+    at = et(2026, 12, 22, 15, 45)
+    assert in_booking_window(at, S, reg, c16, known, "strong") == (True, "")
+    for tier in ("stock_only", "flow_lead", None):
+        ok, why = in_booking_window(at, S, reg, c16, known, tier)
+        assert not ok and "late in the day (15:40–15:50 ET)" in why
+    # before the cut-off every tier trades; from the stop nothing does
+    assert in_booking_window(et(2026, 12, 22, 15, 39), S, reg, c16, known, "stock_only")[0]
+    ok, why = in_booking_window(et(2026, 12, 22, 15, 50), S, reg, c16, known, "strong")
+    assert not ok and why == "no new paper trades after 15:50 ET"
+    # both follow the calendar's close
+    half = close_at(13)
+    d24 = et(2026, 12, 24, 12, 45)
+    assert booking_stop(d24, S, half).strftime("%H:%M") == "12:50"
+    assert in_booking_window(d24, S, reg, half, known, "strong")[0]
+    assert not in_booking_window(d24, S, reg, half, known, "stock_only")[0]
+    assert not in_booking_window(et(2026, 12, 24, 12, 50), S, reg, half, known, "strong")[0]
+    # a stop set before the cut-off never opens a gap: it is the cut-off
+    odd = replace(S, paper_until="15:45", paper_late_until="15:30")
+    assert booking_stop(at, odd, c16) == booking_cutoff(at, odd, c16)
+
+
+async def test_a_late_strong_call_books_on_the_next_expiry_and_closes_with_the_rest():
+    tr, book, q, clock = trader(users=("u1",), clock=Clock(et(2026, 12, 22, 15, 45)))
+    res = await tr.book("NVDA", "up", confidence=0.9, tier="stock_only")
+    assert res["booked"] == 0 and "late in the day" in res["reason"] and not book.opened
+    res = await tr.book("NVDA", "up", confidence=0.9, tier="strong")
+    assert res["booked"] == 1 and res["contract"]["expiration"] == EXP      # not today's
+    assert EXP > TODAY.isoformat()
+    q.q["NVDAC99"] = (2.45, 2.55)
+    clock.t = et(2026, 12, 22, 15, 55)
+    assert (await tr.mark())["open"] == 0 and book.closed[0][2] == "close"
+    # a chain that only has today's expiry is refused, late or not
+    tr2, book2, _, _ = trader(users=("u1",), clock=Clock(et(2026, 12, 22, 15, 45)),
+                              snap=chain(exp="2026-12-22"))
+    res = await tr2.book("NVDA", "up", confidence=0.9, tier="strong")
+    assert res["booked"] == 0 and "0DTE" in res["reason"]
+
+
+def test_late_setting_parses_and_has_public_words():
+    from app.path_a.listen.public_api import paper_reason_words
+    s, w = LS.parse({"enabled": True, "paper_late_until": "15:45"})
+    assert s.paper_late_until == "15:45" and not w
+    s, w = LS.parse({"enabled": True, "paper_late_until": "15:58"})       # inside the close-out
+    assert s.paper_late_until == "15:50" and len(w) == 1
+    assert LS.DEFAULTS.paper_late_until == "15:50"
+    words = paper_reason_words("late in the day (15:40–15:50 ET) only a call the stock and "
+                               "the options both back is traded")
+    assert words == "only the strongest calls trade this late in the day" and "15" not in words

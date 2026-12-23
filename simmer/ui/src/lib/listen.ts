@@ -413,7 +413,7 @@ export const OUTCOME_HELP: Record<string, string> = {
 	unconfirmed: 'the news passed, but the stock did not follow (or options pointed the other way)',
 	cut_off: 'heard too close to 16:00 to finish the 5-min stock check — not counted as a failed confirm',
 	session_ended: 'the listening window closed before it could be confirmed',
-	would_trade: 'news passed and the market confirmed it — books a paper trade (09:33–15:40)',
+	would_trade: 'news passed and the market confirmed it — books a paper trade (from 09:33 until 20 min before the close; the strongest calls until 10 min before)',
 	routed: 'market desk: handed to the tickers it affects',
 	error: 'something failed while checking this item'
 };

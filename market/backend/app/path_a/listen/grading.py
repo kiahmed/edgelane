@@ -8,6 +8,9 @@ saving after each update:
     px             {"1": …, "3": …, …}        price at each follow-up
     fav_pct / adv_pct  {"1": …, …}           best move for / against the direction so far, %
     max_fav_pct / max_adv_pct               the same over the whole window
+    stages         {"before": {minutes: 3, move_pct, vol_x}, "at": {move_pct, vol_x}} —
+                   the 3 minutes before the news minute and the news minute itself
+                   (``tape.move_stages``); with ``px`` below these are the three stages
     first_move_at  first bar from published_at − 10 min with a surge + a move
     lead_s         heard_at − published_at  (how late we heard it)
     move_lead_s    heard_at − first_move_at (negative = we heard it before the move)
@@ -27,7 +30,7 @@ from typing import Any, Awaitable, Callable, Optional, Sequence
 
 from app.path_a.contracts import Bar
 from app.path_a.listen.listeners.base import utcnow
-from app.path_a.listen.listeners.tape import baseline_volume
+from app.path_a.listen.listeners.tape import baseline_volume, move_stages
 from app.path_a.listen.models import FlowItem
 from app.path_a.listen.ports import TapeSource
 from app.path_a.listen.settings import DEFAULTS as LISTEN_DEFAULTS, ListenSettings
@@ -126,6 +129,12 @@ def fill(grading: dict, f: FlowItem, bars: Sequence[Bar], now: datetime, minute:
     if fm is not None:
         grading["first_move_at"] = fm.isoformat()
         grading["move_lead_s"] = round((it.heard_at - fm).total_seconds(), 1)
+    # how much of the move was there before the news (record only; refreshed on each
+    # follow-up, since the news minute's own bar is still forming at first)
+    stages = move_stages(bars, it.published_at or it.heard_at, direction,
+                         min_regular=int(s.min_regular_bars))
+    if stages:
+        grading["stages"] = stages
     if minute is None:
         return grading
     grading.setdefault("px", {})[str(minute)] = last_price
@@ -225,7 +234,32 @@ class Grader:
         self._tasks.clear()
 
 
+def _step_of(r: dict, name: str) -> dict:
+    hit: dict = {}
+    for st in r.get("steps") or []:
+        if isinstance(st, dict) and st.get("name") == name:
+            hit = st                              # the last one of that name
+    return hit
+
+
+def volume_watch_kind(r: dict) -> Optional[str]:
+    """A volume item checked move first that ended without a reason: "not_qualified"
+    (the move did not qualify, never searched) or "unexplained" (it qualified, no
+    usable reason was found). None for anything else. These are not news we heard —
+    they must not count as material items or as failed confirms (review batch 14)."""
+    if r.get("platform") != "tape" or r.get("outcome") != "unconfirmed":
+        return None
+    v = _step_of(r, "verdict")
+    if not (isinstance(v.get("data"), dict) and v["data"].get("move_first")):
+        return None
+    if v.get("ok") is True:
+        return None                               # a reason was found: an ordinary item
+    return "not_qualified" if v.get("ok") is None else "unexplained"
+
+
 def _material(r: dict, min_materiality: float) -> bool:
+    if volume_watch_kind(r) is not None:
+        return False
     if r.get("outcome") in ("would_trade", "unconfirmed"):
         return True
     v = r.get("verdict") or {}
@@ -294,10 +328,14 @@ def summarize(rows: Sequence[dict], *, min_materiality: float = 0.6) -> dict:
         "items": sum(1 for r in rows if isinstance(r, dict)),
         "platforms": platforms,
         # "unconfirmed" = failed confirms only; items the close cut off are apart
+        # … and volume moves that never had a reason are apart too (``volume_watch``)
         "outcomes": {o: sum(1 for r in rows if isinstance(r, dict) and r.get("outcome") == o
-                            and not cut_by_close(r))
+                            and not cut_by_close(r) and volume_watch_kind(r) is None)
                      for o in ("dropped", "repeat", "weak", "unconfirmed", "would_trade",
                                "error", "pending", "routed")},
+        "volume_watch": {k: sum(1 for r in rows if isinstance(r, dict)
+                                and volume_watch_kind(r) == k)
+                         for k in ("not_qualified", "unexplained")},
         "cut_off_by_close": sum(1 for r in rows if isinstance(r, dict) and cut_by_close(r)),
         "cut_off": sum(1 for r in rows if isinstance(r, dict)
                        and (r.get("grading") or {}).get("status") == "cut_off"),

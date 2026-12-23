@@ -83,6 +83,7 @@ MAX_TICKERS = 60
 RESTART_BACKOFF_S = (5.0, 15.0, 30.0, 60.0, 120.0)
 EXITS_KEY = "exits:paper"           # the news paper trades' exits loop (runs while the lease is held)
 CLOSEOUT_RETRY_S = 60.0
+ARCHIVE_CLOSE_MAX_S = 300.0       # the closeout's last minute-data write, in all
 SESSION_ENDED = "session ended — not confirmed inside the listening window"
 SESSION_CUT = ("session ended — cut off by the close (heard within the confirm window "
                "of listen_end)")
@@ -247,6 +248,7 @@ class Parts:
     grader: Any = None                # grading.Grader (closeout)
     trader: Any = None                # trader.ListenTrader (Stage 2 paper): its exits loop
                                       # ``run()`` runs whenever the lease is held (EXITS_KEY)
+    archive: Any = None               # minute_archive.MinuteArchive (0061): collect / flush
     x_parent: Any = None              # x_parent.ParentContext: ``enrich(item)`` (a thin
                                       # reply gets the post it answers), ``health()``
 
@@ -287,6 +289,7 @@ class ListenService:
         self.tickers: dict[str, str] = {}      # watched ticker → company
         self.sources: list[SourceRow] = []
         self.targets = Targets()
+        self._archive_closed: Optional[date] = None   # the day whose last minute-data write ran
         self.analysts: dict[str, Any] = {}
         self.dropped_unrouted = 0
         self.dropped_unknown = 0
@@ -1048,6 +1051,9 @@ class ListenService:
                 first = done[0] if isinstance(done[0], dict) else {}
                 self._mark_closed(day, first.get("output"))
                 if live:
+                    # (a stop between the closeout's save and its last minute-data
+                    # write lands here on the restart — review batch 15, LOW 3)
+                    await self._archive_close(day)
                     await self._end_day_memory()
                 return True
             return False
@@ -1105,8 +1111,9 @@ class ListenService:
             retry()
             return None
         self._mark_closed(day, summary)
-        # 4. nothing carries to the next day
+        # 4. the day's minute data is written out, then nothing carries to the next day
         if live:
+            await self._archive_close(day)
             await self._end_day_memory()
         oc = summary.get("outcomes") or {}
         log.info("path_a.listen: closeout %s — %d items, %d would_trade, %d unconfirmed "
@@ -1208,6 +1215,7 @@ class ListenService:
                 self._spawn_once("once:closeout", lambda d=day: self.closeout(d))
             if not self.active:
                 return
+            self._archive_tick()
             # Slow jobs run in their own tasks, never under this lock (review MED 2);
             # _apply cancels them when the parts stop.
             if self.pending_x and self.parts.x_verify is not None:
@@ -1216,6 +1224,50 @@ class ListenService:
                     or now - self._source_map_at >= self.source_map_s):
                 if self._spawn_once("once:source_map", self.run_source_map):
                     self._source_map_at = now
+
+    # ---- minute data kept for later analysis (migration 0061)
+    def _archive_tick(self) -> None:
+        """Note the newest option snapshots (cheap); every ~15 min write the rows in a
+        task of their own. Never raises."""
+        arch = self.parts.archive
+        if arch is None:
+            return
+        try:
+            syms = sorted(self.targets.symbols)
+            arch.collect(syms, self.clock())
+            if arch.due():
+                self._spawn_once("once:archive", lambda: arch.flush(syms, self.clock()))
+        except Exception as e:                                    # noqa: BLE001
+            self._err("archive", e)
+
+    async def _archive_close(self, day: date) -> None:
+        """The day's last write (the final minutes' bars are read once more) and the
+        90-day roll-off. Never raises."""
+        arch = self.parts.archive
+        if arch is None or self._archive_closed == day:
+            return
+        self._archive_closed = day                # once per day per process
+
+        async def last_write() -> None:
+            await arch.flush(sorted(self.targets.symbols), self.clock(), force=True,
+                             day=day, complete=True)
+            await arch.roll_off(self.clock())
+        try:
+            await self._cancel("once:archive")
+            # bounded: with the database or the price read down, the rest of the
+            # closeout must not wait behind every ticker's timeout
+            await asyncio.wait_for(last_write(), ARCHIVE_CLOSE_MAX_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                                    # noqa: BLE001
+            self._err("archive", e)
+
+    def _archive_health(self) -> Optional[dict]:
+        arch = self.parts.archive
+        try:
+            return arch.health() if arch is not None else None
+        except Exception:                                         # noqa: BLE001
+            return None
 
     async def _prefetch_hours(self) -> None:
         h = self.parts.hours
@@ -1324,6 +1376,7 @@ class ListenService:
                 "x_checks": self._x_checks(),
                 "desk": self.desk_snapshot(),
                 "paper": self._paper_health(),
+                "minute_data": self._archive_health(),
                 "errors": dict(self.errors)}
 
     def _paper_health(self) -> Optional[dict]:
@@ -1696,13 +1749,20 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
     make_analyst = None
     if llm is not None and tape is not None and options is not None:
         from app.path_a.listen.analyst import AnalystDeps, DailyBudget, TickerAnalyst
+        from app.path_a.listen.trader import booking_stop
+
+        def after_cutoff(now: datetime) -> bool:
+            """No new trade can open any more today (the calendar's close − the gap)."""
+            return now >= booking_stop(now, get_settings(), hours.session_close)
+
         deps = AnalystDeps(settings=get_settings, llm=llm, tape=tape, options=options,
                            on_would_trade=trader.book if trader is not None else None,
                            store=store, grader=grader, is_regular=hours.is_regular,
                            in_session=hours.in_session,
                            in_window=lambda now: (holder["svc"].in_window(now)
                                                   if holder.get("svc") else False),
-                           flow_whys=DailyBudget(lambda: get_settings().flow_why_daily))
+                           flow_whys=DailyBudget(lambda: get_settings().flow_why_daily),
+                           after_cutoff=after_cutoff)
 
         def make_analyst(ticker: str, company: str) -> Any:
             return TickerAnalyst(ticker, company, deps)
@@ -1775,12 +1835,20 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
             ensure_analyst=ensure,
             global_handles=lambda: (_svc().targets.global_handles if _svc() else frozenset())))
 
+    archive = None
+    if tape is not None and options is not None:
+        from app.path_a.listen.minute_archive import MinuteArchive
+        archive = _try("minute archive", lambda: MinuteArchive(
+            tape, options, supabase, options_live=lambda at: hours.options_live(at, get_settings().options_open),
+            refresh=getattr(tape, "refresh_bars", None)))
+
     parts = Parts(router=router, listeners=listeners, make_analyst=make_analyst, llm=llm,
                   background=background,
                   target_sinks=[p for p in (options,) if p is not None],
                   source_map_tick=source_map_tick, summarize=summarize, stoppers=stoppers,
                   desk=desk, publisher=publisher, x_verify=x_verify, budget=budget,
-                  hours=hours, grader=grader, trader=trader, x_parent=x_parent)
+                  hours=hours, grader=grader, trader=trader, x_parent=x_parent,
+                  archive=archive)
     select_many = getattr(supabase, "select_many", None)
 
     async def fetch_settings() -> Optional[list]:

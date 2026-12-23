@@ -50,7 +50,18 @@ somehow passes its verdict while the market is shut is closed ``unconfirmed``
 ("session ended"). Old saved holds are closed by the service (``close_stale``).
 ``reset_day()`` clears everything the day built (the service's closeout).
 
-*Options items* (the reverse ear, ``listeners/options_flow``) start like tape items with
+*Volume items* (the tape ear) run **move first, reason second** (owner, 2026-12-22):
+the ``verdict`` step waits (``ok`` None, ``data.move_first``) while the stock / options
+check runs in the move's own direction. Only a move that reaches a tier (``strong`` or
+``stock_only``) has the web searched for the news behind it (``_reason``), and it counts
+only when a reason is found, points the way the stock moved and passes the same bar as
+any news (``passes``); the stock is then re-checked once, since the search took time. A
+move that does not qualify is never searched ("not searched: the move did not qualify").
+A qualifying move with no reason ends ``unconfirmed`` with ``decision.data.unexplained``.
+After the last time a trade can open today (``deps.after_cutoff`` — the trader's
+``booking_cutoff``) a volume or options item is recorded and not analysed.
+
+*Options items* (the reverse ear, ``listeners/options_flow``) start with
 a grounded ``why`` (its own small daily budget, ``flow_why_daily``); with no public
 reason — or not searched (budget / cost cap / LLM error, recorded as such) — they are
 still watched for ``confirm_window_s`` — a stock break in the flow's direction →
@@ -265,6 +276,9 @@ class AnalystDeps:
     # on_would_trade(ticker, direction, gist=, confidence=, tier=, heard_at=, item_id=)
     # → {"booked": n, "entry": $, "contract": {...}} or {"booked": 0, "reason": ...}.
     on_would_trade: Optional[Callable[..., Awaitable[dict]]] = None
+    # True once no new trade can open today (trader.booking_cutoff — the calendar's
+    # close minus the gap). After it a volume / options item is recorded, not analysed.
+    after_cutoff: Optional[Callable[[datetime], bool]] = None
 
 
 class DailyBudget:
@@ -430,8 +444,10 @@ class TickerAnalyst:
         return st
 
     def _related(self, f: FlowItem) -> list[RawItem]:
+        # (a volume move with no reason found is not news: it never fills these slots)
         out = [x.item for x in reversed(self.items)
-               if x is not f and x.day == f.day and x.outcome != "dropped"]
+               if x is not f and x.day == f.day and x.outcome != "dropped"
+               and not (x.item.platform == "tape" and x.verdict is None)]
         return out[:RELATED_MAX]
 
     async def process(self, item: RawItem) -> FlowItem:
@@ -472,9 +488,40 @@ class TickerAnalyst:
             if self.d.grader is not None and open_now:
                 self.d.grader.track(f)
             flow_lead = False
-            if item.platform in MARKET_ITEMS:
+            move_first = False
+            if item.platform in MARKET_ITEMS and self._after_cutoff(now):
+                # nothing can open any more today: recorded, no search, no watch
                 current = "verdict"
-                v = await self._why(f, now, drop=item.platform == "tape")
+                self._step(f, "verdict", False, "not searched: after the last time a "
+                           "trade can open today",
+                           {"why": True, "searched": False, "sources": [], "cutoff": True})
+                self._finish(f, "dropped")
+                await self._save(f)
+                return f
+            if item.platform == "tape":
+                # The volume watch (owner, 2026-12-22): the move has to qualify first —
+                # the free stock / options check, in the move's own direction. Only
+                # then is the web searched for the news behind it (``_reason``).
+                current = "verdict"
+                d = (item.meta or {}).get("direction")
+                if d not in ("up", "down"):
+                    self._step(f, "verdict", False, "no direction on the move",
+                               {"why": True, "searched": False, "sources": []})
+                    self._finish(f, "dropped")
+                    await self._save(f)
+                    return f
+                move_first = True
+                self._step(f, "verdict", None, "the move is checked first — a reason is "
+                           "looked up only if it qualifies",
+                           {"why": True, "searched": False, "sources": [],
+                            "move_first": True})
+                v = Verdict(relevant=True, is_new=True, direction=d, sentiment=0.0,
+                            materiality=0.0, gist=item.headline[:120],
+                            event_type="other", model="tape", tier="fake")
+                f.direction = d
+            elif item.platform in MARKET_ITEMS:
+                current = "verdict"
+                v = await self._why(f, now, drop=False)
                 if v is None and item.platform == "options":
                     d = (item.meta or {}).get("direction")
                     if d not in ("up", "down"):
@@ -495,7 +542,7 @@ class TickerAnalyst:
             await self._save(f)
             if v is None:
                 return f
-            if not flow_lead:
+            if not flow_lead and not move_first:
                 f.verdict, f.direction = v, v.direction
             if not open_now:
                 # no 1-min bars now: nothing is held overnight (owner, 2026-12-22)
@@ -511,7 +558,7 @@ class TickerAnalyst:
                 shared = getattr(self.d.options, "snapshot_shared", None)
                 pre = await (shared(self.ticker) if shared is not None
                              else self.d.options.snapshot(self.ticker))
-            self._spawn(self._confirm(f, v, pre, flow_lead=flow_lead),
+            self._spawn(self._confirm(f, v, pre, flow_lead=flow_lead, move_first=move_first),
                         f"pa.confirm.{self.ticker}")
         except asyncio.CancelledError:
             raise
@@ -642,6 +689,59 @@ class TickerAnalyst:
             line.line.materiality = v.materiality
         return v
 
+    def _after_cutoff(self, now: datetime) -> bool:
+        fn = self.d.after_cutoff
+        if fn is None:
+            return False
+        try:
+            return bool(fn(now))
+        except Exception:                                         # noqa: BLE001
+            return False
+
+    async def _reason(self, f: FlowItem, direction: str, into: Step, now: datetime,
+                      s: ListenSettings) -> tuple[Optional[Verdict], str]:
+        """The volume watch's second half: the move qualified — search the web for the
+        news behind it. The result is written into the item's waiting ``verdict`` step
+        (``into``). It counts only when a reason was found, points the way the stock
+        moved, and passes the same bar as any news (``passes``: sentiment,
+        materiality). → (verdict, "") or (None, why not)."""
+        since = (f.item.published_at or f.item.heard_at) - timedelta(minutes=TAPE_WHY_LOOKBACK_MIN)
+        res = await self.d.llm.why(self.ticker, self.company, f.item.headline, since, now)
+        st = res.step
+        reason = str(st.reason or "")
+        searched = st.ok is True or reason.startswith("no reason found") \
+            or reason.startswith("bad llm output")
+        into.at, into.cost_usd, into.latency_s = st.at, st.cost_usd, st.latency_s
+        into.data = {**(st.data or {}), "why": True, "searched": searched,
+                     "sources": list(res.sources)[:5], "move_first": True}
+        f.cost_usd += st.cost_usd or 0.0
+        v = res.verdict
+        if v is None or v.direction not in ("up", "down"):
+            detail = reason if st.ok is False and reason and not reason.startswith(
+                "no reason found") else ""
+            into.ok = False
+            into.reason = (("no reason found (could be a fund)" if searched else "not searched")
+                           + (f" — {detail}" if detail else ""))[:300]
+            into.data["fail"] = "none" if searched else "not_searched"
+            return None, ("no public reason found for the move" if searched
+                          else "the reason could not be looked up")
+        if v.direction != direction:
+            into.ok = False
+            into.reason = f"the reason found points {v.direction}, the move is {direction}: {v.gist}"[:300]
+            into.data["fail"] = "direction"
+            return None, "the reason found points the other way"
+        ok, why = passes(v, s)
+        if not ok:
+            into.ok = False
+            into.reason = f"the reason found is too weak ({why}): {v.gist}"[:300]
+            into.data["fail"] = "weak"
+            return None, "the reason found is too weak"
+        into.ok = True
+        into.reason = f"reason: {v.gist}"[:300]
+        f.verdict, f.direction = v, v.direction
+        self._add_line(f, v, now)
+        return v, ""
+
     async def _why(self, f: FlowItem, now: datetime, drop: bool = True) -> Optional[Verdict]:
         since = (f.item.published_at or f.item.heard_at) - timedelta(minutes=TAPE_WHY_LOOKBACK_MIN)
         if not drop and self.d.flow_whys is not None and not self.d.flow_whys.take(now):
@@ -751,7 +851,7 @@ class TickerAnalyst:
         return None
 
     async def _confirm(self, f: FlowItem, v: Verdict, pre: Optional[OptionSnap], *,
-                       flow_lead: bool = False) -> None:
+                       flow_lead: bool = False, move_first: bool = False) -> None:
         s = self.d.settings()
         current = "stock"
         try:
@@ -806,13 +906,66 @@ class TickerAnalyst:
                       "passes": passes[-PASSES_KEPT:]}
             if not ok_s:
                 why_s = f"{why_s} (window {window:g} s)"
-            self._step(f, "stock", ok_s, why_s, data_s)
+            st_stock = self._step(f, "stock", ok_s, why_s, data_s)
             self.story.update_momentum(bars, now, s.momentum_quiet_min)
             await self._save(f)
 
             current = "options"
             self._step(f, "options", ok_o, why_o, data_o)
             await self._save(f)
+
+            no_reason: Optional[str] = None
+            if move_first:
+                # the volume watch: the move was checked first; now the reason
+                current = "verdict"
+                wait = next((x for x in f.steps if x.name == "verdict"), None)
+                if wait is None:
+                    wait = self._step(f, "verdict", None, "", {})
+                if tier is None:
+                    wait.reason = "not searched: the move did not qualify"
+                elif self._same_move(v.direction, now, s) is not None:
+                    # already called today: no search is paid for a repeat (the
+                    # decision below links it to the earlier would-trade)
+                    wait.reason = "not searched: the same move was already called"
+                else:
+                    v2, no_reason = await self._reason(f, v.direction, wait, now, s)
+                    await self._save(f)
+                    if v2 is None:
+                        tier = None
+                    else:
+                        v = v2
+                        # The search took time: the entry test must hold NOW, on prices
+                        # read after it — the same test the tier was reached on (the
+                        # big bar for stock_only), with no window deadline.
+                        current = "stock"
+                        fresh = getattr(self.d.tape, "refresh_bars", None)
+                        reread = True
+                        if fresh is not None:
+                            try:
+                                reread = bool(await fresh(self.ticker))
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:                     # noqa: BLE001
+                                reread = False
+                        now = self.d.clock()
+                        bars = list(self.d.tape.bars(self.ticker))
+                        ok_s, why_s, d2 = stock_confirms(bars, since, v.direction,
+                                                         s.volume_surge_x, s.move_min_pct,
+                                                         min_regular=int(s.min_regular_bars))
+                        if not reread:
+                            # never judged on the bars from before the search
+                            ok_s, why_s, d2 = False, "prices could not be re-read", {}
+                        if ok_s and tier == "stock_only":
+                            ok_s, why_s, _bd = big_confirm(bars, since, v.direction, now,
+                                                           **big_kw)
+                            why_s = f"big move no longer holds: {why_s}" if not ok_s else why_s
+                        if not ok_s:
+                            tier = None
+                            no_reason = None
+                            st_stock.ok = False
+                            st_stock.reason = (f"{why_s} (re-checked after the reason "
+                                               "was found)")[:300]
+                            st_stock.data = {**st_stock.data, **d2, "rechecked": True}
 
             current = "decision"
             if tier is not None:
@@ -843,13 +996,16 @@ class TickerAnalyst:
                         await self._save(f)
                         await self._paper(f, v, tier)
             else:
-                if ok_s and contradict:
+                if no_reason:
+                    why = no_reason
+                elif ok_s and contradict:
                     why = "options contradict the stock move (checked twice)"
                 elif not ok_s:
                     why = "stock did not confirm"
                 else:
                     why = "stock confirm too small without options backing"
-                self._step(f, "decision", False, f"not confirmed: {why}", {"tier": None})
+                self._step(f, "decision", False, f"not confirmed: {why}",
+                           {"tier": None, **({"unexplained": True} if no_reason else {})})
                 self._finish(f, "unconfirmed")
             await self._save(f)
         except asyncio.CancelledError:

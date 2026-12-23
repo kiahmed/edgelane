@@ -393,7 +393,18 @@ async def test_why_not_searched_is_not_no_reason_and_flow_budget():
                      meta={"direction": "up"})
     a2, _ = make(CapLLM(), tape=FakeTape({"TSLA": bars_flat(T0, 45)}))
     f2 = await run_one(a2, tape_item)
-    assert f2.outcome == "dropped" and f2.step("verdict").reason.startswith("not searched")
+    # a volume item: the move did not qualify (flat bars) → never searched at all
+    assert f2.outcome == "unconfirmed" and f2.step("verdict").reason.startswith("not searched")
+    # … and a move that does qualify but could not be looked up is "not searched",
+    # never "no reason found"
+    from tests.path_a.listen.test_analyst import confirming_options, series_with_move
+    a4, _ = make(CapLLM(), tape=FakeTape({"TSLA": series_with_move()}),
+                 options=confirming_options())
+    f4 = await run_one(a4, tape_item)
+    v4 = f4.step("verdict")
+    assert f4.outcome == "unconfirmed" and v4.reason.startswith("not searched")
+    assert v4.data["searched"] is False and v4.data["fail"] == "not_searched"
+    assert "could not be looked up" in f4.step("decision").reason
 
     llm = FakeLLM(why=None)
     clock = Clock(HEARD)

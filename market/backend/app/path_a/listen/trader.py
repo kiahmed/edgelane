@@ -17,6 +17,12 @@ their live broker by ``simmer_live._enter`` / ``_copies`` while live orders are 
   is read as "this long before a normal 16:00 close" and taken off today's close
   (``booking_cutoff``; 12:40 on a 13:00 half day). While today's session has not been
   read from the calendar nothing is booked.
+- **The last 20 minutes** (owner, 2026-12-22): between ``booking_cutoff`` and
+  ``booking_stop`` (``paper_late_until`` 15:50 → 10 min before the close) only tier
+  ``strong`` — the stock and the options both back the call — still opens a trade;
+  after ``booking_stop`` nothing does. The contract is never same-day (below), so a
+  late trade is on the next expiry, and it is closed with everything else 5 minutes
+  before the close.
 - **Limits** (``_limit``): per user at most ``paper_max_per_ticker_day`` (2) news
   trades on one ticker a day and ``paper_max_open`` (3) open at once — one market-wide
   post can not open a trade on every name. Counted from the ledger plus memory; a
@@ -125,15 +131,9 @@ def group_key(sl: float, tp: float) -> str:
     return f"sl{sl:g}-tp{tp:g}"
 
 
-def booking_cutoff(now: datetime, s: ListenSettings,
-                   session_close: Callable[[datetime], datetime]) -> datetime:
-    """Today's last moment for a new paper trade (aware ET). The market calendar's
-    close for the day is the one source: ``paper_until`` only says how long before a
-    normal 16:00 close bookings stop (15:40 → 20 min), and that gap is taken off
-    whatever today's close is (13:00 on a half day → 12:40). Nothing is hardcoded per
-    date (owner, 2026-12-22)."""
-    close = session_close(now).astimezone(ET)
-    until = parse_hhmm(s.paper_until)
+def _before_close(close: datetime, hhmm: Any) -> datetime:
+    """``hhmm`` read as "this long before a normal 16:00 close", taken off ``close``."""
+    until = parse_hhmm(hhmm)
     if until is None:
         return close
     d = close.date()
@@ -141,10 +141,35 @@ def booking_cutoff(now: datetime, s: ListenSettings,
     return close - max(gap, timedelta(0))
 
 
+def booking_cutoff(now: datetime, s: ListenSettings,
+                   session_close: Callable[[datetime], datetime]) -> datetime:
+    """From this moment (aware ET) only the strongest calls open a paper trade. The
+    market calendar's close for the day is the one source: ``paper_until`` only says
+    how long before a normal 16:00 close that starts (15:40 → 20 min), and that gap is
+    taken off whatever today's close is (13:00 on a half day → 12:40). Nothing is
+    hardcoded per date (owner, 2026-12-22)."""
+    return _before_close(session_close(now).astimezone(ET), s.paper_until)
+
+
+def booking_stop(now: datetime, s: ListenSettings,
+                 session_close: Callable[[datetime], datetime]) -> datetime:
+    """The last moment any paper trade can open today (aware ET): ``paper_late_until``
+    (15:50 → 10 min before the close), never before ``booking_cutoff``. Everything is
+    closed 5 minutes before the close, so a trade opened here still has 5 minutes."""
+    close = session_close(now).astimezone(ET)
+    return max(_before_close(close, s.paper_late_until), booking_cutoff(now, s, session_close))
+
+
+#: The tier that may still open a trade between ``booking_cutoff`` and ``booking_stop``
+#: (owner, 2026-12-22: late breaking news with a violent move is still taken, but only
+#: a really qualifying signal): the stock AND the options both back the call.
+LATE_TIERS = frozenset({"strong"})
+
+
 def in_booking_window(now: datetime, s: ListenSettings, is_regular: Callable[[datetime], bool],
                       session_close: Callable[[datetime], datetime],
-                      day_known: Callable[[datetime], bool] = lambda now: True
-                      ) -> tuple[bool, str]:
+                      day_known: Callable[[datetime], bool] = lambda now: True,
+                      tier: Optional[str] = None) -> tuple[bool, str]:
     et = now.astimezone(ET)
     if not day_known(now):
         # the calendar has not been read for today: an early close would be missed
@@ -154,9 +179,13 @@ def in_booking_window(now: datetime, s: ListenSettings, is_regular: Callable[[da
     start = options_open_time(s.options_open)
     if et.time() < start:
         return False, f"options count from {s.options_open} ET"
+    stop = booking_stop(now, s, session_close)
+    if et >= stop:
+        return False, f"no new paper trades after {stop:%H:%M} ET"
     cut = booking_cutoff(now, s, session_close)
-    if et >= cut:
-        return False, f"no new paper trades after {cut:%H:%M} ET"
+    if et >= cut and tier not in LATE_TIERS:
+        return False, (f"late in the day ({cut:%H:%M}–{stop:%H:%M} ET) only a call the "
+                       "stock and the options both back is traded")
     return True, ""
 
 
@@ -232,7 +261,8 @@ class ListenTrader:
             open_n = None
         try:
             now = self.d.clock()
-            until = f"{booking_cutoff(now, s, self.d.session_close):%H:%M}"
+            until = (f"{booking_cutoff(now, s, self.d.session_close):%H:%M} ET, strongest "
+                     f"calls to {booking_stop(now, s, self.d.session_close):%H:%M}")
             flat = f"{self._flatten_at(now, ()).astimezone(ET):%H:%M}"
         except Exception:                                         # noqa: BLE001
             until, flat = s.paper_until, "15:55"
@@ -355,7 +385,7 @@ class ListenTrader:
         if self.d.excluded(sym):
             return self._no(f"{sym} is not listened to (excluded)")
         ok, why = in_booking_window(now, s, self.d.is_regular, self.d.session_close,
-                                    self.d.day_known)
+                                    self.d.day_known, tier)
         if not ok:
             return self._no(why)
         if not self._loaded:

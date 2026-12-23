@@ -23,7 +23,8 @@ Shape of the row (every key optional):
      "momentum_quiet_min": 10,
      "source_map_days": 7, "source_map_budget_usd": 0.75, "tape_slow_poll_s": 120,
      "listen_start": "07:00", "listen_end": "16:00",
-     "paper": true, "paper_until": "15:40", "paper_max_spread_pct": 15,
+     "paper": true, "paper_until": "15:40", "paper_late_until": "15:50",
+     "paper_max_spread_pct": 15,
      "paper_min_mid": 0.2, "paper_mark_s": 30, "paper_sl_default_pct": 25,
      "paper_tp_default_pct": 40, "paper_max_per_ticker_day": 2, "paper_max_open": 3,
      "exclude": ["XOM"],     # legacy, read only — the page writes its own row,
@@ -178,6 +179,10 @@ class ListenSettings:
     # 5 min before the close.
     paper: bool = True
     paper_until: str = "15:40"
+    # The last 20 minutes (owner, 2026-12-22): from paper_until to paper_late_until only
+    # the strongest calls (stock and options both back it) still open a trade. Read as
+    # a gap before a normal 16:00 close too (15:50 → 10 min before the day's close).
+    paper_late_until: str = "15:50"
     paper_max_spread_pct: float = 15.0          # the entry contract's (ask − bid) / mid, %
     paper_min_mid: float = 0.20                 # $ per share
     paper_mark_s: float = 30.0                  # open positions re-marked this often
@@ -343,6 +348,7 @@ OPTIONS_OPEN_RANGE = ("09:30", "11:00")
 LISTEN_START_RANGE = ("04:00", "15:00")
 LISTEN_END_RANGE = ("09:30", "20:00")
 PAPER_UNTIL_RANGE = ("09:40", "15:50")
+PAPER_LATE_RANGE = ("09:40", "15:54")      # never inside the last 5 min (the day's close-out)
 MAX_EXCLUDE = 200
 
 
@@ -450,6 +456,8 @@ def parse(raw: Any) -> tuple[ListenSettings, list[str]]:
                 vals[k] = False
         elif k == "paper_until":
             vals[k] = _hhmm(k, v, PAPER_UNTIL_RANGE, DEFAULTS.paper_until, warn)
+        elif k == "paper_late_until":
+            vals[k] = _hhmm(k, v, PAPER_LATE_RANGE, DEFAULTS.paper_late_until, warn)
         elif k in _RANGES:
             vals[k] = _num(k, v, getattr(DEFAULTS, k), _RANGES[k], warn)
         elif k == "llm":

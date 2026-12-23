@@ -339,8 +339,10 @@
 		News trades (from Dec 22, 2026): when breaking news on a watchlist ticker is confirmed by the stock
 		(and usually its options), one contract of a call (up) or put (down) is bought at the ask, at the
 		nearest expiration that isn't same-day and the near-the-money strike with the tightest spread
-		(9:33 AM–3:40 PM ET). It is sold at your stop loss or take profit (Brokerage settings; 25% / 40% of
-		the premium by default), or at 3:55 PM ET at the latest — never held overnight. Return is the P&amp;L
+		(from 9:33 AM ET until 20 minutes before the close; only the strongest calls in the 10 minutes
+		after that). It is sold at your stop loss or take profit (Brokerage settings; 25% / 40% of the
+		premium by default), or 5 minutes before the close at the latest (3:55 PM ET on a normal day) —
+		never held overnight. Return is the P&amp;L
 		over the premium paid (a credit spread's max loss).
 	</p>
 	</details>

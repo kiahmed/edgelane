@@ -1,0 +1,288 @@
+"""The minute archive (migration 0061): the day's 1-min bars and option snapshots per
+ticker, from memory only, merged across restarts, rolled off after 90 days."""
+from __future__ import annotations
+
+from datetime import date, timedelta
+from pathlib import Path
+
+from app.path_a.listen.minute_archive import (
+    MinuteArchive, TABLE, merge_options, pack_bars, pack_snap)
+from app.path_a.listen.ports import OptionLeg, OptionSnap
+from tests.path_a.listen.fakes_analyst import FakeTape, bar, bars_flat, et
+
+DAY = date(2026, 12, 22)
+T0 = et(2026, 12, 22, 9, 30)
+
+
+def snap(at, spot=100.0, sym="TSLA"):
+    calls = tuple(OptionLeg(k, 2.0, 2.2, 50, f"{sym}C{k}", 300) for k in range(94, 107))
+    puts = tuple(OptionLeg(k, 1.0, 1.1, 40, f"{sym}P{k}", 200) for k in range(94, 107))
+    return OptionSnap(sym, at, spot, "2026-12-24", calls, puts)
+
+
+class Opts:
+    def __init__(self):
+        self.now: dict[str, OptionSnap] = {}
+
+    def latest(self, ticker):
+        return self.now.get(ticker)
+
+
+class DB:
+    def __init__(self):
+        self.rows: dict[tuple, dict] = {}
+        self.fail_read = self.fail_write = False
+        self.reads = self.writes = 0
+        self.deleted: list[dict] = []
+
+    async def select_many(self, table, select="*", filters=None, **kw):
+        assert table == TABLE
+        self.reads += 1
+        if self.fail_read:
+            return None
+        k = (filters["ticker"][3:], filters["day"][3:])
+        return [dict(self.rows[k])] if k in self.rows else []
+
+    async def upsert_row(self, table, row, on_conflict):
+        assert table == TABLE and on_conflict == "ticker,day"
+        self.writes += 1
+        if self.fail_write:
+            return False
+        k = (row["ticker"], row["day"])
+        self.rows[k] = {**self.rows.get(k, {}), **row}
+        return True
+
+    async def delete_rows(self, table, filters):
+        self.deleted.append(filters)
+        return True
+
+
+class Mono:
+    t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def archive(bars=None, **kw):
+    tape = FakeTape({"TSLA": bars if bars is not None else bars_flat(T0, 5)})
+    opts, db, mono = Opts(), DB(), Mono()
+    live = lambda at: at.astimezone(T0.tzinfo).time() >= et(2026, 12, 22, 9, 33).time()  # noqa: E731
+    return MinuteArchive(tape, opts, db, options_live=live, monotonic=mono, **kw), tape, opts, db, mono
+
+
+def test_pack_bars_and_snapshot():
+    bs = bars_flat(T0 - timedelta(days=1), 2) + [bar(T0, 100.12345, 1500, high=100.5, low=99.9)]
+    assert pack_bars(bs, DAY) == [[570, 100.1235, 100.5, 99.9, 100.1235, 1500]]
+    p = pack_snap(snap(et(2026, 12, 22, 10, 0, 5), spot=100.4))
+    assert p["t"] == "10:00:05" and p["s"] == 100.4 and p["e"] == "2026-12-24"
+    assert [c[0] for c in p["c"]] == [98, 99, 100, 101, 102, 103]       # 3 each side of 100.4
+    assert p["c"][0] == [98.0, 2.0, 2.2, 50, 300] and len(p["p"]) == 6
+    assert merge_options([{"t": "10:10:00", "s": 1}, "junk"], [{"t": "10:00:00"}, {"t": "10:10:00", "s": 2}]) \
+        == [{"t": "10:00:00"}, {"t": "10:10:00", "s": 2}]
+
+
+async def test_flush_writes_one_row_per_ticker_and_throttles():
+    a, tape, opts, db, mono = archive()
+    opts.now["TSLA"] = snap(et(2026, 12, 22, 9, 31))                    # before 09:33: skipped
+    assert a.collect(["TSLA"]) == 0
+    opts.now["TSLA"] = snap(et(2026, 12, 22, 9, 40))
+    assert a.collect(["TSLA"]) == 1 and a.collect(["TSLA"]) == 0        # the same one: once
+    now = et(2026, 12, 22, 9, 41)
+    assert await a.flush(["TSLA", "tsla", "NVDA"], now) == 1            # NVDA: nothing to save
+    row = db.rows[("TSLA", "2026-12-22")]
+    assert row["bars_n"] == 5 and row["options_n"] == 1 and row["bars"][0][0] == 570
+    assert await a.flush(["TSLA"], now) == 0                            # inside 15 min
+    mono.t = 901
+    tape.set("TSLA", bars_flat(T0, 20))
+    opts.now["TSLA"] = snap(et(2026, 12, 22, 9, 50))
+    assert await a.flush(["TSLA"], now) == 1
+    row = db.rows[("TSLA", "2026-12-22")]
+    assert row["bars_n"] == 20 and [o["t"] for o in row["options"]] == ["09:40:00", "09:50:00"]
+    assert db.reads == 1                                                # merged once a day
+    assert await a.flush(["TSLA"], now, force=True) == 1                # the closeout's write
+    assert a.health()["rows_saved"] == 3
+
+
+async def test_a_restart_never_shortens_a_saved_row():
+    a, tape, opts, db, mono = archive(bars=bars_flat(T0, 3))
+    db.rows[("TSLA", "2026-12-22")] = {
+        "ticker": "TSLA", "day": "2026-12-22", "bars": [[570 + i, 1, 1, 1, 1, 9] for i in range(40)],
+        "bars_n": 40, "options": [{"t": "09:40:00", "s": 99.0}], "options_n": 1}
+    opts.now["TSLA"] = snap(et(2026, 12, 22, 10, 30))
+    assert await a.flush(["TSLA"], et(2026, 12, 22, 10, 31)) == 1
+    row = db.rows[("TSLA", "2026-12-22")]
+    assert row["bars_n"] == 40 and len(row["bars"]) == 40               # the longer one stays
+    assert [o["t"] for o in row["options"]] == ["09:40:00", "10:30:00"]
+    tape.set("TSLA", bars_flat(T0, 61))                                 # the tape caught up
+    assert await a.flush(["TSLA"], et(2026, 12, 22, 10, 46), force=True) == 1
+    assert db.rows[("TSLA", "2026-12-22")]["bars_n"] == 61
+
+
+async def test_failed_read_or_write_is_retried_and_never_raises():
+    a, tape, opts, db, mono = archive()
+    db.fail_read = True
+    assert await a.flush(["TSLA"], et(2026, 12, 22, 10, 0)) == 0 and db.writes == 0
+    db.fail_read, db.fail_write = False, True
+    assert await a.flush(["TSLA"], et(2026, 12, 22, 10, 0), force=True) == 0
+    db.fail_write = False
+    assert await a.flush(["TSLA"], et(2026, 12, 22, 10, 0), force=True) == 1
+    assert a.health()["errors"] == 2 and db.reads == 2
+
+    class Boom:
+        def bars(self, t):
+            raise RuntimeError("x")
+    a._tape = Boom()
+    assert await a.flush(["TSLA"], et(2026, 12, 22, 10, 0), force=True) == 0
+
+
+async def test_roll_off_once_a_day_at_90_days():
+    a, _, _, db, _ = archive()
+    assert await a.roll_off(et(2026, 12, 22, 16, 25)) is True
+    assert db.deleted == [{"day": "lt.2026-09-23"}]
+    assert await a.roll_off(et(2026, 12, 22, 16, 40)) is None
+    assert await a.roll_off(et(2026, 12, 23, 16, 25)) is True and len(db.deleted) == 2
+    short, _, _, db2, _ = archive(keep_days=1)                          # never under a week
+    await short.roll_off(et(2026, 12, 22, 16, 25))
+    assert db2.deleted == [{"day": "lt.2026-12-15"}]
+
+
+async def test_yesterdays_memory_is_dropped_after_the_day_changes():
+    a, tape, opts, db, mono = archive()
+    opts.now["TSLA"] = snap(et(2026, 12, 22, 10, 0))
+    await a.flush(["TSLA"], et(2026, 12, 22, 10, 1))
+    tape.set("TSLA", [bar(et(2026, 12, 23, 9, 30), 101, 10)])
+    await a.flush(["TSLA"], et(2026, 12, 23, 9, 31), force=True)
+    assert a.health()["option_snapshots_held"] == 0
+    assert db.rows[("TSLA", "2026-12-23")]["bars_n"] == 1
+    assert db.rows[("TSLA", "2026-12-22")]["options_n"] == 1            # untouched
+
+
+def test_migration_0061_is_additive_and_locked_down():
+    sql = (Path(__file__).resolve().parents[5] / "supabase/migrations/0061_minute_data.sql").read_text()
+    low = sql.lower()
+    assert "create table if not exists public.pa_minute_data" in low
+    assert "primary key (ticker, day)" in low and "enable row level security" in low
+    assert "revoke all on table public.pa_minute_data from public, anon, authenticated" in low
+    assert "drop table" not in low and "alter table public.simmer" not in low
+    assert "user_id" not in low
+
+
+async def test_the_closeouts_write_reads_the_last_bars_once_more():
+    a, tape, opts, db, mono = archive(bars=bars_flat(T0, 388))
+    seen = []
+
+    async def refresh(sym):
+        seen.append(sym)
+        if sym == "NVDA":
+            raise RuntimeError("down")                                  # still writes what it has
+        tape.set(sym, bars_flat(T0, 390))
+    a._refresh = refresh
+    tape.set("NVDA", bars_flat(T0, 100))
+    assert await a.flush(["TSLA", "NVDA"], et(2026, 12, 22, 10, 0)) == 2 and seen == []
+    assert await a.flush(["TSLA", "NVDA"], et(2026, 12, 22, 16, 25), force=True, complete=True) == 2
+    assert seen == ["NVDA", "TSLA"]
+    assert db.rows[("TSLA", "2026-12-22")]["bars_n"] == 390
+    assert db.rows[("NVDA", "2026-12-22")]["bars_n"] == 100
+
+
+async def test_service_drives_the_archive():
+    import asyncio
+    from tests.path_a.listen.test_desk import svc
+
+    class Arch:
+        def __init__(self):
+            self.collected, self.flushed, self.rolled, self.is_due = [], [], 0, True
+
+        def collect(self, syms, now=None):
+            self.collected.append(list(syms))
+
+        def due(self):
+            return self.is_due
+
+        async def flush(self, syms, now=None, **kw):
+            self.flushed.append((list(syms), kw))
+            self.is_due = False
+            return len(syms)
+
+        async def roll_off(self, now=None):
+            self.rolled += 1
+            return True
+
+        def health(self):
+            return {"state": "on"}
+
+    sv, _, _, _ = svc(watch=("TSLA", "NVDA"))
+    arch = sv.parts.archive = Arch()
+    await sv.step()
+    await asyncio.sleep(0)
+    assert arch.collected[-1] == ["NVDA", "TSLA"]
+    assert arch.flushed == [(["NVDA", "TSLA"], {})]
+    await sv.step()                                           # not due: collected, not written
+    await asyncio.sleep(0)
+    assert len(arch.collected) == 2 and len(arch.flushed) == 1
+    assert sv.snapshot()["minute_data"] == {"state": "on"}
+    await sv._archive_close(DAY)                              # the closeout's last write
+    assert arch.flushed[-1][1] == {"force": True, "day": DAY, "complete": True}
+    assert arch.rolled == 1
+
+    class Bad(Arch):
+        def collect(self, syms, now=None):
+            raise RuntimeError("x")
+
+        async def flush(self, *a, **k):
+            raise RuntimeError("y")
+    sv.parts.archive = Bad()
+    await sv.step()                                           # never breaks the loop
+    await sv._archive_close(DAY)
+    await sv.shutdown()
+
+
+def test_build_wires_the_archive_and_latest_snapshot():
+    from app.path_a.listen.market import OptionsWatch
+    import inspect
+    assert "latest" in dir(OptionsWatch)
+    src = inspect.getsource(__import__("app.path_a.listen.service", fromlist=["x"]).build_listen)
+    assert "MinuteArchive(" in src and "archive=archive" in src
+
+
+async def test_a_snapshot_collected_during_the_first_read_is_kept():
+    """Review batch 15, LOW 2."""
+    a, tape, opts, db, mono = archive()
+    real = db.select_many
+
+    async def slow_read(*args, **kw):
+        opts.now["TSLA"] = snap(et(2026, 12, 22, 10, 5))
+        a.collect(["TSLA"])                                   # arrives while the read waits
+        return await real(*args, **kw)
+    db.select_many = slow_read
+    assert await a.flush(["TSLA"], et(2026, 12, 22, 10, 6)) == 1
+    assert [o["t"] for o in db.rows[("TSLA", "2026-12-22")]["options"]] == ["10:05:00"]
+    assert a.health()["option_snapshots_held"] == 1
+
+
+async def test_the_closeouts_last_write_runs_once_and_is_bounded(monkeypatch):
+    import asyncio
+    from app.path_a.listen import service as SV
+    from tests.path_a.listen.test_desk import svc
+
+    class Slow:
+        def __init__(self):
+            self.calls = 0
+
+        async def flush(self, *a, **k):
+            self.calls += 1
+            await asyncio.sleep(5)
+
+        async def roll_off(self, now=None):
+            return True
+    monkeypatch.setattr(SV, "ARCHIVE_CLOSE_MAX_S", 0.05)
+    sv, _, _, _ = svc()
+    arch = sv.parts.archive = Slow()
+    await sv._archive_close(DAY)                              # cut off, never raises
+    assert arch.calls == 1 and sv.errors.get("archive")
+    await sv._archive_close(DAY)                              # the same day: not again
+    assert arch.calls == 1
+    await sv._archive_close(DAY + timedelta(days=1))
+    assert arch.calls == 2
+    await sv.shutdown()

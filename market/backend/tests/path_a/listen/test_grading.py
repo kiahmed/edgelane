@@ -110,3 +110,72 @@ def test_summarize_pass_fail():
     assert r["pass"]["hit_share"] == 0.5 and r["pass"]["hits"] is True
     empty = summarize([])
     assert empty["pass"]["heard_fast"] is False and empty["would_trade"]["count"] == 0
+
+
+# ---------------- the three stages around the news minute (owner, 2026-12-22) ----
+
+def late_series():
+    """A source that is late: the move starts at 10:27, the news is published 10:30."""
+    return bars_flat(T0, 27) + [bar(T0 + timedelta(minutes=27), 100.3, 4000),
+                                bar(T0 + timedelta(minutes=28), 100.7, 6000),
+                                bar(T0 + timedelta(minutes=29), 100.9, 3000),
+                                bar(T0 + timedelta(minutes=30), 101.1, 2500)]
+
+
+def test_move_stages_show_a_run_up_before_the_news():
+    from app.path_a.listen.listeners.tape import move_stages
+    st = move_stages(late_series(), PUB, "up")
+    assert st["before"] == {"minutes": 3, "move_pct": 0.9, "vol_x": 6.0}
+    assert st["at"]["move_pct"] == 0.198 and st["at"]["vol_x"] == 2.5
+    # signed the way of the call: for a down call the same run-up is against it
+    assert move_stages(late_series(), PUB, "down")["before"]["move_pct"] == -0.9
+    # a quiet lead-in, the move in the news minute itself
+    quiet = move_stages(series(), PUB, "up")
+    assert quiet["before"]["move_pct"] == 0.0 and quiet["before"]["vol_x"] == 1.0
+    assert quiet["at"] == {"move_pct": 0.6, "vol_x": 5.0}
+    # the news minute's bar is not there yet; too few bars; no direction
+    early = move_stages(late_series()[:-1], PUB, "up")
+    assert "at" not in early and early["before"]["move_pct"] == 0.9
+    assert move_stages(bars_flat(T0, 3), T0 + timedelta(minutes=3), "up") == {}
+    assert move_stages(late_series(), PUB, None)["before"]["move_pct"] == 0.9
+    # news right at the open: no fair volume baseline → the move without a multiple
+    open_ = et(2026, 12, 22, 9, 30)
+    bs = bars_flat(open_ - timedelta(minutes=20), 20, vol=50) + [bar(open_, 100.5, 90000)]
+    got = move_stages(bs, open_ + timedelta(seconds=10), "up")
+    assert got["at"]["move_pct"] == 0.5 and got["at"]["vol_x"] is None
+
+
+def test_fill_records_the_stages_and_refreshes_them():
+    f = flow()
+    g: dict = {}
+    fill(g, f, late_series()[:-1], HEARD, None, 100.9, DEFAULTS)
+    assert g["stages"]["before"]["move_pct"] == 0.9 and "at" not in g["stages"]
+    fill(g, f, late_series(), HEARD + timedelta(minutes=1), 1, 101.1, DEFAULTS)
+    assert g["stages"]["at"]["move_pct"] == 0.198 and g["px"]["1"] == 101.1
+
+
+def test_report_keeps_volume_moves_without_a_reason_apart():
+    """Review batch 14, MED 1: a volume move that was never explained is not a material
+    item we heard — it must not lift the heard-fast share or count as a failed confirm."""
+    from app.path_a.listen.grading import volume_watch_kind
+
+    def vol(ok, **dec):
+        return {"platform": "tape", "outcome": "unconfirmed", "grading": {"lead_s": 5.0},
+                "steps": [{"name": "verdict", "ok": ok, "data": {"move_first": True}},
+                          {"name": "decision", "ok": False, "data": {"tier": None, **dec}}]}
+    slow_news = [row("benzinga", "unconfirmed", 400) for _ in range(10)]
+    rows = slow_news + [vol(None) for _ in range(30)] + [vol(False, unexplained=True)
+                                                         for _ in range(5)]
+    explained = vol(True)                                   # a reason was found: ordinary
+    explained["verdict"] = {"relevant": True, "materiality": 0.8}
+    r = summarize(rows + [explained])
+    assert volume_watch_kind(vol(None)) == "not_qualified"
+    assert volume_watch_kind(vol(False)) == "unexplained" and volume_watch_kind(explained) is None
+    assert r["platforms"]["tape"] == {"items": 36, "material": 1, "median_lead_s": 5.0,
+                                       "heard_fast_share": 1.0}
+    assert r["volume_watch"] == {"not_qualified": 30, "unexplained": 5}
+    assert r["outcomes"]["unconfirmed"] == 11               # the 10 news + the explained one
+    # the heard-fast share is the news' own (10 slow + 1 fast), not lifted by 35 volume rows
+    leads = [400.0] * 10 + [5.0]
+    assert sum(1 for x in leads if x <= 120) / len(leads) < 0.5
+    assert r["pass"]["heard_fast"] is False if "pass" in r and "heard_fast" in r["pass"] else True

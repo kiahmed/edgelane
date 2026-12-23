@@ -408,3 +408,73 @@ def test_booking_goes_to_not_booked_after_a_few_minutes():
     assert old["state"] == "passed" and old["why"] == "No paper trade: not booked."
     assert pp.summary(pp.build_path(row, "NVDA", None, paper_on=True,
                                     now=at + timedelta(hours=3)), row)["tone"] == "confirmed"
+
+
+# ------------------------- the volume watch: move first, reason second --
+
+def _vol(outcome, verdict_step, *more, **kw):
+    return {"id": "t9", "ticker": "NVDA", "day": DAY.isoformat(), "platform": "tape",
+            "headline": "NVDA +1.0% on 4.0× volume", "heard_at": HEARD, "published_at": HEARD,
+            "outcome": outcome, "direction": "up",
+            "steps": [st("filter", True, "fresh", {"age_min": 0.1}), verdict_step, *more], **kw}
+
+
+STOCK_OK = st("stock", True, "volume 4.0×, move +1.00%", {"move_pct": 1.0, "surge_x": 4.0})
+OPT_OK = st("options", True, "calls +30%", {"side": "calls", "mid_change_pct": 30.0})
+
+
+def test_volume_item_path_move_first():
+    wait = st("verdict", None, "the move is checked first", {"move_first": True, "searched": False})
+    # still being checked: the reason waits, the stock is the live step
+    p = {n["key"]: n for n in pp.build_path(_vol("pending", wait), "NVDA")}
+    assert p["relevant"]["state"] == "neutral" and p["relevant"]["value"] == "move first"
+    assert p["stock"]["state"] == "checking"
+    # the move did not qualify: stops at the stock, nothing was looked up
+    flat = st("stock", False, "move +0.10% not ≥ 0.4% up (window 300 s)", {"move_pct": 0.1})
+    row = _vol("unconfirmed", st("verdict", None, "not searched: the move did not qualify",
+                                 {"move_first": True, "searched": False}),
+               flat, st("options", None, "not read yet (stock not confirmed)"),
+               st("decision", False, "not confirmed: stock did not confirm", {"tier": None}))
+    path = pp.build_path(row, "NVDA")
+    p = {n["key"]: n for n in path}
+    assert p["relevant"]["state"] == "neutral" and p["stock"]["state"] == "stopped"
+    assert pp.summary(path, row)["at"] == "Stock"
+
+
+def test_volume_item_stopped_at_the_reason_keeps_the_checks_it_passed():
+    for fail, value in (("none", "no reason"), ("direction", "other way")):
+        row = _vol("unconfirmed",
+                   st("verdict", False, "internal words 0.6", {"move_first": True,
+                                                                "searched": True, "fail": fail}),
+                   STOCK_OK, OPT_OK,
+                   st("decision", False, "not confirmed: no public reason found for the move",
+                      {"tier": None, "unexplained": True}))
+        path = pp.build_path(row, "NVDA")
+        p = {n["key"]: n for n in path}
+        assert p["relevant"]["state"] == "stopped" and p["relevant"]["value"] == value
+        assert p["stock"]["state"] == "passed" and p["options"]["state"] == "passed"
+        assert p["trade"]["state"] == "not_reached"
+        assert "0.6" not in str(path) and "internal" not in str(path)
+    weak = _vol("unconfirmed",
+                st("verdict", False, "too weak (sentiment +0.30 weaker than ±0.6)",
+                   {"move_first": True, "searched": True, "fail": "weak"}),
+                STOCK_OK, OPT_OK, st("decision", False, "not confirmed: the reason found is too weak"))
+    p = {n["key"]: n for n in pp.build_path(weak, "NVDA")}
+    assert p["relevant"]["state"] == "passed" and p["material"]["state"] == "stopped"
+    assert p["stock"]["state"] == "passed" and "0.6" not in str(p)
+
+
+def test_volume_item_after_the_cutoff_reads_too_late():
+    row = _vol("dropped", st("verdict", False, "not searched: after the last time a trade "
+                             "can open today", {"searched": False, "cutoff": True}))
+    p = {n["key"]: n for n in pp.build_path(row, "NVDA")}
+    assert p["relevant"]["state"] == "stopped" and p["relevant"]["value"] == "too late"
+    assert p["stock"]["state"] == "not_reached"
+
+
+def test_volume_item_that_crashed_is_not_called_no_reason():
+    row = _vol("error", st("verdict", None, "the move is checked first", {"move_first": True}),
+               STOCK_OK, OPT_OK, st("verdict", False, "RuntimeError: boom"))
+    p = {n["key"]: n for n in pp.build_path(row, "NVDA")}
+    assert p["relevant"]["state"] == "stopped" and p["relevant"]["value"] == "error"
+    assert "failed" in p["relevant"]["why"] and "No public reason" not in str(p)

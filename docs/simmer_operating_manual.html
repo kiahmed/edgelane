@@ -417,7 +417,7 @@
       <tr><td><strong>Benzinga</strong></td><td>Benzinga headlines for watched tickers, through Alpaca's free news stream.</td></tr>
       <tr><td><strong>SEC 8-K</strong></td><td>8-K / 6-K filings from EDGAR.</td></tr>
       <tr><td><strong>Wires</strong></td><td>Company press releases (PR Newswire, Business Wire).</td></tr>
-      <tr><td><strong>Tape</strong></td><td>1-minute price and volume. A sudden spike with no headline yet still becomes an item. Names with a live story, RQ names and desk names are polled every 60&nbsp;s, the rest every 120&nbsp;s.</td></tr>
+      <tr><td><strong>Tape</strong></td><td>1-minute price and volume. A sudden spike with no headline yet still becomes an item: the move is checked first (code only), and only a move that qualifies has the web searched for the news behind it. No reason found, a reason pointing the other way, or a weak one means no trade. Spikes after the last time a trade can open are recorded only. Names with a live story, RQ names and desk names are polled every 60&nbsp;s, the rest every 120&nbsp;s.</td></tr>
       <tr><td><strong>Options flow</strong></td><td>Unusual options buying while the stock is still flat (09:33–16:00).</td></tr>
       <tr><td><strong>LLM</strong></td><td>Not a source: the models that read the items. Its number is model calls today.</td></tr>
     </table>
@@ -517,11 +517,21 @@
     <table>
       <tr><th>Rule</th><th>What it does</th></tr>
       <tr><td>When</td><td>A <code>would trade</code> heard from 09:33&nbsp;ET until 20 minutes before the market close books one trade for every user watching the ticker (paper on). The close comes from the market calendar: 15:40 on a normal day, 12:40 when the market closes at 13:00. If the calendar could not be read, nothing is booked.</td></tr>
+      <tr><td>Last 20 minutes</td><td>From 20 to 10 minutes before the close only the strongest calls still trade: the stock <em>and</em> the options must both back the call. In the last 10 minutes nothing opens. A late trade is never on a same-day expiry, and it is closed with everything else 5 minutes before the close. Setting <code>paper_late_until</code> (15:50).</td></tr>
       <tr><td>Contract</td><td>A long call (up) or put (down) on the nearest expiry that isn't same-day. Of the 3 strikes nearest the price, the tightest spread with mid ≥ $0.20, some volume or open interest, and spread ≤ 15% of mid.</td></tr>
       <tr><td>Entry</td><td>1 contract at the <strong>ask</strong>.</td></tr>
       <tr><td>Exit</td><td>Your stop loss / take profit (% of the premium paid, marked on the bid every 30&nbsp;s), or 5 minutes before the close (<strong>15:55</strong>; 12:55 on a 13:00 close). Defaults <strong>25% / 40%</strong>; set "News trades: stop loss % / take profit %" under <strong>Performance → Brokerage</strong>.</td></tr>
       <tr><td>Limits</td><td>Per user: one open news trade per ticker, at most 2 news trades on one ticker a day, and at most 3 news trades open at once (settings <code>paper_max_per_ticker_day</code>, <code>paper_max_open</code>). A refusal shows on the item's paper step.</td></tr>
       <tr><td>Live copy</td><td>Only if <strong>RQ tickers only</strong> is <em>off</em> on the Brokerage tab. On (the default), live copies only overnight credit spreads.</td></tr>
+    </table>
+
+    <h3 id="listen-kept">What is kept for later analysis</h3>
+    <table>
+      <tr><th>What</th><th>Detail</th></tr>
+      <tr><td>Per news item</td><td>The checks at decision time, and three stages of the move: the 3 minutes <em>before</em> the news minute (move and volume multiple), the news minute itself, and the price at +1, 3, 5, 10, 15 and 20 minutes <em>after</em>. This shows how much of a move was already done when we heard it.</td></tr>
+      <tr><td>Per ticker per day</td><td>Every 1-minute price and volume bar, and the near-the-money option prices each time the engine reads them (about every 10 minutes, more often around news; from 09:33&nbsp;ET). Table <code>pa_minute_data</code>.</td></tr>
+      <tr><td>Per paper trade</td><td>The option price every 30&nbsp;s while the trade is open.</td></tr>
+      <tr><td>How long</td><td>Minute data: 90 days, then deleted automatically. Written every 15 minutes and at the day's close.</td></tr>
     </table>
 
     <h3 id="listen-llm">Models &amp; costs</h3>

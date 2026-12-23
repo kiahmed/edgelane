@@ -60,6 +60,7 @@ FetchBars = Callable[[str, date], Awaitable[list[Bar]]]
 REG_OPEN_T = time(9, 30)
 REG_CLOSE_T = time(16, 0)
 MIN_REGULAR_BARS = 5               # from 09:30 a baseline needs this many regular bars
+PRE_STAGE_BARS = 3                 # move_stages: the minutes before the news minute
 HOLD_BARS = 2                      # a stock_only move must still hold on a second bar
 
 
@@ -131,6 +132,46 @@ def detect_surge(bars: Sequence[Bar], surge_x: float, move_min_pct: float) -> Op
         return None
     return {"direction": "up" if ret > 0 else "down", "ret_pct": round(ret, 3),
             "rel_volume": round(rel, 2), "bar": last, "move_from": bars[-MOVE_BARS].ts}
+
+
+def move_stages(bars: Sequence[Bar], since: datetime, direction: Optional[str], *,
+                min_regular: int = MIN_REGULAR_BARS) -> dict:
+    """Record only (owner, 2026-12-22): how much of a move was already there when the
+    news came out — a source can be late, and then part of the move sits before it.
+    Two stages around the news minute (the minute containing ``since``); the third,
+    the minutes after, is the grader's follow-ups:
+
+    - ``before``: the ``PRE_STAGE_BARS`` (3) minutes before the news minute — the move
+      from the close before them to the last close before the news minute, and their
+      biggest 1-min volume vs the baseline before them;
+    - ``at``: the news minute's own bar — its close vs the last close before it, and
+      its volume vs the baseline before it (absent until that bar exists).
+
+    Moves are in percent, signed so that positive = the way of ``direction`` (up when
+    there is none). ``vol_x`` is None without a fair baseline. {} with too few bars."""
+    floor = since.replace(second=0, microsecond=0)
+    pre = [b for b in bars if b.ts < floor]
+    if len(pre) < PRE_STAGE_BARS + 1:
+        return {}
+    k = -1.0 if direction == "down" else 1.0
+    run, earlier = pre[-PRE_STAGE_BARS:], pre[:-PRE_STAGE_BARS]
+    ref3, ref = earlier[-1].close, pre[-1].close
+    if ref3 <= 0 or ref <= 0:
+        return {}
+
+    def vol_x(volume: float, before: Sequence[Bar], bar: Bar) -> Optional[float]:
+        base, _ = session_baseline(before, is_regular_bar(bar), bar.ts, min_regular)
+        return round(volume / max(base, 1.0), 2) if base is not None else None
+
+    top = max(run, key=lambda b: b.volume)
+    out: dict = {"before": {"minutes": PRE_STAGE_BARS,
+                            "move_pct": round(k * (ref / ref3 - 1.0) * 100.0, 3),
+                            "vol_x": vol_x(top.volume, earlier, run[0])}}
+    at = next((b for b in bars if b.ts == floor), None)
+    if at is not None:
+        out["at"] = {"move_pct": round(k * (at.close / ref - 1.0) * 100.0, 3),
+                     "vol_x": vol_x(at.volume, pre, at)}
+    return out
 
 
 def stock_confirms(bars: Sequence[Bar], since: datetime, direction: Optional[str],

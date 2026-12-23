@@ -861,9 +861,23 @@ and X pushes each matching post down it within seconds. This is not polling.
 6. **Trade.** A debit trade in each watching user's paper account. It exits on that user's
    SL/TP, or at 15:55.
 
-Tape-only path (the tape moves with no item):
-- The paid LLM runs a grounded "why?" search.
-- If it finds no reason, there is **no trade** (it could be a fund buying).
+Tape-only path — the volume watch (the tape moves with no item). **Move first, reason
+second** (owner, 2026-12-22):
+- The stock / options check runs first, in the move's own direction. It is code only, no
+  model call. A move that reaches no tier ends `unconfirmed` and is never searched
+  (`verdict`: "not searched: the move did not qualify").
+- Only a move that reaches a tier (`strong` or `stock_only`) gets the grounded "why?"
+  search. It counts only if a reason is found, it points the way the stock moved, and it
+  passes the same sentiment / materiality bar as any news. The stock is then re-checked
+  once on prices read after the search (`tape.refresh_bars`), against the same test the
+  tier was reached on — the big bar for `stock_only` — because the search took time.
+- A move already called today (`same_move_min`) is not searched again.
+- No reason found → **no trade** (it could be a fund buying): `unconfirmed`, with
+  `decision.data.unexplained` so these cases can be counted later.
+- After the last time a trade can open today (`booking_stop`, §18.16: 10 minutes before
+  the close) a volume or options item is recorded and not analysed.
+- Volume *tracking* itself — the baseline, the surge multiple, the move — is unchanged and
+  never sent to a model.
 
 **Confirm gate — early fire and tiers (owner, 2026-12-22).** Options are not a hard gate:
 volume often leads, and waiting for the chain can be too late.
@@ -1370,6 +1384,16 @@ an early close would be missed. The end-of-day close of open positions is 5 minu
 the calendar's close, or before the earlier close a position was booked with
 (`_flatten_at`).
 
+*The last 20 minutes* (owner, 2026-12-22: breaking news with a violent move near the close
+is still taken, but only a really qualifying signal). Between the cut-off and
+`booking_stop` (`paper_late_until` 15:50, read the same way: 10 minutes before the day's
+close) only tier `strong` — the stock **and** the options both back the call — still opens
+a trade (`trader.LATE_TIERS`). After `booking_stop` nothing opens. The contract rule is
+unchanged and already covers it: the nearest expiration with at least one day to go, never
+same-day, so a late trade is on the next expiry. The 5-minutes-before-close close-out is
+unchanged, so a late trade has at least 5 minutes. Volume and options items are analysed
+until `booking_stop` (`AnalystDeps.after_cutoff`).
+
 *Trade limits, per user* (review 2026-12-22; `ListenTrader._limit`): at most
 `paper_max_per_ticker_day` (2) news trades on one ticker per ET day, and at most
 `paper_max_open` (3) news trades open at once — so a choppy name is not re-entered after
@@ -1451,7 +1475,7 @@ header.
 - `AnalystDeps.on_would_trade`, and the `"paper"` step.
 - `ListenSettings` keys: `paper`, `paper_until`, `paper_max_spread_pct`, `paper_min_mid`,
   `paper_mark_s`, `paper_sl_default_pct`, `paper_tp_default_pct`,
-  `paper_max_per_ticker_day`, `paper_max_open`.
+  `paper_max_per_ticker_day`, `paper_max_open`, `paper_late_until`.
 - *RQ tickers for the listeners* (`ListenService.read_tickers`): a watchlist row RQ added
   (`source` "rq") **or** a user's own row carrying today's RQ tag
   (`supabase_admin.has_rq_overlay`) — both get the RQ priority (fast price polling, the
@@ -1560,6 +1584,45 @@ Same thresholds as every other asset; BTCUSD itself is not tradable here.
 companies, so no watchlist would bring them in; checked by the X user lookup like every
 desk seed. Company and executive accounts are NOT pre-added: the per-ticker source map
 finds them when a ticker joins a watchlist, and they are followed only while it is on one.
+
+### 18.19 What is kept for later analysis: move stages and minute data (owner, 2026-12-22)
+
+**Three stages around every news item** (record only — no rule acts on it yet). A source
+can be late, and then part of the move sits before the news. `tape.move_stages` measures,
+in the direction of the call:
+
+| Stage | What | Where |
+|---|---|---|
+| before | the 3 minutes before the news minute: the move, and the biggest 1-min volume vs the baseline before them | `grading.stages.before` |
+| at | the news minute's own bar: its move and its volume multiple | `grading.stages.at` |
+| after | price at +1, +3, +5, +10, +15, +20 min, best move for / against | `grading.px`, `fav_pct`, `adv_pct` (as before) |
+
+Saved with the item (`pa_listen_items.grading`), refreshed on each follow-up. The confirm
+rule is unchanged: the volume baseline is the median of the 20 one-minute bars before the
+item (capped by the session's median), the price reference is the last close before the
+news minute.
+
+**Minute data** (`pa_minute_data`, migration 0061; `listen/minute_archive.py`). One row per
+watched ticker (watchlists and RQ) per ET day:
+
+- `bars`: the day's 1-minute bars `[minute of the ET day, open, high, low, close, volume]`;
+- `options`: every near-the-money option snapshot the engine took, from 09:33 ET — about
+  every 10 minutes per ticker, more often around news — `{t, s: spot, e: expiration,
+  c / p: [[strike, bid, ask, volume, open interest], …]}`, 3 strikes each side. `t` is when
+  we read it.
+
+It copies what the tape and the options watcher already hold in memory, so during the day
+it adds no market-data calls (option prices are *not* read every minute: that would roughly
+triple the option reads on the shared Tradier budget). Written every 15 minutes and at the
+day's closeout, where each ticker's bars are read once more so the final minutes are in. A
+restart never shortens a saved row (the saved row is merged first). Kept **90 days**: the
+module deletes older rows itself once a day (`roll_off`); it is not part of `pa_roll_off`
+or the paper account's roll-off. Health: `snapshot()["minute_data"]`. Market data only.
+
+**Day report.** A volume move that never got a reason is not news we heard:
+`grading.volume_watch_kind` keeps those rows out of the material count, the heard-fast
+share and the `unconfirmed` count, and reports them apart as `volume_watch`
+(`not_qualified`, `unexplained`).
 
 ## Where the code lives
 

@@ -190,6 +190,24 @@ def _reads(row: dict, st: dict[str, dict], ticker: str) -> tuple[dict, dict]:
         if w.get("ok") is True:
             return (_node("relevant", PASSED, "reason found", "A public reason for the move was found."),
                     _node("material", PASSED, mval, "Big enough to explain the move."))
+        wd = _data(w)
+        if w.get("ok") is False and (row.get("outcome") == "error" or _is_crash(_reason(w))):
+            return _node("relevant", STOPPED, "error", "The check failed — no call."), mat
+        if w.get("ok") is None and wd.get("move_first"):   # volume watch: the move goes first
+            return (_node("relevant", NEUTRAL, "move first",
+                          "A volume move: the move is checked first, and a reason is "
+                          "looked up only if it qualifies."),
+                    _node("material", NEUTRAL, "", "Not looked up unless the move qualifies."))
+        if w.get("ok") is False and wd.get("cutoff"):
+            return (_node("relevant", STOPPED, "too late",
+                          "Heard after the last time a trade can open today."), mat)
+        if w.get("ok") is False and wd.get("fail") == "direction":
+            return (_node("relevant", STOPPED, "other way",
+                          "The reason found points the other way from the move."), mat)
+        if w.get("ok") is False and wd.get("fail") == "weak":
+            return (_node("relevant", PASSED, "reason found", "A public reason for the move was found."),
+                    _node("material", STOPPED, mval or "weak",
+                          "The reason found is too weak to act on."))
         if w.get("ok") is None:                          # options lead: no reason yet, goes on
             return (_node("relevant", NEUTRAL, "no reason yet",
                           "No public reason yet — the options moved first."),
@@ -353,9 +371,15 @@ def build_path(row: dict, ticker: str, paper: Optional[dict] = None,
     outcome = row.get("outcome") or "pending"
     closed = nodes[-1] if nodes[-1]["state"] == STOPPED and nodes[-1]["value"] == "closed" \
         else None
+    # a volume item is checked move first: when it then stops at the reason, the stock
+    # and options checks it already passed stay as they were
+    vs = st.get("verdict")
+    move_first = bool(vs and _data(vs).get("move_first"))
     stopped = False
     for n in nodes:
         if stopped:
+            if move_first and n["key"] in ("stock", "options") and n["state"] is not None:
+                continue
             n.update(state=NOT_REACHED, value="", why="")
             continue
         if n["state"] == STOPPED:

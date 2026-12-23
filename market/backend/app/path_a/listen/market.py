@@ -318,6 +318,11 @@ class OptionsWatch:
             return hit[1]
         return await self.snapshot(sym)
 
+    def latest(self, ticker: str) -> Optional[OptionSnap]:
+        """The newest snapshot any reader took of ``ticker`` (no read is made)."""
+        hit = self._latest.get(ticker.upper())
+        return hit[1] if hit is not None else None
+
     def baseline(self, ticker: str, before: datetime) -> Optional[OptionSnap]:
         for s in reversed(self._snaps.get(ticker.upper(), ())):
             if s.at < before:

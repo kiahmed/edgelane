@@ -172,14 +172,172 @@ async def test_llm_failure_and_exception_are_errors():
     assert store.saved[-1]["outcome"] == "error"
 
 
-async def test_tape_item_without_reason_dropped():
+# ---- the volume watch: the move first, the reason second (owner, 2026-12-22) ----
+
+def tape_item(direction="up"):
+    return news("TSLA +1.0% on 4.0× volume", HEARD, published=HEARD, platform="tape",
+                meta={"direction": direction})
+
+
+async def test_tape_move_that_does_not_qualify_is_never_searched():
+    llm = FakeLLM(why=verdict(gist="Tesla added to index"))
+    a, _, _ = make(llm)                                   # no bars: the stock can't confirm
+    f = await run_one(a, tape_item())
+    v = f.step("verdict")
+    assert f.outcome == "unconfirmed" and llm.calls == []
+    assert v.ok is None and v.reason == "not searched: the move did not qualify"
+    assert v.data["move_first"] is True and v.data["searched"] is False
+    assert [x.name for x in f.steps] == ["filter", "verdict", "stock", "options", "decision"]
+    assert f.verdict is None and f.cost_usd == 0
+
+
+async def test_tape_qualifying_move_with_no_reason_is_unexplained():
     llm = FakeLLM(why=None)
+    a, _, _ = make(llm, tape=FakeTape({"TSLA": series_with_move()}), options=confirming_options())
+    f = await run_one(a, tape_item())
+    assert f.outcome == "unconfirmed" and llm.calls == ["why"]
+    assert f.step("verdict").ok is False and "could be a fund" in f.step("verdict").reason
+    assert f.step("stock").ok is True                     # the move itself did qualify
+    d = f.step("decision")
+    assert d.data["unexplained"] is True and "no public reason found" in d.reason
+
+
+async def test_tape_reason_must_point_the_way_the_stock_moved_and_pass_the_bar():
+    kw = dict(tape=FakeTape({"TSLA": series_with_move()}), options=confirming_options())
+    a, _, _ = make(FakeLLM(why=verdict("down", gist="Tesla recall")), **kw)
+    f = await run_one(a, tape_item("up"))
+    assert f.outcome == "unconfirmed" and f.step("verdict").data["fail"] == "direction"
+    assert "other way" in f.step("decision").reason and f.verdict is None
+    kw = dict(tape=FakeTape({"TSLA": series_with_move()}), options=confirming_options())
+    a, _, _ = make(FakeLLM(why=verdict(sentiment=0.3, gist="Tesla minor note")), **kw)
+    f = await run_one(a, tape_item("up"))
+    assert f.outcome == "unconfirmed" and f.step("verdict").data["fail"] == "weak"
+    assert "too weak" in f.step("decision").reason and not a.story.lines
+
+
+async def test_tape_move_that_fades_during_the_search_is_not_traded():
+    tape = FakeTape({"TSLA": series_with_move()})
+
+    class SlowLLM(FakeLLM):
+        async def why(self, *a):
+            tape.set("TSLA", bars_flat(T0, 33, vol=20_000))      # the move is gone
+            return await super().why(*a)
+    a, _, _ = make(SlowLLM(why=verdict(gist="Tesla added to index")), tape=tape,
+                   options=confirming_options())
+    f = await run_one(a, tape_item())
+    st = f.step("stock")
+    assert f.outcome == "unconfirmed" and f.step("verdict").ok is True
+    assert st.ok is False and st.data["rechecked"] is True and "re-checked" in st.reason
+    assert "stock did not confirm" in f.step("decision").reason
+
+
+class LiveTape(FakeTape):
+    """A tape whose cache is stale until it is read again (like the 60–120 s poller)."""
+    def __init__(self, bars, later):
+        super().__init__(bars)
+        self.later, self.refreshed = later, 0
+
+    async def refresh_bars(self, sym):
+        self.refreshed += 1
+        self.set(sym, self.later)
+        return True
+
+
+async def test_tape_recheck_reads_fresh_prices_and_holds_the_stock_only_bar():
+    """Review batch 14, MED 2: after the search the entry test must hold on prices read
+    then — for stock_only that is the big bar, not the small one."""
+    # the move fades from +1.0 % to +0.45 %: still a small confirm, no longer a big one
+    faded = bars_flat(T0, 30, vol=20_000) + [bar(T0 + timedelta(minutes=30), 100.3, 150_000),
+                                             bar(T0 + timedelta(minutes=31), 100.45, 120_000),
+                                             bar(T0 + timedelta(minutes=32), 100.45, 100_000),
+                                             bar(T0 + timedelta(minutes=33), 100.45, 30_000)]
+    tape = LiveTape({"TSLA": series_with_move()}, faded)
+    clock = Clock(HEARD + timedelta(minutes=3))               # two finished bars since the item
+    a, _, _ = make(FakeLLM(why=verdict(gist="Tesla added to index")), tape=tape, clock=clock)
+    f = await run_one(a, news("TSLA +1.0% on 4.0× volume", HEARD + timedelta(minutes=3),
+                              published=HEARD, platform="tape", meta={"direction": "up"}))
+    st = f.step("stock")
+    assert tape.refreshed == 1 and f.step("verdict").ok is True
+    assert f.outcome == "unconfirmed" and st.ok is False and st.data["rechecked"] is True
+    assert "big move no longer holds" in st.reason
+    # the same item with the move still there trades (stock_only)
+    held = series_with_move() + [bar(T0 + timedelta(minutes=33), 101.1, 90_000)]
+    tape2 = LiveTape({"TSLA": series_with_move()}, held)
+    a2, _, _ = make(FakeLLM(why=verdict(gist="Tesla added to index")), tape=tape2,
+                    clock=Clock(HEARD + timedelta(minutes=3)))
+    f2 = await run_one(a2, news("TSLA +1.0% on 4.0× volume", HEARD + timedelta(minutes=3),
+                                published=HEARD, platform="tape", meta={"direction": "up"}))
+    assert f2.outcome == "would_trade" and f2.step("decision").data["tier"] == "stock_only"
+    assert tape2.refreshed == 1
+
+
+async def test_tape_recheck_with_no_fresh_prices_does_not_trade():
+    """Review batch 15, LOW 1: a failed re-read must not fall back to the old bars."""
+    class Down(LiveTape):
+        async def refresh_bars(self, sym):
+            self.refreshed += 1
+            return False
+    tape = Down({"TSLA": series_with_move()}, None)
+    a, _, _ = make(FakeLLM(why=verdict(gist="Tesla added to index")), tape=tape,
+                   options=confirming_options())
+    f = await run_one(a, tape_item())
+    st = f.step("stock")
+    assert tape.refreshed == 1 and f.outcome == "unconfirmed"
+    assert st.ok is False and "could not be re-read" in st.reason
+
+    class Boom(LiveTape):
+        async def refresh_bars(self, sym):
+            raise RuntimeError("x")
+    a2, _, _ = make(FakeLLM(why=verdict(gist="Tesla added to index")),
+                    tape=Boom({"TSLA": series_with_move()}, None), options=confirming_options())
+    assert (await run_one(a2, tape_item())).outcome == "unconfirmed"
+
+
+async def test_tape_move_already_called_today_is_not_searched_again():
+    """(With a live story the filter already ends it as a repeat; this is the case
+    where the earlier call has no story line any more.)"""
+    llm = FakeLLM(why=verdict(gist="should not be asked"))
+    a, _, _ = make(llm, tape=FakeTape({"TSLA": series_with_move()}), options=confirming_options())
+    a._fires.append((HEARD - timedelta(minutes=5), "up", "earlier-id", "Tesla wins contract"))
+    f = await run_one(a, tape_item())
+    assert f.outcome == "repeat" and llm.calls == []
+    assert f.step("verdict").reason.startswith("not searched: the same move")
+    assert f.step("decision").data["same_move_of"] == "earlier-id"
+
+
+async def test_volume_moves_with_no_reason_never_fill_the_related_news_slots():
+    llm = FakeLLM(verdict(sentiment=0.3))
     a, _, _ = make(llm)
-    item = news("TSLA +1.0% on 4.0× volume", HEARD, published=HEARD, platform="tape",
-                meta={"direction": "up"})
-    f = await run_one(a, item)
-    assert f.outcome == "dropped" and "could be a fund" in f.step("verdict").reason
-    assert llm.calls == ["why"]
+    a.start()
+    a.submit(tape_item())                                     # ends unconfirmed, no reason
+    await a.drain()
+    a.submit(news("Tesla opens a plant", HEARD, published=HEARD, key="n1"))
+    await a.drain()
+    await a.stop()
+    assert a.items[0].outcome == "unconfirmed"
+    assert a._related(a.items[1]) == []
+
+
+async def test_market_items_after_the_trade_cutoff_are_recorded_not_analysed():
+    from app.path_a.listen.models import RawItem
+    for item in (tape_item(),
+                 RawItem(platform="options", item_key="flow-1", headline="TSLA call buying",
+                         heard_at=HEARD, published_at=HEARD, symbols=("TSLA",),
+                         meta={"direction": "up"})):
+        llm = FakeLLM(why=verdict())
+        a, store, _ = make(llm, tape=FakeTape({"TSLA": series_with_move()}),
+                           options=confirming_options())
+        a.d.after_cutoff = lambda now: True
+        f = await run_one(a, item)
+        assert f.outcome == "dropped" and llm.calls == []
+        assert f.step("verdict").data["cutoff"] is True and f.step("stock") is None
+        assert store.saved[-1]["outcome"] == "dropped"
+    # news is not affected by the cut-off
+    llm = FakeLLM(verdict(), verdict())
+    a, _, _ = make(llm, tape=FakeTape({"TSLA": series_with_move()}), options=confirming_options())
+    a.d.after_cutoff = lambda now: True
+    f = await run_one(a, news("Tesla wins giant contract", HEARD, published=HEARD))
+    assert f.outcome == "would_trade"
 
 
 async def test_tape_item_with_reason_continues():
