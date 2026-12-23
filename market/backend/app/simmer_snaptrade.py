@@ -390,9 +390,9 @@ async def fills(pu, secret, account_id) -> list[dict]:
         def qty(x: dict) -> float:
             n = _num(x.get("filled_quantity"))
             return n if n is not None else (_num(x.get("total_quantity")) or 1.0) if done else 0.0
-        net = _num(r.get("execution_price"))
+        net = _num(r.get("execution_price")) or None
         legs = [(str(((lg or {}).get("instrument") or {}).get("symbol") or ""), str(lg.get("action") or ""),
-                 qty(lg), _num(lg.get("execution_price"))) for lg in (r.get("legs") or []) if lg]
+                 qty(lg), _num(lg.get("execution_price")) or None) for lg in (r.get("legs") or []) if lg]
         if not legs and r.get("option_symbol"):                       # a single-option order record
             os_ = r.get("option_symbol") or {}
             legs = [(str(os_.get("ticker") or os_.get("symbol") or ""), str(r.get("action") or ""), qty(r), net)]

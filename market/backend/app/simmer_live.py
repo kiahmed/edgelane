@@ -372,42 +372,51 @@ def _tradier_fills(orders: list[dict]) -> list[dict]:
     return out
 
 
-def close_price(o: dict, orders: list[dict]) -> Optional[float]:
-    """What this position was closed at, per share, from the account's own filled orders: both
-    legs in one order, or each on its own. None unless every leg was closed after our entry."""
+def close_price(o: dict, orders: list[dict]) -> tuple[bool, Optional[float]]:
+    """(was this position closed, at what price per share) from the account's own filled orders:
+    both legs in one order, or each on its own. Closed = every leg, after our entry, for our
+    quantity; what the user trades on the same contracts afterwards doesn't count. The price is
+    None when the broker doesn't list one."""
     want = {occ: act.split("_")[0] for occ, act in spread_legs(o, True)}        # occ → BUY | SELL
     first = next(iter(want))                                # its price carries the net's sign
     since = _parse(o.get("open_sent_at") or o.get("created_at"))
     if since is None:
-        return None
-    qty, paid = dict.fromkeys(want, 0.0), dict.fromkeys(want, 0.0)
-    for x in orders:
-        if x["placed"] is None or x["placed"] < since - timedelta(seconds=SEND_CLOCK_SLACK_SEC):
-            continue                                        # an earlier position on the same contracts
-        mine = [(occ, q, px) for occ, act, q, px in x["legs"]
-                if occ in want and act.startswith(want[occ]) and "OPEN" not in act]
-        if any(px is None for _, _, px in mine):            # no leg prices: the order's net, if it is ours
-            if x["net"] is None or len(x["legs"]) != len(want) or {m[0] for m in mine} != set(want):
-                return None                                 # closed, but at a price we can't tell
-            mine = [(occ, q, abs(x["net"]) if occ == first else 0.0) for occ, q, _ in mine]
-        for occ, q, px in mine:
-            qty[occ] += q
-            paid[occ] += q * abs(px)
-    if any(q < int(o.get("qty") or QTY) for q in qty.values()):
-        return None
-    per = {occ: paid[occ] / qty[occ] for occ in want}
-    return round(per[first] - sum(v for occ, v in per.items() if occ != first), 4)
+        return False, None
+    since -= timedelta(seconds=SEND_CLOCK_SLACK_SEC)
+    left = dict.fromkeys(want, float(o.get("qty") or QTY))
+    paid = dict.fromkeys(want, 0.0)
+    known = True
+    for x in sorted((x for x in orders if x["placed"] and x["placed"] >= since), key=lambda x: x["placed"]):
+        whole = len(x["legs"]) == len(want) and {lg[0] for lg in x["legs"]} == set(want)
+        no_leg_price = any(px is None for *_, px in x["legs"])
+        for occ, act, q, px in x["legs"]:
+            if occ not in want or not act.startswith(want[occ]) or "OPEN" in act or left[occ] <= 0:
+                continue
+            if no_leg_price and x["net"] is not None and (whole or len(x["legs"]) == 1):
+                px = x["net"] if occ == first or not whole else 0.0      # only the order's own price
+            q = min(q, left[occ])
+            left[occ] -= q
+            if px is None:
+                known = False
+            else:
+                paid[occ] += q * abs(px)
+    if any(q > 0 for q in left.values()):
+        return False, None
+    if not known:
+        return True, None
+    net = paid[first] - sum(v for occ, v in paid.items() if occ != first)
+    return True, round(net / float(o.get("qty") or QTY), 4)
 
 
-async def user_close(h: Handle, o: dict) -> Optional[float]:
-    """close_price from the broker's order list; None when it isn't there or can't be read."""
+async def user_close(h: Handle, o: dict) -> tuple[bool, Optional[float]]:
+    """close_price from the broker's order list; (False, None) when that can't be read."""
     try:
         orders = (await snap.fills(h.pu, h.secret, h.account) if h.target == "snaptrade"
                   else _tradier_fills(await h.tradier.get_orders(h.account)))
         return close_price(o, orders)
     except Exception as e:                                 # noqa: BLE001
         log.warning("[live] orders for %s unreadable: %s", o.get("symbol"), type(e).__name__)
-        return None
+        return False, None
 
 
 CLOSED_BY_USER = "closed by you at the broker"
@@ -437,15 +446,6 @@ async def held_contracts(h: Handle) -> set[str]:
         raise LiveError(e.public) from None
     except Exception as e:                                 # noqa: BLE001
         raise LiveError(f"Couldn't read the account's positions: {str(e)[:120]}") from None
-
-
-async def _gone(h: Handle, o: dict) -> bool:
-    """The account was read and holds neither leg. An unreadable account is not "gone"."""
-    try:
-        held = await held_contracts(h)
-    except LiveError:
-        return False
-    return not any(occ in held for occ, _ in spread_legs(o, True))
 
 
 async def cancel(h: Handle, order_id: str) -> None:
@@ -950,23 +950,22 @@ async def _advance(o: dict, paper: Optional[dict], provider, now_et: datetime, c
             """Send the exit at the live mid (market in the last minutes)."""
             if past_close or (manual and not closing):
                 return 0                                   # next session / the user has it
-            if manual:                                     # they may have closed it themselves
+            shut, fill = await user_close(h, o)            # they may have closed it themselves
+            if shut:
+                await _update(o, {"status": "closed", "closed_at": now.isoformat(), **_booked(o, fill)})
+                return 1
+            if manual:
                 held = await held_contracts(h)
                 on = [occ in held for occ, _ in spread_legs(o, True)]
                 if not any(on):
                     await _update(o, {"status": "closed", "closed_at": now.isoformat(),
-                                      **_booked(o, await user_close(h, o))})
+                                      **_booked(o, None)})
                     return 1
                 if not all(on):
                     await _alert_once(o, "only part of the spread is still held; Simmer won't touch it")
                     return 0
                 if not await _update(o, {"manual_at": None, "error": None}):   # Simmer's again: to close it
                     return 0
-            else:                                          # closed without touching a Simmer order?
-                fill = await user_close(h, o)
-                if fill is not None and await _gone(h, o):
-                    await _update(o, {"status": "closed", "closed_at": now.isoformat(), **_booked(o, fill)})
-                    return 1
             px = None if at_market else await _exit_price(o, provider)
             if px is None and not at_market:
                 return 0                                   # no live quote: next tick, never blind
@@ -989,7 +988,7 @@ async def _advance(o: dict, paper: Optional[dict], provider, now_et: datetime, c
                 if _short_leg(o) in held:
                     st = {"status": "expired", "fill": None}   # a DAY order: it didn't fill
                 else:
-                    fill = await user_close(h, o)
+                    _, fill = await user_close(h, o)
                     await _update(o, {"status": "closed", "closed_at": now.isoformat(), **_booked(o, fill)})
                     if fill is None:
                         await _alert_once(o, "an exit from an earlier session filled; its price wasn't read")
@@ -1078,22 +1077,26 @@ async def advance(provider, session: str, now_et: datetime) -> int | None:
             closing, market_from = await _window(provider, session, now_et)
         except _Closed:
             return None
-        if closing:
-            await _price_user_closes(session)
-        return await _advance_all(provider, now_et, closing, market_from, quiet=True)
+        done = await _advance_all(provider, now_et, closing, market_from, quiet=True)
+    # after the exits, and outside the lock: closed rows never hold up an open position
+    global _priced_at
+    now = _now()
+    if closing and (_priced_at is None or (now - _priced_at).total_seconds() >= CLOSE_STEP_SEC):
+        _priced_at = now
+        try:
+            await asyncio.wait_for(_price_user_closes(session), PRICE_LOOKUP_SEC)
+        except Exception as e:                             # noqa: BLE001 — the next minute tries again
+            log.warning("[live] closing prices not looked up: %s", type(e).__name__)
+    return done
 
 
 _priced_at: Optional[datetime] = None
+PRICE_LOOKUP_SEC = 15           # all of one look-up pass, so a slow broker never holds the loop
 
 
 async def _price_user_closes(session: str) -> None:
     """End of day: a position the user closed whose fill the broker hadn't listed yet is looked
     up again, once a minute until the live loop stops (16:05)."""
-    global _priced_at
-    now = _now()
-    if _priced_at and (now - _priced_at).total_seconds() < CLOSE_STEP_SEC:
-        return
-    _priced_at = now
     rows = await supabase_admin.select_many("simmer_live_orders", "*", {
         "session_date": f"eq.{session}", "status": "eq.closed", "pnl": "is.null",
         "open_fill": "not.is.null"}) or []
@@ -1103,7 +1106,7 @@ async def _price_user_closes(session: str) -> None:
         except LiveError:
             continue
         try:
-            fill = await user_close(h, o)
+            _, fill = await user_close(h, o)
             if fill is not None:
                 await _update(o, _booked(o, fill))
         finally:

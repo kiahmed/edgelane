@@ -520,19 +520,38 @@ async def test_closing_it_without_touching_a_simmer_order_sends_no_second_exit(e
     assert o["status"] == "closed" and o["pnl"] == 30.0 and len(env["broker"].sent) == n
 
 
-async def test_simmer_still_exits_unless_the_account_says_it_is_gone(env):
+async def test_a_closing_order_is_enough_whatever_the_positions_or_prices_say(env):
     t, o = await _opened(env)
-    env["positions"] = "error"                                       # unreadable is not "gone"
-    env["tradier"] = Orders(_spread_order(o, 0.50, 0.38))
+    env["positions"] = "error"                                       # the positions can't be read
+    env["tradier"] = Orders(_spread_order(o, None, None))            # and no price is listed
+    n = len(env["broker"].sent)
+    t.update(status="closed", exit_debit=0.20, exit_reason="exit")
+    await tick(env, 11, 0)
+    assert o["status"] == "closed" and o["pnl"] is None and o["error"] == live.PRICE_PENDING
+    assert len(env["broker"].sent) == n
+
+
+async def test_no_closing_order_means_simmer_exits_even_if_no_position_shows(env):
+    t, o = await _opened(env)                                        # a positions list can lag
+    env["positions"], env["tradier"] = set(), Orders()
     n = len(env["broker"].sent)
     t.update(status="closed", exit_debit=0.20, exit_reason="exit")
     await tick(env, 11, 0)
     assert o["status"] == "closing" and len(env["broker"].sent) == n + 1
-    # nor is an account that shows nothing, with no closing order to back it up
-    o.update(status="open", close_order_id=None)
-    env["positions"], env["tradier"] = set(), Orders()
-    await tick(env, 11, 1)
-    assert o["status"] == "closing" and len(env["broker"].sent) == n + 2
+
+
+async def test_a_slow_price_lookup_never_holds_up_the_exits(env, monkeypatch):
+    monkeypatch.setattr(live, "_priced_at", None)
+    monkeypatch.setattr(live, "PRICE_LOOKUP_SEC", 0.01)
+    t, o = await _opened(env)
+    n, seen = len(env["broker"].sent), []
+
+    async def slow(session):
+        seen.append((len(env["broker"].sent), live._lock.locked()))
+        await live.asyncio.sleep(5)
+    monkeypatch.setattr(live, "_price_user_closes", slow)
+    await live.advance(Provider(), SESSION, _at(15, 56))
+    assert seen == [(n + 1, False)]                                  # the exit was already out
 
 
 async def test_a_fill_the_broker_lists_late_is_booked_at_the_end_of_the_day(env, monkeypatch):
@@ -554,7 +573,7 @@ def test_the_users_closing_price_by_order_shape():
     (short, _), (long_, _) = live.spread_legs(o, True)
 
     def price(*orders, pos=o):
-        return live.close_price(pos, live._tradier_fills(list(orders)))
+        return live.close_price(pos, live._tradier_fills(list(orders)))[1]
     whole = _spread_order(o, 0.50, 0.38)
     assert price(whole) == 0.12
     # each leg on its own, in two single-option orders
@@ -573,8 +592,20 @@ def test_the_users_closing_price_by_order_shape():
     for lg, side in zip(opened["leg"], ("buy_to_open", "sell_to_open")):
         lg["side"] = side
     assert price(opened) is None                                     # opening orders never count
+    # what they trade on the same contracts afterwards doesn't count
+    again = _spread_order(o, 0.80, 0.40)
+    for lg in again["leg"]:
+        lg["exec_quantity"] = 5
+    assert price(again, _spread_order(o, 0.50, 0.38, when=600)) == 0.12
+    four = _spread_order(o, None, None, net=0.90)
+    four["leg"] += [{"option_symbol": "X", "side": "sell_to_close", "exec_quantity": 1}] * 2
+    assert live.close_price(o, live._tradier_fills([four])) == (True, None)     # closed, price unknown
     debit = {**o, "structure": "buy_bull_call", "short_strike": 181, "long_strike": 180}
     assert price(_spread_order(debit, 0.90, 0.40), pos=debit) == 0.50    # sold the long, bought the short
+
+
+async def _answer(x):
+    return x
 
 
 async def test_snaptrade_fills_are_read_the_same_way(monkeypatch):
@@ -586,10 +617,19 @@ async def test_snaptrade_fills_are_read_the_same_way(monkeypatch):
     async def call(what, method, **kw):
         return {"orders": [row]}
     monkeypatch.setattr(snap, "_call", call)
-    assert live.close_price(o, await snap.fills("u", "s", "a")) == 0.12      # the order's net
+    assert live.close_price(o, await snap.fills("u", "s", "a")) == (True, 0.12)      # the order's net
+    for lg in row["legs"]:
+        lg["execution_price"] = "0"                                                  # 0 = not given
+    assert live.close_price(o, await snap.fills("u", "s", "a")) == (True, 0.12)
     for lg, px, act in zip(row["legs"], ("0.50", "0.35"), ("BUY_CLOSE", "SELL_CLOSE")):
         lg.update(execution_price=px, filled_quantity="1", action=act)
-    assert live.close_price(o, await snap.fills("u", "s", "a")) == 0.15      # its legs
+    assert live.close_price(o, await snap.fills("u", "s", "a")) == (True, 0.15)      # its legs
+    both, solo = [row], []
+    for lg, px in zip(row["legs"], ("0.50", "0.35")):                                # one order per leg
+        solo.append({**row, "legs": [{**lg, "execution_price": None}], "execution_price": px})
+    monkeypatch.setattr(snap, "_call", lambda *a, **k: _answer({"orders": solo}))
+    assert live.close_price(o, await snap.fills("u", "s", "a")) == (True, 0.15)
+    monkeypatch.setattr(snap, "_call", lambda *a, **k: _answer({"orders": both}))
     row["status"] = "CANCELED"
     for lg in row["legs"]:
         lg["filled_quantity"] = None
