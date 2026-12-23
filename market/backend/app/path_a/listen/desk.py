@@ -107,6 +107,25 @@ def _words(s: Any, n: int) -> str:
 
 # ------------------------------------------------------------------ filter --
 
+def reply_key(item: RawItem) -> Optional[str]:
+    """The repeat key of a reply / quote read with its parent (x_parent.py): the
+    author, the post answered, and the author's OWN words — never the parent's text,
+    which would make "No, that is false" a repeat of "Yes" under the same post, and a
+    "Yes" a repeat of the post it confirms (review batch 12, MED). None otherwise."""
+    meta = item.meta or {}
+    if not isinstance(meta.get("parent"), dict) or not meta.get("parent_id"):
+        return None
+    own = clean_text(item.text or "").lower()
+    return f"{str(item.author or '').lower()}|{meta['parent_id']}|{own}"
+
+
+def own_words(item: RawItem) -> str:
+    """What the author wrote (a reply's headline also carries the post it answers)."""
+    if isinstance((item.meta or {}).get("parent"), dict):
+        return (item.text or item.headline or "")[:400]
+    return item.headline
+
+
 def clean_text(text: str) -> str:
     """The post without URLs, @mentions and emoji/symbols, whitespace collapsed."""
     t = URL.sub(" ", text or "")
@@ -127,6 +146,9 @@ def prefilter(item: RawItem, global_handles: Iterable[str], d: DeskSettings,
     ``hot_window_min`` — in a burst ("Kill Bill", "Such ingratitude" on 2025-06-05)
     short posts and short replies carry the story, so both floors drop to
     ``hot_text_chars`` (emoji / "💯" / one word stay out)."""
+    if isinstance((item.meta or {}).get("parent"), dict):
+        # a thin reply whose parent was read and found to be business (x_parent.py)
+        return True, "reply read with the post it answers"
     raw = item.text or item.headline or ""
     clean = clean_text(raw)
     tagged = bool(CASHTAG.search(raw)) or has_keyword(clean)
@@ -241,6 +263,7 @@ class MarketDesk:
         # today's material posts: (shingles, item id, at, author, gist) — a repost is
         # never triaged twice nor published twice (E2E sim, 2026-12-22)
         self._material: list[tuple[frozenset, str, datetime, str, str]] = []
+        self._replies: dict[str, tuple[str, str]] = {}    # reply_key → (item id, gist)
         self.repeats = 0
 
     # ------------------------------------------------------------ surface --
@@ -316,6 +339,7 @@ class MarketDesk:
             self.triage_calls = 0
             self._seen = set()
             self._material = []
+            self._replies = {}
 
     def _step(self, f: FlowItem, name: str, ok: Optional[bool], reason: str,
               data: Optional[dict] = None, cost: float = 0.0,
@@ -462,6 +486,9 @@ class MarketDesk:
         (normalized-text 3-shingle Jaccard ≥ the analysts' ``DUP_JACCARD``)."""
         from app.path_a.listen.analyst import DUP_JACCARD
         from app.simmer_news import jaccard, normalize_headline, shingles
+        rk = reply_key(item)
+        if rk is not None:                         # a reply: its own key, exact
+            return self._replies.get(rk)
         sh = shingles(normalize_headline(clean_text(item.text or item.headline or "")))
         if not sh:
             return None
@@ -479,7 +506,12 @@ class MarketDesk:
 
     def _remember(self, item: RawItem, fid: str, gist: str) -> None:
         from app.simmer_news import normalize_headline, shingles
-        sh = shingles(normalize_headline(clean_text(item.text or item.headline or "")))
+        rk = reply_key(item)
+        if rk is not None:
+            self._replies[rk] = (fid, gist)
+            sh = None                              # never matched by text (see reply_key)
+        else:
+            sh = shingles(normalize_headline(clean_text(item.text or item.headline or "")))
         self._material.append((frozenset(sh or ()), fid, item.published_at or item.heard_at,
                                str(item.author or ""), gist))
 
@@ -572,7 +604,7 @@ class MarketDesk:
                  "derived": True} for r in routed if r.get("derived")]
         msg = build_message(
             item_id=f.id, at=(item.published_at or item.heard_at).isoformat(),
-            author=item.author, url=item.url, headline=item.headline, gist=tri.gist,
+            author=item.author, url=item.url, headline=own_words(item), gist=tri.gist,
             market_wide=tri.market_wide, market_direction=tri.market_direction,
             materiality=tri.materiality, sectors=tri.sectors, tickers=tickers, etfs=etfs)
         try:

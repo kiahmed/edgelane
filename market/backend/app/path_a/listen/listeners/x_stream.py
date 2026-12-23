@@ -70,6 +70,11 @@ HTTP_START_S, HTTP_MAX_S = 5.0, 320.0
 RATE_START_S, RATE_MAX_S = 60.0, 960.0
 MAX_ERROR_BODY = 4096
 USERS_URL = f"{API}/2/users/by"
+POST_URL = f"{API}/2/tweets"
+POST_ID_RE = re.compile(r"^\d{1,25}$")
+POST_PARAMS = {"tweet.fields": "author_id,note_tweet", "expansions": "author_id",
+               "user.fields": "username"}
+POST_LOOKUP_TIMEOUT_S = 4.0      # a parent read never holds the stream longer than this
 USER_FIELDS = "verified,verified_type,protected,public_metrics,description,name"
 LOOKUP_UNITS = 2                 # a user read (~$0.01) = 2 post reads ($0.005) toward the cap
 RULE_RETRY_S = 600.0             # rules X refused: retry this often, not every minute
@@ -165,6 +170,38 @@ def is_credit_problem(body: Any) -> bool:
     return any(m in t for m in CREDIT_MARKERS)
 
 
+def _parent_ref(refs: Sequence[Any]) -> dict:
+    """The post this one answers (a reply's parent first, else the quoted post) —
+    its id comes with every stream line at no charge. {} when there is none."""
+    by = {str(r.get("type")): str(r.get("id")) for r in refs
+          if isinstance(r, dict) and POST_ID_RE.match(str(r.get("id") or ""))}
+    for kind, key in (("reply", "replied_to"), ("quote", "quoted")):
+        if by.get(key):
+            return {"parent_id": by[key], "parent_kind": kind}
+    return {}
+
+
+def parse_parent(body: Any) -> Optional[dict]:
+    """A single-post lookup's body → {"id", "author", "text"} (None: gone / malformed)."""
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, dict) or not data.get("id"):
+        return None
+    note = data.get("note_tweet")
+    text = note.get("text") if isinstance(note, dict) and isinstance(note.get("text"), str) \
+        else data.get("text")
+    text = " ".join(str(text or "").split())[:MAX_TEXT]
+    if not text:
+        return None
+    author = None
+    users = (body.get("includes") or {}).get("users") if isinstance(body.get("includes"), dict) \
+        else None
+    for u in users or []:
+        if isinstance(u, dict) and str(u.get("id")) == str(data.get("author_id")):
+            author = str(u.get("username") or "").strip().lower() or None
+            break
+    return {"id": str(data["id"]), "author": author, "text": text}
+
+
 def parse_post(obj: dict, heard_at: datetime) -> Optional[RawItem]:
     """One stream line's JSON → RawItem (None for retweets / malformed / errors)."""
     data = obj.get("data") if isinstance(obj, dict) else None
@@ -199,7 +236,7 @@ def parse_post(obj: dict, heard_at: datetime) -> Optional[RawItem]:
                    symbols=(), text=" ".join(str(full).split())[:MAX_TEXT],
                    meta={"is_reply": "replied_to" in ref_types,
                          "is_quote": "quoted" in ref_types, "rules": rules,
-                         "cashtags": cashtags})
+                         "cashtags": cashtags, **_parent_ref(refs)})
 
 
 # ------------------------------------------------------------------ errors --
@@ -276,6 +313,7 @@ class XStreamListener:
         self._units_day: Optional[date] = None
         self.posts_today = 0                      # posts delivered (billed)
         self.lookups_today = 0                    # user lookups (billed, 2 units each)
+        self.parents_today = 0                    # parent posts read (counted in posts_today)
         # why the last user lookup gave nothing (owner review 2026-12-22: "lookup
         # failed or X cap reached" told them neither) — a reason, never a secret
         self.last_lookup_error: Optional[str] = None
@@ -312,7 +350,7 @@ class XStreamListener:
         return {**self._health.as_dict(), "handles": len(self._handles),
                 "rules": len(self._desired), "units_today": self.units_today,
                 "daily_cap": self._post_cap(), "posts_today": self.posts_today,
-                "lookups_today": self.lookups_today,
+                "lookups_today": self.lookups_today, "parents_today": self.parents_today,
                 "last_lookup_error": self.last_lookup_error,
                 "dropped_handles": self.dropped_handles,
                 "rule_problems": list(self.rule_problems)[:5]}
@@ -350,6 +388,7 @@ class XStreamListener:
             # running across ET midnight: we counted the whole new day ourselves
             was_seeded = self._usage_day is not None and self._usage_day == self._units_day
             self._units_day, self.posts_today, self.lookups_today = d, 0, 0
+            self.parents_today = 0
             self._saved_posts = 0
             if was_seeded:
                 self._usage_day = d
@@ -444,6 +483,42 @@ class XStreamListener:
             if isinstance(u, dict) and u.get("username"):
                 out[str(u["username"]).lower()] = u
         return out
+
+    async def lookup_post(self, post_id: str) -> Any:
+        """One post by id (the parent of a thin reply). Three answers:
+
+        - ``{"id", "author", "text"}`` — read;
+        - ``False`` — X answered and the post is gone / private (final: don't retry);
+        - ``None`` — not read this time (usage unknown, the daily cap, a timeout or an
+          error): the caller may try again later.
+
+        Billed like a delivered post: one unit toward the cap, booked before the call
+        (a failed call still counts — we don't know what X bills). Sign-in and the
+        read together never take longer than ``POST_LOOKUP_TIMEOUT_S``."""
+        pid = str(post_id or "")
+        if not POST_ID_RE.match(pid) or not self.usage_ready():
+            return None
+        self._roll_units()
+        cap = self._post_cap()
+        if cap is not None and self.units_today + 1 > cap:
+            self.last_lookup_error = "X daily cap reached (parent post not read)"
+            return None
+        self.posts_today += 1
+        self.parents_today += 1
+
+        async def read() -> Any:
+            h = await self._auth_headers()
+            r = await self._http().get(f"{POST_URL}/{pid}", headers=h, params=POST_PARAMS)
+            return self._check(r, "post lookup")
+        try:
+            body = await asyncio.wait_for(read(), POST_LOOKUP_TIMEOUT_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                                    # noqa: BLE001
+            self.last_lookup_error = "X API post lookup failed: " + _lookup_reason(e)
+            return None
+        got = parse_parent(body)
+        return got if got is not None else False
 
     async def run(self, emit: Emit) -> None:
         if self._lock.locked():                    # one stream connection per project

@@ -99,6 +99,11 @@ class DeskSettings:
     max_new_per_post: int = 5                   # on-demand analysts a post may start
     max_on_demand_daily: int = 20
     publish_min_materiality: float = 0.7
+    # Parent post on demand (owner, 2026-12-22): a thin reply / quote ("Yes", "True")
+    # gets the post it answers — from memory if we heard it, else one X post read.
+    parent_below_chars: int = 80                # own text shorter than this is "thin"
+    parent_daily: int = 50                      # X parent reads per ET day (0 = off)
+    parent_per_author_daily: int = 15           # …per author (an active replier can't use it all)
 
 
 @dataclass(frozen=True)
@@ -251,6 +256,9 @@ _DESK_INTS: dict[str, tuple[int, int]] = {
     "hot_text_chars": (0, 500),
     "hot_window_min": (0, 720),
     "per_author_daily": (0, 1000),
+    "parent_below_chars": (0, 500),
+    "parent_daily": (0, 1000),
+    "parent_per_author_daily": (0, 1000),
     "total_daily": (0, 5000),
     "max_tickers_per_post": (1, 10),
     "max_new_per_post": (0, 10),

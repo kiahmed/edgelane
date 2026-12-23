@@ -20,6 +20,12 @@ BROAD_ETFS = frozenset({"SPY", "QQQ", "IWM", "DIA"})
 #: Sector keyword (lower-case, matched as a substring of the triage's sector name) → ETFs.
 SECTOR_ETFS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     # Order matters: the first matching row wins ("biotech" is health, not tech).
+    # Crypto is an asset class like any other (owner, 2026-12-22): the spot ETFs with
+    # listed options. First, so "bitcoin mining" / "blockchain technology" are crypto,
+    # not materials / tech. An ether-only story reaches ETHA first.
+    ((" ether ", "ethereum", " eth "), ("ETHA", "IBIT")),
+    (("crypto", "bitcoin", " btc", "digital asset", "blockchain", "stablecoin"),
+     ("IBIT", "ETHA")),
     (("semiconductor", "semis", "chip", "foundry", "gpu"), ("SMH", "SOXX")),
     (("health", "pharma", "biotech", "drug", "medical"), ("XLV",)),
     (("regional bank",), ("KRE",)),

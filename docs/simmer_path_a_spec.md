@@ -1490,6 +1490,49 @@ component (inherited from old Path A), so its news group now reads the listeners
 - **Unused by the engine now** (kept; the offline lab still reads them): `SIMMER_NEWS_PROVIDER`,
   `SIMMER_NEWS_FALLBACK`, `FINNHUB_API_KEY`. Alpaca and Gemini keys stay in use elsewhere.
 
+### 18.18 Parent post on demand, crypto, three desk institutions (owner, 2026-12-22)
+
+**Parent post on demand** (`listen/x_parent.py`). A followed account often answers with
+almost nothing ("Yes", "True") and the meaning is in the post it answers. Every stream
+line carries that post's id at no charge (`meta.parent_id`, `parent_kind` reply | quote);
+its text costs one X post read. So it is read only when needed:
+
+| Step | Rule | Cost |
+|---|---|---|
+| Needed? | a reply or quote whose own text (no @mentions, links, emoji) has ≥ 2 letters and is shorter than `desk.parent_below_chars` (80), with no $CASHTAG. Emoji-only replies stay out; longer posts are read on their own | free |
+| Memory | a parent one of our listeners heard is taken from memory (3,000 posts) | free |
+| Read | else `GET /2/tweets/{id}` once per parent id (cached, also when gone), ≤ `desk.parent_daily` (50) per ET day, ≤ `desk.parent_per_author_daily` (15) per author, inside the X daily cap (1 unit), 4 s timeout | ~$0.005 |
+| Business? | the parent needs a $CASHTAG, a business keyword or `desk.min_text_chars` of text; otherwise the reply is left as it was and the substance filter drops it | free, no LLM |
+
+A parent that passes is attached as `meta.parent {author, text ≤ 600, kind}`; the headline
+becomes `Yes — replying to @x: …` (so the story's repeat check and the flow page see the
+pair); the substance filter keeps the post; every prompt shows `this post replies to @x: …`
+inside the data fence, and the judge and desk rules say to read the two together (the
+reply asserts or denies the parent; the parent alone is not the author's statement).
+`PROMPT_VERSION` = `listen-v4`. Runs in `ListenService.emit` before routing, for every X
+post, desk or ticker account.
+
+*Repeat check* (review batch 12): a reply read with its parent repeats only the same
+author's same own words under the same post (`desk.reply_key` = author | parent id | own
+words, exact) — in the analyst's story and on the desk. The parent's text is never part of
+it, so "No, that is false" is not a repeat of "Yes", and a "Yes" is not a repeat of the
+post it confirms. *Reads X did not answer* (cap, timeout, error) count toward no limit
+here, are not remembered as gone, and that parent is tried again after 5 minutes (three in a row pause every read for 5 minutes); only a
+real not-found is final. Sign-in and the read share the 4 s limit. Plain non-assertions
+("lol", "ok", "thanks") never cost a read. The market-movers publisher sends the author's
+own words, not the combined headline. No full thread / comments: the market reacts to what the
+author said. `desk.parent_below_chars = 0` switches it off.
+
+**Crypto** is a sector like any other: the desk's sector → ETF table (`etfs.py`) has two
+rows, placed first — ether / ethereum / ETH → ETHA, IBIT; crypto, bitcoin, btc, digital asset,
+blockchain, stablecoin → IBIT, ETHA. Single names (COIN, MSTR…) still come from the model.
+Same thresholds as every other asset; BTCUSD itself is not tradable here.
+
+**Desk institutions** (migration 0060): `nsagov`, `openai`, `anthropicai` — not listed
+companies, so no watchlist would bring them in; checked by the X user lookup like every
+desk seed. Company and executive accounts are NOT pre-added: the per-ticker source map
+finds them when a ticker joins a watchlist, and they are followed only while it is on one.
+
 ## Where the code lives
 
 Simmer follows the repo's existing product-folder convention (`market/`), with

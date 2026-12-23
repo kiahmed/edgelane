@@ -144,6 +144,7 @@ class DayStory:
         self.day = day
         self._lines: list[_Line] = []
         self._seen: list[tuple[frozenset, str]] = []    # (shingles, item id)
+        self._replies: dict[str, str] = {}              # desk.reply_key → item id
 
     @property
     def lines(self) -> list[StoryLine]:
@@ -163,6 +164,13 @@ class DayStory:
             if j > best:
                 best, best_id = j, iid
         return best_id if best >= DUP_JACCARD else None
+
+    def reply_dup(self, key: str) -> Optional[str]:
+        """The id of an earlier reply today with this exact ``desk.reply_key``."""
+        return self._replies.get(key)
+
+    def remember_reply(self, key: str, item_id: str) -> None:
+        self._replies.setdefault(key, item_id)
 
     def remember(self, headline: str, item_id: str) -> None:
         sh = shingles(normalize_headline(headline))
@@ -533,7 +541,8 @@ class TickerAnalyst:
             self._step(f, "filter", False,
                        f"stale: {age_min:.0f} min old > {s.fresh_max_min:g}{note}", data)
             self._finish(f, "dropped")
-            self.story.remember(it.headline, f.id)
+            if not isinstance((it.meta or {}).get("parent"), dict):
+                self.story.remember(it.headline, f.id)
             return False
         if it.platform in MARKET_ITEMS:
             direction = (it.meta or {}).get("direction")
@@ -559,15 +568,24 @@ class TickerAnalyst:
                     self._step(f, "filter", False, why, data)
                     self._finish(f, "dropped")
                     return False
-            dup = self.story.duplicate_of(it.headline)
+            # A reply read with its parent repeats only the SAME author's same words
+            # under the same post — never by the parent's text (review batch 12, MED).
+            from app.path_a.listen.desk import reply_key
+            rk = reply_key(it)
+            dup = (self.story.reply_dup(rk) if rk is not None
+                   else self.story.duplicate_of(it.headline))
             if dup is not None:
                 line = self.story.bump(dup)
                 why = f"repeat of {line.line.gist}" if line else "repeat of an earlier item today"
                 self._step(f, "filter", False, why, {**data, "repeat_of": dup})
                 self._finish(f, "repeat")
-                self.story.remember(it.headline, f.id)
+                if rk is None:
+                    self.story.remember(it.headline, f.id)
                 return False
-            self.story.remember(it.headline, f.id)
+            if rk is not None:
+                self.story.remember_reply(rk, f.id)
+            else:
+                self.story.remember(it.headline, f.id)
         self._step(f, "filter", True, f"fresh: {age_min:.1f} min old{note}", data)
         return True
 

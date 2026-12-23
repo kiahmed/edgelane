@@ -22,7 +22,8 @@ from zoneinfo import ZoneInfo
 from app.path_a.contracts import EventType
 from app.path_a.listen.models import MAX_TEXT, RawItem, StoryLine
 
-PROMPT_VERSION = "listen-v3"      # v2: desk triage sees earlier posts (repeat_of_earlier)
+PARENT_TEXT_CAP = 600
+PROMPT_VERSION = "listen-v4"      # v2: desk triage sees earlier posts (repeat_of_earlier)
 ET = ZoneInfo("America/New_York")
 MAX_STORY_LINES = 12
 MAX_RELATED = 6
@@ -65,6 +66,12 @@ def _item_block(item: RawItem, *, text_cap: int = 900) -> str:
     body = _clip(_defang(item.text), min(text_cap, MAX_TEXT))
     if body and body != _clip(_defang(item.headline), 300):
         lines.append(f"text: {body}")
+    par = (item.meta or {}).get("parent")
+    if isinstance(par, dict) and par.get("text"):
+        # the post this one answers / quotes — the reply is read in its light
+        kind = "quotes" if par.get("kind") == "quote" else "replies to"
+        lines.append(f"this post {kind} @{_clip(_defang(par.get('author') or 'unknown'), 30)}: "
+                     f"{_clip(_defang(par.get('text')), PARENT_TEXT_CAP)}")
     return fence("\n".join(lines))
 
 
@@ -101,6 +108,9 @@ RULES = """Rules:
   regulators (either side attacking the other; threats to contracts, subsidies,
   licences or investigations) is NOT political chatter: it is business risk for the
   company — relevant, materiality ≥ 0.7, direction down while the clash escalates.
+- A reply or quote: when the item shows the post it "replies to" or "quotes", read
+  the two together — a short "Yes" / "True" / "No" asserts (or denies) what that post
+  says. Judge that assertion; the other post alone is not the author's statement.
 - Never invent facts. Use only the item and the story lines. If unsure, lower
   confidence. published_guess only if the item states a time; else null.
 - Answer with ONE JSON object and nothing else.
@@ -255,8 +265,12 @@ DESK_RULES = """Rules:
   maps them to ETFs). At most 6. Private companies
   (e.g. SpaceX) are not tickers — name the listed companies they affect instead,
   only if the link is direct.
+- A reply or quote: when the data shows the post it "replies to" or "quotes", read
+  the two together — a short "Yes" / "True" / "No" asserts (or denies) what that post
+  says. Judge that assertion; the other post alone is not the author's statement.
 - market_wide: policy, macro or rates news that moves the broad market.
-- sectors: affected sectors/industries (e.g. "semiconductors", "EV", "defense").
+- sectors: affected sectors/industries (e.g. "semiconductors", "EV", "defense",
+  "crypto").
 - materiality (calibrate): 0.1 chatter; 0.4 minor; 0.7 a concrete business,
   policy or regulatory statement; 0.9 tariffs, rate decisions, export bans,
   contracts or deals with named companies, production/demand statements by a CEO.

@@ -247,6 +247,8 @@ class Parts:
     grader: Any = None                # grading.Grader (closeout)
     trader: Any = None                # trader.ListenTrader (Stage 2 paper): its exits loop
                                       # ``run()`` runs whenever the lease is held (EXITS_KEY)
+    x_parent: Any = None              # x_parent.ParentContext: ``enrich(item)`` (a thin
+                                      # reply gets the post it answers), ``health()``
 
 
 SelectMany = Callable[..., Awaitable[Optional[list]]]
@@ -810,6 +812,9 @@ class ListenService:
     async def emit(self, item: RawItem) -> None:
         """A listener heard ``item``: route it to the analysts. Never raises."""
         self.emitted += 1
+        xp = getattr(self.parts, "x_parent", None)
+        if xp is not None and item.platform == "x":
+            item = await xp.enrich(item)          # never raises; a thin reply gets its parent
         try:
             tickers = await _maybe(self.parts.router.route(item))
         except Exception as e:                                    # noqa: BLE001
@@ -1357,6 +1362,12 @@ class ListenService:
             except Exception:                                     # noqa: BLE001
                 cap = None
             out["daily_cap_units"] = cap
+        xp = getattr(self.parts, "x_parent", None)
+        if xp is not None:
+            try:
+                out["parents"] = dict(xp.health())    # parent posts read for thin replies
+            except Exception:                                     # noqa: BLE001
+                pass
         return out
 
     def desk_snapshot(self, *, items: bool = True) -> dict:
@@ -1737,6 +1748,11 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
         x_verify = _try("x_verify", lambda: HandleVerifier(
             xl.lookup_users, store, reason=lambda: getattr(xl, "last_lookup_error", None)))
 
+    x_parent = None
+    if xl is not None and hasattr(xl, "lookup_post"):
+        from app.path_a.listen.x_parent import ParentContext
+        x_parent = _try("x_parent", lambda: ParentContext(xl.lookup_post, get_settings))
+
     publisher = _try("publisher", lambda: _build_publisher(app_settings))
     desk = None
     if llm is not None:
@@ -1758,7 +1774,7 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
                   target_sinks=[p for p in (options,) if p is not None],
                   source_map_tick=source_map_tick, summarize=summarize, stoppers=stoppers,
                   desk=desk, publisher=publisher, x_verify=x_verify, budget=budget,
-                  hours=hours, grader=grader, trader=trader)
+                  hours=hours, grader=grader, trader=trader, x_parent=x_parent)
     select_many = getattr(supabase, "select_many", None)
 
     async def fetch_settings() -> Optional[list]:
