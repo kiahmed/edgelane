@@ -86,7 +86,7 @@ async def lifespan(app: FastAPI):
             raise RuntimeError("EDGELANE_ROLE=simmer needs MATRIX_DECISION_SOURCE=levels "
                                "(engine mode keeps Matrix's bias in the core process)")
     poll_task = eval_task = simmer_task = path_a_task = None
-    ticker_setup_task = simmer_setup_task = guardian_task = None
+    ticker_setup_task = simmer_setup_task = guardian_task = quotes_task = None
     log.info("  symbols=%s  poll=%ss  env=%s",
              settings.symbols, settings.poll_interval_sec, settings.tradier_env)
     log.info("  db=%s", settings.db_path_expanded)
@@ -228,9 +228,17 @@ async def lifespan(app: FastAPI):
         # Single runner per environment (app/simmer_runner.py, migration 0054):
         # simmer_loop places real orders, so it runs only while this process
         # holds the Simmer lease; a second process stands by.
-        from . import simmer_runner
+        from . import simmer_quotes, simmer_runner
+        # Market data for all of Simmer: one watcher, owned by neither path, started before
+        # both and kept running whichever of them is switched off.
+        quotes = simmer_quotes.QuoteWatcher(
+            client, per_min=lambda: scfg.cadence().get("tradier_calls_per_min", simmer_quotes.PER_MIN))
+        app.state.simmer_quotes = simmer_quotes.current = quotes
+        quotes_task = asyncio.create_task(
+            quotes.run(simmer_quotes.simmer_tickers, may_act=simmer_runner.may_act),
+            name="edgelane.simmer_quotes")
         simmer_task = asyncio.create_task(
-            simmer_runner.run_with_lease(lambda: simmer_loop(client, db, runtime_settings), settings),
+            simmer_runner.run_with_lease(lambda: simmer_loop(quotes, db, runtime_settings), settings),
             name="edgelane.simmer_runner",
         )
         app.state.simmer_task = simmer_task
@@ -240,16 +248,16 @@ async def lifespan(app: FastAPI):
         from .path_a import wiring as path_a_wiring
         from . import simmer_market_direction
         path_a_task = path_a_wiring.start_task(
-            ROLE, app.state, settings, client, may_act=simmer_runner.may_act,
+            ROLE, app.state, settings, quotes, may_act=simmer_runner.may_act,
             direction_settled=simmer_market_direction.settled)
 
     try:
         yield
     finally:
         log.info("EdgeLane MARKET shutting down")
-        for t in [x for x in (poll_task, eval_task, simmer_task, ticker_setup_task, simmer_setup_task, guardian_task, path_a_task) if x]:
+        for t in [x for x in (poll_task, eval_task, simmer_task, ticker_setup_task, simmer_setup_task, guardian_task, path_a_task, quotes_task) if x]:
             t.cancel()
-        for t in [x for x in (poll_task, eval_task, simmer_task, ticker_setup_task, simmer_setup_task, guardian_task, path_a_task) if x]:
+        for t in [x for x in (poll_task, eval_task, simmer_task, ticker_setup_task, simmer_setup_task, guardian_task, path_a_task, quotes_task) if x]:
             try:
                 await t
             except (asyncio.CancelledError, Exception):
@@ -317,6 +325,8 @@ async def healthz():
     if _role.runs_simmer(ROLE):
         from . import simmer_runner
         out["simmer_lease"] = simmer_runner.public_status()
+        watcher = getattr(app.state, "simmer_quotes", None)
+        out["simmer_quotes"] = watcher.health() if watcher is not None else None
         # Path A2 at a glance — booleans/labels only, no signals or settings values.
         pa_loop = getattr(app.state, "path_a_loop", None)
         out["path_a"] = {

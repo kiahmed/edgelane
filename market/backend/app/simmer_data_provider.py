@@ -63,6 +63,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from . import simmer_config as scfg
+from . import simmer_quotes
 from .poller import _normalize_tradier_contract
 from .simmer_engine import bs_call, bs_delta, bs_put, bs_vega, d1_d2, norm_cdf, norm_pdf
 
@@ -261,6 +262,8 @@ class TradierDataProvider(_NotesMixin):
 
     async def _shared(self, key: tuple, ttl: float, fetch) -> Any:
         """One fetch per key per `ttl`, shared by every caller (also while in flight)."""
+        if getattr(self._tradier, "is_quote_watcher", False):
+            return await fetch()               # the watcher shares it; a second cache would only age it
         async with self._locks.setdefault(key, asyncio.Lock()):
             hit = self._cache.get(key)
             if hit and time.monotonic() - hit[0] < ttl:
@@ -324,6 +327,8 @@ class TradierDataProvider(_NotesMixin):
         except asyncio.CancelledError:
             raise
         except Exception as e:                             # noqa: BLE001 — soft: caller falls back
+            if simmer_quotes.is_limit_error(e):
+                raise                          # "not now" is not "no bars": the caller retries
             log.warning("tradier %s failed for %s: %s", note, params.get("symbol"), e)
             self._note(f"tradier:{note}_unavailable:{str(params.get('symbol')).upper()}")
             return []

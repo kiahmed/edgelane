@@ -211,7 +211,11 @@
 					<span class="font-bold">{a.symbol}</span>
 					<span class="text-[0.7rem] text-slate-300">{a.expiration}</span>
 					{#if a.structure}
-						<span class="text-[0.7rem] text-slate-300">{callLabel(a)}</span>
+						<span class="text-[0.7rem] text-slate-300">
+							{callLabel(a)}{#if a.replaces}
+								<span class="text-slate-500" title="A newer call on this ticker took the place of its last alert">(overwrote last alert)</span>
+							{/if}
+						</span>
 					{/if}
 					{#if erosion(a)}
 						{@const e = erosion(a)!}

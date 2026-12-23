@@ -345,6 +345,7 @@
       <tr><th>Piece</th><th>Role</th></tr>
       <tr><td><strong>Watcher sweep</strong></td><td>Background loop in the backend. Pulls the union of all watchlists from Supabase, evaluates each symbol, persists the verdict. Cadence is UI/CLI-controlled (see <a href="#config">Configuration</a>).</td></tr>
       <tr><td><strong>Overnight engine</strong></td><td>A second loop that owns the <strong>RQ</strong> tickers for the day: the overnight movers RelativeQs lists. It reads the news once before the open, then follows live option premiums and the stock and keeps one running call. See <a href="#alerts-rq">RQ tickers</a>.</td></tr>
+      <tr><td><strong>Market data watcher</strong></td><td>One reader for all of Simmer: a single list of every watchlist ticker plus today's RQ names, one fetch per ticker, one call limit. News listening, credit readiness, the overnight engine, paper and live all read from it, and it keeps working if any of them is switched off. If it gets no good data for 2 minutes the page shows <strong>Market Data Down</strong>; nothing is decided on old prices.</td></tr>
       <tr><td><strong>Market data</strong></td><td>Tradier, real-time (<code>SIMMER_DATA_PROVIDER=tradier</code>; Yahoo remains a fallback setting). Option data counts only from 09:33&nbsp;ET — nothing is scored on pre-open or last-night quotes. Provides the chain, IV, and bars.</td></tr>
       <tr><td><strong>News listening</strong></td><td>The listeners (X, Benzinga headlines, SEC 8-K, press wires, the volume tape, options flow) build one <strong>day verdict per ticker</strong>; readiness reads that verdict as its news input. See <a href="#listen">News listening</a>. Sentiment can pick a side or veto — never lift a score.</td></tr>
       <tr><td><strong>Calendars</strong></td><td>SEC EDGAR (hard 8-K catalyst feed), the bundled <code>macro_calendar.json</code> (CPI/FOMC/NFP…), and an optional Nasdaq earnings cross-check. See <a href="#catalysts">Catalysts</a>.</td></tr>
@@ -595,7 +596,7 @@
     3&nbsp;minutes, and turns to the other side only if the move holds for about 9&nbsp;minutes. A bull put on a
     stock that keeps diving becomes <code>Wait</code>, then possibly a bear call.</p>
     <p><strong>Every confirmed change alerts you</strong>, even if you acknowledged the earlier one. The new alert
-    replaces the old one: a red <code>EXIT</code> reading “Bull Put → Wait”, or a fresh alert for the new call.
+    replaces the old one: a red <code>EXIT</code> reading “Bull Put → Wait”, or a fresh alert for the new call. Either one says <strong>(overwrote last alert)</strong>, so an exit for an entry you didn't see makes sense.
     If nothing changed, an acknowledged alert stays gone.</p>
     <p class="small muted">These timings and distances are sensible starting points, not yet proven on results.
     They are tunable in the <code>overnight_drift</code> and <code>overnight_alert</code> settings sections.</p>

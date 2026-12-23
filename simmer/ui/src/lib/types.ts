@@ -187,6 +187,8 @@ export interface SimmerStatus {
 	engine_version: string;
 	/** Today's RelativeQs list as the overnight engine read it; null until it did. */
 	rq_board?: RqBoard | null;
+	/** The shared market-data watcher; ok = false once it has had no good read for 2 minutes. */
+	quotes?: { ok: boolean; failing_for_sec: number; last_error: string | null } | null;
 }
 
 export interface RqBoard {
@@ -294,6 +296,8 @@ export interface SimmerAlert {
 	payload: Record<string, unknown> & { erosion?: AlertErosion | null; exit?: AlertExit };
 	acknowledged: boolean;
 	created_at: string;
+	/** the alert on this ticker that this one took the place of */
+	replaces?: string | null;
 }
 export interface AlertsResponse {
 	alerts: SimmerAlert[];

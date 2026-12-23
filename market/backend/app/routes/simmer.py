@@ -46,6 +46,7 @@ from ..entitlements import ensure_tool
 from .. import simmer_config
 from .. import simmer_news
 from .. import simmer_overnight as overnight
+from .. import simmer_quotes
 from .. import simmer_overnight_combiner as combiner
 from .. import simmer_market_direction as direction
 from .. import simmer_paper
@@ -403,6 +404,7 @@ async def simmer_status():
                      "recorded": s.outcomes_recorded},
         "iv_history_last_date": s.last_iv_history_date,
         "rq_board": overnight.board_view(),
+        "quotes": simmer_quotes.current.health() if simmer_quotes.current else None,
         "engine_version": simmer_config.engine_version(),
     }
 

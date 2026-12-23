@@ -71,6 +71,7 @@ from . import simmer_overnight_combiner as combiner
 from . import simmer_market_direction as direction
 from . import simmer_live
 from . import simmer_paper
+from . import simmer_quotes
 from . import supabase_admin
 from .config import get_settings
 from .dealer_exposures import compute_dealer_exposures
@@ -385,6 +386,12 @@ async def compute_regime(tradier) -> dict:
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            if simmer_quotes.is_limit_error(e) and sym in ("VIX", "VIX3M") and state.regime \
+                    and str(state.regime.get("computed_at") or "")[:10] == _utc_iso()[:10]:
+                # Tradier's limit says nothing about the market: today's guard stays as it was.
+                return {**state.regime, "data_quality": [
+                    *(n for n in state.regime.get("data_quality") or [] if n != "kept_previous_regime"),
+                    "kept_previous_regime"]}
             quotes[sym] = None
             notes.append(f"{sym.lower()}_quote_failed:{type(e).__name__}")
     vix, vix3m = quotes.get("VIX"), quotes.get("VIX3M")
@@ -2236,6 +2243,7 @@ async def record_iv_history(db, results: dict[str, dict], provider=None) -> int:
     ann = int(simmer_config.vol()["annualization_days"])
     written = 0
     seen: set[str] = set()
+    held = False                       # Tradier's limit hit: finish on the next pass
     for env in results.values():
         sym = str(env.get("symbol") or "").upper()
         if not sym or sym in seen:
@@ -2251,6 +2259,9 @@ async def record_iv_history(db, results: dict[str, dict], provider=None) -> int:
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
+                    if simmer_quotes.is_limit_error(e):
+                        held = True
+                        continue
                     log.warning("daily_bars failed for %s (%s) — using "
                                 "close-to-close fallback: %s",
                                 sym, getattr(provider, "provider_name", "?"), e)
@@ -2294,7 +2305,7 @@ async def record_iv_history(db, results: dict[str, dict], provider=None) -> int:
             raise
         except Exception as e:
             log.warning("iv-history append failed for %s: %s", sym, e)
-    if written or seen:
+    if seen and not held:
         state.last_iv_history_date = today
     return written
 
@@ -2425,6 +2436,9 @@ async def evaluate_paper_outcomes(tradier, db, as_of: date | None = None) -> int
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
+                    if simmer_quotes.is_limit_error(e):
+                        log.info("paper outcome %s: held by Tradier's limit — next run", sym)
+                        continue
                     log.warning("daily_bars failed for %s — touched stays NULL: %s",
                                 sym, e)
                     bars_by_sym[sym] = []
@@ -2916,12 +2930,14 @@ async def _trade_pass(provider, today: str, tz, open_: bool) -> None:
     """The paper pass, then the live one. Each reads the clock itself: the analysis before it
     can take a minute, and the entry cut-offs (15:30 same-day, 15:55) go by the real time."""
     try:
-        await simmer_paper.run(provider, today, datetime.now(tz), open_)
+        with simmer_quotes.reads(provider, priority="trade"):
+            await simmer_paper.run(provider, today, datetime.now(tz), open_)
     except Exception:
         log.exception("paper account pass failed")
     # Live account (spec §10): the same credit spreads, for real, on a tested account.
     try:
-        await simmer_live.run(provider, today, datetime.now(tz), open_)
+        with simmer_quotes.reads(provider, priority="trade"):
+            await simmer_live.run(provider, today, datetime.now(tz), open_)
     except Exception:
         log.exception("live account pass failed")
 
@@ -2934,6 +2950,13 @@ async def overnight_loop(provider, tz_name: str) -> None:
     Once open it refreshes the premium verdicts every ~3 min (tighter, ~1 min, for
     the first 30 min) until close. The day's first import also clears yesterday's RQ
     list (analysis preserved). Best-effort; only cancellation propagates."""
+    # The paper and live passes come after the analysis in each tick, so its reads never
+    # queue for the call budget.
+    with simmer_quotes.reads(provider, priority="confirm"):
+        await _overnight_ticks(provider, tz_name)
+
+
+async def _overnight_ticks(provider, tz_name: str) -> None:
     from zoneinfo import ZoneInfo
     tz = ZoneInfo(tz_name) if tz_name else ZoneInfo("America/New_York")
     imported_date: str | None = None     # full board captured for this session
@@ -3084,8 +3107,10 @@ async def overnight_loop(provider, tz_name: str) -> None:
                     log.exception("market direction readings failed")
                 try:
                     # The first live batch (09:33 on) is the baseline; nothing is decided for a name until it has one.
-                    n = await overnight.refresh_analysis(
-                        provider, capture_live=_opening_window(datetime.now(tz)))
+                    # It decides when an open position is closed, so it is as urgent as the close.
+                    with simmer_quotes.reads(provider, priority="trade"):
+                        n = await overnight.refresh_analysis(
+                            provider, capture_live=_opening_window(datetime.now(tz)))
                     if n:
                         log.info("overnight refresh updated %d row(s)", n)
                 except Exception:

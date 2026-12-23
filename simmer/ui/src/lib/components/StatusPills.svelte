@@ -42,6 +42,14 @@
 				<span class="dot bg-rose-400"></span>Watcher Down
 			</span>
 		{/if}
+		{#if status.quotes && !status.quotes.ok}
+			<span
+				class="pill bg-rose-500/20 text-rose-200"
+				title="No fresh market data for {Math.round(status.quotes.failing_for_sec / 60)} min. Nothing is decided or traded on old prices."
+			>
+				<span class="dot bg-rose-400"></span>Market Data Down
+			</span>
+		{/if}
 		{#if status.regime?.state}
 			<span class="pill bg-sky-500/20 text-sky-200" title="Market regime (put-side guard)">
 				{String(status.regime.state).replace(/_/g, ' ')}

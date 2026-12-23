@@ -18,7 +18,7 @@ from datetime import datetime
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
-from . import simmer_config, simmer_premium_tracker as pt, supabase_admin
+from . import simmer_config, simmer_premium_tracker as pt, simmer_quotes, supabase_admin
 from .config import get_settings
 from .simmer_overnight_combiner import combine, reactive_call, reconcile
 
@@ -489,11 +489,13 @@ async def capture_reading(provider, label: str, session: str) -> int:
     """Snapshot spot + the tracked-strike premiums for each of today's overnight
     names and append `{t:label, spot, premiums}` to its analysis row. At the 16:00
     reading, also fill `close` + the realized `outcome`/`direction_right`. Enabled
-    only when the analyzer is on. Best-effort; returns rows touched."""
+    only when the analyzer is on. Best-effort; returns rows touched. A name held by
+    Tradier's limit is not recorded: ReadHeld is raised at the end, so the label is retried."""
     if not simmer_config.overnight_llm().get("enabled"):
         return 0
     rows = await supabase_admin.list_simmer_overnight(session) or []
     touched = 0
+    held: list[str] = []
     for row in rows:
         sym, exp = row["symbol"], row["expiration"]
         existing = await supabase_admin.get_simmer_overnight_analysis(sym, session) or {}
@@ -510,7 +512,12 @@ async def capture_reading(provider, label: str, session: str) -> int:
                         if strikes else {})
             q = await provider.quote(sym)
             spot = q.get("last") if q else None
-        except Exception:                      # noqa: BLE001 — best-effort per name
+        except Exception as e:                 # noqa: BLE001 — best-effort per name
+            # 09:25 is the pre-open anchor: a retry could land after the open, so it keeps the
+            # board's own pre-open price (spot_baseline, below) instead.
+            if simmer_quotes.is_limit_error(e) and label != "09:25":
+                held.append(sym)
+                continue
             log.warning("[catalyst] reading %s failed for %s", label, sym)
         readings = list(existing.get("readings") or [])
         readings.append({"t": label, "spot": float(spot) if spot else None, "premiums": premiums or {}})
@@ -571,4 +578,6 @@ async def capture_reading(provider, label: str, session: str) -> int:
         await supabase_admin.upsert_simmer_overnight_analysis(patch)
         touched += 1
     log.info("[catalyst] reading %s captured for %d names", label, touched)
+    if held:
+        raise simmer_quotes.ReadHeld(f"reading {label} not taken for {', '.join(held)}")
     return touched

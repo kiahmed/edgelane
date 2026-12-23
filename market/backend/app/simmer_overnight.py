@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo
 
-from . import simmer_config, simmer_premium_tracker as pt, simmer_relativeqs, supabase_admin
+from . import simmer_config, simmer_premium_tracker as pt, simmer_quotes, simmer_relativeqs, supabase_admin
 from . import simmer_overnight_combiner as combiner
 
 log = logging.getLogger("edgelane.simmer.overnight")
@@ -179,6 +179,8 @@ async def refresh_live(provider, symbol: str, expiration: str,
     try:
         chain = await provider.live_chain(symbol, expiration)
     except Exception as e:                   # noqa: BLE001
+        if simmer_quotes.is_limit_error(e):
+            raise                            # refresh_analysis stops the pass
         log.warning("[overnight] live chain failed for %s: %s", symbol, e)
         return {}
     spot_now = None
@@ -629,9 +631,14 @@ async def refresh_analysis(provider, *, sentiment_by_symbol: Optional[dict] = No
                 continue                       # not saved: a decision must not rest on it
             row = {**row, **fresh}             # and analyse it now, from this same batch
         opp = row.get("opp") or {}
-        live = await refresh_live(provider, row["symbol"], row["expiration"],
-                                  row["strikes"], row.get("side") or pt.toward_move_side(row["dir"]),
-                                  opp_strikes=opp.get("strikes"), opp_side=opp.get("side"))
+        try:
+            live = await refresh_live(provider, row["symbol"], row["expiration"],
+                                      row["strikes"], row.get("side") or pt.toward_move_side(row["dir"]),
+                                      opp_strikes=opp.get("strikes"), opp_side=opp.get("side"))
+        except Exception as e:               # noqa: BLE001 — only a limit error gets here
+            # The other names would hit it too, and compete with a live exit: next tick.
+            log.warning("[overnight] Tradier's limit reached at %s — pass stopped: %s", row["symbol"], e)
+            break
         if not live:
             continue
         news_bad = _news_bad(row.get("dir"), (sentiment_by_symbol or {}).get(row["symbol"]))

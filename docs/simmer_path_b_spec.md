@@ -155,7 +155,8 @@ Production ran on Yahoo until 2026-12-22: its option quotes are ~15 minutes dela
 carry no quote time, so calls, paper prices and live limits were off. Now:
 
 - **One shared Tradier reader** (`simmer_data_provider.TradierDataProvider`): the sweep, this
-  engine, paper and live exits read the same instance (10 s cache, one fetch per ticker).
+  engine, paper and live exits read the same instance (10 s cache, one fetch per ticker). Since 2026-12-23 it reads
+  through the watcher all of Simmer shares (§11).
   This engine, paper and live always use it, whatever `SIMMER_DATA_PROVIDER` says.
 - **Every option quote is dated** (`quote_at` = the older of Tradier's `bid_date` /
   `ask_date`). *Live* = quoted, and the stock traded, since today's 09:30 ET.
@@ -952,3 +953,34 @@ user copies them. Migration `0056_simmer_one_account.sql`.
   (exit − entry) × 100. Single options go as one-leg orders: Tradier `class=option`,
   SnapTrade `place_force_order` (the call Reflex uses); SnapTrade has no single-option
   preview, so the connection test stays the SPY spread.
+
+## 11. The shared market-data watcher (2026-12-23, owner's rule)
+**All of Simmer reads Tradier market data through one watcher, `app/simmer_quotes.py`. It is part
+of the Simmer backend, not of Path A or Path B:** `main.py` starts it before both, it imports
+neither, and it works while either one is on. Before this, the news listeners fetched their own
+quotes, bars and chains, RQ tickers included.
+
+- **One unique list:** every active `simmer_watchlist` symbol plus today's `simmer_overnight`
+  names, re-read every 60 s (a failed read keeps the last list). A ticker not on it is still
+  served on demand, not refreshed in the background.
+- **One fetch for everyone.** It answers the same calls as `TradierClient` (quotes, expirations,
+  chains, 1-minute bars, calendar), so a reader is handed the watcher in place of the client. A
+  stock-quote miss reads the whole list in one call. Bars (60 s, 04:00-20:00 ET) and chains
+  (180 s, 09:33-16:00) are kept fresh in the background while someone who accepts data that old
+  (`max_age` of 48 s / 144 s or more) read them in the last 15 minutes.
+- **The reader says how old and how urgent:** `with quotes.reading(max_age=30, priority="confirm")`.
+  Default ages: quote 5 s, chain 10 s, bars 30 s. `max_age=0` fetches now. The setting is per task.
+- **Nothing old is served quietly:** a read that can't be made fresh enough raises.
+- **One budget:** 60 calls a minute (`cadence.tradier_calls_per_min`). `trade` (paper, live
+  entries and exits, and the overnight analysis that decides them) never waits, not even for
+  another reader's slow fetch of the same data; `confirm` (breaking news, the overnight engine) goes at once or
+  is held at once; `normal` waits its turn, a back-off included, up to 90 s; `background` gives way first. Held calls raise `ReadHeld`
+  (`skipped = True`).
+- **One back-off:** a 429, or Tradier's 400 "Quota Violation", holds everything but trades for
+  30-60 s, readers already queueing included. "Held" is never taken for data: the market guard
+  keeps today's last reading, the day's volatility row, outcomes and 10:00/16:00 readings are
+  retried, and the overnight pass stops at the first limit error. Tradier's `X-Ratelimit-Used` header is not used: it did not add up across calls.
+- **Health** on `/simmer/status` (`quotes`) and `/healthz`: calls by kind and priority, limit hits,
+  and `ok = false` after 2 minutes without a good read; the page then shows "Market Data Down".
+- **Separate as before:** findings, calls, decisions and tables. Orders never go through it.
+- **Outside it:** Matrix, Torque and Reflex share the same Tradier key and its 120 calls a minute.
