@@ -16,8 +16,9 @@ Why: an auth email without a redirect sends the user to the Site URL
 tool serves all three. The redirect must also be on Supabase → Authentication →
 URL Configuration → Redirect URLs; the tool checks that before sending.
 
-Grants: Matrix needs `market` and Simmer `simmer` in profiles.tools_enabled or
-the product refuses the login; Reflex's login has no tool gate. The invite also
+Grants (profiles.tools_enabled): Matrix is `market`, Simmer `simmer`, and Reflex
+`news-reactor` (its old name; there is no separate `reflex` key). A login that also
+has `torque` gets Reflex signals placed as orders automatically. The invite also
 passes signup_product so the signup trigger seeds the tool; the explicit grant
 covers an existing user.
 
@@ -47,12 +48,16 @@ _UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
 _EMAIL = re.compile(r"^[^@\s'\"<>*%\\]+@[^@\s'\"<>*%\\]+\.[A-Za-z]{2,}$")
 _UUID = re.compile(r"^[0-9a-fA-F-]{36}$")
 
-# product -> (redirect URL, tools_enabled entry the product requires, or None)
+# product -> (redirect URL, its tools_enabled entry)
 PRODUCTS = {
     "matrix": ("https://matrix.facades.trade/", "market"),
     "simmer": ("https://simmer.facades.trade/", "simmer"),
-    "reflex": ("https://reflex.facades.trade/", None),
+    "reflex": ("https://reflex.facades.trade/", "news-reactor"),
 }
+
+
+AUTO_TRADE_NOTE = ("\n! this login has Torque and Reflex: Reflex signals now place orders automatically "
+                   "in its active broker account")
 
 
 def load_env(path: Path) -> dict:
@@ -106,14 +111,12 @@ def _q(text: str) -> str:
     return "'" + str(text).replace("'", "''") + "'"
 
 
-def grant(env: dict, email: str, tool: str | None, dry: bool, user_id: str | None = None) -> str:
+def grant(env: dict, email: str, tool: str, dry: bool, user_id: str | None = None) -> str:
     """Add `tool` to the user's profiles.tools_enabled. The profile is found by
     its id (from the invite) or by an EXACT, case-insensitive email match — never
     a pattern — and must be exactly one row. The add is a single atomic SQL
     array_append guarded by "not already present", so a concurrent change can't
     be overwritten."""
-    if not tool:
-        return "no grant needed (this product's login has no tool gate)"
     ref, tok = env.get("SUPABASE_PROJECT_REF"), env.get("SUPABASE_ACCESS_TOKEN")
     if not (ref and tok):
         return "grant FAILED: set SUPABASE_PROJECT_REF and SUPABASE_ACCESS_TOKEN in deploy/.env"
@@ -129,12 +132,13 @@ def grant(env: dict, email: str, tool: str | None, dry: bool, user_id: str | Non
     pid, tools = rows[0]["id"], list(rows[0].get("tools_enabled") or [])
     if tool in tools:
         return f"already has {tool}"
+    note = AUTO_TRADE_NOTE if {tool, *tools} >= {"news-reactor", "torque"} else ""
     if dry:
-        return f"[dry-run] would add {tool} to tools_enabled {tools}"
+        return f"[dry-run] would add {tool} to tools_enabled {tools}{note}"
     out = sa.run_sql(ref, tok, (
         f"update public.profiles set tools_enabled = array_append(tools_enabled, {_q(tool)}) "
         f"where id = {_q(pid)} and not ({_q(tool)} = any(tools_enabled)) returning tools_enabled;"))
-    return f"granted {tool}" if out else f"already has {tool}"
+    return f"granted {tool}{note}" if out else f"already has {tool}"
 
 
 def main() -> int:
@@ -181,7 +185,7 @@ def main() -> int:
         return 1
 
     # invite
-    body = {"email": email, "data": {"signup_product": tool or a.product}}
+    body = {"email": email, "data": {"signup_product": tool}}
     if a.dry_run:
         print(f"[dry-run] POST /auth/v1/invite?redirect_to={url}  {json.dumps(body)}")
         print(grant(env, email, tool, True))

@@ -297,8 +297,8 @@ reset-password: ## Send a password reset with the product's redirect: EMAIL=… 
 	@test -n "$(EMAIL)" -a -n "$(PRODUCT)" || { echo "usage: make reset-password EMAIL=jane@example.com PRODUCT=matrix|simmer|reflex"; exit 2; }
 	@$(PY) tools/auth_email.py reset "$(EMAIL)" "$(PRODUCT)" $(ARGS)
 
-grant-product: ## Grant an existing user a product's tool: EMAIL=… PRODUCT=matrix|simmer
-	@test -n "$(EMAIL)" -a -n "$(PRODUCT)" || { echo "usage: make grant-product EMAIL=jane@example.com PRODUCT=matrix|simmer"; exit 2; }
+grant-product: ## Grant an existing user a product's tool: EMAIL=… PRODUCT=matrix|simmer|reflex
+	@test -n "$(EMAIL)" -a -n "$(PRODUCT)" || { echo "usage: make grant-product EMAIL=jane@example.com PRODUCT=matrix|simmer|reflex"; exit 2; }
 	@$(PY) tools/auth_email.py grant "$(EMAIL)" "$(PRODUCT)" $(ARGS)
 
 # Torque per-ticker setup (public.torque_tickers_setup): show or edit any column

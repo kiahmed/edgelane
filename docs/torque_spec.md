@@ -568,7 +568,7 @@ log-and-drop `accepted:false` with a `reason`, never an error:
   whose `tools_enabled` currently contains `news-reactor`, checked again for
   **both** `torque` and `news-reactor` per account, plus an **active broker
   connection** (`resolve_broker`'s own per-user check, no house-account
-  fallback). Granting or revoking a user's `news-reactor` entitlement takes
+  fallback). Grant it with `make grant-product EMAIL=… PRODUCT=reflex`. Granting or revoking a user's `news-reactor` entitlement takes
   effect on the very next signal — no restart, no separate allowlist to keep
   in sync with the database. (There is no live-session registry either way —
   an entitled+configured account acts on every signal whether or not anyone

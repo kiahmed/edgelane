@@ -51,6 +51,20 @@ def test_grant_by_invite_id_and_already_present(sql):
     assert f"id = '{UID}'" in calls[0] and len(calls) == 1
 
 
-def test_no_profile_and_reflex_no_grant(sql):
+def test_reflex_grants_news_reactor_and_warns_only_with_torque(sql):
+    calls, answers = sql
+    assert ae.PRODUCTS["reflex"][1] == "news-reactor"
+    for tools, warns in (([], False), (["market", "simmer"], False), (["market", "torque"], True)):
+        answers += [[{"id": UID, "tools_enabled": tools}], [{"tools_enabled": [*tools, "news-reactor"]}]]
+        out = ae.grant(ENV, "a@x.com", "news-reactor", False)
+        assert out.startswith("granted news-reactor") and ("place orders automatically" in out) is warns
+        assert "array_append(tools_enabled, 'news-reactor')" in calls[-1]
+
+
+def test_each_product_has_its_own_tool():
+    tools = [t for _, t in ae.PRODUCTS.values()]
+    assert all(tools) and len(set(tools)) == len(tools)
+
+
+def test_no_profile(sql):
     assert ae.grant(ENV, "a@x.com", "simmer", False).startswith("grant pending")
-    assert ae.grant(ENV, "a@x.com", None, False).startswith("no grant needed")
