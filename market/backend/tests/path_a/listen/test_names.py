@@ -430,10 +430,11 @@ async def test_the_store_keeps_and_returns_company_names():
 
         async def select_many(self, table, select="*", filters=None, order=None, limit=None,
                               offset=None):
-            assert table == NAMES
+            assert table == NAMES == "pa_ticker_state"
+            assert filters == {"description": "not.is.null"}      # rows that hold a name
             if self.fail:
                 raise RuntimeError("down")
-            return list(self.rows.values())
+            return list(self.rows.values()) + [{"ticker": "NONAME", "description": None}]
 
         async def upsert_row(self, table, rows, on_conflict):
             assert table == NAMES and on_conflict == "ticker"

@@ -90,6 +90,10 @@ NUDGE_MIN_GAP_S = 3.0             # watchlist-changed refreshes started right aw
 HOURS_PREFETCH_MAX_S = 10.0       # the calendar read inside a supervisor step
 ROLL_OFF_MAX_S = 60.0             # the 90-day clean-up call
 ARCHIVE_CLOSE_MAX_S = 300.0       # the closeout's last minute-data write, in all
+STATE_CLOSE_MAX_S = 60.0          # the closeout's last ticker-state write, all tries
+STATE_CLOSE_TRIES = 3             # a failed last write is tried again this often …
+STATE_CLOSE_RETRY_S = 5.0         # … this far apart
+STATE_WATCH_KEY = "once:ticker_watch"   # the watched marks of pa_ticker_state
 SESSION_ENDED = "session ended — not confirmed inside the listening window"
 SESSION_CUT = ("session ended — cut off by the close (heard within the confirm window "
                "of listen_end)")
@@ -257,6 +261,7 @@ class Parts:
     test_trader: Any = None           # the test ledger's ListenTrader (volume moves with
                                       # no public reason) — its own exits loop
     archive: Any = None               # minute_archive.MinuteArchive (0061): collect / flush
+    state: Any = None                 # ticker_state.TickerState (0063): one row per ticker
     x_parent: Any = None              # x_parent.ParentContext: ``enrich(item)`` (a thin
                                       # reply gets the post it answers), ``health()``
 
@@ -298,6 +303,8 @@ class ListenService:
         self.sources: list[SourceRow] = []
         self.targets = Targets()
         self._archive_closed: Optional[date] = None   # the day whose last minute-data write ran
+        self._state_closed: Optional[date] = None     # the day whose last state write ran
+        self._tickers_read = False             # the watch list was read at least once
         self._nudged_at: Optional[float] = None       # the last watchlist-changed refresh
         self._rolled_off: Optional[date] = None       # the day the 90-day clean-up last ran
         self.last_roll_off: Optional[dict] = None
@@ -502,6 +509,7 @@ class ListenService:
         self._movers_cache = movers
         if syms is not None:
             self.tickers = {t: company_for(t, movers) for t in syms}
+            self._tickers_read = True
         self._roll_on_demand()
         rows = None
         try:
@@ -1126,6 +1134,7 @@ class ListenService:
                     # (a stop between the closeout's save and its last minute-data
                     # write lands here on the restart — review batch 15, LOW 3)
                     await self._archive_close(day)
+                    await self._state_close(day)
                     await self._roll_off_history(day)
                     await self._end_day_memory()
                 return True
@@ -1187,6 +1196,7 @@ class ListenService:
         # 4. the day's minute data is written out, then nothing carries to the next day
         if live:
             await self._archive_close(day)
+            await self._state_close(day)
             await self._roll_off_history(day)
             await self._end_day_memory()
         oc = summary.get("outcomes") or {}
@@ -1283,6 +1293,7 @@ class ListenService:
                 await self.refresh_settings()
                 await self.refresh_exclude()
                 await self.refresh_registry()
+                self._state_watch()
                 await self._sync_analysts()
                 if self.active:
                     await self._tick_analysts()
@@ -1295,6 +1306,7 @@ class ListenService:
             if not self.active:
                 return
             self._archive_tick()
+            self._state_tick()
             # Slow jobs run in their own tasks, never under this lock (review MED 2);
             # _apply cancels them when the parts stop.
             if self.pending_x and self.parts.x_verify is not None:
@@ -1318,6 +1330,70 @@ class ListenService:
                 self._spawn_once("once:archive", lambda: arch.flush(syms, self.clock()))
         except Exception as e:                                    # noqa: BLE001
             self._err("archive", e)
+
+    # ---- one row per ticker: where it was left (migration 0063)
+    def _state_watch(self) -> None:
+        """Keep the saved ``watched`` marks in line with the watch list (any hour: a
+        database write, no market data). Not before the watch list was read once — an
+        unread list is not "nobody watches anything". Never raises."""
+        st = self.parts.state
+        if st is None or not self._tickers_read:
+            return
+        try:
+            watched = set(self.tickers)
+            self._spawn_once(STATE_WATCH_KEY, lambda: st.sync_watched(watched))
+        except Exception as e:                                    # noqa: BLE001
+            self._err("ticker_state", e)
+
+    def _state_tick(self) -> None:
+        """Every ~15 min while listening: write each followed ticker's state in a task
+        of its own. Never raises."""
+        st = self.parts.state
+        if st is None:
+            return
+        try:
+            if st.due():
+                syms, watched = sorted(self.targets.symbols), set(self.tickers)
+                self._spawn_once("once:ticker_state",
+                                 lambda: st.flush(syms, watched, self.clock()))
+        except Exception as e:                                    # noqa: BLE001
+            self._err("ticker_state", e)
+
+    async def _state_close(self, day: date) -> None:
+        """The day's last state write, after the minute data's (the final minutes' bars
+        are in by then) and before the day's memory is dropped. Never raises."""
+        st = self.parts.state
+        if st is None or self._state_closed == day:
+            return
+
+        async def last_write() -> bool:
+            for i in range(STATE_CLOSE_TRIES):
+                if i:
+                    await self._sleep(STATE_CLOSE_RETRY_S)
+                got = await st.flush(sorted(self.targets.symbols), set(self.tickers),
+                                     self.clock(), force=True, day=day)
+                if got is not None:
+                    return True
+            return False
+        try:
+            await self._cancel("once:ticker_state")
+            # the day counts as written only when the write went through: a later
+            # closeout pass (a restart the same evening) then tries again
+            if await asyncio.wait_for(last_write(), STATE_CLOSE_MAX_S):
+                self._state_closed = day
+            else:
+                self._err("ticker_state", RuntimeError("last write failed"))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                                    # noqa: BLE001
+            self._err("ticker_state", e)
+
+    def _state_health(self) -> Optional[dict]:
+        st = self.parts.state
+        try:
+            return st.health() if st is not None else None
+        except Exception:                                         # noqa: BLE001
+            return None
 
     async def _archive_close(self, day: date) -> None:
         """The day's last write (the final minutes' bars are read once more) and the
@@ -1497,6 +1573,7 @@ class ListenService:
                 "paper": self._paper_health(),
                 "test_paper": self._test_paper_health(),
                 "minute_data": self._archive_health(),
+                "ticker_state": self._state_health(),
                 "history_roll_off": self.last_roll_off,
                 "errors": dict(self.errors)}
 
@@ -2096,6 +2173,19 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
             tape, options, supabase, options_live=lambda at: hours.options_live(at, get_settings().options_open),
             refresh=getattr(tape, "refresh_bars", None)))
 
+    state = None
+    if tape is not None:
+        from app.path_a.listen.ticker_state import TickerState
+
+        def story_of(t: str, day: date) -> Optional[list]:
+            a = _svc().analyst_for(t) if _svc() else None
+            story = getattr(a, "story", None)
+            return story.public() if story is not None and story.day == day else None
+
+        state = _try("ticker state", lambda: TickerState(
+            tape, options, supabase, story=story_of,
+            options_live=lambda at: hours.options_live(at, get_settings().options_open)))
+
     parts = Parts(router=router, listeners=listeners, make_analyst=make_analyst, llm=llm,
                   background=background,
                   target_sinks=[p for p in (options,) if p is not None],
@@ -2103,7 +2193,7 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
                   desk=desk, publisher=publisher, x_verify=x_verify, budget=budget,
                   hours=hours, grader=grader, trader=trader, test_trader=test_trader,
                   x_parent=x_parent,
-                  archive=archive)
+                  archive=archive, state=state)
     select_many = getattr(supabase, "select_many", None)
 
     async def fetch_settings() -> Optional[list]:

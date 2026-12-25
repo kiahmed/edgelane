@@ -5296,8 +5296,8 @@ watched and RQ ticker do not carry it; only the stock-quote read does.
 
 **What.**
 
-- **Read once, saved.** `pa_company_names` (migration 0063: ticker, description) keeps
-  each name. `CompanyNames` loads the saved names at its first refresh (a database read,
+- **Read once, saved.** The `description` column of the ticker's row in
+  `pa_ticker_state` (migration 0063, §18.24) keeps each name. `CompanyNames` loads the saved names at its first refresh (a database read,
   at any hour; tried again each refresh until it answers) and reads from Tradier only a
   ticker that has no name yet — then saves the batch in one write (it runs under the
   service's lock, so not one write per name). A named ticker is never read again: no
@@ -5328,8 +5328,8 @@ watched and RQ ticker do not carry it; only the stock-quote read does.
   and rows of tickers that are not watched are judged as before.
 
 **Limits.** A company that is renamed (or a symbol that passes to another company) keeps
-its saved name until its row in `pa_company_names` is deleted **and the engine is
-restarted** — a running engine keeps the name in memory; the first window after the
+its saved name until `description` in its `pa_ticker_state` row is set to null **and the
+engine is restarted** — a running engine keeps the name in memory; the first window after the
 restart reads it again. A batch whose save fails stays in memory and is read from Tradier
 once more after the next engine start. The market calendar
 read that tells the listeners the day is closed is unchanged — and so is its fallback: a
@@ -5338,3 +5338,63 @@ the same choice the shared `simmer_hours` makes. On a holiday with the calendar
 unreadable the listeners would therefore run until the calendar is read (review MEDIUM 2,
 2026-12-25: left for the owner — the alternative, closed until read, stops listening on a
 normal day during a calendar outage).
+
+### 18.24 One row per ticker: where it was left (owner, 2026-12-25)
+
+**Why.** Asked how per-ticker data is managed, the owner decided: the company name and a
+ticker's live state (price, volume, options, the day's story) are small, belong in one row
+per ticker, and should stay when the ticker is unwatched — "then we know what was the last
+state and story on that ticker". Until now that state lived in memory only (plus the
+90-day minute history), so there was nothing to keep.
+
+**What.** `pa_ticker_state` (migration 0063), one row per ticker the listeners have
+followed, written by `listen/ticker_state.py` (`TickerState`) and `names.py`:
+
+| Column | Holds | Written |
+|---|---|---|
+| `description` | the company's name from the market-data quote | once per ticker (§18.23) |
+| `watched` | the listeners follow it now for a user's watch list (admin included) or the RQ list | when that changes, at any hour |
+| `day`, `price`, `price_at`, `day_open`, `day_high`, `day_low`, `volume` | the last trading day it was followed, from the tape's 1-minute bars | every 15 min while listening, and at the closeout |
+| `options` | the newest near-the-money option reading of that day (the minute archive's packing; none before the options open) | same |
+| `story` | the day's story lines for the ticker (the newest 40) | same |
+
+- **While anyone watches it** the state is rewritten through each trading day:
+  `_state_tick` every `EVERY_S` (15 min) while listening, and `_state_close` once at the
+  closeout — after the minute data's last write (which reads the final minutes' bars) and
+  before the day's memory is dropped. One database write for all tickers. A ticker with
+  no bar that day is left as it is. The listeners follow every ticker that any user or
+  the RQ list watches, so one remaining watcher keeps a row updating.
+- **When nobody watches it** `sync_watched` marks the row `watched = false` at the next
+  refresh (any hour — a database write, no market data) and nothing else in it changes:
+  it keeps the last price, option reading and story. Watched again, it is marked `true`
+  and the old state stands until that day's first write.
+- **Never from an unread watch list.** The marks are written only after the watch list
+  was read at least once in this process; a failed read is not "nobody watches anything".
+  A failed table read or write marks nothing and is tried again at the next refresh.
+- **`watched` is "followed by the listeners"**, the same set whose state is rewritten
+  (`ListenService.tickers`). A ticker on a watch list that the listeners do not follow —
+  excluded from the news, or over the listeners' ticker limit — is unwatched here,
+  because its row is not being updated (review LOW 3, 2026-12-25).
+- **A desk-added ticker** (followed for one day, on no watch list) gets its state written
+  with `watched = false`.
+- **A restart never shortens a row** (review MEDIUM, 2026-12-25). The story and the last
+  option reading live in memory and a new process starts without them, so a restart the
+  same day would have written an empty story over the saved one. Before a process's first
+  write for a day it reads the saved rows of that day (`_load_base`): saved story lines
+  are merged with ours by item (`merge_story`, ours wins, time order, newest 40) and the
+  saved option reading is kept until we have one. If that read fails nothing is written.
+- **The closing write is tried again.** `_state_close` makes up to 3 tries 5 s apart
+  inside 60 s, and the day counts as written only when one went through — otherwise a
+  later closeout pass (a restart the same evening) tries again.
+- **A number that is not finite is written as null** (`finite`): one bad reading must not
+  make the whole batch fail.
+- **Not rolled off.** Neither `pa_roll_off` nor the minute archive's roll-off knows the
+  table: one small row per ticker is kept for good.
+- **No market-data calls.** It copies what the tape, the options watcher and the analysts
+  already hold.
+
+**What it is not.** A record, not a resume point: the listeners still start every day
+fresh (owner, 2026-12-22) and nothing read from the row feeds a decision or a trade. The
+only thing reused from it is the company name. The pages show watched tickers only, so an
+unwatched row is not shown anywhere yet. Health: `ticker_state` in the listeners' health
+(rows saved, errors, tickers kept, watched).

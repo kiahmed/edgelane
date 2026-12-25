@@ -5,7 +5,8 @@ need a company name for every ticker. The analyst prompts use it, the router use
 it to match press-release text, and the X check uses it to confirm that a "CEO" or
 "company" account belongs to the company. Tradier's quote ``description``
 ("Rocket Lab Corp", "Astera Labs, Inc. Common Stock") supplies it: one batched
-quote per new ticker, read once and saved (``pa_company_names``, 0063). A name is
+quote per new ticker, read once and saved (``pa_ticker_state``, 0063: the ticker's
+one row, which also holds its last state — ``ticker_state.py``). A name is
 not read again — not each day, not at an engine start: a company's name does not
 change from one day to the next, and the read costs a market-data call. Never raises.
 """

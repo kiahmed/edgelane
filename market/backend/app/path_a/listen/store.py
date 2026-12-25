@@ -27,7 +27,7 @@ LLM_CALLS = "pa_llm_calls"
 ITEMS = "pa_listen_items"
 X_USAGE = "pa_x_usage"
 RUNS = "pa_runs"
-NAMES = "pa_company_names"
+NAMES = "pa_ticker_state"          # one row per ticker: its name + last state (0063)
 CLOSEOUT_STAGE = "listen_closeout"
 SETTINGS_TABLE = "simmer_engine_settings"
 EXCLUDE_SECTION = "path_a_listen_exclude"
@@ -114,9 +114,11 @@ class ListenStore:
     # ------------------------------------------------------- company names --
 
     async def company_names(self) -> Optional[dict[str, str]]:
-        """ticker → the company description saved for it (0063). None = read failed."""
+        """ticker → the company description saved for it (``pa_ticker_state``, 0063).
+        None = read failed."""
         rows = await self._guard("company_names", lambda: self._c.select_many(
-            NAMES, select="ticker,description", order="ticker.asc", limit=5000), None)
+            NAMES, select="ticker,description", filters={"description": "not.is.null"},
+            order="ticker.asc", limit=5000), None)
         if rows is None:
             return None
         return {str(r["ticker"]).upper(): str(r["description"]) for r in rows
@@ -124,7 +126,8 @@ class ListenStore:
 
     async def save_company_names(self, names: dict[str, str]) -> bool:
         """Keep tickers' company descriptions, so they are not read from Tradier
-        again. One write for the whole batch (PostgREST takes a list of rows)."""
+        again. One write for the whole batch (PostgREST takes a list of rows); only
+        the description column of a ticker's row is touched."""
         rows = [{"ticker": str(t).upper(), "description": str(d)[:200]}
                 for t, d in names.items() if t and d]
         if not rows:
