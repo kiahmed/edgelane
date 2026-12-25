@@ -32,6 +32,13 @@
 		tickerChipHelp,
 		TIER_HELP,
 		sourceHelp,
+		addedMessage,
+		coverageLabel,
+		coverageReason,
+		coverageSummary,
+		coverageTone,
+		isNotRead,
+		lastDelivery,
 		itemPaper,
 		paperLine,
 		testLine,
@@ -184,14 +191,14 @@
 		busy = true;
 		formMsg = null;
 		try {
-			await addListenSource({
+			const res = await addListenSource({
 				ticker: selected,
 				platform: form.platform,
 				handle: form.handle.trim(),
 				label: form.label.trim() || undefined
 			});
 			form = { ...form, handle: '', label: '' };
-			formMsg = 'Added — listeners pick it up within a minute.';
+			formMsg = addedMessage(res?.not_read);
 			await loadDetail();
 		} catch (e) {
 			formMsg = errorMessage(e);
@@ -279,6 +286,7 @@
 					{#if overview?.tickers[t]?.on_demand}<span class="ml-1 text-sky-300">◆</span>{/if}
 					{#if overview?.tickers[t]?.rq}<span class="ml-1 text-[0.6rem] text-slate-500">RQ</span>{/if}
 					{#if overview?.tickers[t]?.counts?.would_trade}<span class="ml-1 text-emerald-300">●</span>{/if}
+					{#if overview?.tickers[t]?.not_read}<span class="ml-1 font-bold text-amber-300">!</span>{/if}
 				</button>
 			{:else}
 				<p class="text-sm text-slate-500">No watched tickers yet.</p>
@@ -324,23 +332,49 @@
 						<p class="text-xs text-slate-500">Nothing new today.</p>
 					{/each}
 
-					<h4 class="pt-2 text-xs tracking-wide text-slate-400 uppercase" title="accounts and feeds listened to for this ticker: auto = found by the source map, manual = added by hand">Sources</h4>
+					<h4 class="pt-2 text-xs tracking-wide text-slate-400 uppercase" title="where this ticker's news is first published: auto = found by the source map, manual = added by hand. Each one is marked read live (a listener reads it) or listed only (on file, nothing reads it).">Sources</h4>
+					{#if coverageSummary(d?.coverage)}
+						<p class="text-[0.7rem]" class:text-amber-300={(d?.coverage?.not_read ?? 0) > 0} class:text-slate-400={!d?.coverage?.not_read}
+							title="read live = a listener reads it · not read = switched on, but nothing reads it (hover the row for why) · rejected = the automatic X account check switched it off (the reason is under the row; switch it on to follow it anyway) · off = switched off by hand">{coverageSummary(d?.coverage)}</p>
+					{/if}
 					{#each d?.sources ?? [] as s (s.platform + s.handle)}
-						<div class="flex items-center gap-2 text-xs" title={sourceHelp(s)}>
-							<span class="w-16 text-slate-500">{s.platform}</span>
-							<span class="min-w-0 flex-1 truncate text-slate-200" title={s.note ?? ''}>{s.platform === 'x' ? '@' : ''}{s.handle}</span>
-							{#if s.label}<span class="text-slate-500">{s.label}</span>{/if}
-							<span class="text-slate-600">{s.origin}</span>
-							<button type="button" class="btn" disabled={busy} onclick={() => toggleSource(s)}
-								title={s.enabled ? 'listened to — click to switch it off' : 'not listened to — click to switch it on'}>{s.enabled ? 'on' : 'off'}</button>
+						<div class="text-xs" title={sourceHelp(s)}>
+							<div class="flex items-center gap-2">
+								<span class="w-16 text-slate-500">{s.platform}</span>
+								<span class="min-w-0 flex-1 truncate text-slate-200" title={s.note ?? ''}>{s.platform === 'x' ? '@' : ''}{s.handle}</span>
+								{#if s.label}<span class="text-slate-500">{s.label}</span>{/if}
+								<span class="text-slate-600">{s.origin}</span>
+								{#if s.coverage}<span class="cov cov-{coverageTone(s.coverage)}" title={s.coverage.text}>{isNotRead(s.coverage) ? '! ' : ''}{coverageLabel(s.coverage)}</span>{/if}
+								<button type="button" class="btn" disabled={busy} onclick={() => toggleSource(s)}
+									title={s.enabled ? 'switched on — click to switch it off' : 'switched off — click to switch it on'}>{s.enabled ? 'on' : 'off'}</button>
+							</div>
+							{#if coverageReason(s.coverage)}
+								<div class="pl-[4.5rem] text-[0.68rem] text-amber-300/90">{coverageReason(s.coverage)}</div>
+							{/if}
+							{#if lastDelivery(s.coverage, d?.coverage)}
+								<div class="pl-[4.5rem] text-[0.68rem] text-slate-500">{lastDelivery(s.coverage, d?.coverage)}</div>
+							{/if}
 						</div>
 					{:else}
 						<p class="text-xs text-slate-500">No sources yet — the source map adds them.</p>
 					{/each}
 
+					{#if d?.coverage?.feeds?.length}
+						<h4 class="pt-2 text-xs tracking-wide text-slate-400 uppercase" title="feeds read for every watched ticker; they need no source row">Also read for this ticker</h4>
+						{#each d.coverage.feeds as f (f.key)}
+							<div class="text-xs" title={f.text}>
+								<div class="flex items-center gap-2">
+									<span class="min-w-0 flex-1 truncate text-slate-200">{f.name}</span>
+									<span class="cov cov-{coverageTone(f)}">{isNotRead(f) ? '! ' : ''}{coverageLabel(f)}</span>
+								</div>
+								<div class="text-[0.68rem]" class:text-amber-300={isNotRead(f)} class:text-slate-500={!isNotRead(f)}>{f.state === 'live' ? lastDelivery(f, d.coverage) : f.text}</div>
+							</div>
+						{/each}
+					{/if}
+
 					<form class="flex flex-wrap gap-1 pt-2" onsubmit={addSource}>
-						<select bind:value={form.platform} class="text-xs" title="where the source lives (x = an X account)">
-							{#each PLATFORMS as p (p)}<option value={p}>{p}</option>{/each}
+						<select bind:value={form.platform} class="text-xs" title="where the source lives (x = an X account). Kinds marked (not read) have no listener: a source added there is kept on file and flagged, not read.">
+							{#each PLATFORMS as p (p)}<option value={p}>{p}{overview?.unread_platforms?.includes(p) ? ' (not read)' : ''}</option>{/each}
 						</select>
 						<input class="field min-w-0 flex-1" placeholder="handle or https://…" bind:value={form.handle} maxlength="300" />
 						<input class="field w-24" placeholder="label" bind:value={form.label} maxlength="60" />
@@ -540,6 +574,24 @@
 		background: rgb(15 23 42 / 0.6);
 		padding: 0.4rem;
 		border-radius: 0.25rem;
+	}
+	.cov {
+		flex: none;
+		padding: 0 0.4rem;
+		border-radius: 999px;
+		font-size: 0.65rem;
+		line-height: 1.1rem;
+		white-space: nowrap;
+		border: 1px solid rgba(120, 140, 170, 0.3);
+		color: #94a3b8;
+	}
+	.cov-good {
+		color: #86efac;
+		border-color: rgba(34, 197, 94, 0.45);
+	}
+	.cov-warn {
+		color: #fcd34d;
+		border-color: rgba(245, 158, 11, 0.5);
 	}
 	.chip .dot {
 		width: 0.45rem;

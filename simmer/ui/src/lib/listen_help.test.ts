@@ -10,6 +10,13 @@ import {
 	outcomeKey,
 	pillHelp,
 	sourceHelp,
+	addedMessage,
+	coverageLabel,
+	coverageReason,
+	coverageSummary,
+	coverageTone,
+	isNotRead,
+	lastDelivery,
 	stepTitle,
 	tickerChipHelp,
 	type FlowStep
@@ -79,5 +86,72 @@ describe('outcome, tier, chip and source tooltips', () => {
 	it('says what each listener hears', () => {
 		expect(pillHelp('options_flow', { state: 'up' })).toContain('unusual options buying');
 		expect(pillHelp('tape', { state: 'closed' })).toContain('closed — outside the listening window');
+	});
+});
+
+describe('coverage labels: is a listed source actually read?', () => {
+	const live = { state: 'live' as const, text: 'Followed on the X stream: every post is read.', last_at: '2026-12-24T16:05:02+00:00' };
+	const listed = { state: 'listed' as const, text: 'Investor-relations pages are not read by any listener.' };
+	const held = { state: 'held' as const, text: 'Over the limit of 200 X accounts, so it is not followed.' };
+	const off = { state: 'off' as const, text: 'Switched off by hand.' };
+	const na = { state: 'na' as const, text: 'No SEC company number is known for this ticker.' };
+	const cov = { live: 3, listed: 3, off: 1, held: 2, not_read: 5, last_known: true, lookback_days: 30, feeds: [] };
+
+	it('a source switched on but not read is a fault, whatever the reason', () => {
+		expect([live, listed, held, off, na].map(coverageLabel)).toEqual(['read live', 'not read', 'not read', 'off', 'n/a']);
+		expect([live, listed, held, off, na].map(coverageTone)).toEqual(['good', 'warn', 'warn', 'muted', 'muted']);
+		expect([live, listed, held, off, na].map(isNotRead)).toEqual([false, true, true, false, false]);
+		expect(coverageLabel(null)).toBe('');
+		expect(coverageTone(undefined)).toBe('muted');
+		expect(isNotRead(null)).toBe(false);
+	});
+
+	it('says when a source last delivered, in ET', () => {
+		expect(lastDelivery(live, cov)).toBe('last Dec 24, 11:05 AM ET');
+		expect(lastDelivery({ ...live, last_at: null }, cov)).toBe('nothing in 30 days');
+		expect(lastDelivery({ ...live, last_at: null }, { ...cov, last_known: false })).toBe('last delivery unknown');
+		expect(lastDelivery({ ...live, last_at: 'junk' }, cov)).toBe('nothing in 30 days');
+		expect(lastDelivery(held, cov)).toBe('nothing in 30 days');
+		// a source nobody reads has no delivery line at all
+		expect(lastDelivery(listed, cov)).toBe('');
+		expect(lastDelivery(off, cov)).toBe('');
+		expect(lastDelivery(na, cov)).toBe('');
+		expect(lastDelivery(null, cov)).toBe('');
+	});
+
+	it('sums a ticker up in one line', () => {
+		expect(coverageSummary(cov)).toBe('3 of 9 read live · 5 not read · 1 off');
+		expect(coverageSummary({ ...cov, listed: 0, off: 0, held: 0 })).toBe('3 of 3 read live');
+		expect(coverageSummary({ ...cov, live: 0, listed: 0, off: 0, held: 0 })).toBe('');
+		expect(coverageSummary(null)).toBe('');
+	});
+
+	it('puts the reason in the row tooltip: switched on is not the same as read', () => {
+		const t = sourceHelp({ platform: 'ir', origin: 'auto', enabled: true, coverage: listed });
+		expect(t).toContain('not read — Investor-relations pages are not read');
+		expect(t).not.toContain('listened to');
+		expect(sourceHelp({ platform: 'x', origin: 'auto', enabled: true })).toContain('on — listened to');
+	});
+
+	it('shows an account the automatic check switched off, with its reason', () => {
+		const rejected = { state: 'rejected' as const, text: 'Switched off by the automatic X account check: 2939 followers < 5000. Switch it on to follow it anyway.' };
+		expect(coverageLabel(rejected)).toBe('rejected');
+		expect(coverageTone(rejected)).toBe('warn');
+		expect(isNotRead(rejected)).toBe(false); // not counted as a fault
+		expect(coverageReason(rejected)).toContain('2939 followers');
+		expect(coverageReason(listed)).toContain('Investor-relations pages');
+		expect(coverageReason(live)).toBe('');
+		expect(coverageReason(off)).toBe('');
+		expect(lastDelivery(rejected, cov)).toBe('');
+		expect(coverageSummary({ ...cov, rejected: 2 })).toBe('3 of 11 read live · 5 not read · 2 rejected by the account check · 1 off');
+	});
+
+	it('flags the ticker chip and the add form', () => {
+		expect(tickerChipHelp('MRNA', { company: 'Moderna', not_read: 5 })).toContain('! 5 sources switched on but not read');
+		expect(tickerChipHelp('MRNA', { company: 'Moderna', not_read: 1 })).toContain('! 1 source switched on but not read');
+		expect(tickerChipHelp('MRNA', { company: 'Moderna', not_read: 0 })).not.toContain('not read');
+		expect(addedMessage('Web pages are not read by any listener.')).toBe('Added, but it is NOT read: Web pages are not read by any listener.');
+		expect(addedMessage(null)).toBe('Added — listeners pick it up within a minute.');
+		expect(addedMessage()).toBe('Added — listeners pick it up within a minute.');
 	});
 });

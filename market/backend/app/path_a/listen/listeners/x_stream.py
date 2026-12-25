@@ -346,6 +346,10 @@ class XStreamListener:
             self._handles = handles
             self._desired = pack_rules(handles)
 
+    def follows(self, handle: str) -> bool:
+        """Is this X account in the stream's rules (the coverage labels)?"""
+        return str(handle or "").strip().lstrip("@").lower() in self._handles
+
     def health(self) -> dict:
         return {**self._health.as_dict(), "handles": len(self._handles),
                 "rules": len(self._desired), "units_today": self.units_today,

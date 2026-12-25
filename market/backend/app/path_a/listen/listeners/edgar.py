@@ -137,6 +137,16 @@ class EdgarListener:
         except Exception:                                         # noqa: BLE001
             pass
 
+    def covers(self, ticker: str) -> Optional[bool]:
+        """Is a SEC company number known for this ticker (the coverage labels)?
+        None while SEC's ticker list has not been read yet."""
+        t = str(ticker or "").upper()
+        if any(t in ts for ts in self._target_ciks.values()):
+            return True
+        if not self._cik_map:
+            return None
+        return any(t in (n.upper() for n in ts) for ts in self._cik_map.values())
+
     def health(self) -> dict:
         return {**self._health.as_dict(), "watched": len(self._watched),
                 "cik_map": len(self._cik_map)}

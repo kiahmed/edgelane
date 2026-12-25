@@ -163,6 +163,15 @@ class WiresListener:
         except Exception:                                         # noqa: BLE001
             pass
 
+    def feed_names(self) -> tuple[str, ...]:
+        """The wire feeds polled (the coverage labels)."""
+        return tuple(f.name for f in self.feeds)
+
+    def feed_states(self) -> dict[str, str]:
+        """Feed name → its last poll: "ok" or the error ("HTTP 403", "ReadTimeout").
+        A feed not polled yet is absent."""
+        return dict(self._feed_state)
+
     def health(self) -> dict:
         return {**self._health.as_dict(), "feeds": dict(self._feed_state),
                 "watched": len(self._watched)}

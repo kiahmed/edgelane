@@ -29,6 +29,37 @@ export interface ListenerHealth {
 	errors?: number;
 }
 
+/** Is a listed source actually read? live = a listener reads it · listed = on file,
+ * no listener reads that kind of source · held = meant to be read but not right now
+ * (over the X account limit, the listener is down…) · off = switched off by hand ·
+ * rejected = switched off by the automatic X account check · na = does not apply to
+ * this ticker. listed and held are FAULTS: switched on, and not read (owner,
+ * 2026-12-24: that must show as an error with its reason). */
+export interface SourceCoverage {
+	state: 'live' | 'listed' | 'off' | 'held' | 'na' | 'rejected';
+	text: string;
+	transient?: boolean; // passes by itself, or the listener's pill shows it: not counted
+	last_at?: string | null; // when it last delivered something for the ticker
+}
+
+/** A feed read for every watched ticker without a source row. */
+export interface CoverageFeed extends SourceCoverage {
+	key: string;
+	name: string;
+}
+
+export interface TickerCoverage {
+	live: number;
+	listed: number;
+	off: number;
+	held: number;
+	rejected?: number; // switched off by the automatic X account check
+	not_read?: number; // listed + held: switched on, and not read
+	last_known: boolean; // false: the deliveries could not be read
+	lookback_days: number;
+	feeds: CoverageFeed[];
+}
+
 export interface ListenSource {
 	ticker: string;
 	platform: string;
@@ -38,6 +69,7 @@ export interface ListenSource {
 	enabled: boolean;
 	label?: string | null;
 	note?: string | null;
+	coverage?: SourceCoverage | null;
 }
 
 export interface StoryLine {
@@ -80,6 +112,7 @@ export interface TickerSummary {
 	company: string;
 	on_demand?: boolean; // started by the market desk for today, not on a watchlist
 	rq?: boolean; // imported from the overnight (RQ) board
+	not_read?: number; // sources switched on but not read (a fault)
 	sources: ListenSource[];
 	story: StoryLine[];
 	counts: Record<string, number>;
@@ -103,6 +136,7 @@ export interface ListenOverview {
 	lease_held?: boolean;
 	settings_source?: string;
 	warnings?: string[];
+	unread_platforms?: string[]; // source kinds no listener reads
 	window?: ListenWindow;
 	excluded?: string[]; // settings.exclude — never listened to
 	excluded_watched?: string[]; // …of them, the ones on a watchlist / RQ
@@ -220,6 +254,7 @@ export interface TickerDetail extends TickerSummary {
 	ticker: string;
 	watched: boolean;
 	items: FlowItem[];
+	coverage?: TickerCoverage | null;
 }
 
 export type ListenReport = { ok: boolean; days: number; error?: string } & Record<string, unknown>;
@@ -236,7 +271,7 @@ export const addListenSource = (row: {
 	handle: string;
 	label?: string;
 	note?: string;
-}) => postJSON<{ ok: boolean }>('/simmer/path-a/listen/sources', row);
+}) => postJSON<{ ok: boolean; not_read?: string | null }>('/simmer/path-a/listen/sources', row);
 export const setListenSourceEnabled = (row: {
 	ticker: string;
 	platform: string;
@@ -476,13 +511,15 @@ export function outcomeKey(item: Pick<FlowItem, 'steps' | 'outcome'>): string {
 /** A ticker chip's tooltip: where the ticker came from and its marks. */
 export function tickerChipHelp(
 	t: string,
-	s: (Partial<Pick<TickerSummary, 'on_demand' | 'rq' | 'company'>> & { counts?: Record<string, number> }) | undefined
+	s: (Partial<Pick<TickerSummary, 'on_demand' | 'rq' | 'company' | 'not_read'>> & { counts?: Record<string, number> }) | undefined
 ): string {
 	const parts = [s?.company && s.company !== t ? `${t} — ${s.company}` : t];
 	if (s?.on_demand) parts.push('◆ added by the market desk for today only (not on a watchlist)');
 	else if (s?.rq) parts.push('on the overnight (RQ) board');
 	else parts.push('on a watchlist');
 	if (s?.counts?.would_trade) parts.push(`● ${s.counts.would_trade} would-trade today`);
+	if (s?.not_read)
+		parts.push(`! ${s.not_read} source${s.not_read === 1 ? '' : 's'} switched on but not read — open it to see why`);
 	return parts.join(' · ');
 }
 
@@ -493,12 +530,96 @@ export const TIER_HELP: Record<string, string> = {
 	flow_lead: 'options led — unusual options buying came first and the stock then broke the same way'
 };
 
-/** A source row's tooltip. */
-export function sourceHelp(s: Pick<ListenSource, 'origin' | 'enabled' | 'note' | 'platform'>): string {
+/** A source row's tooltip. With a coverage label, that says whether it is read (a
+ * source can be switched on and still have no listener behind it). */
+export function sourceHelp(
+	s: Pick<ListenSource, 'origin' | 'enabled' | 'note' | 'platform' | 'coverage'>
+): string {
 	const origin =
 		s.origin === 'manual' ? 'added by hand (never changed by the automatic lists)' : 'found automatically by the source map';
-	const state = s.enabled ? 'on — listened to' : 'off — not listened to';
+	const state = s.coverage
+		? `${coverageLabel(s.coverage)} — ${s.coverage.text}`
+		: s.enabled
+			? 'on — listened to'
+			: 'off — not listened to';
 	return [`${s.platform} · ${origin}`, state, s.note ?? ''].filter(Boolean).join(' · ');
+}
+
+const COVERAGE_LABELS: Record<SourceCoverage['state'], string> = {
+	live: 'read live',
+	listed: 'not read',
+	held: 'not read',
+	off: 'off',
+	rejected: 'rejected',
+	na: 'n/a'
+};
+
+/** Switched on, and not read: a fault. */
+export function isNotRead(c?: Pick<SourceCoverage, 'state'> | null): boolean {
+	return c?.state === 'listed' || c?.state === 'held';
+}
+
+/** "read live" / "not read" / "off" / "rejected" / "n/a" ('' with no label). */
+export function coverageLabel(c?: Pick<SourceCoverage, 'state'> | null): string {
+	return c ? (COVERAGE_LABELS[c.state] ?? '') : '';
+}
+
+/** The label's colour: good = read · warn = a fault (switched on, not read), or an
+ * account the automatic check switched off (worth a look: it may be the company's
+ * own) · muted = switched off by hand, or does not apply. */
+export function coverageTone(c?: Pick<SourceCoverage, 'state'> | null): 'good' | 'warn' | 'muted' {
+	return c?.state === 'live' ? 'good' : isNotRead(c) || c?.state === 'rejected' ? 'warn' : 'muted';
+}
+
+/** The reason line under a row: for a fault and for a rejected account ('' else). */
+export function coverageReason(c?: SourceCoverage | null): string {
+	return c && (isNotRead(c) || c.state === 'rejected') ? c.text : '';
+}
+
+/** When a source last delivered something for the ticker: "last Dec 24, 11:05 AM ET",
+ * "nothing in 30 days", "last delivery unknown" (the read failed), or '' for a source
+ * nobody reads. */
+export function lastDelivery(
+	c: SourceCoverage | null | undefined,
+	cov?: Pick<TickerCoverage, 'last_known' | 'lookback_days'> | null
+): string {
+	if (!c || ['listed', 'off', 'na', 'rejected'].includes(c.state)) return '';
+	if (c.last_at) {
+		const d = new Date(c.last_at);
+		if (!Number.isNaN(d.getTime())) {
+			const at = d.toLocaleString('en-US', {
+				month: 'short',
+				day: 'numeric',
+				hour: 'numeric',
+				minute: '2-digit',
+				timeZone: 'America/New_York'
+			});
+			return `last ${at} ET`;
+		}
+	}
+	if (cov && cov.last_known === false) return 'last delivery unknown';
+	return `nothing in ${cov?.lookback_days ?? 30} days`;
+}
+
+/** "3 of 11 read live · 5 not read · 2 rejected by the account check · 1 off" (''
+ * with no sources). */
+export function coverageSummary(c?: TickerCoverage | null): string {
+	if (!c) return '';
+	const rejected = c.rejected ?? 0;
+	const total = c.live + c.listed + c.off + c.held + rejected;
+	if (!total) return '';
+	const parts = [`${c.live} of ${total} read live`];
+	if (c.listed + c.held) parts.push(`${c.listed + c.held} not read`);
+	if (rejected) parts.push(`${rejected} rejected by the account check`);
+	if (c.off) parts.push(`${c.off} off`);
+	return parts.join(' · ');
+}
+
+/** The add form's message: a source nothing reads is said at once. */
+export function addedMessage(notRead?: string | null): string {
+	return notRead
+		? `Added, but it is NOT read: ${notRead}`
+		: 'Added — listeners pick it up within a minute.';
 }
 
 /** The tickers a desk item named, from its decision step (or the judge's guess). */

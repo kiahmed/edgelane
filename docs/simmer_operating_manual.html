@@ -427,6 +427,21 @@
     automatic lists). To add one: Listeners page → pick the ticker → Sources → choose <code>x</code>, type the handle, Add.
     Each row's <strong>on/off</strong> switches that source without deleting it. Index and broad-ETF symbols get no source
     map.</p>
+    <p><strong>Is a source actually read?</strong> Every source row carries a label, with the reason on hover and
+    under the row:</p>
+    <table>
+      <tr><th>Label</th><th>Meaning</th></tr>
+      <tr><td><strong>read live</strong> (green)</td><td>A listener reads it. The line under it says when it last delivered something for the ticker (last 30 days).</td></tr>
+      <tr><td><strong>! not read</strong> (amber)</td><td>A fault: the source is switched on, but nothing reads it. Either no listener exists for that kind of source (investor-relations pages, web pages, GlobeNewswire, which refuses automated readers), or it is meant to be read and is not right now (over the X account limit, a wire feed that refuses us, a listener that is off, down or has no key).</td></tr>
+      <tr><td><strong>rejected</strong> (amber)</td><td>The automatic X account check switched the account off; its reason is under the row (too few followers, the profile does not name the company, not found). Worth a look — it can be the company's own account. Click <strong>on</strong> to follow it anyway; the check does not undo that.</td></tr>
+      <tr><td><strong>off</strong> (grey)</td><td>Switched off by hand. Not a fault.</td></tr>
+    </table>
+    <p>A ticker with unread sources shows an amber <strong>!</strong> on its button, and the top of the page carries one
+    warning with the count and the reasons. Short-lived cases are shown on the row only, not counted: an X account
+    waiting for its check, a feed that timed out once, a listener that is reconnecting (its own pill shows that). Adding a source of a kind nothing reads says so at once; the add form marks
+    those kinds <em>(not read)</em>. <strong>Also read for this ticker</strong> lists the feeds that need no source row:
+    Benzinga by ticker symbol, SEC filings by company number (<em>n/a</em> for funds), and the two press wires' general
+    feeds. The labels change nothing about what is listened to; they show it.</p>
 
     <h3 id="listen-hours">Hours &amp; the nightly closeout</h3>
     <ol class="body">
@@ -1253,6 +1268,8 @@ curl -X POST "$SUPABASE_URL/auth/v1/recover?redirect_to=https://simmer.facades.t
           <td><code>up</code> (green) working · <code>starting</code> connecting · <code>no key</code> / <code>no credit</code> missing key or out of credit (check the provider account) · <code>fallback</code> (LLM) the free models failed, Gemini is answering (only without the Flash-Lite read) · <code>capped</code> / <code>cap</code> a daily cap was reached, back tomorrow · <code>down</code> (red) lost the connection, it retries itself · <code>closed</code> (grey) outside 07:00–16:00. Hover the pill for the detail.</td></tr>
       <tr><td>Listeners: "LLM fallback" all day</td>
           <td>The free models are rate-limited or slow. Results still come (from Gemini) but cost more; check the OpenRouter account and the LLM pill's spend vs. the $5 cap.</td></tr>
+      <tr><td>Listeners: "N sources … switched on but NOT read"</td>
+          <td>Sources are on file that no listener reads (investor-relations pages, web pages, GlobeNewswire), or that should be read and are not right now. Open a ticker marked <strong>!</strong>: each amber row gives its reason. News for those tickers still arrives through X, Benzinga, SEC filings and the two wires. Switch a row off to accept the gap for that source.</td></tr>
       <tr><td>Listeners: "options starved"</td>
           <td>The options check isn't getting fresh quotes for that name (Tradier slow or the name has thin options). Options become neutral — trades can still go through as <em>stock only</em>.</td></tr>
       <tr><td>Listeners: X shows <code>cap</code></td>

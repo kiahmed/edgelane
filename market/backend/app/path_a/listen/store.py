@@ -240,6 +240,14 @@ class ListenStore:
         return await self._paged("items", ITEMS, filters=filters, order="heard_at.desc,id.asc",
                                  limit=max(1, min(int(limit), PAGE * MAX_PAGES)))
 
+    async def last_heard(self, ticker: str, since_day: date) -> Optional[list[dict]]:
+        """(platform, author, heard_at) of a ticker's items since ``since_day``, newest
+        first — when each source last delivered (the coverage labels). None = failed."""
+        return await self._paged(
+            "last_heard", ITEMS, select="platform,author,heard_at",
+            filters={"ticker": _eq(ticker.upper()), "day": f"gte.{since_day.isoformat()}"},
+            order="heard_at.desc", limit=5 * PAGE)
+
     async def pending_items(self, since_day: date,
                             limit: int = PAGE * MAX_PAGES) -> Optional[list[dict]]:
         """Items still ``pending`` since ``since_day`` (all pages; the start's stale

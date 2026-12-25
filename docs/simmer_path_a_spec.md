@@ -5224,3 +5224,59 @@ change `llm.read_model` (no deploy) or raise `min_sentiment` / `min_materiality`
 that day. 3.5 Flash-Lite is 0.30 / 2.50 per 1M tokens (the table had 0.10 / 0.40).
 The public path words a volume move whose reason points neither way as such
 ("The reason found points neither up nor down."), not as "no public reason".
+
+### 18.22 Coverage: is a listed source actually read? (owner, 2026-12-24)
+
+**Why.** The source map lists where a company's news is first published: X accounts,
+press wires, the investor-relations page, other web pages. Listeners exist for X and for
+two wires' general feeds only. On 2026-12-24, 23 switched-on sources on 12 watched tickers
+had nothing reading them (16 investor-relations pages, 4 web pages, 3 GlobeNewswire), and
+the page showed them the same as the ones that are read. Owner: a source that is switched
+on and not read must show as a fault, with the reason on hover — not as a quiet label.
+
+**What** (`listen/coverage.py`, pure; admin Listeners page only; nothing here changes
+what is listened to). Each source row gets `coverage = {state, text, last_at}`:
+
+| state | meaning | fault |
+|---|---|---|
+| `live` | a listener reads it | no |
+| `listed` | on file; no listener reads that kind (`ir`, `web`, `rss`, `stocktwits`, a wire whose feed is not polled) | **yes** |
+| `held` | meant to be read, not right now: over `x_max_handles`, a wire feed that refuses us or does not answer, an X account not followed for this ticker yet (waiting for its account check or the next rules sync), the listener is off / down / has no key / at its cap, the ticker is not in the targets | **yes** |
+| `off` | switched off by hand | no |
+| `rejected` | switched off by the automatic X account check; the reason from its note is shown, and switching the row on follows it anyway | no |
+| `na` | does not apply (a fund has no SEC company number) | no |
+
+A fault can be `transient`: it shows on its row, but is not counted on the ticker button
+or in the warning line. Transient = it passes by itself within minutes (a new X account
+waiting for its check or the rules sync, a feed that timed out once) or the listener's own
+pill already shows it (down / off / no key / cap). A wire feed answering HTTP 4xx is not
+transient. Counting listener outages per source made the warning flap on every X
+reconnect.
+
+- A listener that is `closed` for the night or `starting` is not a fault.
+- `last_at`: the newest stored item of that source for the ticker in the last 30 days
+  (`store.last_heard`: platform, author, heard_at only). A failed read → labels stay,
+  `last_known` false.
+- The listeners answer: `XStreamListener.follows(handle)` (+ `rule_problems`: when X
+  did not accept every rule the row says so), `WiresListener.feed_names()` /
+  `feed_states()` (per feed: the listener stays "up" while one feed works),
+  `EdgarListener.covers(ticker)`.
+- An X account is live for a ticker only when `Targets.x_handles[handle]` holds that
+  ticker: an account followed for another ticker or for the market desk is not read
+  for this one. Desk-added (on-demand) tickers are in the targets and count as read.
+- **Where a fault shows:** the row (amber "! not read", the reason under it and on hover),
+  the ticker's button (amber `!`, count in the tooltip: `tickers[t].not_read`), and one
+  line in the overview's `warnings` (`fault_warning`: count, tickers, the top reasons).
+  With listening switched off as a whole the page says that instead.
+- **Adding a source** of a kind nothing reads answers `not_read: <reason>` and the form
+  says so; the add form marks those kinds from the overview's `unread_platforms`.
+- **Also read for this ticker** (`coverage.feeds`): the feeds that need no source row —
+  Benzinga by ticker symbol, SEC filings by company number, and a wire's general feed
+  when the ticker has no row for it.
+- A failure in the labels never fails the page: the detail's `coverage` is None and the
+  rows carry no label.
+
+**Not built — the gap itself.** Nothing reads investor-relations or web pages. Of the 23
+mapped investor-relations pages only 5 answer a plain automated request (most refuse it,
+which is not worked around), and GlobeNewswire's feed refuses too. Open with the owner:
+read the pages that allow it, or stop the source map listing kinds nothing can read.

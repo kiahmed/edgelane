@@ -29,7 +29,7 @@ from pydantic import BaseModel, Field
 
 from app.auth import get_current_user
 from app.config import get_settings
-from app.path_a.listen.models import DESK, PLATFORMS
+from app.path_a.listen.models import DESK, PLATFORMS, SourceRow
 
 PREFIX = "/simmer/path-a/listen"
 _ITEM_ID = re.compile(r"^[0-9a-f-]{8,64}$")
@@ -206,7 +206,15 @@ def build_router(*, get_service: Getter = _state) -> APIRouter:
         if not await svc.store.upsert_manual_source(row):
             raise HTTPException(503, "could not save the source")
         svc.request_refresh()
-        return {"ok": True, "source": {**row, "origin": "manual"}}
+        # a source nothing reads is said at once, not found out later (owner, 2026-12-24)
+        why = None
+        fn = getattr(svc, "not_read_reason", None)
+        if fn is not None:
+            try:
+                why = fn(SourceRow(ticker, platform, handle, origin="manual"))
+            except Exception:                                     # noqa: BLE001
+                why = None
+        return {"ok": True, "source": {**row, "origin": "manual"}, "not_read": why}
 
     @router.post(f"{PREFIX}/sources/enable", dependencies=[Depends(require_listen_admin)])
     async def listen_enable_source(request: Request, body: SourceSwitch):

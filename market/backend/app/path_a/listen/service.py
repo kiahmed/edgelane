@@ -66,6 +66,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
+from app.path_a.listen import coverage as coverage_mod
 from app.path_a.listen import settings as listen_settings
 from app.path_a.listen.models import DESK, RawItem, SourceRow, Targets
 from app.path_a.listen.etfs import BROAD_ETFS, INDEX_SYMBOLS, is_etf
@@ -1417,15 +1418,27 @@ class ListenService:
         tickers: dict[str, dict] = {}
         all_t = {**{t: self.tickers_company_od.get(t, t) for t in self.on_demand},
                  **self.tickers}
+        faults: dict[str, list[dict]] = {}
+        try:
+            states: Optional[dict] = self.listener_states() if self.settings.enabled else None
+        except Exception as e:                                    # noqa: BLE001
+            self._err("coverage", e)
+            states = None
         for t, company in sorted(all_t.items()):
             snap = self._analyst_snapshot(t) or {}
+            if t in self.targets.symbols and states is not None:   # on-demand too
+                faults[t] = self._coverage_rows(t, states=states)[0]
             tickers[t] = {"company": company, "on_demand": t not in self.tickers,
                           "rq": t in self.rq_tickers,
+                          "not_read": len(coverage_mod.settled_faults(faults.get(t, ()))),
                           "sources": [source_dict(s) for s in self.sources if s.ticker == t],
                           "story": snap.get("story") or [],
                           "counts": snap.get("counts") or snap.get("counters") or {}}
         tradier = self._budget_health()
         warnings = list(self.warnings)
+        not_read = coverage_mod.fault_warning(faults)
+        if not_read:
+            warnings.append(not_read)
         if isinstance(tradier, dict) and tradier.get("options_starved"):
             sk = tradier.get("skipped_15m") or {}
             warnings.append(
@@ -1435,6 +1448,7 @@ class ListenService:
                 "'strong' (stock + options) is harder to reach until it clears")
         return {"enabled": self.settings.enabled, "active": self.active, "lease_held": self.held,
                 "settings_source": self.settings_source, "warnings": warnings,
+                "unread_platforms": list(coverage_mod.unread_platforms()),
                 "window": self.window_info(),
                 "excluded": sorted(self.excluded),
                 "excluded_watched": list(self.excluded_watched),
@@ -1584,10 +1598,61 @@ class ListenService:
             except Exception as e:                                # noqa: BLE001
                 self._err("items", e)
                 items = []
+        coverage = await self._coverage(t, sources)
         return {"ticker": t, "company": self.tickers.get(t, t), "watched": t in self.tickers,
-                "sources": sources, "story": (snap or {}).get("story") or [],
+                "sources": sources, "coverage": coverage,
+                "story": (snap or {}).get("story") or [],
                 "counts": (snap or {}).get("counts") or (snap or {}).get("counters") or {},
                 "items": items}
+
+    async def _coverage(self, t: str, sources: list[dict]) -> Optional[dict]:
+        """Label each of the ticker's source dicts read live / listed only / … (adds
+        ``coverage`` to each) and return the ticker's summary. Never raises: on a
+        failure the rows stay unlabelled and the summary is None."""
+        try:
+            last = None
+            fn = getattr(self.store, "last_heard", None)
+            if fn is not None:
+                since = self._today_et() - timedelta(days=coverage_mod.LOOKBACK_DAYS)
+                last = coverage_mod.last_heard(await fn(t, since))
+            per_row, summary = self._coverage_rows(t, last, strict=True)
+            for d, c in zip(sources, per_row):
+                d["coverage"] = c
+            return summary
+        except Exception as e:                                    # noqa: BLE001
+            self._err("coverage", e)
+            return None
+
+    def _coverage_rows(self, t: str, last: Optional[Mapping] = None, *,
+                       rows: Optional[Sequence[SourceRow]] = None,
+                       states: Optional[Mapping[str, str]] = None,
+                       strict: bool = False) -> tuple[list[dict], Optional[dict]]:
+        """The coverage labels of a ticker's source rows (``rows``: of these rows
+        instead) and its summary. ``states``: the listener states, when the caller
+        already read them. Not ``strict``: a failure → ([], None)."""
+        try:
+            return coverage_mod.ticker_coverage(
+                t, [s for s in self.sources if s.ticker == t] if rows is None else rows,
+                # on-demand (desk) tickers are in the targets and are read
+                watched=t in self.targets.symbols or t in self.tickers,
+                listeners=self.parts.listeners or {},
+                states=self.listener_states() if states is None else states,
+                dropped=self.dropped_handles, last=last,
+                x_targets=self.targets.x_handles,
+                pending=[(s.ticker, coverage_mod.norm(s.handle)) for s in self.pending_x],
+                x_cap=int(self.settings.x_max_handles or 0) or None)
+        except Exception as e:                                    # noqa: BLE001
+            if strict:
+                raise
+            self._err("coverage", e)
+            return [], None
+
+    def not_read_reason(self, row: SourceRow) -> Optional[str]:
+        """Why a source just added would not be read, or None when it will be. (An X
+        account is not in the stream's rules until the next refresh: not a fault.)"""
+        got, _ = self._coverage_rows(row.ticker, rows=[row])
+        bad = coverage_mod.settled_faults(got)
+        return str(bad[0]["text"]) if bad else None
 
     async def report(self, days: int = 5) -> dict:
         days = max(1, min(int(days), 90))
