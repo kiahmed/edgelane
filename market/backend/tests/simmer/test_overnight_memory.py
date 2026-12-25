@@ -304,6 +304,7 @@ async def test_sweep_never_evaluates_rq_names(monkeypatch, enabled, expected):
     monkeypatch.setattr(sw, "apply_dispersion", lambda *a: None)
     monkeypatch.setattr(sw, "as_provider", lambda p: p)
     monkeypatch.setattr(sw.state, "market_open", True)
+    monkeypatch.setattr(sw.simmer_hours, "status", lambda now=None: (True, "open"))
     await sw.sweep(object(), None)
     assert seen == expected
     assert "ARM" in researched                     # its news page stays fresh
