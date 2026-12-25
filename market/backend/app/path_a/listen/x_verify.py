@@ -9,25 +9,66 @@ check run. A handle passes when:
 
 - it exists and is not protected, and
 - ``verified_type`` is ``business`` or ``government`` — or it has at least
-  ``MIN_FOLLOWERS`` followers (a paid blue check alone proves nothing), and
+  ``MIN_FOLLOWERS`` followers (a paid blue check alone proves nothing) — or, for a
+  small company's own account, its profile links the company's site, it is at least
+  ``SITE_MIN_AGE_DAYS`` old, has ``SITE_MIN_FOLLOWERS`` followers **and carries the
+  company in its handle, name or bio** (the site's own name — ``monolithicpower`` for
+  monolithicpower.com — a company alias, or the cashtag: a link alone is not enough
+  for an account this small), and
 - its name and bio don't call it a parody / fan / unofficial / satire account,
   or "not affiliated" (every row, the desk's globals too), and
-- for rows that claim to BE the company or one of its people, the account's
-  name or bio names the company (one of its aliases, case-insensitive). Every
-  label counts as such a claim — company / CEO / executive / IR, a missing or
-  unknown label — except reporter / analyst / journalist (they are not the
-  company). With no aliases to match, the claim can't be confirmed: it fails.
+- its bio doesn't say the account is no longer active (every row), and
+- for rows that claim to BE the company or one of its people, the account is tied
+  to the company in one of three ways: its name or bio names the company (one of
+  its aliases, case-insensitive), or carries the ticker's cashtag, or **the website
+  on its profile is the company's own site** — the same site as one of the ticker's
+  saved investor-relations / web pages (``sites``). Every label counts as such a
+  claim — company / CEO / executive / IR, a missing or unknown label — except
+  reporter / analyst / journalist (they are not the company). With nothing to
+  match, the claim can't be confirmed: it fails — but only once the company's name
+  has been read (``can_fail``). Until then the row waits: nothing is recorded.
+
+Why the website counts (owner, 2026-12-25). The company name comes from market data
+and is the legal name; accounts use the brand. "SpaceX" does not contain "Space
+Exploration Technologies", "John Deere USA" does not contain "Deere & Co", and a
+one-word name ("Lumentum", "Intel") is too loose to match as text — so the
+companies' own accounts were being switched off. The website is the tie the legal
+name cannot give. It is evidence of *which* company an account belongs to, exactly
+like the name; it is not proof against an impersonator, who can copy either — that
+is still the job of the follower floor and X's organisation check, which are
+unchanged.
 
 A row that fails is kept but disabled, with the reason in its note. A row that
 passes gets a ``[x:ok <date> …]`` mark in its note. Results are cached per
 handle for ``CACHE_DAYS`` (memory, and the note mark across restarts). Manual
 rows are never checked: the owner typed them. Each looked-up name counts toward
 the X daily cap (the listener's ``lookup_users`` charges it).
+
+**A rejection is not for ever** (owner, 2026-12-25). A row the check switched off is
+judged again — and switched back on if it passes — when its mark is older than
+``CACHE_DAYS``, or was made before ``RULES_DAY`` (the day these rules last changed:
+bump it with any rule change, and every old verdict, pass or fail, is judged again
+under the new rules). **The owner's switch always stands**: a row with a "no" mark
+that the owner switches by hand is marked "by hand" (``hand_mark``) and is never
+judged again, on or off. And a verdict is written only if the row is still as it
+was judged (same switch, same note — ``was``): a row the owner switched while its
+lookup was running is left exactly as the owner left it.
+
+**A failed lookup is not repeated for ``LOOKUP_RETRY_S``.** The listener books a
+lookup toward the day's X cap before the call, and the service starts the check on
+every tick while rows wait — without the pause, a lookup that keeps failing would
+use up the day's cap in about a minute and stop the stream (reviewer, 2026-12-25).
+Rows already looked up are still judged from the cache meanwhile.
+
+A site two tickers share ties an account to neither (``company_sites``) — also when
+they are two share classes of one company (GOOGL / GOOG). Those accounts fall back
+to the name rule: the safe direction.
 """
 from __future__ import annotations
 
 import logging
 import re
+import time as _time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional, Sequence
@@ -37,7 +78,16 @@ from app.path_a.listen.models import DESK, SourceRow
 log = logging.getLogger("edgelane.path_a.listen.x_verify")
 
 MIN_FOLLOWERS = 5000
+#: A small company's own account (its profile links the company's site): the floor
+#: that stands in for MIN_FOLLOWERS. Impersonators are new accounts; this one is not.
+SITE_MIN_FOLLOWERS = 500
+SITE_MIN_AGE_DAYS = 730
 CACHE_DAYS = 7
+#: After a lookup that gave nothing: no new lookup for this long (each one is
+#: booked toward the day's X cap before the call).
+LOOKUP_RETRY_S = 15 * 60
+#: The day the rules below last changed. A verdict marked before it is judged again.
+RULES_DAY = date(2026, 12, 25)
 BATCH = 100
 TRUSTED_TYPES = frozenset({"business", "government"})
 #: Labels that claim the account IS the company or one of its people.
@@ -50,7 +100,31 @@ NOT_IDENTITY_RE = re.compile(r"\b(reporter|analyst|journalist|correspondent|edit
 #: Self-declared non-official accounts.
 PARODY_RE = re.compile(r"\b(parody|fan|fans|fanpage|fan account|unofficial|satire|satirical)\b"
                        r"|not\s+affiliated", re.I)
+#: The account's own bio says it is no longer used.
+INACTIVE_RE = re.compile(
+    r"no longer (?:be(?:ing)? )?(?:active|in use|used|monitored|updated|maintained)"
+    r"|account (?:is|has been) (?:now )?(?:inactive|retired|archived|closed)"
+    r"|inactive account|(?:has|have|we(?:'ve|’ve)?) moved to @", re.I)
+#: Hosts many companies share: a profile linking one of these is tied to no company.
+SHARED_HOSTS = frozenset({
+    "x.com", "twitter.com", "t.co", "linkedin.com", "facebook.com", "instagram.com",
+    "youtube.com", "youtu.be", "tiktok.com", "threads.net", "linktr.ee", "bit.ly",
+    "businesswire.com", "prnewswire.com", "globenewswire.com", "sec.gov", "yahoo.com",
+    "google.com", "q4inc.com", "q4cdn.com", "gcs-web.com", "medium.com", "substack.com",
+    "github.io", "github.com", "wordpress.com", "notion.site", "wikipedia.org",
+    # news and quote sites: a page about a company there is not the company's site
+    "stocktitan.net", "seekingalpha.com", "marketwatch.com", "investing.com",
+    "benzinga.com", "thefly.com", "nasdaq.com", "nyse.com", "bloomberg.com",
+    "reuters.com", "cnbc.com", "wsj.com", "barrons.com", "fool.com", "marketbeat.com",
+    "tipranks.com", "finviz.com", "tradingview.com", "accesswire.com", "newsfilecorp.com"})
+_TWO_LEVEL = frozenset({"co.uk", "com.au", "co.jp", "com.cn", "co.kr", "com.br", "co.in",
+                        "com.sg", "co.il", "com.tw", "com.hk", "co.nz", "com.mx"})
 MARK_RE = re.compile(r"\[x:(ok|no) (\d{4}-\d{2}-\d{2})[^\]]*\]")
+#: A rejected row the owner switched on by hand (``hand_mark``): the owner's from then on.
+HAND = "by hand"
+HAND_RE = re.compile(r"\[x:no \d{4}-\d{2}-\d{2} " + HAND + r"\b")
+#: ``judge_user``'s answer when the company's name is needed and has not been read.
+WAIT = "company name not read yet"
 
 Lookup = Callable[[Sequence[str]], Awaitable[Optional[Mapping[str, Optional[dict]]]]]
 
@@ -76,6 +150,100 @@ def with_mark(note: Optional[str], status: str, day: date, detail: str) -> str:
     detail = " ".join(str(detail).replace("]", ")").split())[:120]
     mark = f"[x:{status} {day.isoformat()} {detail}]"
     return f"{mark} {rest}".strip()[:500]
+
+
+def by_hand(note: Optional[str]) -> bool:
+    """True for a rejected row the owner switched on by hand (``hand_mark``)."""
+    return HAND_RE.search(note or "") is not None
+
+
+def hand_mark(note: Optional[str], day: date) -> Optional[str]:
+    """The note of a row with a "no" mark that the owner is switching by hand (on, or
+    off again): its mark says so from now on (and keeps why it was rejected). None
+    when the row has no "no" mark, or is already marked."""
+    m = MARK_RE.search(note or "")
+    if not m or m.group(1) != "no" or by_hand(note):
+        return None
+    was = m.group(0)[len(f"[x:no {m.group(2)}"):-1].strip()
+    return with_mark(note, "no", day, f"{HAND}; the check said: {was}" if was else HAND)
+
+
+def _age_days(user: Mapping[str, Any], now: datetime) -> float:
+    """How old the account is (0 when X didn't say)."""
+    try:
+        made = datetime.fromisoformat(str(user.get("created_at") or "").replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    if made.tzinfo is None:
+        made = made.replace(tzinfo=timezone.utc)
+    return max(0.0, (now - made).total_seconds() / 86400.0)
+
+
+def site_of(url: Any) -> str:
+    """The site a link belongs to: 'https://ir.spacex.com/news/' → 'spacex.com'
+    ('' for junk or a host many companies share)."""
+    s = str(url or "").strip().lower()
+    if not s:
+        return ""
+    host = re.sub(r"^[a-z][a-z0-9+.-]*://", "", s).split("/")[0].split("?")[0].split("#")[0]
+    host = host.split("@")[-1].split(":")[0].strip(".")
+    labels = [x for x in host.split(".") if x]
+    if len(labels) < 2 or not all(re.fullmatch(r"[a-z0-9-]+", x) for x in labels):
+        return ""
+    n = 3 if ".".join(labels[-2:]) in _TWO_LEVEL and len(labels) >= 3 else 2
+    site = ".".join(labels[-n:])
+    return "" if site in SHARED_HOSTS else site
+
+
+def company_sites(rows: Iterable[Any]) -> dict[str, set[str]]:
+    """ticker → the sites of its saved investor-relations / web pages that belong to
+    that ticker alone. A site two tickers share (an outside host) ties an account to
+    neither and is left out."""
+    by_site: dict[str, set[str]] = {}
+    for r in rows or ():
+        if getattr(r, "platform", None) not in ("ir", "web") or getattr(r, "ticker", None) in (None, DESK):
+            continue
+        site = site_of(getattr(r, "handle", ""))
+        if site:
+            by_site.setdefault(site, set()).add(str(r.ticker).upper())
+    out: dict[str, set[str]] = {}
+    for site, tickers in by_site.items():
+        if len(tickers) == 1:
+            out.setdefault(next(iter(tickers)), set()).add(site)
+    return out
+
+
+def _profile_sites(user: Mapping[str, Any]) -> set[str]:
+    urls = [user.get("url")]
+    ent = ((user.get("entities") or {}).get("url") or {}).get("urls") or []
+    for u in ent if isinstance(ent, list) else []:
+        if isinstance(u, dict):
+            urls += [u.get("expanded_url"), u.get("unwound_url"), u.get("display_url")]
+    return {s for s in (site_of(u) for u in urls) if s}
+
+
+def _site_match(user: Mapping[str, Any], sites: Iterable[str]) -> str:
+    """The company's site the profile links to ('' if none)."""
+    want = {str(s or "").lower() for s in sites or () if s}
+    hit = sorted(_profile_sites(user) & want)
+    return hit[0] if hit else ""
+
+
+def _squash(s: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
+
+
+def _carries_company(user: Mapping[str, Any], site: str, aliases: Iterable[str],
+                     ticker: Optional[str]) -> bool:
+    """The account carries the company itself, not just a link to it: the site's own
+    name in its handle or display name ("monolithicpower" for monolithicpower.com),
+    one of the company's aliases in its name or bio, or the ticker's cashtag."""
+    brand = _squash(str(site or "").split(".")[0])
+    if len(brand) >= 4 and (brand in _squash(user.get("username"))
+                            or brand in _squash(user.get("name"))):
+        return True
+    names = _strong_aliases(aliases)
+    return bool(names and _names_match(user, names)) or _cashtag(user, ticker)
 
 
 def is_identity_label(label: Optional[str]) -> bool:
@@ -120,8 +288,13 @@ def _cashtag(user: Mapping[str, Any], ticker: Optional[str]) -> bool:
 
 def judge_user(user: Optional[Mapping[str, Any]], *, label: Optional[str] = None,
                aliases: Sequence[str] = (), check_identity: bool = True,
-               ticker: Optional[str] = None) -> tuple[bool, str]:
-    """One looked-up account against one row → (ok, reason)."""
+               ticker: Optional[str] = None, sites: Sequence[str] = (),
+               named: bool = True,
+               now: Optional[datetime] = None) -> tuple[Optional[bool], str]:
+    """One looked-up account against one row → (ok, reason). ``sites``: the company's
+    own sites (``company_sites``) — a profile that links one is tied to the company.
+    ``named`` False = the company's name has not been read: a row that can only be
+    judged by it gets (None, ``WAIT``) — not a verdict."""
     if not user:
         return False, "not found or suspended"
     if user.get("protected"):
@@ -131,12 +304,22 @@ def judge_user(user: Optional[Mapping[str, Any]], *, label: Optional[str] = None
         followers = int(((user.get("public_metrics") or {}).get("followers_count")) or 0)
     except (TypeError, ValueError):
         followers = 0
+    claims = check_identity and is_identity_label(label)
+    site = _site_match(user, sites) if claims else ""
     if vt not in TRUSTED_TYPES and followers < MIN_FOLLOWERS:
-        return False, f"{vt} check, {followers} followers < {MIN_FOLLOWERS}"
+        small_own = (site and followers >= SITE_MIN_FOLLOWERS
+                     and _age_days(user, now or _utcnow()) >= SITE_MIN_AGE_DAYS
+                     and _carries_company(user, site, aliases, ticker))
+        if not small_own:
+            return False, f"{vt} check, {followers} followers < {MIN_FOLLOWERS}"
     who = f"{user.get('name') or ''} {user.get('description') or ''}"
     if PARODY_RE.search(who):
         return False, "parody / fan / unofficial account"
-    if check_identity and is_identity_label(label):
+    if INACTIVE_RE.search(str(user.get("description") or "")):
+        return False, "the account says it is no longer active"
+    if claims:
+        if site:
+            return True, f"{vt}, {followers} followers, links {site}"
         names = _strong_aliases(aliases)
         # An org-verified account (business / government — not a bought blue check)
         # whose display NAME carries the company name is the company, even for a
@@ -147,8 +330,10 @@ def judge_user(user: Optional[Mapping[str, Any]], *, label: Optional[str] = None
             if weak and _names_match(nm, weak):
                 return True, f"{vt}, {followers} followers"
         if not names and not ticker:
-            return False, "can't confirm company (no aliases to match)"
+            return (False, "can't confirm company (no aliases to match)") if named else (None, WAIT)
         if not (_cashtag(user, ticker) or (names and _names_match(user, names))):
+            if not named:
+                return None, WAIT
             if not names:
                 return False, "can't confirm company (no distinctive name or cashtag)"
             return False, f"name/bio doesn't name {names[0]}"
@@ -164,7 +349,12 @@ class Check:
 class HandleVerifier:
     def __init__(self, lookup: Lookup, store: Any, *,
                  clock: Callable[[], datetime] = _utcnow, cache_days: float = CACHE_DAYS,
-                 reason: Callable[[], Optional[str]] = lambda: None):
+                 reason: Callable[[], Optional[str]] = lambda: None,
+                 monotonic: Callable[[], float] = _time.monotonic,
+                 retry_s: float = LOOKUP_RETRY_S):
+        self._mono = monotonic
+        self.retry_s = retry_s
+        self._failed_at: Optional[float] = None      # the last lookup that gave nothing
         self._lookup = lookup
         self._reason = reason            # why the lookup gave nothing (cap vs API error)
         self.store = store
@@ -201,20 +391,47 @@ class HandleVerifier:
                 usable.append(s)
             else:
                 usable.append(s)
-                if not self._fresh(mark[1]):
+                if not self._fresh(mark[1]) or mark[1] < RULES_DAY:
                     pending.append(s)
         return usable, pending
 
+    def switched_off(self, sources: Sequence[SourceRow], *, due_only: bool = True) -> list[SourceRow]:
+        """The rows this check switched off (auto X, disabled, a "no" mark the owner
+        has not taken over). ``due_only``: those to judge again now — the mark is
+        older than ``cache_days`` or was made before ``RULES_DAY``."""
+        out: list[SourceRow] = []
+        for s in sources:
+            if s.platform != "x" or s.origin == "manual" or s.enabled or by_hand(s.note):
+                continue
+            mark = read_mark(s.note)
+            if mark is None or mark[0] != "no":
+                continue
+            if not due_only or not self._fresh(mark[1]) or mark[1] < RULES_DAY:
+                out.append(s)
+        return out
+
     async def verify(self, rows: Sequence[SourceRow],
                      aliases_for: Callable[[str], Sequence[str]] = lambda t: (),
-                     keep_going: Callable[[], bool] = lambda: True) -> dict:
+                     keep_going: Callable[[], bool] = lambda: True, *,
+                     sites_for: Callable[[str], Sequence[str]] = lambda t: (),
+                     can_fail: Callable[[str], bool] = lambda t: True,
+                     force: bool = False) -> dict:
         """Look up the rows' handles (cache first, ≤ 100 a call), judge each row and
-        record the result on it. Never raises. → {"checked", "rejected", "stopped"}."""
-        out = {"checked": 0, "rejected": 0, "stopped": None}
+        record the result on it. ``sites_for``: a ticker's own sites (``company_sites``).
+        ``can_fail(ticker)`` False = its company name has not been read: a row that
+        needs the name waits (nothing recorded). A switched-off row that passes is
+        switched back on. After a lookup that gave nothing, no lookup is made for
+        ``retry_s`` (``force`` — an admin's own request — tries once anyway).
+        Never raises. → {"checked", "rejected", "waiting",
+        "stopped", "results": [{"ticker", "handle", "ok", "why", "was_on"}]}."""
+        out: dict = {"checked": 0, "rejected": 0, "waiting": 0, "stopped": None, "results": []}
         try:
             handles = sorted({s.handle.strip().lstrip("@").lower() for s in rows})
             need = [h for h in handles
                     if h not in self._cache or not self._fresh(self._cache[h].at)]
+            if need and not force and self.paused():
+                out["stopped"] = self.last_error or "X lookup failed — waiting to retry"
+                need = []
             for i in range(0, len(need), BATCH):
                 if not keep_going():
                     out["stopped"] = "lease / switch"
@@ -227,8 +444,10 @@ class HandleVerifier:
                         why = None
                     out["stopped"] = why or "X lookup gave nothing (no reason reported)"
                     self.last_error = out["stopped"]
+                    self._failed_at = self._mono()
                     break
                 self.last_error = None
+                self._failed_at = None
                 now = self._clock()
                 for h in need[i:i + BATCH]:
                     self._cache[h] = Check(user=got.get(h), at=now)
@@ -239,8 +458,16 @@ class HandleVerifier:
                 if c is None:
                     continue
                 aliases = [] if s.ticker == DESK else list(aliases_for(s.ticker) or ())
+                sites = [] if s.ticker == DESK else list(sites_for(s.ticker) or ())
                 ok, why = judge_user(c.user, label=s.label, aliases=aliases, ticker=s.ticker,
-                                     check_identity=s.ticker != DESK)
+                                     check_identity=s.ticker != DESK, sites=sites,
+                                     named=s.ticker == DESK or bool(can_fail(s.ticker)),
+                                     now=self._clock())
+                out["results"].append({"ticker": s.ticker, "handle": h, "ok": ok, "why": why,
+                                       "was_on": bool(s.enabled)})
+                if ok is None:                   # not a verdict: the row waits
+                    out["waiting"] += 1
+                    continue
                 out["checked"] += 1
                 self.checked += 1
                 if not ok:
@@ -258,12 +485,20 @@ class HandleVerifier:
         if fn is None:
             return
         try:
+            # a pass switches a row this check had switched off back on; an enabled
+            # row's switch is not touched. ``was``: written only if the row is still
+            # as it was judged — the owner may have switched it meanwhile.
             await fn(s.ticker, s.platform, s.handle,
                      note=with_mark(s.note, "ok" if ok else "no", day, why),
-                     enabled=None if ok else False)
+                     enabled=(None if s.enabled else True) if ok else False,
+                     was=(bool(s.enabled), s.note))
         except Exception as e:                                    # noqa: BLE001
             log.warning("path_a.listen x check: save failed: %s", type(e).__name__)
 
+    def paused(self) -> bool:
+        """True for ``retry_s`` after a lookup that gave nothing."""
+        return self._failed_at is not None and self._mono() - self._failed_at < self.retry_s
+
     def health(self) -> dict:
-        return {"checked": self.checked, "rejected": self.rejected,
+        return {"checked": self.checked, "rejected": self.rejected, "paused": self.paused(),
                 "cached": len(self._cache), "last_error": self.last_error}

@@ -1049,6 +1049,9 @@ Settings: `path_a_listen.desk` holds `enabled`, `min_text_chars`, `min_reply_cha
     counts as a claim. With no company aliases to match, it fails ("can't confirm company").
 - A row that fails is kept but disabled, with the reason in its note. A row that passes gets an
   `[x:ok <date> …]` note. Results are cached for 7 days. Manual rows skip the check.
+- **Changed 2026-12-25 (§18.25):** the website on the profile also ties an account to its
+  company, a small company's own account can pass below 5,000 followers, an account that
+  says it is no longer active fails, and a rejection is judged again.
 - `x_max_handles` (200) caps how many handles are followed: manual rows first, then the globals,
   then auto rows.
 - `x_daily_post_cap` (2,000 ≈ $10/day) counts each post delivered plus 2 per user looked up. At
@@ -5326,6 +5329,9 @@ watched and RQ ticker do not carry it; only the stock-quote read does.
   `run_x_verify` leaves a watched ticker's rows waiting while it is. A ticker Tradier
   answers without a description is not unread, a ticker that has a name is never unread,
   and rows of tickers that are not watched are judged as before.
+  *(§18.25 made this finer: a row is looked up at once and can pass without the name —
+  only a rejection that needs the name waits — and a ticker nobody follows, whose name
+  was never asked, can no longer be rejected for it either.)*
 
 **Limits.** A company that is renamed (or a symbol that passes to another company) keeps
 its saved name until `description` in its `pa_ticker_state` row is set to null **and the
@@ -5398,3 +5404,112 @@ fresh (owner, 2026-12-22) and nothing read from the row feeds a decision or a tr
 only thing reused from it is the company name. The pages show watched tickers only, so an
 unwatched row is not shown anywhere yet. Health: `ticker_state` in the listeners' health
 (rows saved, errors, tickers kept, watched).
+
+### 18.25 The X account check: the company's website counts, and a rejection is judged again (owner, 2026-12-25)
+
+**What was wrong.** The check switched off companies' own accounts. Of the 34 X rows
+switched off on 2026-12-25, all 34 were switched off by the check, and a look at the real
+profiles showed three causes:
+
+| Cause | Example |
+|---|---|
+| The company name comes from market data and is the **legal** name; the account uses the **brand** | `@SpaceX` does not contain "Space Exploration Technologies"; "John Deere USA" does not contain "Deere & Co" |
+| A one-word name is too loose to match as text (§18.2: "Strategy", "Target"), so only the full legal form was tried | "Lumentum" vs "Lumentum Holdings Inc"; "Arm" vs "Arm Holdings plc American Depositary Shares" |
+| A flat 5,000-follower floor | `@monolithicpower` (939, since 2011), `@AsteraLabs` (2,947) |
+
+And a rejection was final: the service loaded enabled rows only, so a row switched off was
+never looked at again — not after a rule change, not after the account grew.
+
+**The website on the profile ties an account to its company** (`x_verify.py`). Every
+ticker's source list already holds its investor-relations and web pages. `company_sites()`
+turns them into the ticker's own sites (`https://ir.spacex.com/news/` → `spacex.com`),
+leaving out hosts many companies share (`SHARED_HOSTS`: X itself, link shorteners, wires,
+news and quote sites, hosted IR platforms) and any site two tickers share. A row that
+claims to be the company or one of its people passes the identity test when the profile's
+website (`url` / `entities.url.urls[].expanded_url`, now asked for in `USER_FIELDS`) is one
+of those sites. The name / bio / cashtag match still works as before; the site is a third
+way in.
+
+It is evidence of *which company* an account belongs to, exactly like the name — not proof
+against an impersonator, who can copy a link as easily as a name. That is still the job of
+the follower floor and X's organisation check:
+
+| Account | Must have |
+|---|---|
+| Organisation-verified by X (business / government) | nothing more |
+| Anyone else | ≥ 5,000 followers (`MIN_FOLLOWERS`) |
+| The company's own small account: its profile links the company's site | ≥ 500 followers (`SITE_MIN_FOLLOWERS`) **and** an account at least 2 years old (`SITE_MIN_AGE_DAYS`, from `created_at`; an unknown age counts as new) **and** the company itself in its handle, name or bio — the site's own name (`monolithicpower` for monolithicpower.com, 4+ letters), a company alias, or the cashtag (`_carries_company`). A link alone is not enough for an account this small: anyone can put one on an aged account. |
+
+**An account that says it is no longer active fails** (`INACTIVE_RE`, every row, the desk
+too): `@intelnews` — "This account is no longer active… please follow @Intel".
+
+**A row waits instead of failing when the company's name is not read.** `judge_user(...,
+named=False)` answers `(None, "company name not read yet")` where the verdict needs the
+name; `verify()` records nothing for it. The service's `can_fail(ticker)` is true only for
+a followed ticker whose name read has had its answer. So a row is looked up at once and
+can pass by its website; a failed name read cannot switch it off; and a ticker nobody
+follows — whose name was never asked — can pass but not be rejected for it.
+
+**A rejection is not for ever.**
+
+- `ListenService.refresh_registry` reads every source row (one read, as before) and keeps
+  the rows the check switched off in `off_x` (`HandleVerifier.switched_off`: auto X rows,
+  disabled, a "no" mark).
+- Those are judged again when the mark is older than 7 days, or was made before
+  `RULES_DAY` — the day the rules last changed. Bump `RULES_DAY` with any rule change and
+  every old verdict, pass or fail, is judged again under the new rules (a stale pass stays
+  followed meanwhile).
+- The engine does this for tickers followed now (`recheck_x`); an unwatched ticker's rows
+  wait until it is watched again, so nothing is looked up for them. The same now holds
+  for rows waiting for their first check (`pending_x`): only a followed ticker's rows and
+  the desk's are looked up.
+- A row that passes is switched back on (`enabled = true`, an `[x:ok …]` mark). A row that
+  fails again gets a fresh mark and is left for another 7 days.
+- `POST /simmer/path-a/listen/x-recheck` (admin) judges every switched-off row now, any
+  ticker, any hour — an X lookup, never a Tradier read; the lease and the kill switch still
+  apply. It answers `{switched_on, still_off, waiting}` with handles and reasons only.
+  Lookups are counted toward the day's X cap as always.
+
+**The owner's switch always stands.** Three things make it so:
+
+- Switching by hand (`POST …/sources/enable`) a row that carries the check's "no" mark
+  rewrites the mark to `[x:no <date> by hand; the check said: …]` (`hand_mark`). That is
+  a rejected account switched on, and also one the owner had switched on earlier and now
+  switches off. From then on the check never judges it — followed while on; when off it
+  shows "Switched off by hand" and is not switched back on. A row the check never
+  rejected, and a row the owner typed, are a plain switch as before.
+- The check writes a verdict only if the row is still as it was judged:
+  `set_source_check(…, was=(enabled, note))` adds both to the update's filter, so a row
+  the owner switched while its lookup was running is left exactly as the owner left it
+  (and is judged from its new state at the next run).
+- A hand-switched-off row with a pass mark has no "no" mark, so it is never in `off_x`.
+
+**A failed lookup is not repeated for 15 minutes** (`LOOKUP_RETRY_S`). The listener books
+each lookup toward the day's X cap before the call, and the service starts the check on
+every tick while rows wait. Without a pause a lookup that keeps failing — sign-in down,
+X answering 5xx — would use up the day's 2,000 units in about a minute and stop the X
+stream for the day; with every old verdict due at the first open after a rule change
+that is ~190 units a try. Rows already looked up are still judged from the cache
+meanwhile; the admin's own re-check tries once regardless. The service also reads the
+day's X count before the first check (`_seed_x_usage`), so a check that runs before the
+stream has started is not refused — and paused — for a count nobody had read yet.
+`x_checks.paused` shows the pause.
+
+A site two tickers share ties an account to neither — also when they are two share
+classes of one company (GOOGL / GOOG). Those accounts fall back to the name rule: the
+safe direction.
+
+**Still switched off, and why that is right.**
+
+- `@elonmusk` for SPCX: nothing on the profile ties it to the company (no website, a bio
+  that is one link), and every post would be billed. The owner can switch it on by hand.
+- `@MicroStrategy`: now "Software branch of @Strategy", linking a different site.
+- Former executives (`@PGelsinger`, `@nirzuk`), accounts that no longer exist, accounts
+  with a handful of followers.
+- General news services listed under a ticker (The Fly, Benzinga): the label is not
+  "reporter / analyst", so they count as a claim to be the company and fail. Left as is on
+  purpose: a rule is `from:<handle>`, so following one bills every post it makes. Whether
+  to follow such accounts belongs with the market desk (open owner decision).
+
+Health: `x_checks` gains `switched_off` and `recheck_due`. Tests:
+`tests/path_a/listen/test_x_recheck.py`.

@@ -22,6 +22,7 @@ like every admin gate. 503 until the service is wired.
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -225,10 +226,33 @@ def build_router(*, get_service: Getter = _state) -> APIRouter:
             handle = normalize_handle(platform, body.handle)
         except ValueError as e:
             raise HTTPException(422, str(e))
-        if not await svc.store.set_source_enabled(ticker, platform, handle, body.enabled):
+        # An X account with the automatic check's "no" mark, switched by hand: it is
+        # the owner's from now on — its note says so, and the check never judges it
+        # again, on or off (x_verify.hand_mark). That is a rejected account switched
+        # on, and also one the owner had switched on before, now switched off again.
+        note = None
+        if platform == "x":
+            from app.path_a.listen.x_verify import hand_mark
+            rows = await svc.store.sources(ticker=ticker)
+            if rows is None:
+                raise HTTPException(503, "could not read the source")
+            row = next((s for s in rows if s.platform == "x" and s.handle == handle), None)
+            if row is not None and row.origin != "manual" and row.enabled != body.enabled:
+                note = hand_mark(row.note, datetime.now(timezone.utc).date())
+        if note is not None:
+            done = await svc.store.set_source_check(ticker, platform, handle, note=note,
+                                                    enabled=body.enabled)
+        else:
+            done = await svc.store.set_source_enabled(ticker, platform, handle, body.enabled)
+        if not done:
             raise HTTPException(503, "could not update the source")
         svc.request_refresh()
         return {"ok": True, "enabled": body.enabled}
+
+    @router.post(f"{PREFIX}/x-recheck", dependencies=[Depends(require_listen_admin)])
+    async def listen_x_recheck(request: Request):
+        """Judge every X account the automatic check switched off again, now."""
+        return await svc_or_503(request).recheck_x_now()
 
     @router.post(f"{PREFIX}/exclude", dependencies=[Depends(require_listen_admin)])
     async def listen_exclude(request: Request, body: ExcludeIn):

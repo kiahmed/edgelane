@@ -158,15 +158,26 @@ class ListenStore:
                       "handle": _eq(handle)}, {"enabled": bool(enabled)}), False))
 
     async def set_source_check(self, ticker: str, platform: str, handle: str, *,
-                               note: str, enabled: Optional[bool] = None) -> bool:
-        """Record an X handle check on the row: its note (with the check mark) and,
-        for a rejected handle, enabled=false."""
+                               note: str, enabled: Optional[bool] = None,
+                               was: Optional[tuple[bool, Optional[str]]] = None) -> bool:
+        """Record an X handle check on the row: its note (with the check mark) and
+        its switch (False for a rejected handle, True for a switched-off one that now
+        passes, None = leave it).
+
+        ``was`` = (enabled, note) the row had when it was judged: the write then
+        happens only if the row still has both — a row the owner switched while its
+        lookup was running is left as the owner left it. True also means "nothing
+        to write any more"; False = the write failed."""
         values: dict = {"note": note}
         if enabled is not None:
             values["enabled"] = bool(enabled)
+        filters = {"ticker": _eq(ticker.upper()), "platform": _eq(platform),
+                   "handle": _eq(handle)}
+        if was is not None:
+            filters["enabled"] = _eq("true" if was[0] else "false")
+            filters["note"] = "is.null" if was[1] is None else _eq(was[1])
         return bool(await self._guard("set_source_check", lambda: self._c.update_rows(
-            SOURCES, {"ticker": _eq(ticker.upper()), "platform": _eq(platform),
-                      "handle": _eq(handle)}, values), False))
+            SOURCES, filters, values), False))
 
     async def roll_off(self, keep_days: int = KEEP_DAYS) -> Optional[int]:
         """The rolling clean-up of the listeners' history (``pa_roll_off``, 0057): rows

@@ -250,8 +250,11 @@ async def test_an_x_account_is_not_judged_before_its_companys_name_was_read():
         def split(self, rows):
             return [], [r for r in rows if r.platform == "x"]
 
-        async def verify(self, rows, aliases_for, keep_going):
-            ran.append([f"{r.ticker}:{r.handle}:{','.join(aliases_for(r.ticker))}" for r in rows])
+        async def verify(self, rows, aliases_for, keep_going, *, can_fail, **kw):
+            # can_fail False = the row may pass (its profile links the company's site)
+            # but is never rejected for not naming a company whose name isn't read
+            ran.append([f"{r.ticker}:{r.handle}:{','.join(aliases_for(r.ticker))}:"
+                        f"{'judged' if can_fail(r.ticker) else 'waits'}" for r in rows])
             return {}
 
         def health(self):
@@ -272,10 +275,12 @@ async def test_an_x_account_is_not_judged_before_its_companys_name_was_read():
     s, state, _ = make(store=Store(), x_verify=V())
     s._names = CompanyNames(fetch)
     await s.step()                                        # the name read fails
-    assert s._names.unread("TSLA") and len(s.pending_x) == 2
+    # an unwatched ticker's row is not looked up at all (it waits to be watched)
+    assert s._names.unread("TSLA") and [r.ticker for r in s.pending_x] == ["TSLA"]
     await s.run_x_verify()
-    # the watched ticker's account waits; an unwatched ticker's row is judged as before
-    assert ran == [["ZZZZ:someone:"]]
+    # the watched ticker's name read failed: its row cannot be rejected for not
+    # naming its company
+    assert ran == [["TSLA:tesla::waits"]]
     ok[0] = True
     s._names._at.clear()                                  # the retry is due
     s._refreshed_at = None
@@ -283,7 +288,8 @@ async def test_an_x_account_is_not_judged_before_its_companys_name_was_read():
     assert not s._names.unread("TSLA")
     ran.clear()
     await s.run_x_verify()
-    assert any(r.startswith("TSLA:tesla:") and "Motors" in r for r in ran[-1])
+    assert len(ran[-1]) == 1 and ran[-1][0].startswith("TSLA:tesla:")
+    assert "Motors" in ran[-1][0] and ran[-1][0].endswith(":judged")
     await s.shutdown()
 
 

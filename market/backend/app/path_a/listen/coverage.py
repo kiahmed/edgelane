@@ -176,7 +176,7 @@ def source_coverage(s: SourceRow, *, watched: bool, listeners: Mapping[str, Any]
     p = s.platform
     if not s.enabled:
         m = _REJECT_RE.search(s.note or "") if p == "x" else None
-        if m:
+        if m and not m.group(1).strip().startswith("by hand"):
             why = m.group(1).strip() or "it did not pass"
             return _one(REJECTED, f"Switched off by the automatic X account check: {why}. "
                                   "Switch it on to follow it anyway.")

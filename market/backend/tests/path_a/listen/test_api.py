@@ -27,6 +27,9 @@ class FakeStore:
         self.switched.append((ticker, platform, handle, enabled))
         return self.ok
 
+    async def sources(self, *, enabled_only=False, ticker=None):
+        return []                    # the hand switch reads the row first (x_verify.hand_mark)
+
 
 class FakeService:
     def __init__(self):

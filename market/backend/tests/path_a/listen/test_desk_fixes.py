@@ -307,10 +307,11 @@ async def test_blue_ceo_with_mismatched_bio_is_disabled_and_cached():
                 "tesla": user(username="tesla", name="Tesla", vt="business", followers=10**7)}
 
     class Store:
-        async def set_source_check(self, t, p, h, *, note, enabled=None):
+        async def set_source_check(self, t, p, h, *, note, enabled=None, was=None):
             recorded.append((t, h, note, enabled))
             return True
-    v = HandleVerifier(lookup, Store(), clock=lambda: NOW)
+    # after x_verify.RULES_DAY: a verdict marked before it is judged again
+    v = HandleVerifier(lookup, Store(), clock=lambda: NOW + timedelta(days=30))
     rows = [SourceRow("TSLA", "x", "elonmusk_real", label="CEO"),
             SourceRow("TSLA", "x", "tesla", label="company"),
             SourceRow("TSLA", "x", "mine", origin="manual"),
@@ -319,7 +320,9 @@ async def test_blue_ceo_with_mismatched_bio_is_disabled_and_cached():
     assert [r.handle for r in pending] == ["elonmusk_real", "tesla"]
     assert {r.handle for r in usable} == {"mine", "businesswire"}      # manual skips the check
     res = await v.verify(pending, lambda t: ["Tesla"])
-    assert res == {"checked": 2, "rejected": 1, "stopped": None}
+    assert (res["checked"], res["rejected"], res["waiting"], res["stopped"]) == (2, 1, 0, None)
+    assert [(r["handle"], r["ok"], r["was_on"]) for r in res["results"]] == [
+        ("elonmusk_real", False, True), ("tesla", True, True)]
     bad = [r for r in recorded if r[1] == "elonmusk_real"][0]
     assert bad[3] is False and "[x:no" in bad[2]
     good = [r for r in recorded if r[1] == "tesla"][0]
@@ -338,7 +341,7 @@ async def test_service_holds_unchecked_auto_x_rows_out_of_the_stream():
         def split(self, rows):
             return ([r for r in rows if r.handle != "new"], [r for r in rows if r.handle == "new"])
 
-        async def verify(self, rows, aliases_for, keep_going):
+        async def verify(self, rows, aliases_for, keep_going, **kw):
             self.ran.append([r.handle for r in rows])
             return {"checked": len(rows)}
 
@@ -565,7 +568,7 @@ async def test_verifier_disables_identity_row_when_company_unknown():
         return {"acmeceo": user(username="acmeceo", name="Jo", vt="blue", followers=10**5)}
 
     class Store:
-        async def set_source_check(self, t, p, h, *, note, enabled=None):
+        async def set_source_check(self, t, p, h, *, note, enabled=None, was=None):
             recorded.append((note, enabled))
             return True
     v = HandleVerifier(lookup, Store(), clock=lambda: NOW)

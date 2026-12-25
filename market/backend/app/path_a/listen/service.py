@@ -325,6 +325,11 @@ class ListenService:
         self.dropped_tickers: list[str] = []   # watchlist symbols over MAX_TICKERS
         self.dropped_handles: list[str] = []   # X rows over x_max_handles
         self.pending_x: list[SourceRow] = []   # auto X rows waiting for their check
+        # X rows the account check switched off (x_verify.switched_off): all of them, and
+        # the ones due to be judged again for a ticker followed now
+        self.off_x: list[SourceRow] = []
+        self.recheck_x: list[SourceRow] = []
+        self._x_verify_lock = asyncio.Lock()
         self._movers_cache: Any = None
         self._od_started: dict[date, int] = {}
         self.tickers_company_od: dict[str, str] = {}
@@ -513,11 +518,19 @@ class ListenService:
         self._roll_on_demand()
         rows = None
         try:
-            rows = await self.store.sources(enabled_only=True)
+            rows = await self.store.sources()
         except Exception as e:                                    # noqa: BLE001
             self._err("sources", e)
         if rows is not None:
-            self.sources = list(rows)
+            self.sources = [s for s in rows if s.enabled]
+            # the rows the X account check switched off: a rejection is judged again
+            # (x_verify — "A rejection is not for ever")
+            rej = getattr(self.parts.x_verify, "switched_off", None)
+            try:
+                self.off_x = list(rej(rows, due_only=False)) if rej is not None else []
+            except Exception as e:                                # noqa: BLE001
+                self._err("x_verify_rejected", e)
+                self.off_x = []
         self.push_targets()
 
     def _usable_sources(self) -> list[SourceRow]:
@@ -530,7 +543,19 @@ class ListenService:
         except Exception as e:                                    # noqa: BLE001
             self._err("x_verify_split", e)
             return [s for s in self.sources if s.platform != "x" or s.origin == "manual"]
-        self.pending_x = list(pending)
+        # Only a followed ticker's rows (and the desk's) are looked up: an unwatched
+        # ticker's rows are not used, its name was never read — so some could only
+        # "wait", and a waiting row is looked up again after every restart. They are
+        # judged when it is watched again.
+        self.pending_x = [s for s in pending if s.ticker == DESK
+                          or s.ticker in self.tickers or s.ticker in self.on_demand]
+        try:
+            self.recheck_x = [s for s in v.switched_off(self.off_x)
+                              if s.ticker in self.tickers or s.ticker in self.on_demand
+                              ] if self.off_x else []
+        except Exception as e:                                    # noqa: BLE001
+            self._err("x_verify_recheck", e)
+            self.recheck_x = []
         return list(usable)
 
     def push_targets(self) -> None:
@@ -601,19 +626,85 @@ class ListenService:
         return True
 
     async def run_x_verify(self) -> dict:
+        """Judge the rows waiting for their check, and again the switched-off rows
+        that are due (followed tickers only)."""
+        # the X listener counts each lookup toward the day's cap and refuses until it
+        # has read today's count; it reads it when its stream starts, which can be
+        # after this first run
+        await self._seed_x_usage()
+        return await self._verify_x(list(self.pending_x) + list(self.recheck_x),
+                                    self.may_build)
+
+    async def _seed_x_usage(self) -> None:
+        seed = getattr((self.parts.listeners or {}).get("x"), "seed_usage", None)
+        if seed is None:
+            return
+        try:
+            await seed()
+        except Exception as e:                                    # noqa: BLE001
+            self._err("x_usage", e)
+
+    async def recheck_x_now(self) -> dict:
+        """Admin: judge every account the check switched off again, now — any ticker,
+        any hour (an X lookup, never a Tradier read). The lease and the kill switch
+        still apply. → {"ok", "why", "switched_on": [...], "still_off": [...],
+        "waiting": [...]} (handles and the check's reasons only)."""
         v = self.parts.x_verify
-        rows = list(self.pending_x)
-        # An account is judged against its company's name, and a new ticker's name
-        # is read inside the window only (refresh_registry). A watched ticker's rows
-        # wait until it has a name or its name read has had an answer, so a failed
-        # read cannot switch an account off as "does not name the company".
-        unread = getattr(self._names, "unread", None)
-        if unread is not None:
-            rows = [r for r in rows
-                    if not ((r.ticker in self.tickers or r.ticker in self.on_demand)
-                            and unread(r.ticker))]
+        if v is None:
+            return {"ok": False, "why": "The X account check is not running (no X listener)."}
+
+        def go() -> bool:
+            try:
+                return bool(self._may_act()) and bool(self.settings.enabled)
+            except Exception:                                     # noqa: BLE001
+                return False
+
+        if not go():
+            return {"ok": False, "why": "This engine is not the one in charge, or the "
+                                        "listeners are switched off."}
+        try:
+            rows = await self.store.sources()
+        except Exception as e:                                    # noqa: BLE001
+            self._err("sources", e)
+            rows = None
+        if rows is None:
+            return {"ok": False, "why": "The sources could not be read."}
+        off = list(v.switched_off(rows, due_only=False))
+        await self._seed_x_usage()             # outside the window nothing has read it
+        self.sources = [s for s in rows if s.enabled]              # the sites to match
+        # the admin asked: one try even inside the pause after a failed lookup
+        res = await self._verify_x(off, go, force=True) if off else {}
+        out: dict = {"ok": not res.get("stopped"), "why": res.get("stopped"),
+                     "switched_on": [], "still_off": [], "waiting": []}
+        for r in res.get("results") or []:
+            one = {"ticker": r["ticker"], "handle": r["handle"], "why": r["why"]}
+            out["switched_on" if r["ok"] else "waiting" if r["ok"] is None
+                else "still_off"].append(one)
+        judged = {(r["ticker"], r["handle"]) for r in res.get("results") or []}
+        for s in off:                                              # never looked up
+            if (s.ticker, s.handle.strip().lstrip("@").lower()) not in judged:
+                out["waiting"].append({"ticker": s.ticker, "handle": s.handle,
+                                       "why": res.get("stopped") or "not looked up"})
+        return out
+
+    async def _verify_x(self, rows: list, keep_going: Callable[[], bool], *,
+                        force: bool = False) -> dict:
+        v = self.parts.x_verify
         if v is None or not rows:
             return {}
+        # An account is judged against its company's name, and a ticker's name is
+        # read inside the window only (refresh_registry). Until a followed ticker has
+        # a name — or its name read has had an answer — a row that needs the name
+        # waits, so a failed read cannot switch an account off as "does not name the
+        # company". A ticker nobody follows has never been asked for its name: its
+        # rows can pass (the profile links the company's site) but never fail on it.
+        unread = getattr(self._names, "unread", None)
+
+        def can_fail(t: str) -> bool:
+            if t not in self.tickers and t not in self.on_demand:
+                return False
+            return not (unread is not None and unread(t))
+
         movers = self._movers_cache
 
         def aliases_for(t: str) -> list[str]:
@@ -625,8 +716,22 @@ class ListenService:
                     pass
             return [a for a in dict.fromkeys(out) if a and a != t]
 
+        # the company's own sites, from its saved investor-relations / web pages: an
+        # account whose profile links one is the company's (x_verify.company_sites)
         try:
-            res = await v.verify(rows, aliases_for, self.may_build)
+            from app.path_a.listen.x_verify import company_sites
+            sites = company_sites(self.sources)
+        except Exception as e:                                    # noqa: BLE001
+            self._err("x_verify_sites", e)
+            sites = {}
+
+        def sites_for(t: str) -> list[str]:
+            return sorted(sites.get(str(t).upper(), ()))
+
+        try:
+            async with self._x_verify_lock:
+                res = await v.verify(rows, aliases_for, keep_going, sites_for=sites_for,
+                                     can_fail=can_fail, force=force)
         except Exception as e:                                    # noqa: BLE001
             self._err("x_verify", e)
             return {}
@@ -1309,7 +1414,7 @@ class ListenService:
             self._state_tick()
             # Slow jobs run in their own tasks, never under this lock (review MED 2);
             # _apply cancels them when the parts stop.
-            if self.pending_x and self.parts.x_verify is not None:
+            if (self.pending_x or self.recheck_x) and self.parts.x_verify is not None:
                 self._spawn_once("once:x_verify", self.run_x_verify)
             if (self._source_map_at is None
                     or now - self._source_map_at >= self.source_map_s):
@@ -1642,7 +1747,8 @@ class ListenService:
                 h = dict(v.health())
             except Exception:                                     # noqa: BLE001
                 h = {}
-        out = {**h, "pending": len(self.pending_x)}
+        out = {**h, "pending": len(self.pending_x), "switched_off": len(self.off_x),
+               "recheck_due": len(self.recheck_x)}
         xl = (self.parts.listeners or {}).get("x")
         if xl is not None:
             # X spend is per ET day: posts delivered + 2 units per user lookup,

@@ -75,7 +75,10 @@ POST_ID_RE = re.compile(r"^\d{1,25}$")
 POST_PARAMS = {"tweet.fields": "author_id,note_tweet", "expansions": "author_id",
                "user.fields": "username"}
 POST_LOOKUP_TIMEOUT_S = 4.0      # a parent read never holds the stream longer than this
-USER_FIELDS = "verified,verified_type,protected,public_metrics,description,name"
+# url + entities: the website on the profile (the account check ties an account to
+# its company by it); created_at: how old the account is (x_verify.py)
+USER_FIELDS = ("verified,verified_type,protected,public_metrics,description,name,url,"
+               "entities,created_at")
 LOOKUP_UNITS = 2                 # a user read (~$0.01) = 2 post reads ($0.005) toward the cap
 RULE_RETRY_S = 600.0             # rules X refused: retry this often, not every minute
 CAP_RECHECK_S = 60.0
