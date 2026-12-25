@@ -27,6 +27,7 @@ LLM_CALLS = "pa_llm_calls"
 ITEMS = "pa_listen_items"
 X_USAGE = "pa_x_usage"
 RUNS = "pa_runs"
+NAMES = "pa_company_names"
 CLOSEOUT_STAGE = "listen_closeout"
 SETTINGS_TABLE = "simmer_engine_settings"
 EXCLUDE_SECTION = "path_a_listen_exclude"
@@ -109,6 +110,27 @@ class ListenStore:
         if rows is None:
             return None
         return [s for s in (source_from_row(r) for r in rows if isinstance(r, dict)) if s]
+
+    # ------------------------------------------------------- company names --
+
+    async def company_names(self) -> Optional[dict[str, str]]:
+        """ticker → the company description saved for it (0063). None = read failed."""
+        rows = await self._guard("company_names", lambda: self._c.select_many(
+            NAMES, select="ticker,description", order="ticker.asc", limit=5000), None)
+        if rows is None:
+            return None
+        return {str(r["ticker"]).upper(): str(r["description"]) for r in rows
+                if isinstance(r, dict) and r.get("ticker") and r.get("description")}
+
+    async def save_company_names(self, names: dict[str, str]) -> bool:
+        """Keep tickers' company descriptions, so they are not read from Tradier
+        again. One write for the whole batch (PostgREST takes a list of rows)."""
+        rows = [{"ticker": str(t).upper(), "description": str(d)[:200]}
+                for t, d in names.items() if t and d]
+        if not rows:
+            return True
+        return bool(await self._guard("save_company_names", lambda: self._c.upsert_row(
+            NAMES, rows, "ticker"), False))
 
     async def upsert_auto_sources(self, rows: Iterable[dict]) -> int:
         """Insert auto rows the source map found. Never overwrites an existing row

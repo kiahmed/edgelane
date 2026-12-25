@@ -5280,3 +5280,61 @@ reconnect.
 mapped investor-relations pages only 5 answer a plain automated request (most refuse it,
 which is not worked around), and GlobeNewswire's feed refuses too. Open with the owner:
 read the pages that allow it, or stop the source map listing kinds nothing can read.
+
+### 18.23 A company name is read once, saved, and never read while the market is closed (owner, 2026-12-25)
+
+**Why.** The owner expects no Tradier read while the market is closed. The listeners'
+company-name lookup (§18.3, `names.CompanyNames`: one batched stock-quote read) kept
+names in memory only and read them again every 24 h per ticker, and at every engine
+start, whatever the hour — so also on holidays, at weekends and overnight. The owner's
+question: why is there a daily lookup at all, when a ticker's name does not change?
+
+**Why a lookup exists.** The watch list keeps only the symbol. The listeners need the
+company's name to match a press release that does not print the ticker and to check that
+an X account belongs to the company. The price bars and option chains read for every
+watched and RQ ticker do not carry it; only the stock-quote read does.
+
+**What.**
+
+- **Read once, saved.** `pa_company_names` (migration 0063: ticker, description) keeps
+  each name. `CompanyNames` loads the saved names at its first refresh (a database read,
+  at any hour; tried again each refresh until it answers) and reads from Tradier only a
+  ticker that has no name yet — then saves the batch in one write (it runs under the
+  service's lock, so not one write per name). A named ticker is never read again: no
+  daily repeat, no read at an engine start. A ticker with no name yet is asked again
+  every 15 min (`RETRY_S`), whether the read failed or Tradier had no description.
+- **No read while the market is closed.** `ListenService.refresh_registry` calls
+  `names.refresh(tickers, read=self.in_window())`: outside the listening window (trading
+  days, `listen_start`–`listen_end`) only the saved names are used. Nothing uses a new
+  name outside the window: the listeners, the X account check and the source map all run
+  inside it. A ticker added while closed shows its symbol as its name until the next
+  window.
+- **The tick that opens the window refreshes first.** `step` runs the full refresh
+  (settings, exclude list, tickers, names) on the tick where the window turns open, even
+  if the last refresh was seconds ago — so a new ticker's name is read before any part
+  starts.
+- **An analyst follows its company's name.** A `TickerAnalyst` is made once, outside the
+  window too, and used to keep the name it was made with. `_sync_analysts` now sets
+  `analyst.company` whenever the name differs — for watched tickers and for the desk's
+  on-demand ones (`tickers_company_od` is brought up to date in `refresh_registry`).
+  This also ends an older fault: a ticker whose name read failed at start kept its symbol
+  in every AI prompt until the next restart.
+- **An X account is not judged before its company's name has had an answer.** The
+  account check compares a profile with the company's name; with no name it fails the
+  account ("can't confirm company"). `CompanyNames.unread(ticker)` is true while the
+  ticker has no name and no answer yet (never asked, or the last read failed), and
+  `run_x_verify` leaves a watched ticker's rows waiting while it is. A ticker Tradier
+  answers without a description is not unread, a ticker that has a name is never unread,
+  and rows of tickers that are not watched are judged as before.
+
+**Limits.** A company that is renamed (or a symbol that passes to another company) keeps
+its saved name until its row in `pa_company_names` is deleted **and the engine is
+restarted** — a running engine keeps the name in memory; the first window after the
+restart reads it again. A batch whose save fails stays in memory and is read from Tradier
+once more after the next engine start. The market calendar
+read that tells the listeners the day is closed is unchanged — and so is its fallback: a
+day the calendar could not be read for counts as a normal weekday (`hours.fallback_day`),
+the same choice the shared `simmer_hours` makes. On a holiday with the calendar
+unreadable the listeners would therefore run until the calendar is read (review MEDIUM 2,
+2026-12-25: left for the owner — the alternative, closed until read, stops listening on a
+normal day during a calendar outage).

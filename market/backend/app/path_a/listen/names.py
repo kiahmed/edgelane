@@ -5,7 +5,9 @@ need a company name for every ticker. The analyst prompts use it, the router use
 it to match press-release text, and the X check uses it to confirm that a "CEO" or
 "company" account belongs to the company. Tradier's quote ``description``
 ("Rocket Lab Corp", "Astera Labs, Inc. Common Stock") supplies it: one batched
-quote per new ticker, refreshed daily. Never raises.
+quote per new ticker, read once and saved (``pa_company_names``, 0063). A name is
+not read again — not each day, not at an engine start: a company's name does not
+change from one day to the next, and the read costs a market-data call. Never raises.
 """
 from __future__ import annotations
 
@@ -16,8 +18,7 @@ from typing import Any, Awaitable, Callable, Iterable, Optional
 
 log = logging.getLogger("edgelane.path_a.listen.names")
 
-REFRESH_S = 24 * 3600.0
-RETRY_S = 15 * 60.0
+RETRY_S = 15 * 60.0            # a ticker with no name yet is asked again after this
 CHUNK = 50
 
 _SUFFIX = re.compile(
@@ -92,18 +93,62 @@ def aliases_from_description(desc: Any) -> tuple[str, ...]:
 
 
 Fetch = Callable[[list[str]], Awaitable[Optional[dict]]]
+Load = Callable[[], Awaitable[Optional[dict]]]       # → {ticker: description}; None = failed
+Save = Callable[[dict], Awaitable[Any]]              # {ticker: description}, one write
 
 
 class CompanyNames:
-    """ticker → aliases from Tradier quote descriptions, cached per ticker."""
+    """ticker → aliases from Tradier quote descriptions. A name is read once per
+    ticker and saved (``load`` / ``save``: the listeners' store); a ticker with no
+    name yet is asked again every ``RETRY_S``."""
 
     def __init__(self, fetch: Optional[Fetch],
-                 monotonic: Callable[[], float] = _time.monotonic):
+                 monotonic: Callable[[], float] = _time.monotonic,
+                 load: Optional[Load] = None, save: Optional[Save] = None):
         self._fetch = fetch
         self._mono = monotonic
+        self._load, self._save = load, save
+        self._loaded = load is None           # the saved names were read (or there are none)
         self._names: dict[str, tuple[str, ...]] = {}
         self._display: dict[str, str] = {}
         self._at: dict[str, float] = {}
+        self._failed: set[str] = set()        # the last read for these got no answer
+
+    def unread(self, ticker: str) -> bool:
+        """The ticker has no name and no answer yet: never asked, or the last read
+        failed. False once a name is known, whatever happened since. A ticker Tradier
+        answered without a description is not unread (there is nothing more to wait
+        for). Always False when names cannot be read at all."""
+        if self._fetch is None:
+            return False
+        t = str(ticker or "").upper()
+        if self._names.get(t):
+            return False
+        return t not in self._at or t in self._failed
+
+    def _set(self, t: str, desc: Any) -> bool:
+        a = aliases_from_description(desc)
+        if not a:
+            return False
+        self._names[t] = a
+        self._display[t] = short_name(desc) or a[0]
+        return True
+
+    async def _load_saved(self) -> None:
+        """The names saved earlier (a database read, no market data). Tried at each
+        refresh until it answers; until then a name is read from Tradier as if new."""
+        if self._loaded or self._load is None:
+            return
+        try:
+            rows = await self._load()
+        except Exception as e:                                    # noqa: BLE001
+            log.warning("path_a.listen: saved company names read failed: %s", type(e).__name__)
+            return
+        if not isinstance(rows, dict):
+            return
+        self._loaded = True
+        for t, desc in rows.items():
+            self._set(str(t or "").upper(), desc)
 
     def aliases(self, ticker: str) -> tuple[str, ...]:
         return self._names.get(str(ticker or "").upper(), ())
@@ -112,34 +157,49 @@ class CompanyNames:
         """The short company name for prompts and the page ('' if unknown)."""
         return self._display.get(str(ticker or "").upper(), "")
 
-    async def refresh(self, tickers: Iterable[str]) -> int:
-        """Fetch names for tickers never seen or older than a day. → count updated."""
-        if self._fetch is None:
+    async def refresh(self, tickers: Iterable[str], read: bool = True) -> int:
+        """Load the saved names, then read from Tradier the tickers that still have
+        none (never asked, or asked ``RETRY_S`` ago). ``read`` False = no Tradier read
+        (the market is closed): only the saved names. → count newly named."""
+        await self._load_saved()
+        if self._fetch is None or not read:
             return 0
         now = self._mono()
         due = []
         for t in sorted({str(x).upper() for x in tickers if x and x != "*"}):
             at = self._at.get(t)
-            ttl = REFRESH_S if self._names.get(t) else RETRY_S
-            if at is None or now - at >= ttl:
+            if not self._names.get(t) and (at is None or now - at >= RETRY_S):
                 due.append(t)
         n = 0
         for i in range(0, len(due), CHUNK):
             chunk = due[i:i + CHUNK]
+            failed = False
+            new: dict[str, str] = {}
             try:
                 got = await self._fetch(chunk) or {}
             except Exception as e:                                # noqa: BLE001
                 log.warning("path_a.listen: company names fetch failed: %s", type(e).__name__)
-                got = {}
+                got, failed = {}, True
             for t in chunk:
                 self._at[t] = now
+                (self._failed.add if failed else self._failed.discard)(t)
                 desc = (got.get(t) or {}).get("description")
-                a = aliases_from_description(desc)
-                if a:
-                    self._names[t] = a
-                    self._display[t] = short_name(desc) or a[0]
+                if self._set(t, desc):
                     n += 1
+                    new[t] = str(desc)
+            await self._keep(new)
         return n
+
+    async def _keep(self, new: dict[str, str]) -> None:
+        """Save a batch of new names in one write (this runs under the service's
+        lock: one bounded call, not one per name). A failed save costs one more
+        Tradier read after the next engine start, nothing else."""
+        if self._save is None or not new:
+            return
+        try:
+            await self._save(dict(new))
+        except Exception as e:                                    # noqa: BLE001
+            log.warning("path_a.listen: company names save failed: %s", type(e).__name__)
 
 
 class MoversWithNames:

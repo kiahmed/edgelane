@@ -481,12 +481,24 @@ class ListenService:
         except Exception as e:                                    # noqa: BLE001
             self._err("movers", e)
         if self._names is not None:
+            # A company's name is read from Tradier once and saved (names.py); the
+            # saved names are loaded at any hour. A ticker that has none yet costs a
+            # quote read, and nothing uses a new name outside the listening window
+            # (the listeners, the X check and the source map all run inside it) — so
+            # that read is made inside it only: no Tradier read on a closed day or
+            # overnight (owner, 2026-12-25). A ticker added outside it gets its name
+            # at the tick that opens the next window, before anything starts.
             try:
-                await self._names.refresh(list(syms or ()) + list(self.on_demand))
+                await self._names.refresh(list(syms or ()) + list(self.on_demand),
+                                          read=self.in_window())
             except Exception as e:                                # noqa: BLE001
                 self._err("names", e)
             from app.path_a.listen.names import MoversWithNames
             movers = MoversWithNames(movers, self._names)
+            for t in self.on_demand:              # a desk-added ticker named since
+                c = company_for(t, movers)
+                if c and c != t:
+                    self.tickers_company_od[t] = c
         self._movers_cache = movers
         if syms is not None:
             self.tickers = {t: company_for(t, movers) for t in syms}
@@ -583,6 +595,15 @@ class ListenService:
     async def run_x_verify(self) -> dict:
         v = self.parts.x_verify
         rows = list(self.pending_x)
+        # An account is judged against its company's name, and a new ticker's name
+        # is read inside the window only (refresh_registry). A watched ticker's rows
+        # wait until it has a name or its name read has had an answer, so a failed
+        # read cannot switch an account off as "does not name the company".
+        unread = getattr(self._names, "unread", None)
+        if unread is not None:
+            rows = [r for r in rows
+                    if not ((r.ticker in self.tickers or r.ticker in self.on_demand)
+                            and unread(r.ticker))]
         if v is None or not rows:
             return {}
         movers = self._movers_cache
@@ -809,6 +830,12 @@ class ListenService:
         for t in sorted(set(self.analysts) - want):
             a = self.analysts.pop(t)
             await self._stop_analyst(t, a)
+        # An analyst is made once and lives for days; its company name is read later
+        # (inside the window) or again each day, so keep it in line with the names.
+        for t, a in self.analysts.items():
+            c = self.tickers.get(t) or self.tickers_company_od.get(t)
+            if c and c != t and getattr(a, "company", c) != c:
+                a.company = c
         for t in sorted(set(self.tickers) - set(self.analysts)):
             try:
                 a = make(t, self.tickers[t])
@@ -1244,7 +1271,11 @@ class ListenService:
             except Exception:                                     # noqa: BLE001
                 self.held = False
             now = self._mono()
-            if self.held and (self._refreshed_at is None
+            # The tick at which the window opens re-reads everything first, so the
+            # parts start on today's settings, tickers and company names (names are
+            # read inside the window only: refresh_registry).
+            opening = self.held and not self.window_open and self.in_window()
+            if self.held and (self._refreshed_at is None or opening
                               or now - self._refreshed_at >= self.refresh_s):
                 self._refreshed_at = now
                 await self._prefetch_hours()
@@ -2083,7 +2114,9 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
 
     from app.path_a.listen.names import CompanyNames, tradier_fetch
     svc = ListenService(parts=parts, store=store, may_act=may_act, select_many=select_many,
-                        movers=movers, names=CompanyNames(tradier_fetch(client)),
+                        movers=movers,
+                        names=CompanyNames(tradier_fetch(client), load=store.company_names,
+                                           save=store.save_company_names),
                         load_settings=lambda: listen_settings.load(fetch_settings))
     holder["svc"] = svc
     return svc

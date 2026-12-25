@@ -138,10 +138,13 @@ async def test_refresh_batches_caches_and_retries():
     # cached: nothing due right away
     await n.refresh(["RKLB", "ZZZZ"])
     assert len(calls) == 1
-    # a miss is retried after 15 min, a hit only after a day
+    # a miss is retried after 15 min; a hit is never read again
     clk.t += 16 * 60
     await n.refresh(["RKLB", "ZZZZ"])
     assert calls[-1] == ["ZZZZ"]
+    clk.t += 3 * 24 * 3600
+    await n.refresh(["RKLB", "ZZZZ"])
+    assert calls[-1] == ["ZZZZ"] and all("RKLB" not in c for c in calls[1:])
 
 
 async def test_fetch_failure_never_raises():
@@ -182,3 +185,285 @@ def test_ceo_row_confirms_with_tradier_name():
 def test_tradier_fetch_adapter():
     assert tradier_fetch(None) is None
     assert tradier_fetch(object()) is None
+
+
+# ---- no Tradier read outside the listening window (owner, 2026-12-25) ----
+
+async def test_company_names_are_read_inside_the_listening_window_only():
+    from types import SimpleNamespace
+    from tests.path_a.listen.test_service import make
+
+    calls: list[list[str]] = []
+
+    async def fetch(symbols):
+        calls.append(list(symbols))
+        return {t: {"description": f"{t} Technologies Inc"} for t in symbols}
+
+    async def prefetch(now, **kw):
+        return None
+
+    open_ = [False]
+    hours = SimpleNamespace(
+        prefetch=prefetch,
+        in_listen_window=lambda now, start, end: open_[0],
+        listen_window=lambda now, start, end: None,
+        next_listen_start=lambda now, start, end: None)
+    s, state, analysts = make(hours=hours)
+    s._names = CompanyNames(fetch)
+    # a holiday / the night: every refresh tick, and no quote read
+    for _ in range(3):
+        s._refreshed_at = None
+        await s.step()
+    assert calls == [] and not s.active
+    assert s.tickers                                      # the tickers are still known
+    # the analysts exist already, made while no name was read (TSLA has no built-in one)
+    assert analysts["TSLA"].company == "TSLA"
+    # the window opens between two refreshes: that tick still reads the names, and
+    # reads them before the parts start: an analyst made earlier now has the name
+    open_[0] = True
+    assert s._refreshed_at is not None                    # no refresh is due by the clock
+    await s.step()
+    assert len(calls) == 1 and sorted(calls[0]) == sorted(s.tickers)
+    assert s.active and all(s._names.display(t) for t in s.tickers)
+    assert analysts["TSLA"].company == s._names.display("TSLA") != "TSLA"
+    assert all(a.company == s.tickers[t] for t, a in analysts.items())
+    assert all(a.started == 1 for a in analysts.values())
+    # the next ticks inside the window read nothing more (names are a day fresh)
+    await s.step()
+    assert len(calls) == 1
+    # closed again: the names already read stay, nothing new is read
+    open_[0] = False
+    s._refreshed_at = None
+    await s.step()
+    assert len(calls) == 1 and all(s._names.display(t) for t in s.tickers)
+    await s.shutdown()
+
+
+async def test_an_x_account_is_not_judged_before_its_companys_name_was_read():
+    from types import SimpleNamespace
+    from app.path_a.listen.models import SourceRow
+    from tests.path_a.listen.test_service import make
+
+    ran: list[list[str]] = []
+
+    class V:
+        def split(self, rows):
+            return [], [r for r in rows if r.platform == "x"]
+
+        async def verify(self, rows, aliases_for, keep_going):
+            ran.append([f"{r.ticker}:{r.handle}:{','.join(aliases_for(r.ticker))}" for r in rows])
+            return {}
+
+        def health(self):
+            return {}
+
+    ok = [False]
+
+    async def fetch(symbols):
+        if not ok[0]:
+            raise RuntimeError("market data is backing off")
+        return {t: {"description": f"{t} Motors Inc"} for t in symbols}
+
+    class Store:
+        async def sources(self, **k):
+            return [SourceRow("TSLA", "x", "tesla", origin="auto"),
+                    SourceRow("ZZZZ", "x", "someone", origin="auto")]      # not watched
+
+    s, state, _ = make(store=Store(), x_verify=V())
+    s._names = CompanyNames(fetch)
+    await s.step()                                        # the name read fails
+    assert s._names.unread("TSLA") and len(s.pending_x) == 2
+    await s.run_x_verify()
+    # the watched ticker's account waits; an unwatched ticker's row is judged as before
+    assert ran == [["ZZZZ:someone:"]]
+    ok[0] = True
+    s._names._at.clear()                                  # the retry is due
+    s._refreshed_at = None
+    await s.step()
+    assert not s._names.unread("TSLA")
+    ran.clear()
+    await s.run_x_verify()
+    assert any(r.startswith("TSLA:tesla:") and "Motors" in r for r in ran[-1])
+    await s.shutdown()
+
+
+def test_a_ticker_answered_without_a_name_is_not_unread():
+    import asyncio
+
+    async def fetch(symbols):
+        return {t: {} for t in symbols}
+
+    n = CompanyNames(fetch)
+    assert n.unread("ABCD")
+    asyncio.run(n.refresh(["ABCD"]))
+    assert not n.unread("ABCD") and n.aliases("ABCD") == ()
+    assert not CompanyNames(None).unread("ABCD")          # names cannot be read at all
+
+
+# ---- a name is read once and saved (migration 0063; owner, 2026-12-25) ----
+
+async def test_a_saved_name_is_never_read_from_tradier_again():
+    calls, saved = [], []
+
+    async def fetch(syms):
+        calls.append(list(syms))
+        return {t: {"description": f"{t} Robotics Inc"} for t in syms}
+
+    async def load():
+        return {"TSLA": "Tesla Inc"}
+
+    async def save(new):
+        saved.extend(sorted(new.items()))
+
+    clk = _Clock()
+    n = CompanyNames(fetch, monotonic=clk, load=load, save=save)
+    # the market is closed: the saved names are there, and nothing is read
+    assert await n.refresh(["TSLA", "NEWT"], read=False) == 0
+    assert calls == [] and n.display("TSLA") == "Tesla" and n.display("NEWT") == ""
+    assert not n.unread("TSLA") and n.unread("NEWT")
+    # the window is open: only the ticker without a name is read, and it is saved
+    assert await n.refresh(["TSLA", "NEWT"]) == 1
+    assert calls == [["NEWT"]] and saved == [("NEWT", "NEWT Robotics Inc")]
+    # days later, and after a restart on the saved rows: no read at all
+    clk.t += 5 * 24 * 3600
+    await n.refresh(["TSLA", "NEWT"])
+    assert calls == [["NEWT"]]
+
+    async def load2():
+        return {"TSLA": "Tesla Inc", **dict(saved)}
+
+    n2 = CompanyNames(fetch, load=load2, save=save)
+    await n2.refresh(["TSLA", "NEWT"])
+    assert calls == [["NEWT"]] and n2.display("NEWT") == "NEWT Robotics"
+
+
+async def test_saved_names_that_cannot_be_read_are_tried_again_and_a_failed_save_is_harmless():
+    state = {"ok": False, "loads": 0}
+
+    async def load():
+        state["loads"] += 1
+        if not state["ok"]:
+            raise RuntimeError("database down")
+        return {"TSLA": "Tesla Inc"}
+
+    async def save(new):
+        raise RuntimeError("database down")
+
+    calls = []
+
+    async def fetch(syms):
+        calls.append(list(syms))
+        return {t: {"description": "Rocket Lab Corp"} for t in syms}
+
+    n = CompanyNames(fetch, load=load, save=save)
+    await n.refresh(["TSLA"], read=False)
+    assert n.display("TSLA") == "" and calls == []
+    state["ok"] = True
+    await n.refresh(["TSLA"], read=False)
+    assert n.display("TSLA") == "Tesla" and state["loads"] == 2
+    await n.refresh(["TSLA"], read=False)
+    assert state["loads"] == 2                            # loaded once it answered
+    assert await n.refresh(["RKLB"]) == 1                 # the save fails; the name stays
+    assert n.display("RKLB") == "Rocket Lab"
+
+
+async def test_a_named_ticker_is_never_unread_and_a_failed_read_is_retried_in_15_minutes():
+    state = {"ok": False}
+    calls = []
+
+    async def fetch(syms):
+        calls.append(list(syms))
+        if not state["ok"]:
+            raise RuntimeError("market data is backing off")
+        return {t: {"description": "Tesla Motors Inc"} for t in syms}
+
+    async def load():
+        return {"NVDA": "NVIDIA Corp"}
+
+    clk = _Clock()
+    n = CompanyNames(fetch, monotonic=clk, load=load)
+    await n.refresh(["NVDA", "TSLA"])
+    # a failed read never makes a ticker that has a name "unread"
+    assert calls == [["TSLA"]] and not n.unread("NVDA") and n.unread("TSLA")
+    clk.t += 14 * 60
+    await n.refresh(["NVDA", "TSLA"])
+    assert len(calls) == 1                                # not before 15 minutes
+    clk.t += 2 * 60
+    state["ok"] = True
+    await n.refresh(["NVDA", "TSLA"])
+    assert calls[-1] == ["TSLA"] and not n.unread("TSLA") and n.display("TSLA") == "Tesla Motors"
+
+
+async def test_a_desk_added_ticker_named_later_reaches_its_analyst():
+    from tests.path_a.listen.test_service import FakeAnalyst, make
+
+    state = {"ok": False}
+
+    async def fetch(syms):
+        if not state["ok"]:
+            raise RuntimeError("down")
+        return {t: {"description": f"{t} Aerospace Inc"} for t in syms}
+
+    clk = _Clock()
+    s, _, _ = make()
+    s._names = CompanyNames(fetch, monotonic=clk)
+    await s.step()
+    a = FakeAnalyst("RKLB", "RKLB")                       # added by the desk; its name read failed
+    s.on_demand["RKLB"] = s._today_et()
+    s.analysts["RKLB"] = a
+    s.tickers_company_od["RKLB"] = "RKLB"
+    state["ok"] = True
+    clk.t += 16 * 60
+    s._refreshed_at = None
+    await s.step()
+    assert s.tickers_company_od["RKLB"] == "RKLB Aerospace" == a.company
+    await s.shutdown()
+
+
+async def test_the_store_keeps_and_returns_company_names():
+    from app.path_a.listen.store import NAMES, ListenStore
+
+    class Client:
+        def __init__(self):
+            self.rows: dict[str, dict] = {}
+            self.fail = False
+
+        async def select_many(self, table, select="*", filters=None, order=None, limit=None,
+                              offset=None):
+            assert table == NAMES
+            if self.fail:
+                raise RuntimeError("down")
+            return list(self.rows.values())
+
+        async def upsert_row(self, table, rows, on_conflict):
+            assert table == NAMES and on_conflict == "ticker"
+            self.writes += 1
+            for row in rows:
+                self.rows[row["ticker"]] = row
+            return True
+
+    c = Client()
+    c.writes = 0
+    st = ListenStore(c)
+    assert await st.company_names() == {}
+    assert await st.save_company_names({"rklb": "Rocket Lab Corp", "TSLA": "Tesla Inc"})
+    assert c.writes == 1                                  # one write for the batch
+    assert await st.company_names() == {"RKLB": "Rocket Lab Corp", "TSLA": "Tesla Inc"}
+    assert await st.save_company_names({}) and c.writes == 1
+    c.fail = True
+    assert await st.company_names() is None               # failed, not "no names"
+
+
+async def test_new_names_are_saved_in_one_write_per_batch():
+    writes = []
+
+    async def fetch(syms):
+        return {t: {"description": f"{t} Holdings Inc"} for t in syms}
+
+    async def save(new):
+        writes.append(dict(new))
+
+    n = CompanyNames(fetch, save=save)
+    syms = [f"T{i:03d}" for i in range(60)]
+    assert await n.refresh(syms) == 60
+    assert [len(w) for w in writes] == [50, 10]           # one write per read of 50
