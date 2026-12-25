@@ -41,6 +41,8 @@ def _known(day: date) -> bool:
 async def load(client: Any, now: Optional[datetime] = None) -> bool:
     """Read the sessions around `now` (today first) through `client`. False = not all known;
     it stops at the first unknown day, so an outage costs one call per 10 minutes."""
+    if getattr(client, "market_calendar", None) is None:
+        return False                           # (asking would hold up the client that has one)
     today = _et(now).date()
     for off in sorted(range(-AROUND, AROUND + 1), key=lambda i: (abs(i), i)):
         day = today + timedelta(days=off)

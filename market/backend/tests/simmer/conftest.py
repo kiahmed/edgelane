@@ -402,6 +402,7 @@ def _reset_watcher_state():
         from app import simmer_hours
         simmer_hours._ahead.clear()
         sw.state.iv_written.clear()
+        sw.state.iv_tries = ("", 0)
 
     _reset()
     yield
@@ -444,6 +445,7 @@ def market_open(monkeypatch):
     """A sweep in the session. The fake chains carry no quote times, so all of it counts as live."""
     from app import simmer_data_provider as dp, simmer_watcher as sw
     monkeypatch.setattr(sw.state, "market_open", True)
+    monkeypatch.setattr(sw.simmer_hours, "status", lambda now=None: (True, "open"))
     monkeypatch.setattr(dp.TradierDataProvider, "live_chain", dp.TradierDataProvider.chain)
 
     async def no_alerts(*a, **k):

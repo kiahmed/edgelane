@@ -580,9 +580,10 @@ async def set_rq_only(uid: str, on: bool) -> bool:
 # ---- the connection test ---------------------------------------------------------------------
 async def _test_spread(provider) -> dict:
     """A far out-of-the-money SPY put credit spread (~7% below), next expiry 2+ days out."""
-    today = date.today().isoformat()
+    day = datetime.now(simmer_hours.ET).date()
+    today = day.isoformat()
     exps = sorted(str(e)[:10] for e in (await provider.expirations(TEST_SYMBOL) or []) if str(e)[:10] > today)
-    exp = next((e for e in exps if (date.fromisoformat(e) - date.today()).days >= 2), exps[0] if exps else None)
+    exp = next((e for e in exps if (date.fromisoformat(e) - day).days >= 2), exps[0] if exps else None)
     spot = float((await provider.quote(TEST_SYMBOL)).get("last") or 0)
     if not exp or spot <= 0:
         raise LiveError("Couldn't price the test order (no SPY quote).")

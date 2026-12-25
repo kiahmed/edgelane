@@ -117,6 +117,7 @@ READY_DWELL_SEC = 900.0        # ... sustained for this long (dwell in cooling)
 CAPTURE_MIN = 10               # the day's IV row is taken this close to the close
 NO_TERM_STRUCTURE = "no_term_structure_degraded_to_calm"
 LLM_STOP_MIN = 15              # no overnight LLM pass starts later (its budget is 8 minutes)
+IV_TRIES = 3                   # passes in the closing window that wait for a ticker's analysis
 LAST_SWEEP_MIN = 2             # no sweep starts later than this: it would read past the close
 OUTCOME_INTERVAL_SEC = 1800.0  # paper-outcome sweep cadence
 IV_SPIKE_PERCENTILE = 80.0     # effective IVP at/above this counts as a spike
@@ -168,6 +169,7 @@ class SimmerState:
         self.outcomes_recorded: int = 0
         self.last_iv_history_date: str | None = None
         self.iv_written: set[tuple[str, str]] = set()   # (day, symbol) rows done today
+        self.iv_tries: tuple[str, int] = ("", 0)        # (day, passes that only lacked a ticker)
         # Cross-sectional VRP bootstrap (docs/simmer_path_a_spec.md "cold start"): each
         # symbol's live IV/RV ratio, harvested from the previous sweep. iv_rv is
         # a per-(symbol,expiration) quantity known only AFTER analyze runs the
@@ -2342,7 +2344,11 @@ async def record_iv_history(db, results: dict[str, dict], provider=None,
         except Exception as e:
             held = True
             log.warning("iv-history append failed for %s: %s", sym, e)
-    if seen and not held and {str(s).upper() for s in watched} <= seen:
+    if seen and not held and not {str(s).upper() for s in watched} <= seen:
+        # A ticker with no analysis: a few more passes, not one a minute until the close.
+        tries = state.iv_tries[1] + 1 if state.iv_tries[0] == today else 1
+        state.iv_tries, held = (today, tries), tries < IV_TRIES
+    if seen and not held:
         state.last_iv_history_date = today
     return written
 
@@ -2651,6 +2657,7 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
     results: dict[str, dict] = {}
     state.chain_by_key.clear()   # transient per-sweep books for the erosion pass
     gaps = 0
+    cut = False                        # stopped at the close: part of the list, nothing to alert on
     for sym, exp in pairs:
         try:
             # Market-closed freeze: everything stays exactly as it was at the
@@ -2665,6 +2672,10 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
                         results[fkey] = frozen
                     state.latest_by_key.setdefault(fkey, frozen)
                 continue
+            if not simmer_hours.status()[0]:       # the close came mid-sweep: read nothing more
+                log.info("sweep stopped at the close; the rest keep their last reading")
+                cut = True
+                break
             env = await analyze_symbol(
                 provider, db, sym, exp, regime=regime,
                 research=research_by_sym.get(sym), peer_vrp=peer_vrp,
@@ -2708,8 +2719,11 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
     # (plus at most a one-time rolled/added compute off after-hours data), and an
     # alert you can't act on — or one manufactured from stale quotes — is noise.
     # The next open sweep recomputes live and fires any genuine new transition.
-    apply_dispersion(results, regime)
-    if state.market_open:
+    if not cut:
+        apply_dispersion(results, regime)
+    if cut:
+        pass
+    elif state.market_open:
         await process_alerts(results, regime, db)
     else:
         # Off-hours exception (docs/simmer_path_a_spec.md "Events to Postiz — the off-hours catalyst exception"): the market is

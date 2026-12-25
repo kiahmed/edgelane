@@ -992,7 +992,8 @@ quotes, bars and chains, RQ tickers included.
 - **Closed market = no background market-data reads**, except the calendar. The hourly closed
   sweep still picks up SEC filings and news and serves every card as it was at the close; it no
   longer prices a ticker added while closed (its first reading comes at the next open). The day's
-  volatility row is taken in the last 10 minutes of the session, dated in ET, never on a closed
+  volatility row is taken in the last 10 minutes of the session (at most 3 passes wait for a
+  ticker with no analysis; a sweep still running at the close stops there), dated in ET, never on a closed
   day. The closing reading (label "16:00") is taken in the last 5 minutes. A paper close that
   fails is retried each minute until the close, then at the first live quote of the next session.
 - **Separate as before:** findings, calls, decisions and tables. Orders never go through it.

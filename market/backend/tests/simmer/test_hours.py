@@ -307,6 +307,55 @@ async def test_an_on_demand_analysis_never_runs_without_the_market_guard(monkeyp
     assert await sw.regime_now("p") == await sw.regime_now("p") == {"state": "stressed"} and calls == ["p"]
 
 
+async def test_a_client_without_a_calendar_never_holds_up_the_one_that_has_it(cal):
+    poller._sessions.clear(); hours._ahead.clear()
+    assert not await hours.load(None, at(HALF, 10))
+    assert await hours.load(cal, at(HALF, 10)) and hours.session(HALF)[1] == time(13)
+
+
+async def test_a_ticker_with_no_analysis_does_not_keep_the_sweep_busy_to_the_close(fresh_db, monkeypatch):
+    monkeypatch.setattr(sw, "_is_capture_window", lambda *a, **k: True)
+    for done in (False, False, True):
+        await sw.record_iv_history(fresh_db, {"a": {"symbol": "MU", "spot": 11.0}}, None, ["ARM", "MU"])
+        assert (sw.state.last_iv_history_date is not None) is done
+
+
+async def test_a_sweep_stops_reading_when_the_market_closes_under_it(cal, monkeypatch):
+    read = []
+
+    async def pairs():
+        return [("ARM", "2099-01-02"), ("MU", "2099-01-02"), ("TSLA", "2099-01-02")]
+
+    async def analyze(p, db, sym, exp, **k):
+        read.append(sym)
+        return {"symbol": sym, "expiration": exp}
+
+    async def nothing(*a, **k):
+        return {}
+
+    async def no_rq():
+        return set()
+    monkeypatch.setattr(sw, "watchlist_union", pairs)
+    monkeypatch.setattr(sw, "analyze_symbol", analyze)
+    for name in ("roll_expired_watchlist", "compute_regime", "load_research", "_writeback_flow", "process_alerts"):
+        monkeypatch.setattr(sw, name, nothing)
+    alerts = []
+
+    async def alert(results, *a):
+        alerts.append(set(results))
+    monkeypatch.setattr(sw, "process_alerts", alert)
+    monkeypatch.setattr(sw.supabase_admin, "rq_symbols_active", no_rq)
+    monkeypatch.setattr(sw.state, "market_open", True)
+    monkeypatch.setattr(sw.simmer_hours, "status", lambda now=None: (len(read) < 2, ""))
+    sw.state.latest_by_key["TSLA|2099-01-02"] = {"symbol": "TSLA"}
+    assert set(await sw.sweep(cal, None)) == {"ARM|2099-01-02", "MU|2099-01-02"}
+    assert read == ["ARM", "MU"] and "TSLA|2099-01-02" in sw.state.latest_by_key
+    assert alerts == []                                                       # nor alerts after the close
+    monkeypatch.setattr(sw.simmer_hours, "status", lambda now=None: (True, "open"))
+    await sw.sweep(cal, None)
+    assert len(alerts) == 1 and len(alerts[0]) == 3
+
+
 def test_no_simmer_code_keeps_its_own_market_clock():
     """The simple weekday 09:30-16:00 clock is not for Simmer: it knows no holiday or half day."""
     from pathlib import Path
