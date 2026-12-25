@@ -1517,7 +1517,8 @@ header.
 - `AnalystDeps.on_would_trade`, and the `"paper"` step.
 - `ListenSettings` keys: `paper`, `paper_until`, `paper_max_spread_pct`, `paper_min_mid`,
   `paper_mark_s`, `paper_sl_default_pct`, `paper_tp_default_pct`,
-  `paper_max_per_ticker_day`, `paper_max_open`, `paper_late_until`.
+  `paper_max_per_ticker_day`, `paper_max_open`, `paper_late_until`,
+  `paper_test_unexplained` (§18.20).
 - *RQ tickers for the listeners* (`ListenService.read_tickers`): a watchlist row RQ added
   (`source` "rq") **or** a user's own row carrying today's RQ tag
   (`supabase_admin.has_rq_overlay`) — both get the RQ priority (fast price polling, the
@@ -5118,3 +5119,58 @@ deep analysis and how market standard solves this problem. Write a technical imp
 project architecure and practice. It wont be like a page living in the backen only like torque, but more like edgelane matrix. Do any major gap analysis,  feel free to make suggestion and if you see something 
 crucial missing to achieve the targeted goal. So for this the backend shoudl have a different simmer_config and I belive the engine could watch the addet tickers in every 5 minutes or so.
 ```
+
+### 18.20 Test trades: confirmed volume moves with no public reason (owner, 2026-12-24)
+
+**Why.** In the first three sessions the reason search found a reason for 2 of 41
+volume moves, so "needs a public reason" blocks nearly every one of them. Of the six that
+the stock and the options both confirmed, one ran on (SNDK, Dec 24) and one reversed
+(MRNA, Dec 23). The rule stays; these trades measure what it keeps out.
+
+**What.** A volume item that reached tier `strong` (stock ∧ options), whose reason search
+ran and found nothing (`verdict.data.fail == "none"`), books a **test trade**:
+
+- The item is unchanged for everyone: outcome `unconfirmed`, decision "no public reason
+  found", `decision.data.unexplained`. It is **not a signal**, never a would-trade, and it
+  does not count as an earlier call of the same move (`_fires`).
+- The booking is the item's `test` step (`analyst._test_trade`, `deps.on_unexplained`).
+  One per move: a second one for the same ticker and direction inside `same_move_min`
+  is recorded as "this move already has one". A refused booking may be tried again.
+- Not booked for `stock_only` (options neutral, closed or missing), for a reason that was
+  found but points the other way or is too weak, or when the search did not run (cost cap,
+  LLM error) or its answer could not be read.
+
+**Where it is booked.** In the listeners' own ledger, partition `listen_test` of
+`pa_paper_trades` — **never a user's paper account**. A row in a user's paper account can
+be copied to a live broker order (a user with "RQ tickers only" off), so a test must not
+create one. `service.build_test_trader` builds a second `ListenTrader` with
+`trader.LocalBook` (gives the trade an id, writes nowhere), one holder that is no user
+(`TEST_HOLDER`), and the default stop / target. Everything else is the news paper
+trader's: contract choice, entry at the ask, exits, the 5-minutes-before-the-close
+flatten, the booking window (tier `unexplained` is not a late tier, so nothing after the
+cut-off) and the limits — counted on the test ledger alone, so a test trade never takes
+a user's slot.
+
+**It never competes with a real trade.** The test trader reads market data at "confirm"
+priority (`TraderDeps.read_priority`): during a Tradier back-off its booking and its exit
+pass are held at once (the pass is skipped, counted as `held`, not an error), while the
+news paper trader's reads ("trade") are never held. A real trade's option read has a lock
+of its own in `OptionsWatch` (`(ticker, is a trade read)`), so it never waits behind a
+baseline, a confirm or a test read of the same ticker. The booking window is checked
+again after the option read, for both traders.
+
+**A reason is a reason.** News that was found but points neither way (direction none /
+mixed / unclear) is `fail: "no_direction"` — "the reason found points neither way" — and
+books no test trade; only a search that itself reported nothing does
+(`verdict.data.found_nothing`).
+
+**The same move in both ledgers.** If a reason becomes public later, the next volume item
+of that move fires as a normal signal. Its decision carries `test_trade_of` (the item
+whose test trade came first), because that test trade is no longer a clean "no reason"
+case. Leave those out when judging the rule by the totals.
+
+**Reading the result.** The admin Listeners page shows the ledger's totals (booked,
+closed, won, net, average return; `snapshot()["test_paper"]`, re-read every 5 minutes)
+and each item's test trade; closed trades older than 90 days leave with the clean-up, so
+the totals cover the last 90 days. Users see nothing of it (`public_api` reads the `paper`
+step only). Switch: `paper_test_unexplained` (default on); `paper: false` stops it too.

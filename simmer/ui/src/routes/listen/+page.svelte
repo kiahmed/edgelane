@@ -34,6 +34,8 @@
 		sourceHelp,
 		itemPaper,
 		paperLine,
+		testLine,
+		itemTest,
 		itemTier,
 		platformLabel,
 		type FlowItem,
@@ -231,6 +233,7 @@
 			<h2 class="text-lg font-semibold text-slate-100">Listeners</h2>
 			<span class="text-xs text-slate-500" title="news paper trades are simulated; the counts are since the engine last started">
 				{overview ? paperLine(overview.paper) : ''}
+				{#if overview?.test_paper}<span title="a volume move that the stock and the options both confirmed, with no news found, is not a signal. It is booked in a separate test ledger — no user's paper account — to show what the 'needs a reason' rule keeps out. Same contract choice and exits as a news paper trade. Totals cover the last 90 days.">{testLine(overview.test_paper)}</span>{/if}
 				{#if overview && !overview.enabled}<span class="text-amber-300" title="the listening switch is off (settings row path_a_listen)">Listening is off.</span>{/if}
 				{#if overview && overview.enabled && overview.lease_held === false}<span class="text-amber-300" title="only the engine holding the run lock listens; another copy holds it or it is starting">Waiting for the engine lease.</span>{/if}
 			</span>
@@ -369,6 +372,10 @@
 									{#if tr}<span class="tier tier-{tr.tier}" title={`${TIER_HELP[tr.tier] ?? tr.tier}${tr.confirmS !== null ? ' · confirmed in seconds after heard' : ''}`}>{tr.label}{tr.confirmS !== null ? ` · ${Math.round(tr.confirmS)}s` : ''}</span>{/if}
 					{@const pp = itemPaper(it)}
 					{#if pp}<span class="paper" class:paper-booked={pp.booked > 0} title="paper trade (simulated): 1 contract at the ask; exits at each user's stop / take-profit or 15:55">{pp.text}{pp.contract ? ` · ${pp.contract}` : ''}</span>{/if}
+								{/if}
+								{#if itemTest(it)}
+									{@const tt = itemTest(it)}
+									{#if tt}<span class="paper" class:paper-booked={tt.booked} title="test ledger only: not a signal, in no user's paper account">{tt.text}</span>{/if}
 								{/if}
 								{#if it.direction && it.direction !== 'none'}<span class:text-emerald-300={it.direction === 'up'} class:text-rose-300={it.direction === 'down'}>{arrow(it.direction)}</span>{/if}
 							</div>

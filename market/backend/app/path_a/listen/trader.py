@@ -57,7 +57,8 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
-from app.path_a.listen.budget import TRADE_MAX_AGE_S, fresh as data_age, priority
+from app.path_a.listen.budget import (TRADE_MAX_AGE_S, BudgetSkipped, fresh as data_age,
+                                      priority)
 from app.path_a.listen.hours import REG_CLOSE, options_open_time, parse_hhmm
 from app.path_a.listen.ports import OptionLeg as SnapLeg, OptionSnap
 from app.path_a.listen.settings import ListenSettings
@@ -67,6 +68,14 @@ log = logging.getLogger("edgelane.path_a.listen.trader")
 ET = ZoneInfo("America/New_York")
 ACCOUNT_KEY = "listen"                 # pa_paper_trades partition (the old loop's is "path_a")
 NEAREST = 3                            # strikes considered for the entry
+#: The test ledger (owner, 2026-12-24): a volume move that the stock AND the options
+#: confirmed, with no public reason found, is not a signal — it is booked here to
+#: measure whether the "needs a reason" rule earns its keep. Its own partition of
+#: pa_paper_trades, one holder that is no user, and a book that writes nowhere else:
+#: nothing reaches a user's paper account (so nothing can be copied to a live order).
+TEST_ACCOUNT_KEY = "listen_test"
+TEST_HOLDER = "test"
+TEST_TIER = "unexplained"
 MAX_HOLD_MIN = 480                     # never binds inside one session (15:55 does)
 QUOTE_CHUNK = 50
 
@@ -221,6 +230,39 @@ def day_counts(rows: Sequence[dict], memory: Sequence[Any], ticker: str
     return per_ticker, open_n
 
 
+class LocalBook:
+    """A PaperBook for the test ledger: gives the trade an id and nothing else — no
+    row in any user's paper account. The trade lives in pa_paper_trades only."""
+
+    async def open_trade(self, user_id: str, symbol: str, **kw: Any) -> Optional[dict]:
+        import uuid
+        return {"id": f"test-{uuid.uuid4().hex}"}
+
+    async def close_trade(self, trade_id: str, exit_price: float, **kw: Any) -> bool:
+        return True
+
+
+def summarize_trades(rows: Optional[Sequence[dict]]) -> Optional[dict]:
+    """A ledger partition's rows → {trades, open, closed, wins, net_usd, avg_pct}
+    (None when the read failed). One contract each, so net_usd adds up as booked."""
+    if rows is None:
+        return None
+    closed = [r for r in rows if isinstance(r, dict) and str(r.get("status") or "") != "open"]
+    usd, pct = [], []
+    for r in closed:
+        try:
+            usd.append(float(r.get("realised_usd")))
+        except (TypeError, ValueError):
+            continue
+        try:
+            pct.append(float(r.get("realised_pct")))
+        except (TypeError, ValueError):
+            pass
+    return {"trades": len(rows), "open": len(rows) - len(closed), "closed": len(closed),
+            "wins": sum(1 for v in usd if v > 0), "net_usd": round(sum(usd), 2),
+            "avg_pct": round(sum(pct) / len(pct) * 100.0, 1) if pct else None}
+
+
 # ----------------------------------------------------------------- trader ----
 
 @dataclass
@@ -239,6 +281,10 @@ class TraderDeps:
     day_trades: Optional[Callable[[date], Awaitable[Optional[list]]]] = None
     clock: Callable[[], datetime] = utcnow
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+    # How urgent this trader's market reads are (budget.priority). The news paper
+    # trader's are "trade" (never held back); the test ledger's are "confirm" — held
+    # at once during a Tradier back-off, so a test never spends calls real exits need.
+    read_priority: str = "trade"
 
 
 class ListenTrader:
@@ -248,6 +294,7 @@ class ListenTrader:
         self.refused = 0
         self.closed = 0
         self.errors = 0
+        self.held = 0                      # exit passes with the quotes held back
         self.last_reason: Optional[str] = None
         self.last_error: Optional[str] = None
         self._loaded = False
@@ -269,6 +316,7 @@ class ListenTrader:
             until, flat = s.paper_until, "15:55"
         return {"state": "on" if s.enabled and s.paper else "off", "open": open_n, "booked": self.booked,
                 "refused": self.refused, "closed": self.closed, "errors": self.errors,
+                "held": self.held,
                 "last_reason": self.last_reason, "last_error": self.last_error,
                 "window": f"{s.options_open}–{until} ET",
                 "limits": f"{int(s.paper_max_per_ticker_day)} per ticker a day · "
@@ -360,7 +408,7 @@ class ListenTrader:
         """Book the would_trade. Never raises."""
         try:
             # prices to trade on: urgent, and read now (never another reader's copy)
-            with priority("trade"), data_age(TRADE_MAX_AGE_S):
+            with priority(self.d.read_priority), data_age(TRADE_MAX_AGE_S):
                 async with self._lock:
                     return await self._book(ticker, direction, gist, confidence, tier,
                                             heard_at, item_id)
@@ -402,6 +450,12 @@ class ListenTrader:
             return self._no(why or "trade limit reached")
         # read for this booking — never a snapshot another reader took earlier
         snap = await self.d.options.snapshot(sym)
+        # the read took time: the window must still be open when the price is used
+        now = self.d.clock()
+        ok, why = in_booking_window(now, s, self.d.is_regular, self.d.session_close,
+                                    self.d.day_known, tier)
+        if not ok:
+            return self._no(why)
         leg, why = pick_contract(snap, direction, today, min_mid=s.paper_min_mid)
         if leg is None:
             return self._no(why)
@@ -502,7 +556,7 @@ class ListenTrader:
     async def mark(self) -> dict:
         """One exit pass: mark every open position, close what its plan says; at the
         session close − 5 min everything goes. Never raises."""
-        with priority("trade"), data_age(TRADE_MAX_AGE_S):
+        with priority(self.d.read_priority), data_age(TRADE_MAX_AGE_S):
             return await self._mark()
 
     async def _mark(self) -> dict:
@@ -527,6 +581,11 @@ class ListenTrader:
             quotes = await self._quotes([lg.symbol for t in open_trades for lg in t.legs])
         except asyncio.CancelledError:
             raise
+        except BudgetSkipped:
+            # held back during a Tradier back-off (only a trader whose reads are not
+            # "trade" priority — the test ledger): no marks this pass, not an error
+            self.held += 1
+            quotes = {}
         except Exception as e:                                    # noqa: BLE001
             self.errors += 1
             self.last_error = f"quotes: {type(e).__name__}"

@@ -148,3 +148,44 @@ describe('confirm tiers and the options ear', () => {
 		expect(callsForStep([{ stage: 'listen_desk' }], 'verdict')).toHaveLength(1);
 	});
 });
+
+import { itemTest, testLine } from './listen';
+
+describe('the test ledger (volume moves with no news)', () => {
+	it('shows the test step only on an item that has one', () => {
+		const plain = orderedSteps({ steps: [{ name: 'filter', ok: true, reason: 'fresh' }] });
+		expect(plain.map((s) => s.name)).not.toContain('test');
+		const withTest = orderedSteps({
+			steps: [
+				{ name: 'decision', ok: false, reason: 'not confirmed: no public reason found for the move' },
+				{ name: 'test', ok: true, reason: 'test trade booked @ $2.50', data: { booked: 1, entry: 2.5 } }
+			]
+		});
+		expect(withTest.map((s) => s.name).slice(-2)).toEqual(['decision', 'test']);
+		expect(withTest.map((s) => s.name)).not.toContain('paper');
+	});
+
+	it('words an item test trade', () => {
+		expect(itemTest({ steps: [] })).toBeNull();
+		expect(
+			itemTest({ steps: [{ name: 'test', ok: true, reason: '', data: { booked: 1, entry: 2.5 } }] })
+		).toEqual({ booked: true, text: 'test trade @ $2.50' });
+		expect(
+			itemTest({ steps: [{ name: 'test', ok: false, reason: '', data: { booked: 0, reason: 'spread 22% > 15%' } }] })
+		).toEqual({ booked: false, text: 'no test trade: spread 22% > 15%' });
+	});
+
+	it('words the header line', () => {
+		expect(testLine(null)).toBe('');
+		expect(testLine({ state: 'off' })).toBe('Test trades off.');
+		expect(testLine({ state: 'on', totals: null })).toContain('no results read yet');
+		expect(
+			testLine({
+				state: 'on',
+				totals: { trades: 4, open: 1, closed: 3, wins: 1, net_usd: -44.5, avg_pct: -7.5 }
+			})
+		).toBe(
+			'Test trades (volume moves with no news): 4 booked, 3 closed, 1 won, net −$44.50, average -7.5%; 1 open now.'
+		);
+	});
+});

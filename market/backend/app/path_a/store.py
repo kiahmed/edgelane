@@ -261,6 +261,15 @@ class PathAStore:
             order="opened_at.asc", limit=MAX_LIST), None)
         return None if rows is None else list(rows)
 
+    async def paper_trades_of(self, account_key: str) -> Optional[list[dict]]:
+        """Every trade of one account (the newest ``MAX_LIST``), results only — for a
+        partition's totals. None when the read failed."""
+        rows = await self._guard("paper_trades_of", lambda: self._c.select_many(
+            "pa_paper_trades", "trade_id,ticker,status,realised_usd,realised_pct,trading_day",
+            filters={"account_key": _eq(account_key)},
+            order="opened_at.desc", limit=MAX_LIST), None)
+        return None if rows is None else list(rows)
+
     async def paper_trades_of_day(self, account_key: str, day: date) -> Optional[list[dict]]:
         """Every trade of one account booked on ``day`` (open and closed) — the
         listeners' trade limits count from this. None when the read failed."""

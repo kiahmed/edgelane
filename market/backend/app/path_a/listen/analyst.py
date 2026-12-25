@@ -57,7 +57,13 @@ check runs in the move's own direction. Only a move that reaches a tier (``stron
 only when a reason is found, points the way the stock moved and passes the same bar as
 any news (``passes``); the stock is then re-checked once, since the search took time. A
 move that does not qualify is never searched ("not searched: the move did not qualify").
+A reason that points neither way is a reason (``fail`` "no_direction"), not "none".
 A qualifying move with no reason ends ``unconfirmed`` with ``decision.data.unexplained``.
+It is never a signal. When both the stock and the options confirmed it (``strong``) and
+the search ran and found nothing, it books a TEST trade (``deps.on_unexplained`` — the
+listeners' own test ledger, no user's account; step ``test``; owner, 2026-12-24) so the
+results show what the "needs a public reason" rule keeps out. One per move
+(``same_move_min``); switch ``paper_test_unexplained``.
 After the last time a trade can open today (``deps.after_cutoff`` — the trader's
 ``booking_cutoff``) a volume or options item is recorded and not analysed.
 
@@ -99,6 +105,9 @@ from app.path_a.listen.models import (FlowItem, RawItem, Step, StoryLine, Verdic
                                       item_row)
 from app.path_a.listen.ports import JudgeLLM, OptionSnap, OptionsSource, TapeSource
 from app.path_a.listen.settings import ListenSettings, big_thresholds
+from app.path_a.listen.trader import TEST_TIER
+
+NO_REASON_FOUND = "no reason found (could be a fund)"   # the search ran and found nothing
 from app.simmer_news import jaccard, normalize_headline, shingles
 
 log = logging.getLogger("edgelane.path_a.listen.analyst")
@@ -277,6 +286,9 @@ class AnalystDeps:
     # on_would_trade(ticker, direction, gist=, confidence=, tier=, heard_at=, item_id=)
     # → {"booked": n, "entry": $, "contract": {...}} or {"booked": 0, "reason": ...}.
     on_would_trade: Optional[Callable[..., Awaitable[dict]]] = None
+    # The test ledger's ``book`` (same call): a confirmed volume move with no public
+    # reason. Never a user's account, never a signal.
+    on_unexplained: Optional[Callable[..., Awaitable[dict]]] = None
     # True once no new trade can open today (trader.booking_cutoff — the calendar's
     # close minus the gap). After it a volume / options item is recorded, not analysed.
     after_cutoff: Optional[Callable[[datetime], bool]] = None
@@ -319,6 +331,8 @@ class TickerAnalyst:
         self._task: Optional[asyncio.Task] = None
         self._children: set[asyncio.Task] = set()
         self._fires: deque[tuple[datetime, str, str, str]] = deque(maxlen=50)
+        # test trades booked: (at, direction, item id)
+        self._test_fires: deque[tuple[datetime, str, str]] = deque(maxlen=50)
 
     # ------------------------------------------------------------ lifecycle --
 
@@ -400,6 +414,7 @@ class TickerAnalyst:
         self.story = DayStory(et_day(self.d.clock()))
         self.counters = {}
         self._fires.clear()
+        self._test_fires.clear()
         self.dropped_full = 0
         return n
 
@@ -717,15 +732,25 @@ class TickerAnalyst:
                      "sources": list(res.sources)[:5], "move_first": True}
         f.cost_usd += st.cost_usd or 0.0
         v = res.verdict
-        if v is None or v.direction not in ("up", "down"):
+        if v is None:
             detail = reason if st.ok is False and reason and not reason.startswith(
                 "no reason found") else ""
             into.ok = False
-            into.reason = (("no reason found (could be a fund)" if searched else "not searched")
+            into.reason = ((NO_REASON_FOUND if searched else "not searched")
                            + (f" — {detail}" if detail else ""))[:300]
             into.data["fail"] = "none" if searched else "not_searched"
+            # the search itself said so (not an unreadable answer, not a verdict
+            # without one): the only case the test ledger books
+            into.data["found_nothing"] = reason.startswith("no reason found")
             return None, ("no public reason found for the move" if searched
                           else "the reason could not be looked up")
+        if v.direction not in ("up", "down"):
+            # news WAS found, it just points neither way (mixed / unclear): never
+            # "no reason found" (review 2026-12-24, MED)
+            into.ok = False
+            into.reason = f"the reason found points neither way: {v.gist}"[:300]
+            into.data["fail"] = "no_direction"
+            return None, "the reason found points neither way"
         if v.direction != direction:
             into.ok = False
             into.reason = f"the reason found points {v.direction}, the move is {direction}: {v.gist}"[:300]
@@ -922,6 +947,7 @@ class TickerAnalyst:
             await self._save(f)
 
             no_reason: Optional[str] = None
+            test_trade = False        # a confirmed move the search found no reason for
             if move_first:
                 # the volume watch: the move was checked first; now the reason
                 current = "verdict"
@@ -938,6 +964,9 @@ class TickerAnalyst:
                     v2, no_reason = await self._reason(f, v.direction, wait, now, s)
                     await self._save(f)
                     if v2 is None:
+                        # stock AND options confirmed, searched, nothing found
+                        test_trade = (tier == "strong"
+                                      and (wait.data or {}).get("found_nothing") is True)
                         tier = None
                     else:
                         v = v2
@@ -996,6 +1025,11 @@ class TickerAnalyst:
                                "not counted again", data)
                     self._finish(f, "repeat")
                 else:
+                    tested = self._test_move(v.direction, now, s)
+                    if tested is not None:
+                        # the same move is in the test ledger too: its test trade is
+                        # not a clean "no reason" case any more
+                        data["test_trade_of"] = tested
                     self._fires.append((now, v.direction, f.id, v.gist or f.item.headline))
                     self._step(f, "decision", True, f"would trade ({tier}): {play}", data)
                     self._finish(f, "would_trade")
@@ -1015,6 +1049,10 @@ class TickerAnalyst:
                 self._step(f, "decision", False, f"not confirmed: {why}",
                            {"tier": None, **({"unexplained": True} if no_reason else {})})
                 self._finish(f, "unconfirmed")
+                if test_trade:
+                    current = "test"
+                    await self._save(f)
+                    await self._test_trade(f, v, s)
             await self._save(f)
         except asyncio.CancelledError:
             raise
@@ -1022,6 +1060,45 @@ class TickerAnalyst:
             self._step(f, current, False, f"{type(e).__name__}: {e}")
             self._finish(f, "error")
             await self._save(f)
+
+    def _test_move(self, direction: str, now: datetime, s: ListenSettings) -> Optional[str]:
+        """The item id of a test trade booked for this ticker + direction within
+        ``same_move_min``, if any."""
+        win = timedelta(minutes=float(s.same_move_min))
+        for at, d, fid in reversed(self._test_fires):
+            if d == direction and now - at < win:
+                return fid
+        return None
+
+    async def _test_trade(self, f: FlowItem, v: Verdict, s: ListenSettings) -> None:
+        """A confirmed volume move with no public reason: book it in the test ledger
+        (the item's ``test`` step). Not a signal — the item stays ``unconfirmed``.
+        One per move. Never raises past here."""
+        fn = self.d.on_unexplained
+        if fn is None or not s.paper_test_unexplained:
+            return
+        now = self.d.clock()
+        if self._test_move(v.direction, now, s) is not None:
+            self._step(f, "test", None, "no test trade: this move already has one",
+                       {"booked": 0, "reason": "the same move already has a test trade"})
+            return
+        try:
+            res = await fn(self.ticker, v.direction, gist=f.item.headline, confidence=None,
+                           tier=TEST_TIER, heard_at=f.item.heard_at, item_id=f.id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                                    # noqa: BLE001
+            res = {"booked": 0, "reason": f"booking failed ({type(e).__name__})"}
+        res = dict(res or {})
+        booked = int(res.get("booked") or 0) > 0
+        if booked:
+            self._test_fires.append((now, v.direction, f.id))
+            entry = res.get("entry")
+            at = f" @ ${float(entry):.2f}" if isinstance(entry, (int, float)) else ""
+            why = f"test trade booked{at} — a volume move with no news (not a signal)"
+        else:
+            why = f"no test trade: {res.get('reason') or 'not booked'}"
+        self._step(f, "test", booked, why, {**res, "test": True})
 
     async def _paper(self, f: FlowItem, v: Verdict, tier: str) -> None:
         """Stage 2: book the would_trade's paper trades; the result is the item's

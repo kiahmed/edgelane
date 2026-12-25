@@ -23,7 +23,8 @@ Shape of the row (every key optional):
      "momentum_quiet_min": 10,
      "source_map_days": 7, "source_map_budget_usd": 0.75, "tape_slow_poll_s": 120,
      "listen_start": "07:00", "listen_end": "16:00",
-     "paper": true, "paper_until": "15:40", "paper_late_until": "15:50",
+     "paper": true, "paper_test_unexplained": true,
+     "paper_until": "15:40", "paper_late_until": "15:50",
      "paper_max_spread_pct": 15,
      "paper_min_mid": 0.2, "paper_mark_s": 30, "paper_sl_default_pct": 25,
      "paper_tp_default_pct": 40, "paper_max_per_ticker_day": 2, "paper_max_open": 3,
@@ -178,6 +179,10 @@ class ListenSettings:
     # day); exits at each user's SL / TP (defaults below, % of the entry premium) or
     # 5 min before the close.
     paper: bool = True
+    # A volume move the stock and the options confirmed, with no public reason found,
+    # books a TEST trade in the listeners' own test ledger (never a user's account,
+    # never a signal) — owner, 2026-12-24.
+    paper_test_unexplained: bool = True
     paper_until: str = "15:40"
     # The last 20 minutes (owner, 2026-12-22): from paper_until to paper_late_until only
     # the strongest calls (stock and options both back it) still open a trade. Read as
@@ -453,6 +458,12 @@ def parse(raw: Any) -> tuple[ListenSettings, list[str]]:
                 vals[k] = v
             else:
                 warn.append(f"paper: not a bool ({v!r}) — paper off")
+                vals[k] = False
+        elif k == "paper_test_unexplained":
+            if isinstance(v, bool):
+                vals[k] = v
+            else:
+                warn.append(f"paper_test_unexplained: not a bool ({v!r}) — off")
                 vals[k] = False
         elif k == "paper_until":
             vals[k] = _hhmm(k, v, PAPER_UNTIL_RANGE, DEFAULTS.paper_until, warn)

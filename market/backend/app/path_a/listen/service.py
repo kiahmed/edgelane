@@ -81,6 +81,8 @@ TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 NOT_WATCHED = INDEX_SYMBOLS | BROAD_ETFS
 MAX_TICKERS = 60
 RESTART_BACKOFF_S = (5.0, 15.0, 30.0, 60.0, 120.0)
+TEST_EXITS_KEY = "exits:test"       # the test ledger's exits loop (same rule)
+TEST_STATS_EVERY_S = 300.0          # the test ledger's totals are re-read this often
 EXITS_KEY = "exits:paper"           # the news paper trades' exits loop (runs while the lease is held)
 CLOSEOUT_RETRY_S = 60.0
 NUDGE_MIN_GAP_S = 3.0             # watchlist-changed refreshes started right away, at most
@@ -251,6 +253,8 @@ class Parts:
     grader: Any = None                # grading.Grader (closeout)
     trader: Any = None                # trader.ListenTrader (Stage 2 paper): its exits loop
                                       # ``run()`` runs whenever the lease is held (EXITS_KEY)
+    test_trader: Any = None           # the test ledger's ListenTrader (volume moves with
+                                      # no public reason) — its own exits loop
     archive: Any = None               # minute_archive.MinuteArchive (0061): collect / flush
     x_parent: Any = None              # x_parent.ParentContext: ``enrich(item)`` (a thin
                                       # reply gets the post it answers), ``health()``
@@ -296,6 +300,8 @@ class ListenService:
         self._nudged_at: Optional[float] = None       # the last watchlist-changed refresh
         self._rolled_off: Optional[date] = None       # the day the 90-day clean-up last ran
         self.last_roll_off: Optional[dict] = None
+        self._test_totals: Optional[dict] = None       # the test ledger's totals
+        self._test_totals_at = float("-inf")
         self.analysts: dict[str, Any] = {}
         self.dropped_unrouted = 0
         self.dropped_unknown = 0
@@ -930,14 +936,15 @@ class ListenService:
         process holds the lease: a switch-off, an early ``listen_end`` or the window's
         end stop NEW entries only (review batch 9 MED 2). Lease lost → stopped here;
         the new holder's loop re-reads the open positions from the ledger."""
-        tr = self.parts.trader
-        run = getattr(tr, "run", None) if tr is not None else None
-        if run is None:
-            return
-        if self.held:
-            self._spawn(EXITS_KEY, run)
-        else:
-            await self._cancel(EXITS_KEY)
+        for key, tr in ((EXITS_KEY, self.parts.trader),
+                        (TEST_EXITS_KEY, self.parts.test_trader)):
+            run = getattr(tr, "run", None) if tr is not None else None
+            if run is None:
+                continue
+            if self.held:
+                self._spawn(key, run)
+            else:
+                await self._cancel(key)
 
     async def _apply(self) -> None:
         """Bring the running parts in line with held / enabled / the window / toggles."""
@@ -958,7 +965,8 @@ class ListenService:
             log.info("path_a.listen: started (%d tickers)", len(self.tickers))
         elif not should and self.active:
             self.active = False
-            for key in [k for k in self._tasks if k != EXITS_KEY]:   # exits outlive listening
+            for key in [k for k in self._tasks
+                        if k not in (EXITS_KEY, TEST_EXITS_KEY)]:    # exits outlive listening
                 await self._cancel(key)
             for t, a in self.analysts.items():
                 await self._stop_analyst(t, a)
@@ -1239,6 +1247,7 @@ class ListenService:
                               or now - self._refreshed_at >= self.refresh_s):
                 self._refreshed_at = now
                 await self._prefetch_hours()
+                self._refresh_test_totals()
                 await self.refresh_settings()
                 await self.refresh_exclude()
                 await self.refresh_registry()
@@ -1441,6 +1450,7 @@ class ListenService:
                 "x_checks": self._x_checks(),
                 "desk": self.desk_snapshot(),
                 "paper": self._paper_health(),
+                "test_paper": self._test_paper_health(),
                 "minute_data": self._archive_health(),
                 "history_roll_off": self.last_roll_off,
                 "errors": dict(self.errors)}
@@ -1453,6 +1463,45 @@ class ListenService:
             return t.health()
         except Exception:                                         # noqa: BLE001
             return None
+
+    def _test_paper_health(self) -> Optional[dict]:
+        """The test ledger (confirmed volume moves with no public reason): its
+        trader's health plus the ledger's totals (re-read in the background)."""
+        t = self.parts.test_trader
+        if t is None:
+            return None
+        try:
+            h = dict(t.health())
+        except Exception:                                         # noqa: BLE001
+            return None
+        h["state"] = h.get("state") if self.settings.paper_test_unexplained else "off"
+        h["totals"] = self._test_totals
+        return h
+
+    def _refresh_test_totals(self) -> None:
+        """Re-read the test ledger's totals now and then (from the supervisor step)."""
+        if self.parts.test_trader is None:
+            return
+        now = self._mono()
+        if now - self._test_totals_at >= TEST_STATS_EVERY_S:
+            self._test_totals_at = now
+            self._spawn_once("once:test_totals", self._read_test_totals)
+
+    async def _read_test_totals(self) -> None:
+        from app.path_a.listen.trader import TEST_ACCOUNT_KEY, summarize_trades
+        t = self.parts.test_trader
+        store = getattr(getattr(t, "d", None), "paper", None)
+        store = getattr(store, "store", None)
+        fn = getattr(store, "paper_trades_of", None)
+        if fn is None:
+            return
+        try:
+            got = summarize_trades(await fn(TEST_ACCOUNT_KEY))
+        except Exception as e:                                    # noqa: BLE001
+            self._err("test_totals", e)
+            return
+        if got is not None:
+            self._test_totals = got
 
     def _budget_health(self) -> Optional[dict]:
         b = self.parts.budget
@@ -1738,6 +1787,34 @@ def build_trader(client: Any, get_settings: Callable[[], ListenSettings], option
         day_trades=lambda day: paper.store.paper_trades_of_day(ACCOUNT_KEY, day)))
 
 
+def build_test_trader(client: Any, get_settings: Callable[[], ListenSettings], options: Any,
+                      hours: Any, supabase: Any, excluded: Callable[[str], bool]) -> Any:
+    """The test ledger's trader (owner, 2026-12-24): the same entry, exits, window and
+    limits as the news paper trader, over its own ledger partition, one holder that is
+    no user, and a book that writes to no user's paper account."""
+    from app.path_a.listen.trader import (TEST_ACCOUNT_KEY, TEST_HOLDER, ListenTrader,
+                                          LocalBook, TraderDeps)
+    from app.path_a.paper import PaperAccount
+    from app.path_a.store import PathAStore
+
+    async def holder(_ticker: str) -> list[str]:
+        return [TEST_HOLDER]
+
+    async def no_accounts(_users: Any) -> list:
+        return []                                  # no row → the default stop / target
+
+    paper = PaperAccount(PathAStore(supabase), account_key=TEST_ACCOUNT_KEY,
+                         settings={"account_key": TEST_ACCOUNT_KEY, "validate_within_min": None,
+                                   "max_slippage_pct": 0.25},
+                         book=LocalBook(), users_for=holder)
+    return ListenTrader(TraderDeps(
+        settings=get_settings, paper=paper, options=options, client=client,
+        users_for=holder, accounts=no_accounts,
+        is_regular=hours.is_regular, session_close=hours.session_close, excluded=excluded,
+        day_known=hours.day_known, read_priority="confirm",
+        day_trades=lambda day: paper.store.paper_trades_of_day(TEST_ACCOUNT_KEY, day)))
+
+
 def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
                  supabase: Any = None, movers: Callable[[], Any] = lambda: None) -> ListenService:
     """Assemble the real ListenService (nothing starts here). Never raises for a part:
@@ -1813,6 +1890,12 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
                                                      lambda t: (t.upper() in holder["svc"].excluded
                                                                 if holder.get("svc") else False)))
 
+    test_trader = None
+    if options is not None:
+        test_trader = _try("test paper", lambda: build_test_trader(
+            client, get_settings, options, hours, supabase,
+            lambda t: (t.upper() in holder["svc"].excluded if holder.get("svc") else False)))
+
     make_analyst = None
     if llm is not None and tape is not None and options is not None:
         from app.path_a.listen.analyst import AnalystDeps, DailyBudget, TickerAnalyst
@@ -1824,6 +1907,8 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
 
         deps = AnalystDeps(settings=get_settings, llm=llm, tape=tape, options=options,
                            on_would_trade=trader.book if trader is not None else None,
+                           on_unexplained=(test_trader.book if test_trader is not None
+                                           else None),
                            store=store, grader=grader, is_regular=hours.is_regular,
                            in_session=hours.in_session,
                            in_window=lambda now: (holder["svc"].in_window(now)
@@ -1914,7 +1999,8 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
                   target_sinks=[p for p in (options,) if p is not None],
                   source_map_tick=source_map_tick, summarize=summarize, stoppers=stoppers,
                   desk=desk, publisher=publisher, x_verify=x_verify, budget=budget,
-                  hours=hours, grader=grader, trader=trader, x_parent=x_parent,
+                  hours=hours, grader=grader, trader=trader, test_trader=test_trader,
+                  x_parent=x_parent,
                   archive=archive)
     select_many = getattr(supabase, "select_many", None)
 

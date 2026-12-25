@@ -3,7 +3,9 @@
 // (2026-12-22) a would-trade books paper trades (simulated) — its "paper" step.
 import { getJSON, postJSON } from './api';
 
-export const STEP_ORDER = ['filter', 'judge', 'verdict', 'stock', 'options', 'decision', 'paper'] as const;
+export const STEP_ORDER = ['filter', 'judge', 'verdict', 'stock', 'options', 'decision', 'paper', 'test'] as const;
+/** Steps that exist only on some items: no gap box when they are absent. */
+const OPTIONAL_STEPS: readonly string[] = ['paper', 'test'];
 export type StepName = (typeof STEP_ORDER)[number];
 
 export const LISTENER_ORDER = ['benzinga', 'x', 'edgar', 'wires', 'tape', 'options_flow'] as const;
@@ -135,7 +137,49 @@ export interface ListenOverview {
 		window?: string;
 		exits?: string;
 	} | null;
+	/** The test ledger: confirmed volume moves with no news found (null = not built) */
+	test_paper?: {
+		state: 'on' | 'off';
+		open?: number | null;
+		totals?: {
+			trades: number;
+			open: number;
+			closed: number;
+			wins: number;
+			net_usd: number;
+			avg_pct: number | null;
+		} | null;
+	} | null;
 	errors?: Record<string, number>;
+}
+
+/** The header line about the test ledger (confirmed volume moves with no news found). */
+export function testLine(p: ListenOverview['test_paper']): string {
+	if (!p) return '';
+	if (p.state !== 'on') return 'Test trades off.';
+	const t = p.totals;
+	if (!t) return 'Test trades (volume moves with no news): no results read yet.';
+	const avg = typeof t.avg_pct === 'number' ? `, average ${t.avg_pct > 0 ? '+' : ''}${t.avg_pct}%` : '';
+	const net = `${t.net_usd < 0 ? '−' : '+'}$${Math.abs(t.net_usd).toFixed(2)}`;
+	return (
+		`Test trades (volume moves with no news): ${t.trades} booked, ${t.closed} closed, ` +
+		`${t.wins} won, net ${net}${avg}; ${t.open} open now.`
+	);
+}
+
+/** An item's test trade (its "test" step): booked @ $x, or why not. */
+export function itemTest(item: Pick<FlowItem, 'steps'>): { booked: boolean; text: string } | null {
+	const st = item.steps.find((s) => s.name === 'test');
+	if (!st) return null;
+	const d = (st.data ?? {}) as Record<string, unknown>;
+	const booked = typeof d.booked === 'number' && d.booked > 0;
+	const entry = typeof d.entry === 'number' ? d.entry : null;
+	return {
+		booked,
+		text: booked
+			? `test trade${entry !== null ? ` @ $${entry.toFixed(2)}` : ''}`
+			: `no test trade: ${typeof d.reason === 'string' && d.reason ? d.reason : 'not booked'}`
+	};
 }
 
 /** The header line about paper trading. */
@@ -328,7 +372,8 @@ export const STEP_HELP: Record<StepName, string> = {
 	stock: 'does the stock follow? a price move on extra volume, checked every 30 s for up to 5 min',
 	options: 'do the options agree? the matching side\'s premium and volume up vs before the news (optional)',
 	decision: 'would trade (and which tier) or not, from the steps before',
-	paper: 'was a paper trade (simulated) booked for the users watching this ticker?'
+	paper: 'was a paper trade (simulated) booked for the users watching this ticker?',
+	test: 'a volume move the stock and the options confirmed, with no news found: a test trade in the test ledger (no user account, not a signal)'
 };
 
 const TONE_WORDS: Record<StepTone, string> = {
@@ -353,8 +398,8 @@ export function orderedSteps(
 	item: Pick<FlowItem, 'steps'> & { outcome?: string }
 ): { name: StepName; step?: FlowStep; tone: StepTone }[] {
 	const by = new Map((item.steps ?? []).map((s) => [s.name, s]));
-	// "paper" only exists on a would-trade (Stage 2): no gap box on the rest
-	const names = STEP_ORDER.filter((name) => name !== 'paper' || by.has(name));
+	// "paper" only exists on a would-trade, "test" on a test trade: no gap box on the rest
+	const names = STEP_ORDER.filter((name) => !OPTIONAL_STEPS.includes(name) || by.has(name));
 	let waiting = item.outcome === 'pending';
 	return names.map((name) => {
 		const step = by.get(name);

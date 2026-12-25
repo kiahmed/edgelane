@@ -35,7 +35,8 @@ from typing import Any, Awaitable, Callable, Iterable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from app.path_a.listen.hours import fresh_quote, options_cutoff, options_gate
-from app.path_a.listen.budget import SNAP_MAX_AGE_S, BudgetSkipped, at_most, priority
+from app.path_a.listen.budget import (PRIORITY, SNAP_MAX_AGE_S, BudgetSkipped, at_most,
+                                      priority)
 from app.path_a.listen.listeners.base import Health, utcnow
 from app.path_a.listen.models import Targets
 from app.path_a.listen.ports import OptionLeg, OptionSnap
@@ -242,7 +243,9 @@ class OptionsWatch:
         # one read at a time PER TICKER (two readers of one ticker share the answer);
         # never one lock for all: a slow baseline on one ticker must not hold up a
         # booking or a confirm on another (review 2026-12-23, MED 1)
-        self._locks: dict[str, asyncio.Lock] = {}
+        # A real trade's read has a lock of its own, so it never waits behind a
+        # baseline, a confirm or a test read of the same ticker (review 2026-12-24).
+        self._locks: dict[tuple[str, bool], asyncio.Lock] = {}
         self._expirations: dict[str, tuple[date, Optional[str]]] = {}   # sym → (ET day, exp)
         self.calls = 0
         self.skipped = 0
@@ -265,7 +268,8 @@ class OptionsWatch:
     async def snapshot(self, ticker: str) -> Optional[OptionSnap]:
         sym = ticker.upper()
         try:
-            async with self._locks.setdefault(sym, asyncio.Lock()):
+            key = (sym, PRIORITY.get() == "trade")
+            async with self._locks.setdefault(key, asyncio.Lock()):
                 # the snapshot is stamped with this moment, so what is read for it
                 # may be at most SNAP_MAX_AGE_S old (less if the caller asked for less)
                 with at_most(SNAP_MAX_AGE_S):
