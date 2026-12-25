@@ -12,11 +12,14 @@ Steps, each a ``models.Step`` on the item's ``FlowItem``, saved after every step
    (normalized headline 3-shingle Jaccard ≥ ``DUP_JACCARD``) of an earlier item today →
    ``repeat`` (adds weight to that story line; no LLM). A tape item while a live story
    line already explains the move (same direction) → ``repeat``.
-2. **judge** (free tier) — pass = relevant ∧ new ∧ direction ∧ |sentiment| ≥ min ∧
-   materiality ≥ min. Not new → ``repeat``; else a fail → ``weak``. Relevant ∧ new adds a
-   story line even when weak.
-3. **verdict** (paid tier) — only after the judge passed; same rule; fail → ``weak``.
-   *Tape items* skip 1-judge/2-verdict: a grounded ``why`` replaces them — no dated
+2. **verdict** — the ONE LLM read (owner, 2026-12-24; until then a free "judge" screened
+   each item and a paid "verdict" re-read the ones that passed). The cheapest Gemini model
+   (``llm.read_model``) sees the item, the day's story and the other items heard today.
+   Pass = relevant ∧ new ∧ direction ∧ |sentiment| ≥ min ∧ materiality ≥ min. Not new →
+   ``repeat``; else a fail → ``weak``. Relevant ∧ new adds a story line even when weak.
+   Old rows keep their ``judge`` step. Without Gemini (``llm.one_read`` False) the two
+   reads remain: the free models screen, the paid tier re-reads what passed.
+3. *Tape items* skip the read: a grounded ``why`` replaces it — no dated
    reason → ``dropped`` ("could be a fund"), else continue with that verdict.
 4. **stock** + 5. **options** — early fire (owner, 2026-12-22; review batch 4 HIGH 1):
    checked right after the verdict, then every ``confirm_every_s`` until
@@ -549,7 +552,11 @@ class TickerAnalyst:
                                 materiality=0.0, gist=item.headline[:120],
                                 event_type="other", model="options_flow", tier="fake")
                     f.direction = d
+            elif getattr(self.d.llm, "one_read", True):
+                current = "verdict"
+                v = await self._read(f, now, s)
             else:
+                # no Gemini: the free models screen, the paid tier re-reads survivors
                 current = "judge"
                 v = await self._judge(f, now, s)
                 if v is not None:
@@ -660,6 +667,32 @@ class TickerAnalyst:
         self.story.add_line(StoryLine(at=since, platform=f.item.platform, gist=v.gist,
                                       direction=v.direction, materiality=v.materiality,
                                       item_id=f.id), base, regular)
+
+    async def _read(self, f: FlowItem, now: datetime, s: ListenSettings) -> Optional[Verdict]:
+        """The ONE read of a news item (owner, 2026-12-24): the LLM sees the item, the
+        day's story so far and the other items heard today, and its answer decides.
+        (Until then a free model screened each item and a second model re-read the
+        ones that passed: two reads, more delay, and they could disagree.)"""
+        v, st = await self.d.llm.verdict(self.ticker, self.company, f.item, self.story.lines,
+                                         self._related(f), now)
+        st.name = "verdict"
+        f.steps.append(st)
+        f.cost_usd += st.cost_usd or 0.0
+        if v is None:
+            st.ok = False
+            self._finish(f, "error")
+            return None
+        f.verdict, f.direction = v, v.direction
+        if v.relevant and v.is_new:
+            self._add_line(f, v, now)
+        ok, why = passes(v, s)
+        st.ok, st.reason = ok, why
+        if not ok:
+            self._finish(f, "repeat" if (v.relevant and not v.is_new) else "weak")
+            return None
+        return v
+
+    # ---- the two-read path: only without Gemini (``llm.one_read`` False) ----
 
     async def _judge(self, f: FlowItem, now: datetime, s: ListenSettings) -> Optional[Verdict]:
         v, st = await self.d.llm.judge(self.ticker, self.company, f.item, self.story.lines, now)

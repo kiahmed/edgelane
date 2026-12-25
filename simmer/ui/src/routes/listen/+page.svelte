@@ -1,7 +1,7 @@
 <script lang="ts">
 	// Path A2 listeners — the admin flow page (spec §18.7). What every listener
 	// heard, today's story per ticker, and each item's path through the steps
-	// filter → judge → verdict → stock → options → decision. Stage 2: a would-trade books paper trades → paper.
+	// filter → verdict (one LLM read) → stock → options → decision. Stage 2: a would-trade books paper trades → paper.
 	import { errorMessage } from '$lib/api';
 	import {
 		LISTENER_LABEL,

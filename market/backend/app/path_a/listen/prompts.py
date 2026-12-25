@@ -132,7 +132,8 @@ def judge_prompt(ticker: str, company: str, item: RawItem, story: Sequence[Story
 
 def verdict_prompt(ticker: str, company: str, item: RawItem, story: Sequence[StoryLine],
                    related: Sequence[RawItem], now: datetime) -> tuple[str, str]:
-    """→ (system, user) for the paid-tier final verdict."""
+    """→ (system, user) for the read of a news item (the one read since 2026-12-24;
+    before that the paid-tier re-read of what the judge passed)."""
     rel = "\n\n".join(f"[{i + 1}]\n{_item_block(r, text_cap=400)}"
                       for i, r in enumerate(list(related)[:MAX_RELATED])) or "(none)"
     user = (f"Stock: {ticker} ({company or ticker}). Now: {_et(now)}.\n\n"

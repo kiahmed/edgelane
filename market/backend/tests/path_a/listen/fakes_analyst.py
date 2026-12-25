@@ -101,6 +101,8 @@ def verdict(direction="up", *, relevant=True, is_new=True, sentiment=0.8, materi
 
 
 class FakeLLM:
+    one_read = True          # False: the two reads kept for a setup without Gemini
+
     def __init__(self, judge: Optional[Verdict] = None, final: Optional[Verdict] = None,
                  why: Optional[Verdict] = None, *, raise_judge: bool = False):
         self.j, self.v, self.w = judge, final, why
@@ -118,8 +120,17 @@ class FakeLLM:
 
     async def verdict(self, ticker, company, item, story, related, now):
         self.calls.append("verdict")
-        ok = self.v is not None
-        return self.v, Step("verdict", ok, "ok" if ok else "llm failed", now, cost_usd=0.002)
+        if not self.one_read:                     # the paid re-read (no Gemini)
+            ok = self.v is not None
+            return self.v, Step("verdict", ok, "ok" if ok else "llm failed", now,
+                                cost_usd=0.002)
+        # the ONE read (2026-12-24): ``final`` if a test gave one, else the first value
+        self.story_seen.append(list(story))
+        if self.raise_judge:
+            raise RuntimeError("boom")
+        v = self.v if self.v is not None else self.j
+        ok = v is not None
+        return v, Step("verdict", ok, "ok" if ok else "llm failed", now, cost_usd=0.002)
 
     async def why(self, ticker, company, move_desc, since, now):
         self.calls.append("why")

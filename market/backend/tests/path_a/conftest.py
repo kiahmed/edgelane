@@ -52,3 +52,12 @@ def _no_network(monkeypatch):
     monkeypatch.setattr(socket.socket, "sendmsg", sendmsg)
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _prices_as_of_2026(monkeypatch):
+    """LLM prices are dated (research.PRICE_CHANGES): tests read the price list as of
+    one fixed day, so a suite that is green today is green after a price change."""
+    from datetime import date
+    from app.path_a import research
+    monkeypatch.setattr(research, "_today", lambda: date(2026, 12, 24))

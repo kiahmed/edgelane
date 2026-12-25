@@ -447,8 +447,7 @@
     <table>
       <tr><th>Step</th><th>What it checks</th></tr>
       <tr><td><strong>filter</strong></td><td>Fresh (published ≤ 15&nbsp;min before it was heard), not empty, not already explained by today's story. No model call.</td></tr>
-      <tr><td><strong>judge</strong></td><td>Quick model read: about this company, new, pointing up or down?</td></tr>
-      <tr><td><strong>verdict</strong></td><td>Final model read: direction, sentiment and materiality; both must reach 0.6.</td></tr>
+      <tr><td><strong>verdict</strong></td><td>The one model read of the item: about this company, new, direction, sentiment and materiality; both must reach 0.6. (Items before Dec&nbsp;28, 2026 were read twice and also show a <strong>judge</strong> box.)</td></tr>
       <tr><td><strong>stock</strong></td><td>Does the stock follow? A move of ≥ 0.4% the right way on ≥ 2.5× normal 1-min volume, checked every 30&nbsp;s for up to 5&nbsp;min.</td></tr>
       <tr><td><strong>options</strong></td><td>Do the options agree? The matching side's premium and volume vs. before the news. <strong>Optional</strong>: neutral never blocks; only a surge the <em>other</em> way does.</td></tr>
       <tr><td><strong>decision</strong></td><td>Would trade or not, and which tier.</td></tr>
@@ -538,8 +537,7 @@
     <h3 id="listen-llm">Models &amp; costs</h3>
     <table>
       <tr><th>Job</th><th>Model</th></tr>
-      <tr><td>Desk triage, judge</td><td>Free models first (GLM 5.3 → Nemotron → any free), Gemini Flash if they fail or time out (18&nbsp;s).</td></tr>
-      <tr><td>Verdict</td><td>Gemini Flash direct; a paid OpenRouter model only as backup.</td></tr>
+      <tr><td>Desk triage, verdict (one read per item)</td><td>Gemini Flash-Lite, the cheapest Gemini model. If it fails or takes over 8&nbsp;s: Gemini Flash; a paid OpenRouter model only as the last backup. The free models are no longer asked.</td></tr>
       <tr><td>Why it moved, source maps</td><td>Gemini with Google Search. Source maps try free first and search only when free finds fewer than 3 accounts.</td></tr>
     </table>
     <ul>
@@ -1252,7 +1250,7 @@ curl -X POST "$SUPABASE_URL/auth/v1/recover?redirect_to=https://simmer.facades.t
       <tr><td>A live order says you changed or cancelled it at the broker</td>
           <td>Simmer has left that position to you and will close it at 3:55&nbsp;PM only if the account still holds it. See <a href="#perf-live">Live trading</a>.</td></tr>
       <tr><td>Listeners: a pill is amber / red</td>
-          <td><code>up</code> (green) working · <code>starting</code> connecting · <code>no key</code> / <code>no credit</code> missing key or out of credit (check the provider account) · <code>fallback</code> (LLM) the free models failed, Gemini is answering · <code>capped</code> / <code>cap</code> a daily cap was reached, back tomorrow · <code>down</code> (red) lost the connection, it retries itself · <code>closed</code> (grey) outside 07:00–16:00. Hover the pill for the detail.</td></tr>
+          <td><code>up</code> (green) working · <code>starting</code> connecting · <code>no key</code> / <code>no credit</code> missing key or out of credit (check the provider account) · <code>fallback</code> (LLM) the free models failed, Gemini is answering (only without the Flash-Lite read) · <code>capped</code> / <code>cap</code> a daily cap was reached, back tomorrow · <code>down</code> (red) lost the connection, it retries itself · <code>closed</code> (grey) outside 07:00–16:00. Hover the pill for the detail.</td></tr>
       <tr><td>Listeners: "LLM fallback" all day</td>
           <td>The free models are rate-limited or slow. Results still come (from Gemini) but cost more; check the OpenRouter account and the LLM pill's spend vs. the $5 cap.</td></tr>
       <tr><td>Listeners: "options starved"</td>

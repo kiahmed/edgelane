@@ -204,6 +204,10 @@ def _reads(row: dict, st: dict[str, dict], ticker: str) -> tuple[dict, dict]:
         if w.get("ok") is False and wd.get("fail") == "direction":
             return (_node("relevant", STOPPED, "other way",
                           "The reason found points the other way from the move."), mat)
+        if w.get("ok") is False and wd.get("fail") == "no_direction":
+            return (_node("relevant", PASSED, "reason found", "A public reason for the move was found."),
+                    _node("material", STOPPED, "neither way",
+                          "The reason found points neither up nor down."))
         if w.get("ok") is False and wd.get("fail") == "weak":
             return (_node("relevant", PASSED, "reason found", "A public reason for the move was found."),
                     _node("material", STOPPED, mval or "weak",
@@ -224,8 +228,9 @@ def _reads(row: dict, st: dict[str, dict], ticker: str) -> tuple[dict, dict]:
         if s.get("ok") is False:
             hit = None if row.get("outcome") == "error" else _verdict_text(_reason(s), ticker)
             if hit is None:
-                key, val, why = ("relevant" if s is j else "material"), "error", \
-                    "The news read failed — no call."
+                # (one read since 2026-12-24: with no judge step the read itself failed)
+                key, val, why = ("relevant" if (s is j or j is None) else "material"), \
+                    "error", "The news read failed — no call."
             else:
                 key, val, why = hit
                 val = val or mval or "weak"
@@ -236,6 +241,7 @@ def _reads(row: dict, st: dict[str, dict], ticker: str) -> tuple[dict, dict]:
         if s is j:
             rel = _node("relevant", PASSED, "new", f"About {ticker}, and new.")
     if vd is not None and vd.get("ok") is True:
+        rel = _node("relevant", PASSED, "new", f"About {ticker}, and new.")
         mat = _node("material", PASSED, mval, "Big enough to move the stock" +
                     (f" — {d}." if d else "."))
     return rel, mat

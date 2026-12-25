@@ -59,8 +59,10 @@ class JudgeLLM(Protocol):
     async def verdict(self, ticker: str, company: str, item: RawItem,
                       story: Sequence[StoryLine], related: Sequence[RawItem],
                       now: datetime) -> tuple[Optional[Verdict], Step]:
-        """Paid tier, only for items the judge passed: the final read, weighing the
-        related items heard for this ticker today. Never raises."""
+        """The ONE read of a news item when ``one_read`` is true (the default; with
+        Gemini): the item weighed against the story and the related items heard for
+        this ticker today. With ``one_read`` False it is the paid re-read of the items
+        ``judge`` passed. Never raises."""
 
     async def why(self, ticker: str, company: str, move_desc: str, since: datetime,
                   now: datetime) -> WhyResult:

@@ -370,9 +370,10 @@ async def test_trump_ban_post_flows_end_to_end():
     assert svc.dropped_etf >= 1
     assert not [f for f in items(w, "SPY") if f.item.platform != "x"]
 
-    # --- "Tesla makes great cars": weak for TSLA too, never paid
+    # --- "Tesla makes great cars": weak for TSLA too, on its one read
     cars = one(w, "TSLA", "x-cars")
-    assert cars.outcome == "weak" and cars.step("verdict") is None
+    assert cars.outcome == "weak" and cars.step("judge") is None
+    assert cars.step("verdict").ok is False
 
     # --- the options-first ear: TSLA calls with no news, then the break → flow_lead
     flows = [f for f in items(w, "TSLA") if f.item.platform == "options"]

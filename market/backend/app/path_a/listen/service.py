@@ -1687,9 +1687,15 @@ def build_llm(app_settings: Any, get_settings: Callable[[], ListenSettings],
         gemini = research.make_backend("gemini", app_settings)
     except research.BackendError:
         gemini = None                                  # no Gemini key → OpenRouter only
+    gemini_for = None
+    if gemini is not None:
+        key = str(getattr(app_settings, "gemini_api_key", "") or "")
+        # the cheap model that reads every headline (settings llm.read_model)
+        gemini_for = lambda model: research.GeminiBackend(key, model)   # noqa: E731
     return TieredLLM(settings=get_settings,
                      openrouter_key=str(getattr(app_settings, "openrouter_api_key", "") or ""),
-                     gemini=gemini, record=record, spend_reader=spend_reader,
+                     gemini=gemini, gemini_for=gemini_for, record=record,
+                     spend_reader=spend_reader,
                      window_open=window_open)
 
 

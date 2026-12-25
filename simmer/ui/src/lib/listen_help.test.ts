@@ -38,8 +38,12 @@ describe('step legend + tooltips', () => {
 			steps: [step('filter', true), step('judge', true), step('verdict', true)]
 		});
 		expect(out.map((s) => s.tone)).toEqual(['pass', 'pass', 'pass', 'wait', 'skip', 'skip']);
+		// one read per item: no judge box unless the item has a judge step
 		const done = orderedSteps({ outcome: 'dropped', steps: [step('filter', false)] });
-		expect(done.map((s) => s.tone)).toEqual(['fail', 'skip', 'skip', 'skip', 'skip', 'skip']);
+		expect(done.map((s) => s.name)).toEqual(['filter', 'verdict', 'stock', 'options', 'decision']);
+		expect(done.map((s) => s.tone)).toEqual(['fail', 'skip', 'skip', 'skip', 'skip']);
+		const reading = orderedSteps({ outcome: 'pending', steps: [step('filter', true)] });
+		expect(reading.map((s) => s.tone)).toEqual(['pass', 'wait', 'skip', 'skip', 'skip']);
 	});
 
 	it('builds "<Step>: <what> — <state> — <reason>", grey boxes included', () => {

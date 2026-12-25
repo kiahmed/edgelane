@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Awaitable, Callable, Optional
 
@@ -74,6 +75,9 @@ DEFAULT_PAID_MODELS: tuple[str, ...] = (
 )
 
 
+READ_MODEL_RE = re.compile(r"gemini-[a-z0-9.\-]{1,40}")
+
+
 @dataclass(frozen=True)
 class LLMSettings:
     free_models: tuple[str, ...] = DEFAULT_FREE_MODELS
@@ -84,6 +88,11 @@ class LLMSettings:
     daily_cap_usd: float = 5.0                  # listen-pipeline LLM + search spend per ET day
     free_timeout_s: float = 18.0               # Nemotron misses 29% of calls at 12 s
     paid_timeout_s: float = 25.0
+    # One read per headline (owner, 2026-12-24): the cheapest Gemini model reads every
+    # item that passes the filter; "" = off (the bigger Gemini model reads them).
+    # A failed call falls to the bigger model after read_timeout_s.
+    read_model: str = "gemini-3.5-flash-lite"
+    read_timeout_s: float = 8.0
 
 
 @dataclass(frozen=True)
@@ -265,6 +274,7 @@ _LLM_RANGES: dict[str, tuple[float, float]] = {
     "daily_cap_usd": (0.0, 100.0),
     "free_timeout_s": (3.0, 60.0),
     "paid_timeout_s": (5.0, 120.0),
+    "read_timeout_s": (2.0, 30.0),
 }
 
 
@@ -337,6 +347,11 @@ def _llm(v: Any, warn: list[str]) -> LLMSettings:
             vals[k] = ms
         elif k in _LLM_RANGES:
             vals[k] = _num(f"llm.{k}", x, getattr(d, k), _LLM_RANGES[k], warn)
+        elif k == "read_model":
+            if x == "" or (isinstance(x, str) and READ_MODEL_RE.fullmatch(x)):
+                vals[k] = x
+            else:
+                warn.append(f"llm.read_model: {x!r} is not a Gemini model name — default")
         elif k == "data_collection":
             if x in ("allow", "deny"):
                 vals[k] = x

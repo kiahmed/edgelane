@@ -34,6 +34,14 @@ describe('listen helpers', () => {
 		expect(stepTone(out[0].step)).toBe('pass');
 		expect(stepTone(out[1].step)).toBe('fail');
 		expect(stepTone(out[2].step)).toBe('skip');
+		// one read per item: an item with no judge step shows no judge box
+		const one = orderedSteps({
+			steps: [
+				{ name: 'filter', ok: true, reason: 'fresh' },
+				{ name: 'verdict', ok: false, reason: 'weak' }
+			]
+		});
+		expect(one.map((s) => s.name)).toEqual(['filter', 'verdict', 'stock', 'options', 'decision']);
 	});
 
 	it('computes heard-after-published lag', () => {

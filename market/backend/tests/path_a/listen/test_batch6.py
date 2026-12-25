@@ -113,9 +113,9 @@ async def test_analyst_tags_its_llm_calls_with_the_flow_item():
     seen: list = []
 
     class Spy(FakeLLM):
-        async def judge(self, *a, **kw):
+        async def verdict(self, *a, **kw):
             seen.append(L.CURRENT_ITEM.get())
-            return await super().judge(*a, **kw)
+            return await super().verdict(*a, **kw)
     heard = et(2026, 12, 22, 12, 5, 35)
     clock = Clock(heard)
     deps = AnalystDeps(settings=lambda: DEFAULTS, llm=Spy(verdict(materiality=0.2)),

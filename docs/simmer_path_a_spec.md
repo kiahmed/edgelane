@@ -5174,3 +5174,53 @@ closed, won, net, average return; `snapshot()["test_paper"]`, re-read every 5 mi
 and each item's test trade; closed trades older than 90 days leave with the clean-up, so
 the totals cover the last 90 days. Users see nothing of it (`public_api` reads the `paper`
 step only). Switch: `paper_test_unexplained` (default on); `paper: false` stops it too.
+
+### 18.21 One read per headline, on the cheapest Gemini model (owner, 2026-12-24)
+
+**Why.** Each news item was read twice: a free model screened it (`judge`), and Gemini 3.8
+Flash re-read the survivors with more context (`verdict`). The free models kept failing
+(timeouts, rate limits), so Gemini did both reads — the same model twice, up to 26 s of
+delay, and the two answers could disagree on one headline (Moderna, Dec 24: 0.60 then
+0.50 against a bar of 0.60).
+
+**What.** One read, the item's `verdict` step (`analyst._read`): the model sees the item,
+the day's story so far and the other items heard for the ticker today, and its answer
+decides — pass, `weak`, or `repeat` (relevant but not new); relevant ∧ new adds the story
+line. There is no `judge` step on new items; old rows keep theirs. Live from the
+2026-12-28 session (decided 2026-12-24; the market is closed on the 25th).
+
+- **Model:** `llm.read_model`, default `gemini-3.5-flash-lite` — the cheapest Gemini
+  model this account can use (2.5 Flash-Lite is closed to new users). `""` switches it
+  off (the main model reads). Built once per model name (`TieredLLM._fast`).
+- **Fallback:** a failed, slow (`llm.read_timeout_s`, 8 s) or unreadable answer goes to
+  the main Gemini model (3.8 Flash), and from there to the OpenRouter paid tier exactly
+  as before; the step carries `fallback_from`. The closed window, the cost cap and an
+  unread spend end it at once. The free OpenRouter models are no longer asked.
+- **Cap share:** the read is a `normal` call, like the first read it replaces, so the
+  last share of the day's cap stays with the reason search; the bigger model's fallback
+  read is `breaking`.
+- **Outage guard:** a Gemini model that fails three extract calls in a row is paused
+  for 60 s, then twice as long after each failed try, up to 10 min
+  (`GEMINI_FAILS_TO_PAUSE`, `GEMINI_PAUSE_S`). A timed-out call is booked at its full
+  estimate, so without the pause an outage would spend the day's cap in about 155
+  headlines. A paused model costs nothing; the chain goes on to the next one. Only a
+  call sent after the last pause ended counts as a new try (a burst of headlines in one
+  blip pauses for 60 s, not 10 min), and an answer ends the pause at once.
+- **The market desk's triage** (`desk_json`) goes the same way: the cheap model, then
+  the main one; the free tier only when there is no cheap model.
+- **Not changed:** the reason search for volume moves and options items, the desk's
+  later steps and the source map still use the main model (they search the web).
+- **No Gemini at all** (`llm.one_read` False): the two reads remain — the free models
+  screen, the paid tier re-reads what passed.
+
+**Measured before the switch** (79 real headlines of Dec 22–24, same prompt, no context):
+3.5 Flash-Lite agreed with 3.8 Flash on 68 of 79 pass / fail calls, answered in 0.9 s
+against 2.5 s, and passed 14 headlines against 5 — it is the more generous reader, so more
+items reach the stock and options checks, which still decide. If it proves too loose,
+change `llm.read_model` (no deploy) or raise `min_sentiment` / `min_materiality`.
+
+**Prices are dated** (`research.token_price`, `PRICE_CHANGES`): 3.8 / 3.6 Flash double on
+2027-01-01 per Google's price list (read 2026-12-24), and the cost ledger follows from
+that day. 3.5 Flash-Lite is 0.30 / 2.50 per 1M tokens (the table had 0.10 / 0.40).
+The public path words a volume move whose reason points neither way as such
+("The reason found points neither up nor down."), not as "no public reason".

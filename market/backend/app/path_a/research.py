@@ -62,12 +62,32 @@ def _utcnow() -> datetime:
 TOKEN_PRICES: dict[str, tuple[float, float]] = {
     "gemini-3.8-flash": (0.75, 3.75),
     "gemini-3.7-flash": (0.75, 3.75),
-    "gemini-3.5-flash-lite": (0.10, 0.40),
+    "gemini-3.6-flash": (0.75, 3.75),
+    "gemini-3.5-flash-lite": (0.30, 2.50),   # corrected 2026-12-24 (was 0.10 / 0.40)
+    "gemini-3.1-flash-lite": (0.25, 1.50),
     "gemini-2.5-flash": (0.30, 2.50),
     "gemini-2.5-flash-lite": (0.10, 0.40),
     "gpt-6-luna": (1.25, 10.0),
 }
+#: Announced price changes: model → (first day of the new price, new price). Google's
+#: price list (read 2026-12-24): 3.8 / 3.6 Flash double on 2027-01-01.
+PRICE_CHANGES: dict[str, tuple[date, tuple[float, float]]] = {
+    "gemini-3.8-flash": (date(2027, 1, 1), (1.50, 7.50)),
+    "gemini-3.6-flash": (date(2027, 1, 1), (1.50, 7.50)),
+}
 DEFAULT_TOKEN_PRICE = (1.0, 5.0)          # unknown model → a deliberately high guess
+
+
+def _today() -> date:
+    return datetime.now(timezone.utc).date()
+
+
+def token_price(model: str, on: Optional[date] = None) -> tuple[float, float]:
+    """(input, output) USD per 1M tokens for ``model`` on day ``on`` (default today)."""
+    change = PRICE_CHANGES.get(model)
+    if change is not None and (on or _today()) >= change[0]:
+        return change[1]
+    return TOKEN_PRICES.get(model, DEFAULT_TOKEN_PRICE)
 GEMINI_SEARCH_USD = 0.014                  # ~$14 / 1,000 grounded queries (§7.1)
 OPENAI_SEARCH_USD = 0.010                  # ~$10 / 1,000 web_search calls
 
@@ -90,7 +110,7 @@ class CallBounds:
 
 
 def upper_bound_usd(model: str, bounds: CallBounds, search_usd: float) -> float:
-    pin, pout = TOKEN_PRICES.get(model, DEFAULT_TOKEN_PRICE)
+    pin, pout = token_price(model)
     return round(bounds.in_tokens * pin / 1e6
                  + (bounds.out_tokens + bounds.think_tokens) * pout / 1e6
                  + bounds.searches * search_usd, 6)
@@ -108,7 +128,7 @@ def exceeds(bounds: CallBounds, tokens: dict, searches: int) -> bool:
 def call_cost_usd(model: str, tokens: dict, *, searches: int = 0,
                   search_usd: float = 0.0) -> float:
     """Dollar cost of one call from its token counts and search count (code, C5)."""
-    pin, pout = TOKEN_PRICES.get(model, DEFAULT_TOKEN_PRICE)
+    pin, pout = token_price(model)
     t_in = float(tokens.get("in") or 0)
     t_out = float(tokens.get("out") or 0) + float(tokens.get("think") or 0)
     return round(t_in * pin / 1e6 + t_out * pout / 1e6 + searches * search_usd, 6)

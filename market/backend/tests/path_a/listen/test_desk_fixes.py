@@ -67,7 +67,7 @@ async def test_flow_ids_are_stable_and_an_item_is_judged_once():
     f = await run_one(a, it)
     assert f.id == flow_id("TSLA", "benzinga", "bz-7")
     await run_one(a, it)                                  # the same item again (desk + router)
-    assert llm.calls.count("judge") == 1 and len(a.items) == 1
+    assert llm.calls == ["verdict"] and len(a.items) == 1
 
     class SavedStore(FakeStore):
         async def has_item(self, fid):

@@ -5,7 +5,7 @@ import { getJSON, postJSON } from './api';
 
 export const STEP_ORDER = ['filter', 'judge', 'verdict', 'stock', 'options', 'decision', 'paper', 'test'] as const;
 /** Steps that exist only on some items: no gap box when they are absent. */
-const OPTIONAL_STEPS: readonly string[] = ['paper', 'test'];
+const OPTIONAL_STEPS: readonly string[] = ['judge', 'paper', 'test'];
 export type StepName = (typeof STEP_ORDER)[number];
 
 export const LISTENER_ORDER = ['benzinga', 'x', 'edgar', 'wires', 'tape', 'options_flow'] as const;
@@ -309,7 +309,7 @@ export function pillHelp(name: string, h: ListenerHealth | undefined): string {
 		no_key: 'no API key configured',
 		no_credit: 'the account has no credit',
 		cap: "today's spend cap reached",
-		fallback: 'answering through the backup (billed Gemini)',
+		fallback: 'answering through the backup model (billed)',
 		capped: "today's LLM spend cap reached — free models only",
 		closed: 'closed — outside the listening window'
 	};
@@ -367,8 +367,8 @@ export const STEP_LEGEND: { tone: StepTone; label: string; help: string }[] = [
 /** What each step checks, in one line (step tooltips). */
 export const STEP_HELP: Record<StepName, string> = {
 	filter: 'fresh (published ≤ 15 min before we heard it), not empty, not already explained by today\'s story',
-	judge: 'quick LLM read: is it about this company, new, and pointing up or down?',
-	verdict: 'final LLM read: direction, sentiment and how material it is — must clear the thresholds',
+	judge: 'the first of two LLM reads (items heard before 2026-12-28, when the single read went live, and the market desk\'s triage): is it about this company, new, and pointing up or down?',
+	verdict: 'the LLM read (one per item): about this company, new, direction, sentiment and how material it is — must clear the thresholds',
 	stock: 'does the stock follow? a price move on extra volume, checked every 30 s for up to 5 min',
 	options: 'do the options agree? the matching side\'s premium and volume up vs before the news (optional)',
 	decision: 'would trade (and which tier) or not, from the steps before',
@@ -398,7 +398,8 @@ export function orderedSteps(
 	item: Pick<FlowItem, 'steps'> & { outcome?: string }
 ): { name: StepName; step?: FlowStep; tone: StepTone }[] {
 	const by = new Map((item.steps ?? []).map((s) => [s.name, s]));
-	// "paper" only exists on a would-trade, "test" on a test trade: no gap box on the rest
+	// "judge" only exists on older items and desk posts (one read since 2026-12-24), "paper"
+	// on a would-trade, "test" on a test trade: no gap box on the rest
 	const names = STEP_ORDER.filter((name) => !OPTIONAL_STEPS.includes(name) || by.has(name));
 	let waiting = item.outcome === 'pending';
 	return names.map((name) => {

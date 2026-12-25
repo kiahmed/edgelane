@@ -66,15 +66,14 @@ async def test_full_flow_would_trade():
     a, store, clock = make(llm, tape=tape, options=confirming_options())
     f = await run_one(a, news("Tesla wins robotaxi contract", HEARD,
                               published=HEARD - timedelta(seconds=40)))
-    assert [s.name for s in f.steps] == ["filter", "judge", "verdict", "stock", "options",
-                                         "decision"]
+    assert [s.name for s in f.steps] == ["filter", "verdict", "stock", "options", "decision"]
+    assert llm.calls == ["verdict"]                       # one read, not two
     assert all(s.ok for s in f.steps), [(s.name, s.reason) for s in f.steps]
     assert f.outcome == "would_trade" and f.direction == "up"
     dec = f.step("decision").data
     assert dec["play"] == "long call" and dec["strike"] in (100, 102) and "not traded" in dec["note"]
-    assert llm.calls == ["judge", "verdict"]
-    assert store.saved[-1]["outcome"] == "would_trade" and len(store.saved) >= 5
-    assert a.story.lines[0].gist == "Tesla wins $5B robotaxi contract"   # paid read refines it
+    assert store.saved[-1]["outcome"] == "would_trade" and len(store.saved) >= 4
+    assert a.story.lines[0].gist == "Tesla wins $5B robotaxi contract"   # the read's own gist
     assert not clock.slept                       # early fire: the move is already there
     assert dec["tier"] == "strong" and dec["confirm_s"] == 0
     assert f.step("stock").data["checks"] == 1
@@ -123,7 +122,7 @@ async def test_no_baseline_takes_snapshot_when_heard():
 async def test_weak_and_not_new():
     a, _, _ = make(FakeLLM(verdict(sentiment=0.2)))
     f = await run_one(a, news("Tesla holds event", HEARD, published=HEARD))
-    assert f.outcome == "weak" and [s.name for s in f.steps] == ["filter", "judge"]
+    assert f.outcome == "weak" and [s.name for s in f.steps] == ["filter", "verdict"]
     assert len(a.story.lines) == 1                       # relevant + new → a story line
     a2, _, _ = make(FakeLLM(verdict(is_new=False)))
     f2 = await run_one(a2, news("Tesla holds event", HEARD, published=HEARD))
@@ -158,7 +157,7 @@ async def test_duplicate_is_repeat_and_weights_story():
     await a.drain()
     await a.stop()
     assert [x.outcome for x in a.items] == ["weak", "repeat"]
-    assert llm.calls == ["judge"]                         # the repeat never reaches the LLM
+    assert llm.calls == ["verdict"]                       # the repeat never reaches the LLM
     assert a.story.public()[0]["weight"] == 2
 
 
@@ -358,7 +357,7 @@ async def test_tape_item_explained_by_live_story():
                   key="t1", meta={"direction": "up"}))
     await a.drain()
     await a.stop()
-    assert a.items[-1].outcome == "repeat" and llm.calls == ["judge"]
+    assert a.items[-1].outcome == "repeat" and llm.calls == ["verdict"]
 
 
 async def test_queue_keeps_moving_while_confirming():
@@ -424,4 +423,39 @@ async def test_settings_thresholds_are_live():
     s = replace(DEFAULTS, min_sentiment=0.1, min_materiality=0.1)
     a, _, _ = make(FakeLLM(verdict(sentiment=0.2, materiality=0.2), None), settings=s)
     f = await run_one(a, news("Tesla news", HEARD, published=HEARD))
-    assert f.step("judge").ok and f.outcome == "error"          # paid tier failed
+    assert f.step("verdict").ok and f.step("judge") is None     # passes the lowered bar
+    assert f.outcome == "unconfirmed"                           # (no bars: no stock move)
+    # without Gemini the two reads remain: the screen passes, the paid re-read fails
+    two = FakeLLM(verdict(sentiment=0.2, materiality=0.2), None)
+    two.one_read = False
+    a, _, _ = make(two, settings=s)
+    f = await run_one(a, news("Tesla news", HEARD, published=HEARD))
+    assert f.step("judge").ok and f.outcome == "error" and two.calls == ["judge", "verdict"]
+
+
+# ---- one read per headline (owner, 2026-12-24) ----
+
+async def test_one_read_sees_the_story_without_the_item_and_adds_its_line():
+    llm = FakeLLM(verdict(sentiment=0.3, gist="Tesla plans an event"))
+    a, _, _ = make(llm)
+    a.start()
+    a.submit(news("Tesla plans an event in March", HEARD, published=HEARD))
+    await a.drain()
+    a.submit(news("Tesla signs a supply deal with a battery maker", HEARD, published=HEARD,
+                  key="k2"))
+    await a.drain()
+    await a.stop()
+    assert llm.calls == ["verdict", "verdict"]            # one read each, no screen first
+    first_story, second_story = llm.story_seen
+    assert first_story == []                              # its own line is not in it
+    assert [ln.gist for ln in second_story] == ["Tesla plans an event"]
+    assert all(x.step("judge") is None for x in a.items)
+
+
+async def test_one_read_failure_is_an_error_and_repeat_is_kept():
+    a, _, _ = make(FakeLLM(None))
+    f = await run_one(a, news("Tesla news", HEARD, published=HEARD))
+    assert f.outcome == "error" and [s.name for s in f.steps] == ["filter", "verdict"]
+    a, _, _ = make(FakeLLM(verdict(is_new=False)))
+    f = await run_one(a, news("Tesla holds event", HEARD, published=HEARD))
+    assert f.outcome == "repeat" and f.step("verdict").ok is False

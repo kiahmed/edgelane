@@ -98,6 +98,14 @@ FREE_DAILY_COOLOFF_S = 3600.0        # the account's free-per-day quota is used 
 #: The free models answered nothing usable (slow, failing or unreadable): they are left
 #: alone this long, so the next items do not each wait out the timeout first.
 FREE_DOWN_COOLOFF_S = 300.0
+#: A Gemini model that fails this many extract calls in a row is left alone: 60 s, then
+#: twice as long after each failed try, up to 10 min. A timed-out call is booked at its
+#: full estimate (it may have been billed), so without the pause an outage spends the
+#: day's cap on calls that answer nothing (review 2026-12-24, LOW 1).
+GEMINI_FAILS_TO_PAUSE = 3
+GEMINI_PAUSE_S = 60.0
+GEMINI_PAUSE_MAX_S = 600.0
+GEMINI_PAUSED = "gemini error: paused after repeated failures"
 MAX_CONCURRENT = 4
 MAX_GIST_WORDS = 20
 EVENT_TYPES = frozenset(e.value for e in EventType)
@@ -318,7 +326,8 @@ class TieredLLM:
     """
 
     def __init__(self, *, settings: Callable[[], ListenSettings], openrouter_key: str = "",
-                 gemini: Any = None, post: Optional[research.PostFn] = None,
+                 gemini: Any = None, gemini_for: Optional[Callable[[str], Any]] = None,
+                 post: Optional[research.PostFn] = None,
                  record: Optional[Record] = None,
                  fetch_time: Optional[research.FetchFn] = research.fetch_published_time,
                  clock: Callable[[], datetime] = _utcnow,
@@ -340,6 +349,15 @@ class TieredLLM:
         self._seed_lock = asyncio.Lock()          # one in-flight spend read; others wait
         self.openrouter = OpenRouterClient(openrouter_key, post=post, sleep=sleep)
         self.gemini = gemini
+        # One read per headline (owner, 2026-12-24): ``gemini_for(model)`` builds the
+        # backend for the cheap model named in settings (llm.read_model).
+        self._gemini_for = gemini_for
+        self._fast_cache: dict[str, Any] = {}
+        # per Gemini model: failures in a row, the pause's end, the next pause's length
+        self._gem_fails: dict[str, int] = {}
+        self._gem_paused_until: dict[str, float] = {}
+        self._gem_pause_s: dict[str, float] = {}
+        self.gemini_paused = 0             # extract calls not sent during a pause
         self._record = record
         self._fetch = fetch_time
         self._clock = clock
@@ -377,14 +395,19 @@ class TieredLLM:
         self.refused_closed += 1
         return CLOSED
 
-    def _ok(self, backend: str, stage: str = "") -> None:
+    def _ok(self, backend: str, stage: str = "", model: str = "") -> None:
         """Remember who answered a judge / verdict / desk call. ``why`` and grounded
         source maps always use Gemini by design — they don't make the pill say
         "fallback" (review batch 6, LOW 6)."""
         if stage and not stage.startswith(_ROUTED_STAGES):
             return
         self.last_ok, self.last_ok_at = backend, self._mono()
-        if stage.startswith("listen_verdict"):
+        fast = self._fast() if stage else None
+        if fast is not None:
+            # one read (2026-12-24): the cheap model answering the read / the desk is
+            # the design; the bigger model or the paid tier answering is the fallback
+            self.last_fallback = backend != "gemini" or model != str(getattr(fast, "model", ""))
+        elif stage.startswith("listen_verdict"):
             self.last_fallback = backend == "paid"
         elif stage:
             self.last_fallback = backend == "gemini"
@@ -434,10 +457,36 @@ class TieredLLM:
         return round(tin * s.llm.paid_max_price_prompt / 1e6
                      + max_tokens * s.llm.paid_max_price_completion / 1e6, 6)
 
-    def _gemini_extract_estimate(self, prompt: str) -> float:
+    def _gemini_extract_estimate(self, prompt: str, backend: Any = None) -> float:
         b = research.CallBounds(in_tokens=self._prompt_tokens(prompt), out_tokens=1024,
                                 think_tokens=GEMINI_EXTRACT_THINK, searches=0)
-        return research.upper_bound_usd(str(getattr(self.gemini, "model", "")), b, 0.0)
+        be = backend if backend is not None else self.gemini
+        return research.upper_bound_usd(str(getattr(be, "model", "")), b, 0.0)
+
+    @property
+    def one_read(self) -> bool:
+        """With Gemini a headline is read once (``verdict``). Without it the analyst
+        keeps the two reads: the free models screen, the paid tier re-reads."""
+        return self.gemini is not None
+
+    def _fast(self) -> Any:
+        """The cheap Gemini backend that reads every headline (settings
+        ``llm.read_model``), or None: no Gemini, switched off (""), or the same model
+        as the main backend."""
+        if self._gemini_for is None or self.gemini is None:
+            return None
+        model = str(self._s().llm.read_model or "")
+        if not model or model == str(getattr(self.gemini, "model", "")):
+            return None
+        be = self._fast_cache.get(model)
+        if be is None:
+            try:
+                be = self._gemini_for(model)
+            except Exception as e:                                # noqa: BLE001
+                log.warning("listen: read model %s not built: %s", model, type(e).__name__)
+                return None
+            self._fast_cache = {model: be}
+        return be
 
     def _gemini_grounded_estimate(self) -> float:
         b = getattr(self.gemini, "bounds", None) or research.GeminiBackend.BOUNDS
@@ -629,36 +678,52 @@ class TieredLLM:
     # ------------------------------------------------------- one Gemini call
 
     async def _gemini_extract(self, prompt: str, schema: dict, *, ticker: str, stage: str,
-                              priority: str) -> tuple[Any, Optional[str], float, str]:
-        """→ (raw extract data|None, error|None, cost, model)."""
-        if self.gemini is None:
+                              priority: str, backend: Any = None,
+                              timeout_s: Optional[float] = None
+                              ) -> tuple[Any, Optional[str], float, str]:
+        """→ (raw extract data|None, error|None, cost, model). ``backend``: another
+        Gemini backend than the main one (the cheap read model)."""
+        be = backend if backend is not None else self.gemini
+        if be is None:
             return None, "no llm", 0.0, ""
+        model = str(getattr(be, "model", "gemini"))
         closed = self._closed()
         if closed is not None:
-            return None, closed, 0.0, str(getattr(self.gemini, "model", "gemini"))
+            return None, closed, 0.0, model
         gate = await self._billed_gate()
         if gate is not None:
-            return None, gate, 0.0, str(getattr(self.gemini, "model", "gemini"))
+            return None, gate, 0.0, model
+        if self._mono() < self._gem_paused_until.get(model, 0.0):
+            self.gemini_paused += 1                # not sent, not billed
+            return None, GEMINI_PAUSED, 0.0, model
         s = self._s()
         now = self._clock()
         self.ledger.set_cap(s.llm.daily_cap_usd)
-        est = self._gemini_extract_estimate(prompt)
+        est = self._gemini_extract_estimate(prompt, be)
         token = self.ledger.reserve(priority, now, est)
-        model = str(getattr(self.gemini, "model", "gemini"))
         if token is None:
             return None, "cost cap", 0.0, model
         t0 = self._mono()
-        self._count(now)
+        sent = t0
         try:
             async with self._sem:
-                ex = await asyncio.wait_for(self.gemini.extract(prompt, schema),
-                                            s.llm.paid_timeout_s + 5.0)
+                # a pause that began while this call waited its turn holds it too
+                if self._mono() < self._gem_paused_until.get(model, 0.0):
+                    self.ledger.settle(token, 0.0, self._clock())
+                    self.gemini_paused += 1
+                    return None, GEMINI_PAUSED, 0.0, model
+                sent = self._mono()
+                self._count(now)
+                ex = await asyncio.wait_for(
+                    be.extract(prompt, schema),
+                    timeout_s if timeout_s is not None else s.llm.paid_timeout_s + 5.0)
         except Exception as e:                                    # noqa: BLE001
             kind = e.kind if isinstance(e, research.BackendError) else (
                 "timeout" if isinstance(e, asyncio.TimeoutError) else type(e).__name__)
             billed = est if (not isinstance(e, research.BackendError) or e.maybe_billed) else 0.0
             self.ledger.settle(token, billed, self._clock())
             self.errors += 1
+            self._gemini_failed(model, sent)
             await self._rec(self._row(ticker=ticker, stage=stage, priority=priority,
                                       backend="gemini", model=model, tokens={}, searches=0,
                                       cost=billed, latency=self._mono() - t0, error=kind,
@@ -666,12 +731,34 @@ class TieredLLM:
             return None, f"gemini error: {kind}", billed, model
         cost = research.call_cost_usd(model, ex.tokens or {})
         self.ledger.settle(token, cost, self._clock())
-        self._ok("gemini", stage)
+        self._gem_fails.pop(model, None)               # it answers: no pause, start over
+        self._gem_pause_s.pop(model, None)
+        self._gem_paused_until.pop(model, None)
+        self._ok("gemini", stage, model)
         await self._rec(self._row(ticker=ticker, stage=stage, priority=priority,
                                   backend="gemini", model=model, tokens=ex.tokens or {},
                                   searches=0, cost=cost, latency=self._mono() - t0, error=None,
                                   prompt=prompt, response=_dump(ex.data)))
         return ex.data, None, cost, model
+
+    def _gemini_failed(self, model: str, sent: float) -> None:
+        """Count a failed extract call sent at ``sent``; from the third in a row the
+        model is paused, and a failed try after a pause doubles the next one.
+
+        Only a call sent after the last pause ended is a new try. Calls already out
+        when a pause began (a burst of headlines) fail too, but they say nothing new:
+        counting them turned one blip into a 10-minute pause (review 2026-12-24)."""
+        if sent < self._gem_paused_until.get(model, 0.0):
+            return
+        n = self._gem_fails.get(model, 0) + 1
+        self._gem_fails[model] = n
+        if n < GEMINI_FAILS_TO_PAUSE:
+            return
+        pause = self._gem_pause_s.get(model, GEMINI_PAUSE_S)
+        self._gem_paused_until[model] = self._mono() + pause
+        self._gem_pause_s[model] = min(GEMINI_PAUSE_MAX_S, pause * 2)
+        log.warning("listen: %s failed %d extract calls in a row, paused %.0f s",
+                    model, n, pause)
 
     # ------------------------------------------------------------- JudgeLLM
 
@@ -764,6 +851,37 @@ class TieredLLM:
         t0 = self._mono()
         try:
             system, user = prompts.verdict_prompt(ticker, company, item, story, related, now)
+            fast = self._fast()
+            if fast is not None:
+                # The one read of a headline (owner, 2026-12-24): the cheap model. Only
+                # a failed or unreadable answer goes on to the bigger model below; the
+                # closed window, the cap or an unread spend would stop that one too.
+                # "normal": like the first read it replaces, it leaves the last share
+                # of the day's cap to the reason search for volume moves.
+                raw, ferr, fcost, fmodel = await self._gemini_extract(
+                    f"{system}\n\n{user}", VERDICT_SCHEMA, ticker=ticker,
+                    stage="listen_verdict", priority="normal", backend=fast,
+                    timeout_s=self._s().llm.read_timeout_s)
+                if ferr is None and parse_verdict(raw, model=fmodel, tier="gemini") is not None:
+                    return self._to_verdict("verdict", raw, fmodel, "gemini", None, fcost, t0)
+                if ferr is not None and not ferr.startswith("gemini error"):
+                    return self._to_verdict("verdict", raw, fmodel, "gemini", ferr, fcost, t0)
+                v, st = await self._verdict_main(system, user, ticker, t0)
+                st.cost_usd = round((st.cost_usd or 0.0) + fcost, 6)
+                st.data = {**(st.data or {}), "fallback_from": fmodel}
+                return v, st
+            return await self._verdict_main(system, user, ticker, t0)
+        except Exception as e:                                    # noqa: BLE001
+            self.errors += 1
+            log.warning("listen verdict failed: %s", type(e).__name__)
+            return None, self._step("verdict", False, f"error: {type(e).__name__}",
+                                    latency=self._mono() - t0)
+
+    async def _verdict_main(self, system: str, user: str, ticker: str, t0: float
+                            ) -> tuple[Optional[Verdict], Step]:
+        """The bigger model's read: the only read when there is no cheap model, and
+        the fallback when the cheap one failed."""
+        try:
             # Gemini 3.8 Flash direct first — the best judgement in the free-vs-paid
             # comparison (2026-12-22). OpenRouter paid only when Gemini fails (an
             # error or unreadable output), never on the cap or the closed window.
@@ -829,7 +947,29 @@ class TieredLLM:
                         ) -> tuple[Optional[dict], Optional[str], str, str, float]:
         """The market desk's triage: the free tier, else (no OpenRouter key / free tier
         busy) Gemini under the daily cap. Never the paid OpenRouter tier.
+        With a cheap read model (owner, 2026-12-24) that model does the triage, the
+        bigger Gemini model is its fallback, and the free tier is not asked.
         → (data|None, error|None, model, tier, cost)."""
+        fast = self._fast()
+        if fast is not None:
+            prompt = f"{system}\n\n{user}"
+            raw, ferr, fcost, fmodel = await self._gemini_extract(
+                prompt, schema, ticker=ticker, stage=stage, priority="low", backend=fast,
+                timeout_s=self._s().llm.read_timeout_s)
+            if ferr is None and isinstance(raw, str):
+                raw = decode_json(raw)
+            if ferr is None and isinstance(raw, dict):
+                return raw, None, fmodel, "gemini", fcost
+            if ferr is not None and not ferr.startswith("gemini error"):
+                return None, ferr, fmodel, "gemini", fcost     # closed window / cap
+            raw, gerr, cost, gmodel = await self._gemini_extract(
+                prompt, schema, ticker=ticker, stage=stage, priority="low")
+            if gerr is None and isinstance(raw, str):
+                raw = decode_json(raw)
+            cost = round(cost + fcost, 6)
+            if gerr is None and isinstance(raw, dict):
+                return raw, None, gmodel, "gemini", cost
+            return None, gerr or "bad llm output", gmodel, "gemini", cost
         data, err, model = await self.free_json(ticker, system, user, stage=stage,
                                                 priority="low", max_tokens=max_tokens)
         if data is not None:
@@ -994,10 +1134,12 @@ class TieredLLM:
 
     def state(self) -> tuple[str, str]:
         """(state, detail) for the page's LLM pill:
-        up        answering as designed: free models for desk / judge, Gemini direct
-                  for the verdict (2026-12-22)
-        fallback  free tier busy / out of quota so Gemini answers desk / judge, or
-                  Gemini failed so OpenRouter paid answered the verdict
+        up        answering as designed: the cheap Gemini model for the one read and
+                  the desk (2026-12-24). Without it: free models for desk / judge,
+                  Gemini direct for the verdict (2026-12-22)
+        fallback  the cheap read failed so the bigger model (or OpenRouter paid)
+                  answered. Without it: free tier busy / out of quota so Gemini answers
+                  desk / judge, or Gemini failed so OpenRouter paid answered the verdict
         capped    today's listen spend reached the daily cap: billed calls refused
         down      no backend configured, or nothing has answered today"""
         now = self._clock()
@@ -1009,8 +1151,15 @@ class TieredLLM:
         recent = 3600.0
         t = self._mono()
         refused = self._paid_refused_at is not None and t - self._paid_refused_at < recent
-        if self.gemini is not None and (not self.openrouter.has_key or self.free_busy()
-                                        or self.last_fallback):
+        if self._fast() is not None:
+            # the free tier is not asked for the read or the desk: its state is not
+            # the pill's business
+            if self.last_fallback:
+                who = "OpenRouter paid" if self.last_ok == "paid" else "the bigger model"
+                return "fallback", (f"the read model did not answer — {who} did "
+                                    "(billed, under the cap)")
+        elif self.gemini is not None and (not self.openrouter.has_key or self.free_busy()
+                                          or self.last_fallback):
             why = ("no OpenRouter key" if not self.openrouter.has_key else
                    f"free models not answering ({self.last_free_error or 'no answer'})"
                    if t < self._free_down_until else
@@ -1041,6 +1190,7 @@ class TieredLLM:
                                     if busy > 0 else None),
                 "calls_today": self.calls_today if self._calls_day == to_et(now).date() else 0,
                 "free_down": self.free_down, "last_free_error": self.last_free_error,
+                "gemini_paused": self.gemini_paused,
                 "errors": self.errors}
 
 
