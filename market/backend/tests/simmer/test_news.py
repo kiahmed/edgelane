@@ -544,7 +544,7 @@ def test_keep_todays_news_compares_et_days():
     assert "sentiment_score" not in out                               # row left alone
 
 
-async def test_news_failure_never_kills_the_sweep(fresh_db, monkeypatch):
+async def test_news_failure_never_kills_the_sweep(fresh_db, monkeypatch, market_open):
     from .conftest import FakeSimmerTradier
     from app.path_a.listen import readiness_feed as rf
 
@@ -564,7 +564,7 @@ async def test_news_failure_never_kills_the_sweep(fresh_db, monkeypatch):
 
 
 async def test_sweep_with_default_settings_runs_news_as_clean_noop(fresh_db,
-                                                                   monkeypatch):
+                                                                   monkeypatch, market_open):
     """The real (unmonkeypatched) path with no Supabase configured: the listener
     read fails cleanly (or, before 07:00 ET / on a weekend, the listeners have
     not listened yet), the sweep completes and the research row carries NULL

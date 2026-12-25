@@ -572,8 +572,8 @@ has no timer or daily limit of its own. Failed reads touch nothing. Per-user opt
   (late start) has its `llm_only`/`combiner_blended` close grades set to `None` + `late_llm`
   so it never contaminates the bake-off as a pre-open call (the reactive candidate is
   already graded from its own `spot_at`).
-- **After 16:00 — items stay.** No EOD reset; RQ items remain on the watchlist (market
-  closed → nothing analyzes them). They're cleared by the next morning's first import.
+- **After the close — items stay.** No EOD reset; RQ items remain on the watchlist (market
+  closed → nothing analyzes them). They're cleared by the next trading day's first import.
 
 ## 6. Phase B — premium-triggered LLM recall (BUILT, default OFF)
 
@@ -965,8 +965,8 @@ quotes, bars and chains, RQ tickers included.
   served on demand, not refreshed in the background.
 - **One fetch for everyone.** It answers the same calls as `TradierClient` (quotes, expirations,
   chains, 1-minute bars, calendar), so a reader is handed the watcher in place of the client. A
-  stock-quote miss reads the whole list in one call. Bars (60 s, 04:00-20:00 ET) and chains
-  (180 s, 09:33-16:00) are kept fresh in the background while someone who accepts data that old
+  stock-quote miss reads the whole list in one call. Bars (60 s, from 04:00 ET) and chains
+  (180 s, from 09:33), both until the day's real close, are kept fresh in the background while someone who accepts data that old
   (`max_age` of 48 s / 144 s or more) read them in the last 15 minutes.
 - **The reader says how old and how urgent:** `with quotes.reading(max_age=30, priority="confirm")`.
   Default ages: quote 5 s, chain 10 s, bars 30 s. `max_age=0` fetches now. The setting is per task.
@@ -982,5 +982,18 @@ quotes, bars and chains, RQ tickers included.
   retried, and the overnight pass stops at the first limit error. Tradier's `X-Ratelimit-Used` header is not used: it did not add up across calls.
 - **Health** on `/simmer/status` (`quotes`) and `/healthz`: calls by kind and priority, limit hits,
   and `ok = false` after 2 minutes without a good read; the page then shows "Market Data Down".
+- **Market hours: one source, `simmer_hours`** (owner, 2026-12-25). Everything Path B and the
+  watcher do by the clock follows Tradier's market calendar, read through the reader Matrix uses
+  (`poller.matrix_session`): the import (07:00), the 09:25 read, the baseline, calls, the closing
+  reading, paper, live, the sweep and the background refresh. Holidays do nothing; a half day ends
+  at its real close. The days around today are read ahead (and each once more on the day), so a failed read rarely matters; if
+  today itself is unknown it counts as a normal weekday, retried every 10 minutes, and nothing
+  trades by mistake because only quotes stamped since that day's open are used.
+- **Closed market = no background market-data reads**, except the calendar. The hourly closed
+  sweep still picks up SEC filings and news and serves every card as it was at the close; it no
+  longer prices a ticker added while closed (its first reading comes at the next open). The day's
+  volatility row is taken in the last 10 minutes of the session, dated in ET, never on a closed
+  day. The closing reading (label "16:00") is taken in the last 5 minutes. A paper close that
+  fails is retried each minute until the close, then at the first live quote of the next session.
 - **Separate as before:** findings, calls, decisions and tables. Orders never go through it.
 - **Outside it:** Matrix, Torque and Reflex share the same Tradier key and its 120 calls a minute.

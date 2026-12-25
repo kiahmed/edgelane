@@ -201,6 +201,38 @@ async def test_a_close_that_failed_is_retried_after_the_bell(db):
     assert {t["exit_reason"] for t in db["trades"]} == {"close"}
 
 
+async def test_a_trade_left_from_an_earlier_session_closes_at_the_next_live_quote(db):
+    db["rows"] = [_row("sell_bull_put")]
+    await paper.run(Provider(), SESSION, _at(15, 0), True)
+    for t in db["trades"]:
+        t["session_date"] = "2026-01-02"
+    db["rows"] = []                                                           # off today's board
+    n = len(db["trades"])
+    assert n and await paper.run(Provider(), SESSION, _at(9, 34), True) == n
+    assert {t["status"] for t in db["trades"]} == {"closed"}
+
+
+async def test_a_leftover_waits_for_real_option_prices(db):
+    db["rows"] = [_row("sell_bull_put")]
+    await paper.run(Provider(), SESSION, _at(15, 0), True)
+    for t in db["trades"]:
+        t["session_date"] = "2026-01-02"
+    db["rows"] = []
+    assert await paper.run(Provider(), SESSION, _at(9, 31), True) == 0
+
+
+async def test_an_old_debit_never_becomes_todays_twin(db):
+    db["rows"] = [_row("sell_bull_put")]
+    await paper.run(Provider(), SESSION, _at(10, 0), True)
+    old = [t for t in db["trades"] if t["kind"] == "debit"]
+    assert old
+    for t in old:
+        t["session_date"] = "2026-01-02"
+    await paper.run(Provider(), SESSION, _at(10, 3), True)
+    assert {t["status"] for t in old} == {"closed"}
+    assert len([t for t in db["trades"] if t["kind"] == "debit" and t["status"] == "open"]) == len(old)
+
+
 async def test_a_failed_read_trades_nothing(db):
     db["rows"] = [_row("sell_bull_put")]
     db["fail"] = {"simmer_paper_trades"}
@@ -301,7 +333,6 @@ def test_intrinsic_is_capped_at_the_width():
 
 @pytest.fixture(autouse=True)
 def _fresh_calendar():
-    paper._closes.clear()
     paper._biases_seen.update(session=None, biases={})
 
 

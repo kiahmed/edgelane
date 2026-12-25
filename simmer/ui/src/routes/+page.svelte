@@ -230,8 +230,8 @@
 			{:else}
 				<div class="card p-4 text-sm text-slate-500">
 					{row.symbol}: <span class="text-amber-300/90">no analysis yet</span> — first sweep is
-					still running (a freshly-added ticker is analyzed within a few minutes; off-hours it
-					uses the last session's data).
+					still running (a freshly-added ticker is analyzed within a few minutes; one added
+					while the market is closed, at the next open).
 				</div>
 			{/if}
 		{/each}

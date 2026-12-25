@@ -396,6 +396,12 @@ def _reset_watcher_state():
         sw.state.outcomes_recorded = 0
         sw.state.last_iv_history_date = None
         sw.state.market_open = False
+        from app import poller
+        poller._sessions.clear()
+        poller._session_retry_at.clear()
+        from app import simmer_hours
+        simmer_hours._ahead.clear()
+        sw.state.iv_written.clear()
 
     _reset()
     yield
@@ -431,3 +437,15 @@ def readiness_env(symbol: str = "NVDA", expiration: str = EXP,
         "engine_version": "simmer-engine-test",
         "computed_at": "2026-08-15T14:00:00Z",
     }
+
+
+@pytest.fixture
+def market_open(monkeypatch):
+    """A sweep in the session. The fake chains carry no quote times, so all of it counts as live."""
+    from app import simmer_data_provider as dp, simmer_watcher as sw
+    monkeypatch.setattr(sw.state, "market_open", True)
+    monkeypatch.setattr(dp.TradierDataProvider, "live_chain", dp.TradierDataProvider.chain)
+
+    async def no_alerts(*a, **k):
+        return None
+    monkeypatch.setattr(sw, "process_alerts", no_alerts)

@@ -603,6 +603,7 @@
       <tr><td>09:33 on</td><td>Re-checks every minute until 10:00, then every 3 minutes. The first call must hold about 9 minutes, so the earliest trade is about 09:42.</td></tr>
       <tr><td>15:30</td><td>No new trade is opened if the spread expires <strong>that same day</strong> (12:30 on a half day). It isn't moved to the next expiry. Alerts still come, and trades already open carry on.</td></tr>
       <tr><td>15:55</td><td>Everything still open is closed (12:55 on a half day).</td></tr>
+      <tr><td>After the close</td><td>Nothing is read or changed until 07:00 on the next trading day. Weekends and holidays are skipped, and the last board stays up. Market hours come from Tradier's own calendar.</td></tr>
     </table>
     <p>The engine <strong>remembers its last call</strong>. Each check asks: is
     that call still right? If the stock turns against it, the call drops to <code>Wait</code> after about
@@ -1249,7 +1250,7 @@ curl -X POST "$SUPABASE_URL/auth/v1/recover?redirect_to=https://simmer.facades.t
       <tr><td>Everything is vetoed / a very quiet board</td>
           <td>Expected. Simmer is refusal-first; premium is only sellable in specific conditions. The chips' <code>x/10</code> tell you which gates.</td></tr>
       <tr><td>A freshly added ticker shows "no analysis yet" / "pending"</td>
-          <td>The first sweep hasn't persisted a row yet (a few minutes; off-hours it uses last session's data). On-demand <code>/simmer/analyze</code> does <em>not</em> persist — to fill a card immediately, admin <code>POST /simmer/research/{sym}/refresh?expiration=YYYY-MM-DD</code> (writes a readiness row).</td></tr>
+          <td>The first sweep hasn't persisted a row yet (a few minutes; a ticker added while the market is closed gets its first reading at the next open). On-demand <code>/simmer/analyze</code> does <em>not</em> persist — to fill a card immediately, admin <code>POST /simmer/research/{sym}/refresh?expiration=YYYY-MM-DD</code> (writes a readiness row).</td></tr>
       <tr><td>Earnings toggle "doesn't do anything" / resets on refresh</td>
           <td>By design the card already shows the <strong>consider</strong> view (earnings folded, no catalyst-lockout veto). The CONSIDER↔IGNORE toggle swaps the displayed verdict (both are on the envelope) and persists per symbol in <code>localStorage</code> — per browser, so a different device won't see it. It never re-runs the engine.</td></tr>
       <tr><td>An in-earnings name still shows <code>catalyst · earnings in tenor</code></td>

@@ -289,7 +289,7 @@ async def test_sweep_never_evaluates_rq_names(monkeypatch, enabled, expected):
     async def _analyze(provider, db, sym, exp, **k):
         seen.add(sym); raise RuntimeError("stop here")
 
-    async def _research(db, sym, provider=None, force=False):
+    async def _research(db, sym, provider=None, force=False, market_data=True):
         researched.add(sym); return {"symbol": sym}
 
     async def _noop(*a, **k): return None
@@ -511,7 +511,7 @@ async def test_alerts_run_with_the_llm_analyzer_off(monkeypatch):
     async def _rows(*a): return [{"symbol": "ARM"}]
     async def _stop(*a): raise asyncio.CancelledError
     monkeypatch.setattr(sw, "overnight_alert_fanout", _fan)
-    monkeypatch.setattr(sw, "_is_market_open", lambda tz: (True, "open"))
+    monkeypatch.setattr(sw.simmer_hours, "status", lambda *a: (True, "open"))
     monkeypatch.setattr(sw, "_should_import", lambda *a: False)
     monkeypatch.setattr(sw, "_should_catalyst", lambda *a: False)
     monkeypatch.setattr(simmer_config, "setup_loaded", lambda: True)

@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
+from . import simmer_hours
 from . import simmer_quotes
 from . import simmer_snaptrade as snap
 from . import supabase_admin
@@ -1268,7 +1269,9 @@ async def live_loop(provider, tz_name: str) -> None:
     while True:
         try:
             now = datetime.now(tz)
-            if now.weekday() < 5 and (9, 30) <= (now.hour, now.minute) < (16, 5):
+            left = simmer_hours.minutes_to_close(now)
+            # 5 minutes past the close: the broker's last fills (no market data is read then)
+            if simmer_hours.status(now)[0] or (left is not None and -5 < left <= 0):
                 with simmer_quotes.reads(provider, priority="trade"):
                     await advance(provider, now.date().isoformat(), now)
         except asyncio.CancelledError:

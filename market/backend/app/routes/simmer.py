@@ -680,7 +680,7 @@ async def analyze(symbol: str, request: Request,
     try:
         env = await simmer_watcher.analyze_symbol(
             source, db, symbol, expiration,
-            regime=simmer_state.regime,
+            regime=await simmer_watcher.regime_now(source),
             # Same cross-sectional peers the sweep uses, so on-demand /analyze
             # and the scheduled sweep agree (the cold-start VRP bootstrap).
             peer_vrp=[v for v in simmer_state.peer_iv_rv.values() if v is not None],
@@ -753,7 +753,7 @@ async def refresh_research(symbol: str, request: Request,
             raise HTTPException(422, "expiration must be YYYY-MM-DD")
         try:
             env = await simmer_watcher.analyze_symbol(
-                provider, db, sym, expiration, regime=simmer_state.regime,
+                provider, db, sym, expiration, regime=await simmer_watcher.regime_now(provider),
                 peer_vrp=[v for v in simmer_state.peer_iv_rv.values() if v is not None],
                 persist=True)   # persist so the card fills in immediately
         except ValueError as e:

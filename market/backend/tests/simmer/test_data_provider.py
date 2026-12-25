@@ -554,7 +554,7 @@ async def _union(pairs):
     return list(pairs)
 
 
-async def test_sweep_runs_end_to_end_on_fake_yahoo_provider(fresh_db, monkeypatch):
+async def test_sweep_runs_end_to_end_on_fake_yahoo_provider(fresh_db, monkeypatch, market_open):
     provider = FakeYahooProvider()
     monkeypatch.setattr(sw, "watchlist_union",
                         lambda: _union([("NVDA", None)]))
@@ -568,7 +568,7 @@ async def test_sweep_runs_end_to_end_on_fake_yahoo_provider(fresh_db, monkeypatc
 
 
 async def test_iv_history_gets_real_ohlc_and_yang_zhang_from_provider_bars(
-        fresh_db, monkeypatch):
+        fresh_db, monkeypatch, market_open):
     provider = FakeYahooProvider()
     monkeypatch.setattr(sw, "watchlist_union",
                         lambda: _union([("NVDA", None)]))
@@ -588,7 +588,7 @@ async def test_iv_history_gets_real_ohlc_and_yang_zhang_from_provider_bars(
 
 
 async def test_iv_history_keeps_close_to_close_fallback_without_bars(
-        fresh_db, monkeypatch):
+        fresh_db, monkeypatch, market_open):
     """Tradier provider (daily_bars == []) → the pre-provider fallback row,
     byte-for-byte: NULL OHL, sweep-spot close, NULL Yang-Zhang."""
     monkeypatch.setattr(sw, "watchlist_union",
@@ -698,7 +698,7 @@ async def test_tradier_default_path_adds_no_provider_block(fresh_db):
     assert "provider" not in (env.get("data_quality") or {})
 
 
-async def test_sweep_survives_a_fully_rate_limited_yahoo(fresh_db, monkeypatch):
+async def test_sweep_survives_a_fully_rate_limited_yahoo(fresh_db, monkeypatch, market_open):
     """A 429-ing Yahoo must degrade to a skipped symbol + calm regime — never
     a crashed loop."""
     def handler(request: httpx.Request) -> httpx.Response:

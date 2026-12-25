@@ -73,7 +73,7 @@ def test_captures_due():
     assert _captures_due(dt(10, 0), open_=False, readings_done=set()) == []      # 10:00 needs open
     # close window 15:58–16:30 fires regardless of open_, outcome stamp included
     assert _captures_due(dt(15, 58), open_=True, readings_done={"10:00"}) == ["16:00"]
-    assert _captures_due(dt(16, 20), open_=False, readings_done={"10:00"}) == ["16:00"]
+    assert _captures_due(dt(16, 0), open_=False, readings_done={"10:00"}) == []
     assert _captures_due(dt(16, 31), open_=False, readings_done={"10:00"}) == []  # past window
     assert _captures_due(dt(9, 59), open_=True, readings_done=set()) == []        # 10:00 not yet
     assert _captures_due(dt(16, 0, SAT), open_=False, readings_done=set()) == []  # weekend
@@ -84,7 +84,7 @@ def test_overnight_sleep_buckets():
     assert _overnight_sleep(dt(9, 35), True) == 60.0        # first 30 min
     assert _overnight_sleep(dt(11, 0), True) == 180.0       # mid-session
     assert _overnight_sleep(dt(15, 50), True) == 60.0       # tighten into the close
-    assert _overnight_sleep(dt(16, 10), False) == 120.0     # catch the close reading
+    assert _overnight_sleep(dt(16, 10), False) == 600.0     # closed: nothing is read
     assert _overnight_sleep(dt(20, 0), False) == 600.0      # overnight idle
     assert _overnight_sleep(dt(9, 29), False) == 240.0      # awake for the 09:33 opening read
     assert _overnight_sleep(dt(9, 32), True) == 60.0

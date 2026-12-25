@@ -42,7 +42,7 @@ Slower loops piggybacked on the sweep cadence:
     quote. `touched` needs daily high/low history: filled when the provider's
     `daily_bars` covers the tenor (Yahoo); with Tradier (no history endpoint)
     it stays NULL and is flagged in the row, exactly as before.
-  * daily IV-history job (first sweep of a session): one `simmer_iv_history`
+  * daily IV-history job (last sweep before the close): one `simmer_iv_history`
     row per symbol. With provider `daily_bars` the row carries real OHLC and
     Yang-Zhang RV; without (Tradier), the old fallback: OHLC legs NULL,
     `close_px` approximates with the sweep spot, RV falls back to
@@ -55,7 +55,7 @@ import json
 import logging
 import re
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time as time_of_day, timezone
 from typing import Any, Sequence
 from zoneinfo import ZoneInfo
 
@@ -64,6 +64,7 @@ from . import simmer_config
 from . import simmer_email
 from . import simmer_engine
 from . import simmer_events
+from . import simmer_hours
 from . import simmer_ledger
 from . import simmer_overnight as overnight
 from . import simmer_overnight_catalyst as catalyst
@@ -75,7 +76,6 @@ from . import simmer_quotes
 from . import supabase_admin
 from .config import get_settings
 from .dealer_exposures import compute_dealer_exposures
-from .poller import _is_market_open, _seconds_until_open
 from .simmer_data_provider import as_provider, get_simmer_provider, trading_provider
 from .simmer_calendar import load_macro_calendar
 from .simmer_catalysts import fetch_recent_catalysts, sweep_current_filings
@@ -114,6 +114,10 @@ def _all_gaps_check(gaps: int, swept: int, market_open: bool, now_et: datetime |
 # ── Alert hysteresis + slow-loop cadence (module-level so tests can shrink) ──
 HYSTERESIS_MARGIN = 5.0        # re-arm requires score < threshold − this ...
 READY_DWELL_SEC = 900.0        # ... sustained for this long (dwell in cooling)
+CAPTURE_MIN = 10               # the day's IV row is taken this close to the close
+NO_TERM_STRUCTURE = "no_term_structure_degraded_to_calm"
+LLM_STOP_MIN = 15              # no overnight LLM pass starts later (its budget is 8 minutes)
+LAST_SWEEP_MIN = 2             # no sweep starts later than this: it would read past the close
 OUTCOME_INTERVAL_SEC = 1800.0  # paper-outcome sweep cadence
 IV_SPIKE_PERCENTILE = 80.0     # effective IVP at/above this counts as a spike
 CATALYST_LOOKBACK_DAYS = 30    # how far back tier-1 reads simmer_catalysts
@@ -163,6 +167,7 @@ class SimmerState:
         self.last_outcome_run_ts: float | None = None
         self.outcomes_recorded: int = 0
         self.last_iv_history_date: str | None = None
+        self.iv_written: set[tuple[str, str]] = set()   # (day, symbol) rows done today
         # Cross-sectional VRP bootstrap (docs/simmer_path_a_spec.md "cold start"): each
         # symbol's live IV/RV ratio, harvested from the previous sweep. iv_rv is
         # a per-(symbol,expiration) quantity known only AFTER analyze runs the
@@ -215,28 +220,15 @@ def _prev_close(quote: dict | None) -> float | None:
     return None
 
 
-def _is_capture_window(tz: ZoneInfo = _EASTERN, now: datetime | None = None) -> bool:
+def _is_capture_window(now: datetime | None = None) -> bool:
     """Is it the right moment to snapshot IV history for the day?
 
-    IV Rank is an END-OF-DAY quantity — ORATS/VolRadar snapshot the ~6 PM ET
-    close, not whenever a process happened to boot. So capture once per day but
-    ONLY at/after the close:
-
-      * a WEEKDAY at/after 16:00 ET → True (today's settle is in);
-      * a WEEKEND (or, by the same 16:00 rule, a holiday evening) → True: the
-        market is closed and Yahoo still returns the most recent COMPLETED
-        session's close (e.g. Friday's over the weekend), so a weekend/holiday
-        first-run still captures it;
-      * during market hours / a weekday morning before the close → False (wait).
-
-    The "only if no row yet for the latest completed session" clause is enforced
-    by `record_iv_history`'s existing once-per-day `state.last_iv_history_date`
-    guard, so this stays a pure clock predicate (testable with an injected
-    `now`)."""
-    et = now.astimezone(tz) if now is not None else datetime.now(tz)
-    if et.weekday() >= 5:               # Saturday/Sunday — capture Fri's close
-        return True
-    return et.hour >= 16                # weekday: only after the 16:00 ET close
+    IV Rank is an END-OF-DAY quantity, so it is taken once, from the session's last quotes:
+    in the last 10 minutes before the real close (half days included; the loop makes sure a
+    sweep lands there). Never after it: nothing is read from Tradier then (owner,
+    2026-12-25). Never on a closed day either: that only repeated the last session."""
+    left = simmer_hours.minutes_to_close(now)
+    return left is not None and 0 < left <= CAPTURE_MIN
 
 
 def _iso_date(v: Any) -> str | None:
@@ -365,8 +357,19 @@ async def roll_expired_watchlist(provider) -> int:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Market regime — once per sweep, index level
+# Market regime — once per open sweep, index level
 # ─────────────────────────────────────────────────────────────────────────────
+async def regime_now(provider) -> dict:
+    """For an on-demand analysis: the last sweep's regime. After a restart with the market
+    closed there is none yet, and an unknown one would switch the guards off: read it once."""
+    if state.regime is not None:
+        return state.regime
+    regime = await compute_regime(provider)
+    if NO_TERM_STRUCTURE not in (regime.get("data_quality") or []):
+        state.regime = regime                  # a "calm" that is only a failed read isn't kept
+    return regime
+
+
 async def compute_regime(tradier) -> dict:
     """VIX/VIX3M term structure via the existing Tradier client, mapped through
     `simmer_engine.market_regime`'s bands. SPY/QQQ quotes are fetched as index
@@ -397,7 +400,7 @@ async def compute_regime(tradier) -> dict:
     vix, vix3m = quotes.get("VIX"), quotes.get("VIX3M")
     ratio = (vix / vix3m) if (vix and vix3m and vix3m > 0) else None
     if ratio is None:
-        notes.append("no_term_structure_degraded_to_calm")
+        notes.append(NO_TERM_STRUCTURE)
         return {"state": "calm", "calm": True, "vix_ts": None,
                 "vix": vix, "vix3m": vix3m,
                 "spy": quotes.get("SPY"), "qqq": quotes.get("QQQ"),
@@ -730,10 +733,13 @@ def _persistable(row: dict) -> dict:
     return {k: v for k, v in row.items() if not str(k).startswith("_")}
 
 
-async def load_research(db, symbol: str, provider=None, force: bool = False) -> dict:
+async def load_research(db, symbol: str, provider=None, force: bool = False,
+                        market_data: bool = True) -> dict:
     """The single tier-1 accessor: cache read + per-group TTL refresh +
     mandatory invalidation, enforced in ONE place rather than at call sites.
-    `force` refreshes every group regardless of TTL (operator re-pull)."""
+    `force` refreshes every group regardless of TTL (operator re-pull).
+    `market_data=False` (market closed) leaves the daily group, which may need
+    price history from the provider, for the next open sweep."""
     symbol = symbol.upper()
     if db is None:
         return {"symbol": symbol}
@@ -754,8 +760,8 @@ async def load_research(db, symbol: str, provider=None, force: bool = False) -> 
     _pre_upgrade_row = (row.get("daily_at") is not None
                         and row.get("rv20_yz") is None
                         and row.get("iv_history_json") is None)
-    if invalidated or _pre_upgrade_row or _group_expired(
-            row, "daily_at", int(ttls.get("iv_rank", 86_400)), now):
+    if market_data and (invalidated or _pre_upgrade_row or _group_expired(
+            row, "daily_at", int(ttls.get("iv_rank", 86_400)), now)):
         updates.update(await _refresh_daily(db, symbol, row, provider))
     else:
         # Cache hit: rebuild the engine-facing transients from their persisted
@@ -771,7 +777,7 @@ async def load_research(db, symbol: str, provider=None, force: bool = False) -> 
             updates.update(hyd)
         except (ValueError, TypeError) as e:
             log.warning("research hydrate failed for %s: %s — refreshing", symbol, e)
-            updates.update(await _refresh_daily(db, symbol, row, provider))
+            updates.update(await _refresh_daily(db, symbol, row, provider if market_data else None))
     if updates:
         merged = {**row, **updates, "symbol": symbol}
         try:
@@ -2214,8 +2220,24 @@ async def process_off_hours_catalyst_events(results: dict[str, dict],
 # ─────────────────────────────────────────────────────────────────────────────
 # Daily IV-history job
 # ─────────────────────────────────────────────────────────────────────────────
-async def record_iv_history(db, results: dict[str, dict], provider=None) -> int:
-    """Once per day, at/after the close (`_is_capture_window`): append one
+async def _bar_so_far(provider, sym: str, day: str) -> dict | None:
+    """Today's daily bar from the stock quote (its open / high / low / last)."""
+    try:
+        q = await provider.quote(sym) or {}
+        o, h, l, c = (_num(q.get(k)) for k in ("open", "high", "low", "last"))
+        return {"date": day, "open": o, "high": h, "low": l, "close": c} if o and h and l and c else None
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:                                 # noqa: BLE001
+        if simmer_quotes.is_limit_error(e):
+            raise
+        log.warning("no quote for %s's bar today: %s", sym, e)
+        return None
+
+
+async def record_iv_history(db, results: dict[str, dict], provider=None,
+                            watched: Sequence[str] = ()) -> int:
+    """Once per day, just before the close (`_is_capture_window`): append one
     `simmer_iv_history` row per symbol — IV Rank is an end-of-day quantity.
 
     When the sweep's data provider supplies real daily OHLC (`daily_bars`,
@@ -2226,30 +2248,33 @@ async def record_iv_history(db, results: dict[str, dict], provider=None) -> int:
     NULL, `close_px` approximates with the sweep spot, `rv20_yz` NULL, and RV
     falls back to zero-mean close-to-close over the cached closes (the
     engine's `rv_agreement` cross-check simply has one estimator).
+    `watched` = every symbol that should get a row: while one is missing the day
+    isn't done, and the closing window's next sweep (a minute later) tries again.
     `atm_iv_xern` mirrors `atm_iv` until the earnings-hump removal ships with
     the Phase 3 calendar work."""
     if db is None:
         return 0
-    today = date.today().isoformat()
+    today = datetime.now(_EASTERN).date().isoformat()     # the session's date, not UTC's
     if state.last_iv_history_date == today:
         return 0
-    # IV Rank is an END-OF-DAY quantity: only snapshot at/after the close (or on
-    # a weekend/holiday off the last completed session), never mid-session — so
-    # an off-hours boot no longer freezes IV history at whatever time the process
-    # started. During market hours this returns without stamping the guard, so
-    # the capture still happens once the session closes.
+    # Outside the window this returns without stamping the guard, so the capture still
+    # happens when the session is about to end.
     if not _is_capture_window():
         return 0
     ann = int(simmer_config.vol()["annualization_days"])
     written = 0
     seen: set[str] = set()
-    held = False                       # Tradier's limit hit: finish on the next pass
+    state.iv_written = {k for k in state.iv_written if k[0] == today}
+    held = False                       # not everything is in yet: finish on the next pass
     for env in results.values():
         sym = str(env.get("symbol") or "").upper()
         if not sym or sym in seen:
             continue
         seen.add(sym)
+        if (today, sym) in state.iv_written:
+            continue
         m = env.get("metrics") or {}
+        complete = True
         try:
             bars: list[dict] = []
             if provider is not None:
@@ -2266,6 +2291,13 @@ async def record_iv_history(db, results: dict[str, dict], provider=None) -> int:
                                 "close-to-close fallback: %s",
                                 sym, getattr(provider, "provider_name", "?"), e)
                     bars = []
+            if bars and str(bars[-1].get("date") or today)[:10] < today:
+                # The daily history may not list the session that is still running.
+                now_bar = await _bar_so_far(provider, sym, today)
+                # Without it, yesterday's bar must not pass for today's: the spot-only row
+                # below stands until a later pass this window gets the bar.
+                bars = [*bars, now_bar] if now_bar else []
+                complete = bool(now_bar)
             if bars:
                 last_bar = bars[-1]
                 rv_yz = simmer_engine.yang_zhang_rv(bars[-21:], ann)
@@ -2301,11 +2333,16 @@ async def record_iv_history(db, results: dict[str, dict], provider=None) -> int:
                 **row,
             })
             written += 1
+            if complete:
+                state.iv_written.add((today, sym))
+            else:
+                held = True
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            held = True
             log.warning("iv-history append failed for %s: %s", sym, e)
-    if seen and not held:
+    if seen and not held and {str(s).upper() for s in watched} <= seen:
         state.last_iv_history_date = today
     return written
 
@@ -2554,10 +2591,14 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
         except Exception as e:
             log.warning("EDGAR sweep failed (continuing): %s", e)
 
+    # Closed market: nothing is read from the market-data provider (owner, 2026-12-25). The
+    # pass still picks up SEC filings and news, and serves every card as it was at the close.
+    live = state.market_open
     # Roll any expired pinned expirations forward FIRST, so the union below reads
     # the corrected list and the engine never runs on a dead date.
     try:
-        await roll_expired_watchlist(provider)
+        if live:
+            await roll_expired_watchlist(provider)
     except asyncio.CancelledError:
         raise
     except Exception as e:
@@ -2575,7 +2616,8 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
             return date.fromisoformat(str(exp)[:10]) < _today
         except ValueError:
             return False
-    pairs = [(s, e) for s, e in pairs if not _still_expired(e)]
+    if live:             # closed: an expired pin keeps its card and news until the open rolls it
+        pairs = [(s, e) for s, e in pairs if not _still_expired(e)]
     # Engine-level pause (DB-held `sweep.enabled`): freeze the regular sweep for
     # everyone. RQ tickers are not in `pairs` at all — overnight_loop owns them.
     if not simmer_config.sweep_enabled():
@@ -2584,15 +2626,16 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
     symbols = sorted({s for s, _ in pairs})
     state.watched_count = len(symbols)
 
-    regime = await compute_regime(provider)
-    state.regime = regime
+    if live:
+        state.regime = await compute_regime(provider)
+    regime = state.regime
 
     # Tier-1 pass, once per SYMBOL (both expirations of a ticker share it).
     # RQ tickers get this pass too (it is what feeds their news page), but nothing below.
     research_by_sym: dict[str, dict] = {}
     for sym in sorted(set(symbols) | await supabase_admin.rq_symbols_active()):
         try:
-            research_by_sym[sym] = await load_research(db, sym, provider)
+            research_by_sym[sym] = await load_research(db, sym, provider, market_data=live)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -2611,19 +2654,17 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
     for sym, exp in pairs:
         try:
             # Market-closed freeze: everything stays exactly as it was at the
-            # close. Only a (symbol, expiration) with NO stored readiness — a
-            # freshly ROLLED expiry or a newly ADDED name that would otherwise
-            # hang blank — is computed here (off last-session data), and it then
-            # freezes too. This stops a card flickering across the ready band on
-            # dead after-hours quotes and keeps the closed sweep from manufacturing
-            # phantom transitions. Reopens to live recompute at the next open.
-            if not state.market_open:
+            # close, so no card flickers across the ready band on dead after-hours
+            # quotes. A name with nothing stored (added while closed) gets its first
+            # reading at the next open. Reopens to live recompute at the next open.
+            if not live:
                 frozen = _frozen_readiness(db, sym, exp)
                 if frozen is not None:
                     fkey = _key(sym, frozen.get("expiration") or exp)
-                    results[fkey] = frozen
+                    if not _still_expired(frozen.get("expiration") or exp):   # shown, never published
+                        results[fkey] = frozen
                     state.latest_by_key.setdefault(fkey, frozen)
-                    continue
+                continue
             env = await analyze_symbol(
                 provider, db, sym, exp, regime=regime,
                 research=research_by_sym.get(sym), peer_vrp=peer_vrp,
@@ -2656,7 +2697,7 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
 
     # Daily IV-history append (first sweep of a session; idempotent per day).
     try:
-        await record_iv_history(db, results, provider)
+        await record_iv_history(db, results, provider, symbols)
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -2817,13 +2858,15 @@ def _seconds_until(now, hh: int, mm: int) -> float:
 # faked clock, independent of the live while-loop. Each is a pure function of the
 # ET `now` + the per-day flags. See tests/simmer/test_overnight_schedule.py.
 def _should_import(now, imported_today: bool) -> bool:
-    """07:00 pre-open import, weekdays, until 16:00. Capturing the baseline + RQ
+    """07:00 pre-open import, trading days, until the close. Capturing the baseline + RQ
     crowd early (quotes are the prior close pre-open) front-loads everything so the
     board is ready well before the open; the LLM is deferred to 09:25 separately.
     A late start (backend down, comes up after 07:00) still imports. `imported_today`
     is True once the FULL board has landed, so a partial capture keeps retrying."""
-    return (now.weekday() < 5 and not imported_today
-            and (now.hour, now.minute) >= (7, 0) and now.hour < 16)
+    return not imported_today and simmer_hours.before_close(now)
+
+
+CATALYST_FROM = time_of_day(9, 25)
 
 
 def _should_catalyst(now, rows_captured: bool, catalyst_done: bool) -> bool:
@@ -2832,10 +2875,9 @@ def _should_catalyst(now, rows_captured: bool, catalyst_done: bool) -> bool:
     overnight row has been captured. NOT capped at 10:30: a late start (backend up
     after 09:25, even mid-session) must still analyze directly rather than skip the
     day. run_catalyst is idempotent (skips analyzed names) and attempt-capped, and
-    the loop stops calling it once run_catalyst reports the board complete. Weekdays
-    only (defence-in-depth: it already depends on the weekday-gated import)."""
-    return (now.weekday() < 5 and rows_captured and not catalyst_done
-            and (now.hour, now.minute) >= (9, 25) and now.hour < 16)
+    the loop stops calling it once run_catalyst reports the board complete. Trading
+    days only (defence-in-depth: it already depends on the import's own gate)."""
+    return rows_captured and not catalyst_done and simmer_hours.before_close(now, CATALYST_FROM)
 
 
 def _new_day_reset_action(today_rows) -> tuple[bool, bool]:
@@ -2874,17 +2916,16 @@ def _reactive_lock(now) -> bool:
 
 
 def _captures_due(now, *, open_: bool, readings_done) -> list[str]:
-    """Which forward-test readings are due now (weekdays only): 10:00 needs the
-    market open; the 16:00 close reading fires on a 15:58–16:30 window so a 180s
-    sleep tick or a market-closed state can't miss it. 09:25 is handled in the
-    catalyst step, not here."""
-    if now.weekday() >= 5:
+    """Which forward-test readings are due now, market open only: 10:00, and the
+    closing one (label "16:00") in the last 5 minutes before the real close, when the
+    loop ticks every minute (two or more tries). 09:25 is handled in the catalyst step, not here."""
+    if not open_:
         return []
-    hm = (now.hour, now.minute)
     due = []
-    if open_ and hm >= (10, 0) and "10:00" not in readings_done:
+    if (now.hour, now.minute) >= (10, 0) and "10:00" not in readings_done:
         due.append("10:00")
-    if (15, 58) <= hm <= (16, 30) and "16:00" not in readings_done:
+    left = simmer_hours.minutes_to_close(now)
+    if left is not None and 0 < left <= 5 and "16:00" not in readings_done:
         due.append("16:00")
     return due
 
@@ -2895,16 +2936,16 @@ OPENING_READ = (9, 33)          # option data counts from here: 3 min for the ch
 def _opening_window(now) -> bool:
     """When a name's baseline may be read from live quotes: 09:33–10:30 ET. Later it would
     measure the gap play from the middle of the session."""
-    return now.weekday() < 5 and OPENING_READ <= (now.hour, now.minute) < (10, 30)
+    return simmer_hours.before_close(now) and OPENING_READ <= (now.hour, now.minute) < (10, 30)
 
 
 def _overnight_sleep(now, open_: bool, import_pending: bool = False) -> float:
-    """Loop cadence: 60s in the first 30 min and from 15:45 (so a tick lands in the
-    16:00 window), else 180s while open; pre-07:00 wake near the 07:00 import; 120s
-    across 16:00–16:30 to catch the close reading; otherwise 600s.
+    """Loop cadence: 60s in the first 30 min and the last 15 (so ticks land in the
+    closing window), else 180s while open; pre-07:00 wake near the 07:00 import;
+    otherwise 600s, when nothing is read.
 
     `import_pending` (the full board hasn't landed yet though we're in the
-    07:00–16:00 window) forces a brisk 60s retry — so an at-open empty-chain that
+    07:00–close window) forces a brisk 60s retry — so an at-open empty-chain that
     left some movers uncaptured is retried promptly, not stranded behind a 600s
     sleep."""
     if import_pending:
@@ -2914,15 +2955,14 @@ def _overnight_sleep(now, open_: bool, import_pending: bool = False) -> float:
         if hm < OPENING_READ:
             return min(60.0, _seconds_until(now, *OPENING_READ))
         mins_since_open = (now.hour - 9) * 60 + (now.minute - 30)
-        near_close = hm >= (15, 45)
+        left = simmer_hours.minutes_to_close(now)
+        near_close = left is not None and left <= 15
         return 60.0 if (0 <= mins_since_open < 30 or near_close) else 180.0
     if hm < (7, 0):
         return min(_seconds_until(now, 7, 0), 600.0)
-    if now.weekday() < 5 and (7, 0) <= hm < (9, 30):
+    if hm < (9, 30) and simmer_hours.before_close(now):
         # pre-market: re-fetch the RQ board every ~5 min, and be awake for the opening read
         return min(300.0, _seconds_until(now, *OPENING_READ))
-    if (16, 0) <= hm <= (16, 30):
-        return 120.0
     return 600.0
 
 
@@ -2971,6 +3011,7 @@ async def _overnight_ticks(provider, tz_name: str) -> None:
             if not simmer_config.setup_loaded():
                 await asyncio.sleep(30.0)
                 continue
+            await simmer_hours.load(getattr(provider, "_tradier", None))
             now = datetime.now(tz)
             today = now.date().isoformat()
             if readings_day != today:        # new session → reset the per-day reading flags
@@ -2980,9 +3021,8 @@ async def _overnight_ticks(provider, tz_name: str) -> None:
             # flag so neither _should_import nor the pre-market refresh re-runs run_import,
             # and prune never fires against RQ's now-live API). A genuine late start with
             # NO rows yet falls through and still imports once to seed the snapshot.
-            if imported_date != today and now.weekday() < 5:
-                _open_now, _ = _is_market_open(tz_name)
-                if _open_now:
+            if imported_date != today:
+                if simmer_hours.status(now)[0]:
                     try:
                         if await supabase_admin.list_simmer_overnight(today):
                             imported_date = today
@@ -3055,8 +3095,8 @@ async def _overnight_ticks(provider, tz_name: str) -> None:
             # current (run_import adds new movers and refreshes gap/dir/crowd on captured
             # ones; the frozen baseline is untouched). After the open the overnight refresh
             # reads the live market directly, so this stops. Supersedes the old 09:20 pass.
-            if (imported_date == today and now.weekday() < 5
-                    and (7, 0) <= (now.hour, now.minute) < (9, 30)
+            if (imported_date == today and simmer_hours.before_close(now)
+                    and (now.hour, now.minute) < (9, 30)
                     and time.monotonic() >= premarket_refresh_at):
                 try:
                     res = await overnight.run_import(provider)
@@ -3071,7 +3111,7 @@ async def _overnight_ticks(provider, tz_name: str) -> None:
             # stay unset and strand the catalyst. While still in the catalyst window
             # and nothing is confirmed captured yet, probe the DB once.
             if (captured_date != today and catalyst_date != today
-                    and now.weekday() < 5 and (9, 25) <= (now.hour, now.minute) and now.hour < 16):
+                    and simmer_hours.before_close(now, CATALYST_FROM)):
                 try:
                     if await supabase_admin.list_simmer_overnight(today):
                         captured_date = today
@@ -3079,7 +3119,11 @@ async def _overnight_ticks(provider, tz_name: str) -> None:
                     log.exception("overnight capture-state probe failed")
             # Catalyst analyzer: once ≥1 row has landed, until 10:30. Gated by
             # overnight_llm.enabled inside run_catalyst; never affects the verdict.
-            if _should_catalyst(now, captured_date == today, catalyst_date == today):
+            # An LLM pass may take minutes: none starts so late that it could hold up the exits
+            # and the closing reading.
+            left = simmer_hours.minutes_to_close(now)
+            llm_ok = left is not None and left > LLM_STOP_MIN
+            if llm_ok and _should_catalyst(now, captured_date == today, catalyst_date == today):
                 try:
                     cres = await catalyst.run_catalyst(today)
                     if cres.get("enabled"):
@@ -3097,7 +3141,7 @@ async def _overnight_ticks(provider, tz_name: str) -> None:
             # The catalyst is NOT closed here — it stops on its own `complete` signal.
             if _import_window_closed(now):
                 imported_date = today
-            open_, _ = _is_market_open(tz_name)
+            open_, _ = simmer_hours.status()
             if open_:
                 # Market direction readings (Matrix label changes, RQ breadth every 5 min)
                 # — recorded, and settled for users whose market bias is on Auto.
@@ -3124,7 +3168,9 @@ async def _overnight_ticks(provider, tz_name: str) -> None:
                                                         reactive_lock=_reactive_lock(now))
                         # Phase B: re-call the LLM on a genuine intraday reversal against
                         # the 09:25 read (no-op unless overnight_llm.recall_enabled).
-                        await catalyst.run_recall(today)
+                        left = simmer_hours.minutes_to_close()
+                        if left is not None and left > LLM_STOP_MIN:
+                            await catalyst.run_recall(today)
                 except Exception:
                     log.exception("overnight combiner refresh / recall failed")
                 # Alert on a new ≥70 call and on every confirmed change after it. On its own,
@@ -3135,20 +3181,23 @@ async def _overnight_ticks(provider, tz_name: str) -> None:
                 except Exception:
                     log.exception("overnight alerts failed")
             # Paper account: trade the same calls the alerts just reported, and buy every
-            # position back from 15:55 (the 16:00–16:30 ticks pick up a close that failed).
-            if open_ or (now.weekday() < 5 and (16, 0) <= (now.hour, now.minute) < (16, 30)):
+            # position back in the last 5 minutes (one tick a minute, so a close that failed is
+            # tried again). Nothing after the close: there are no prices to trade on.
+            if open_:
                 await _trade_pass(provider, today, tz, open_)
             # Forward-test readings (read-only), gated on the analyzer being enabled so
             # nothing is written / no quote reads on days it's off. Which labels are due
             # is pure timing (see _captures_due); capture_reading is idempotent per label.
             if simmer_config.overnight_llm().get("enabled"):
-                for label in _captures_due(now, open_=open_, readings_done=readings_done):
+                # by the clock now, not the tick's start: the passes above can take minutes
+                for label in _captures_due(datetime.now(tz), open_=simmer_hours.status()[0],
+                                           readings_done=readings_done):
                     try:
                         await catalyst.capture_reading(provider, label, today)
                         readings_done.add(label)
                     except Exception:
                         log.exception("overnight reading %s failed", label)
-            # NOTE: no 16:00 reset. After the close the RQ items STAY on the list
+            # NOTE: no reset at the close. After the close the RQ items STAY on the list
             # (market closed → refresh_analysis / catalyst don't run, so nothing is
             # analyzed), and the day's first import next morning clears them (above).
             await asyncio.sleep(_overnight_sleep(
@@ -3160,9 +3209,23 @@ async def _overnight_ticks(provider, tz_name: str) -> None:
             await asyncio.sleep(30.0)
 
 
+def _open_sleep(interval: float, now: datetime | None = None) -> float:
+    """Until the next sweep while the market is open. One always lands in the closing window
+    (the day's IV row; every minute until it is written), none starts in the last
+    LAST_SWEEP_MIN minutes, and the loop is awake at the close to stop."""
+    left = simmer_hours.minutes_to_close(now)
+    if left is None or left <= 0:
+        return 1.0
+    if left > CAPTURE_MIN:
+        return min(interval, (left - CAPTURE_MIN) * 60.0 + 1.0)
+    done = state.last_iv_history_date == datetime.now(_EASTERN).date().isoformat()
+    wait = interval if done else min(interval, 60.0)
+    return wait if left - wait / 60.0 > LAST_SWEEP_MIN else left * 60.0 + 1.0
+
+
 async def simmer_loop(tradier_client, db, settings) -> None:
     """Started by main.py lifespan as `edgelane.simmer_loop`, alongside
-    poll_task and eval_task. Market-hours gated via poller._is_market_open;
+    poll_task and eval_task. Hours come from Tradier's calendar (simmer_hours);
     honours the same poll-when-closed policy the poller resolves upstream."""
     state.is_running = True
     try:
@@ -3195,10 +3258,8 @@ async def simmer_loop(tradier_client, db, settings) -> None:
     # config default. Re-read each cycle below — a restart applies it on the
     # first pass, and a later change applies on the next sweep, no restart.
     interval = await _resolve_sweep_seconds()
-    # Simmer is a MULTI-DAY premium tool on Yahoo data (no Tradier quota to
-    # protect), so unlike the intraday 0DTE poller it ALSO sweeps off-hours —
-    # from the last session's closing chain, which is the correct basis for a
-    # spread you would open next session. Off-hours it just sweeps slowly.
+    # Off-hours the sweep is a slow pass over SEC filings and news only: it reads no
+    # market data (see `sweep`), and every card stays as it was at the close.
     closed_interval = max(300, int(simmer_config.cadence().get(
         "closed_sweep_seconds", 3600)))
     edgar = None
@@ -3230,20 +3291,18 @@ async def simmer_loop(tradier_client, db, settings) -> None:
                     log.warning("simmer setup not loaded yet — skipping sweep")
                     await asyncio.sleep(10.0)
                     continue
-                open_, reason = _is_market_open(tz_name)
+                await simmer_hours.load(tradier_client)
+                open_, reason = simmer_hours.status()
                 state.market_open = open_
                 state.market_reason = reason
                 now_et = datetime.now(_EASTERN)
                 if open_ and (now_et.hour, now_et.minute) < OPENING_READ:
                     await asyncio.sleep(_seconds_until(now_et, *OPENING_READ))   # chains re-quote first
-                # Sweep in BOTH states — closed just uses last-session data and
-                # a slower cadence. A user who adds a ticker on a weekend still
-                # gets a readiness card (stamped last-session), instead of an
-                # indefinite "pending".
                 await sweep(provider, db, edgar=edgar)
                 now = time.time()
-                if state.last_outcome_run_ts is None \
-                        or now - state.last_outcome_run_ts >= OUTCOME_INTERVAL_SEC:
+                # Grading reads quotes and price history: only in the session.
+                if state.market_open and (state.last_outcome_run_ts is None
+                        or now - state.last_outcome_run_ts >= OUTCOME_INTERVAL_SEC):
                     try:
                         n = await evaluate_paper_outcomes(provider, db)
                         if n:
@@ -3257,15 +3316,14 @@ async def simmer_loop(tradier_client, db, settings) -> None:
                 # on the next sweep without a restart (falls back to config).
                 interval = await _resolve_sweep_seconds()
                 if state.market_open:
-                    await asyncio.sleep(interval)
+                    await asyncio.sleep(_open_sleep(float(interval)))
                 else:
                     # Closed: sleep EXACTLY until the next open (capped at the
-                    # closed cadence, so a long weekend still gets periodic
-                    # last-session sweeps). One timed sleep, no polling — the last
-                    # pre-open sweep already knows when the bell is, so the first
-                    # live sweep fires at 09:30 ET + the wait above, instead of up to
-                    # a full closed_interval late.
-                    wait = min(float(closed_interval), _seconds_until_open(tz_name) + 1.0)
+                    # closed cadence, so filings are still picked up over a long
+                    # weekend). One timed sleep, no polling, so the first live sweep
+                    # fires at the open + the wait above, not up to a full
+                    # closed_interval late.
+                    wait = min(float(closed_interval), simmer_hours.seconds_until_open() + 1.0)
                     await asyncio.sleep(max(1.0, wait))
             except asyncio.CancelledError:
                 raise

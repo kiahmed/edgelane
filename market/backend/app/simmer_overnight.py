@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo
 
-from . import simmer_config, simmer_premium_tracker as pt, simmer_quotes, simmer_relativeqs, supabase_admin
+from . import simmer_config, simmer_hours, simmer_premium_tracker as pt, simmer_quotes, simmer_relativeqs, supabase_admin
 from . import simmer_overnight_combiner as combiner
 
 log = logging.getLogger("edgelane.simmer.overnight")
@@ -45,16 +45,13 @@ async def log_call(row: dict) -> bool:
 
 def display_session(now: Optional[datetime] = None) -> str:
     """The session whose RQ roster is on the watchlist right now. The roster is cleared
-    by the next weekday's 07:00 ET import, so overnight and over a weekend the cards keep
+    by the next trading day's 07:00 ET import, so overnight, weekends and holidays the cards keep
     showing the last session's final call rather than going blank."""
     now = now or datetime.now(_ET)
     day = now.date()
-    if now.weekday() < 5 and now.hour >= 7:
+    if simmer_hours.session(day) is not None and now.hour >= 7:
         return day.isoformat()
-    day -= timedelta(days=1)
-    while day.weekday() >= 5:
-        day -= timedelta(days=1)
-    return day.isoformat()
+    return simmer_hours.last_session_day(day).isoformat()
 
 
 def eligible_movers(movers: list[dict], min_gap: float = MIN_GAP) -> list[dict]:
@@ -301,12 +298,11 @@ async def owner_check(rows: list[dict]) -> Callable[[dict], bool]:
     for this pass: better one tick unwatched than two engines contradicting each other."""
     if not any(supabase_admin.has_rq_overlay(r) for r in rows):
         return lambda r: False                 # nothing tagged → no roster read needed
-    from .poller import _is_market_open
     now = datetime.now(_ET)
     roster = await supabase_admin.list_simmer_overnight(display_session(now))
     if roster is None:
         return supabase_admin.has_rq_overlay
-    open_, _ = _is_market_open(str(_ET))
+    open_, _ = simmer_hours.status(now)
     served = {str(r.get("symbol") or "").upper() for r in roster if can_serve(r, now, open_)}
     return lambda r: (supabase_admin.has_rq_overlay(r)
                       and str(r.get("symbol") or "").strip().upper() in served)

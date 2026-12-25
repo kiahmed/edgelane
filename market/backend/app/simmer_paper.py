@@ -25,10 +25,12 @@ from __future__ import annotations
 
 import logging
 from zoneinfo import ZoneInfo
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 
+from . import poller
 from . import simmer_config
+from . import simmer_hours
 from . import simmer_overnight_combiner as combiner
 from . import simmer_premium_tracker as pt
 from . import supabase_admin
@@ -48,8 +50,8 @@ SINGLE = ("buy_call", "buy_put")
 ORIGINS = ("rq", "watchlist")
 EXIT_REASONS = ("exit", "flip", "close", "stop", "target", "expired")
 VARIANTS = ("base", "bias")
+OPTIONS_FROM_MIN = 9 * 60 + 33         # option prices count from 09:33 ET (spec §C3b)
 SHADOW_WINDOW_SEC = 900                # a debit shadow not priced within 15 min of its credit is skipped
-_closes: dict[str, tuple[int, int]] = {}
 
 
 def _tradier(provider):
@@ -57,25 +59,13 @@ def _tradier(provider):
 
 
 async def session_close(provider, day: str) -> tuple[int, int]:
-    """Today's real closing time (ET) from Tradier's market calendar: 16:00 normally, 13:00
+    """`day`'s real closing time (ET) from Tradier's market calendar: 16:00 normally, 13:00
     on a half day, (0, 0) on a holiday. 16:00 when the calendar can't be read."""
-    if day in _closes:
-        return _closes[day]
-    close = (16, 0)
-    tc = _tradier(provider)
-    try:
-        if tc is not None:
-            cal = await tc.market_calendar(int(day[5:7]), int(day[:4]))
-            days = (((cal or {}).get("calendar") or {}).get("days") or {}).get("day") or []
-            for d in days if isinstance(days, list) else [days]:
-                if d.get("date") == day:
-                    end = ((d.get("open") or {}).get("end") or "") if d.get("status") == "open" else "00:00"
-                    if end:
-                        close = (int(end[:2]), int(end[3:5]))
-                    _closes[day] = close
-    except Exception as e:                                 # noqa: BLE001
-        log.warning("[paper] market calendar read failed: %s", e)
-    return close
+    d = date.fromisoformat(day)
+    if not simmer_hours._known(d):
+        await poller.matrix_session(_tradier(provider), d)
+    s = simmer_hours.session(d)
+    return (s[1].hour, s[1].minute) if s else (0, 0)
 
 
 async def close_on(provider, sym: str, day: str) -> float | None:
@@ -370,11 +360,13 @@ def _last_biases(session: str) -> dict:
     return _biases_seen["biases"] if _biases_seen["session"] == session else {}
 
 
-async def wind_down_others(provider, session: str, closing: bool, after_close: bool) -> int:
+async def wind_down_others(provider, session: str, closing: bool, after_close: bool,
+                           early: bool = False) -> int:
     """Path A2's watchlist paper trades open and close through
     open_trade/close_trade; this is their backstop, same rule as RQ: an expired one settles
     at its expiry day's close, and every one still open is closed at 15:55 (live closes its
-    copy then too). Returns trades closed."""
+    copy then too). `early`: the options haven't settled after the open yet. Returns trades
+    closed."""
     expired_only = not closing
     trades = await select_all(
         "simmer_paper_trades", "*",
@@ -394,8 +386,8 @@ async def wind_down_others(provider, session: str, closing: bool, after_close: b
                                                   q={"bid": v, "ask": v}):      # settled: no gap
                     done += 1
                 continue
-            if expired_only:
-                continue
+            if expired_only and (early or str(t.get("session_date") or session)[:10] >= session):
+                continue                       # (one left from an earlier session closes now)
             if (sym, exp_day) not in chains:
                 chains[(sym, exp_day)] = await provider.live_chain(sym, exp_day) or []
             if sym not in spots:
@@ -424,7 +416,8 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
     minute = now_et.hour * 60 + now_et.minute
     after_close = minute >= ch * 60 + cm
     closing = minute >= ch * 60 + cm - CLOSE_BEFORE_MIN
-    others = await wind_down_others(provider, session, closing, after_close)
+    early = minute < OPTIONS_FROM_MIN
+    others = await wind_down_others(provider, session, closing, after_close, early)
     accounts = await select_all("simmer_paper_accounts", "user_id,paper_enabled", {}, "user_id.asc")
     trades = await select_all(
         "simmer_paper_trades", "*",
@@ -501,7 +494,10 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
                     continue
                 t = credit.get(k)
                 is_open = bool(t and t["status"] == "open")
-                if is_open and str(t["expiration"]) < session:   # expired: settle it now
+                # expired: settle it now. Left from an earlier session (its close had no quote):
+                # close it at the first live quote, not at this session's end
+                if is_open and (str(t["expiration"]) < session
+                                or str(t.get("session_date") or session)[:10] < session):
                     todo.setdefault(sym, []).append(("close", k, t, "close"))
                     continue
                 if closing or sym not in rows or ((uid, sym) not in owners and not is_open):
@@ -532,10 +528,17 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
                         c.get("entry_at"), datetime.now(timezone.utc)) <= SHADOW_WINDOW_SEC
                     and (k[2] != "bias" or bias_ok))
 
+    def stray(d: dict, c: dict | None, c_open: str | None) -> bool:
+        """A debit that isn't the twin of the credit open now (a leftover from an earlier
+        session never becomes today's twin)."""
+        return (d["structure"] != TWIN.get(c_open)
+                or str(d.get("session_date") or session)[:10] != str(c.get("session_date") or session)[:10]
+                or str(d["expiration"])[:10] != str(c["expiration"])[:10])
+
     for k in keys:                       # a debit shadow out of step with its credit → fix it
         c, d = credit.get(k), debit.get(k)
         c_open = c["structure"] if c and c["status"] == "open" else None
-        if (d and d["structure"] != TWIN.get(c_open)) or shadow_due(k):
+        if (d and stray(d, c, c_open)) or shadow_due(k):
             todo.setdefault(k[1], [])
     if not todo:
         return others
@@ -579,6 +582,8 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
                 px = await close_on(provider, sym, exp_day)
                 v = intrinsic(t, px) if px else None
                 return v, {"bid": v, "ask": v}
+            if early:                                      # opening quotes price nothing
+                return None, None
             at = (await chain_for(exp_day), t["structure"],
                   float(t["short_strike"]), float(t["long_strike"]))
             v, q = mark(*at), quote(*at)
@@ -634,7 +639,7 @@ async def run(provider, session: str, now_et: datetime, open_: bool) -> int:
             c, d = credit.get(k), debit.get(k)
             c_open = c["structure"] if c and c["status"] == "open" else None
             want = TWIN.get(c_open) if c_open else None
-            if d and d["structure"] != want:
+            if d and stray(d, c, c_open):
                 px, q = await value(d)
                 if px is None:
                     continue

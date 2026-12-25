@@ -22,7 +22,7 @@ async def _union(pairs):
 
 
 # ── Sweep resilience ────────────────────────────────────────────────────────
-async def test_one_bad_symbol_does_not_kill_the_sweep(fresh_db, monkeypatch):
+async def test_one_bad_symbol_does_not_kill_the_sweep(fresh_db, monkeypatch, market_open):
     client = FakeSimmerTradier(fail_symbols={"BAD"})
     monkeypatch.setattr(sw, "watchlist_union",
                         lambda: _union([("NVDA", None), ("BAD", None), ("AMD", None)]))
@@ -39,7 +39,7 @@ async def test_one_bad_symbol_does_not_kill_the_sweep(fresh_db, monkeypatch):
     assert sw.state.sweep_count == 1
 
 
-async def test_sweep_persists_readiness_rows(fresh_db, monkeypatch):
+async def test_sweep_persists_readiness_rows(fresh_db, monkeypatch, market_open):
     client = FakeSimmerTradier()
     monkeypatch.setattr(sw, "watchlist_union", lambda: _union([("NVDA", None)]))
     await sw.sweep(client, fresh_db)
@@ -115,10 +115,10 @@ def test_frozen_readiness_age_checks_db_ts_row(monkeypatch):
     assert served is not None and served["decision"] == "watch"      # ts fresh → served
 
 
-async def test_closed_sweep_recomputes_stale_frozen(fresh_db, monkeypatch):
+async def test_closed_sweep_never_serves_a_stale_verdict(fresh_db, monkeypatch):
     """The NVDA bug: a stored readiness older than freeze_max_age_hours must NOT
-    be served frozen — the sweep recomputes it (off the last chain) instead of
-    resurrecting a weeks-old verdict."""
+    be served frozen. With the market closed nothing is read to replace it either: the
+    next open sweep does that."""
     stale = readiness_env(score=53.7)
     stale.update(symbol="NVDA", expiration=EXP, decision="watch",
                  computed_at=(datetime.now(timezone.utc) - timedelta(days=29)).isoformat())
@@ -135,8 +135,7 @@ async def test_closed_sweep_recomputes_stale_frozen(fresh_db, monkeypatch):
     monkeypatch.setattr(sw, "process_alerts", lambda *a, **k: None)
     results = await sw.sweep(FakeSimmerTradier(), fresh_db)
 
-    assert called["n"] == 1                                   # recomputed, not frozen
-    assert results[f"NVDA|{EXP}"]["decision"] == "vetoed"     # fresh verdict, not the stale watch
+    assert called["n"] == 0 and results == {}
 
 
 def test_seconds_until_open_computes_next_bell():
@@ -164,13 +163,13 @@ def test_seconds_until_open_computes_next_bell():
     assert dst == 63.5 * 3600
 
 
-async def test_closed_sweep_computes_novel_ticker_once(fresh_db, monkeypatch):
-    """Market CLOSED but a ROLLED/ADDED ticker has no stored readiness → it is
-    computed once (persisted) so it doesn't hang blank."""
+async def test_closed_sweep_leaves_a_novel_ticker_for_the_open(fresh_db, monkeypatch):
+    """Market CLOSED and nothing stored for the ticker → no market data is read; the next
+    open sweep gives it its first reading."""
     sw.state.market_open = False
     monkeypatch.setattr(sw, "watchlist_union", lambda: _union([("NVDA", None)]))
-    await sw.sweep(FakeSimmerTradier(), fresh_db)
-    assert fresh_db.latest_simmer_readiness("NVDA", EXP) is not None   # computed once
+    assert await sw.sweep(FakeSimmerTradier(), fresh_db) == {}
+    assert fresh_db.latest_simmer_readiness("NVDA", EXP) is None
 
 
 # ── Tier-1 cache TTLs ───────────────────────────────────────────────────────
@@ -396,18 +395,6 @@ from zoneinfo import ZoneInfo as _ZI
 _ET = _ZI("America/New_York")
 
 
-def test_capture_window_weekday_only_after_the_close():
-    # Monday 2026-08-17
-    assert sw._is_capture_window(now=_dt(2026, 8, 17, 16, 5, tzinfo=_ET)) is True
-    assert sw._is_capture_window(now=_dt(2026, 8, 17, 10, 0, tzinfo=_ET)) is False
-    assert sw._is_capture_window(now=_dt(2026, 8, 17, 8, 0, tzinfo=_ET)) is False
-
-
-def test_capture_window_weekend_captures_last_session():
-    assert sw._is_capture_window(now=_dt(2026, 8, 15, 11, 0, tzinfo=_ET)) is True  # Sat
-    assert sw._is_capture_window(now=_dt(2026, 8, 16, 20, 0, tzinfo=_ET)) is True  # Sun
-
-
 async def test_record_iv_history_skips_mid_session(fresh_db, monkeypatch):
     monkeypatch.setattr(sw, "_is_capture_window", lambda *a, **k: False)
     results = {f"NVDA|{EXP}": readiness_env("NVDA")}
@@ -418,7 +405,7 @@ async def test_record_iv_history_skips_mid_session(fresh_db, monkeypatch):
     assert fresh_db.fetch_simmer_iv_history("NVDA", 5) == []
 
 
-async def test_record_iv_history_captures_after_close(fresh_db, monkeypatch):
+async def test_record_iv_history_captures_in_the_window(fresh_db, monkeypatch):
     monkeypatch.setattr(sw, "_is_capture_window", lambda *a, **k: True)
     results = {f"NVDA|{EXP}": readiness_env("NVDA")}
     n = await sw.record_iv_history(fresh_db, results)

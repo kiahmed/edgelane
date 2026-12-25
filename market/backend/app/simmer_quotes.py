@@ -25,10 +25,11 @@ import logging
 import time
 from collections import Counter, deque
 from contextvars import ContextVar
-from datetime import datetime
+from datetime import datetime, time as dtime
 from typing import Any, Awaitable, Callable, Iterable, Optional
 from zoneinfo import ZoneInfo
 
+from . import simmer_hours
 from .tradier_client import TradierRateLimitError
 
 log = logging.getLogger("edgelane.simmer.quotes")
@@ -39,7 +40,7 @@ MAX_AGE = {"quote": 5.0, "chain": 10.0, "bars": 30.0, "expirations": 600.0,
            "calendar": 3600.0, "other": 30.0}
 REFRESH = {"bars": 60.0, "chain": 180.0}      # background refresh of what is being read
 WANTED_FOR = 900.0                            # refreshed until nobody has read it for this long
-HOURS = {"bars": ((4, 0), (20, 0)), "chain": ((9, 33), (16, 0))}       # ET, weekdays
+REFRESH_FROM = {"bars": dtime(4, 0), "chain": dtime(9, 33)}    # ET, trading days, until the close
 PER_MIN, CAP_RANGE = 60.0, (10.0, 110.0)      # Simmer's share of the key's 120 a minute
 LIST_EVERY = 60.0
 BACKOFF, BACKOFF_MAX = 30.0, 60.0
@@ -296,8 +297,7 @@ class QuoteWatcher:
                 self._wanted.pop(key, None)
                 continue
             kind, sym = key[0], key[1]
-            start, end = HOURS[kind]
-            if sym not in self.tickers or now.weekday() >= 5 or not start <= (now.hour, now.minute) < end:
+            if sym not in self.tickers or not simmer_hours.before_close(now, REFRESH_FROM[kind]):
                 continue
             if self._clock() - max(self._data.get(key, (-1e18,))[0],
                                    self._tried.get(key, -1e18)) < REFRESH[kind]:
@@ -332,6 +332,8 @@ class QuoteWatcher:
                     if got is not None:                # a failed read keeps the last list
                         self.tickers = got
                     self._prune()
+                    # Whichever path is on, everyone's market hours come from this read.
+                    await simmer_hours.load(self, self._now())
                 if may_act():                          # a standby process doesn't poll
                     await self.refresh_wanted()
             except Exception:                          # noqa: BLE001
@@ -345,6 +347,7 @@ class QuoteWatcher:
         bad = now - self._bad_since if self._bad_since is not None \
             and now - self._bad_at <= FAILING_AFTER else 0.0
         return {"ok": bad < FAILING_AFTER, "failing_for_sec": round(bad), "tickers": len(self.tickers),
+                "market": simmer_hours.status(self._now())[1],
                 "calls_last_min": len(self._calls), "cap_per_min": round(self._cap()),
                 "by_kind": dict(Counter(k for _, k, _ in self._calls)),
                 "by_priority": dict(Counter(p for _, _, p in self._calls)),
