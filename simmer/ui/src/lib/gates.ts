@@ -79,7 +79,7 @@ const GATES: GateDef[] = [
 	},
 	{
 		key: 'iv_floor',
-		label: 'IV percentile floor',
+		label: 'IV rank floor (vs watch list)',
 		locked: false,
 		match: ['iv_percentile_floor', 'volatility_history_unavailable'],
 		unknown: ['volatility_history_unavailable']

@@ -311,7 +311,7 @@ VOL: dict[str, Any] = {
     "iv_history_days":      252,   # IV percentile lookback
     "iv_rank_window_days":  252,   # 52 weeks
     "min_history_days":     120,   # below this, IVR/IVP are PROVISIONAL, not silent
-    "cross_sectional_blend": 0.50, # blend weight of cross-sectional VRP pct vs IVP
+    "cross_sectional_blend": 0.50, # UNUSED since 2026-12-25 (the cross-section is the gate; no blend)
     "risk_free_rate":       0.0,   # r — the engine is rate-agnostic by default
     "dividend_yield":       0.0,   # q
     "ev_integration_step":  0.01,  # $0.01 payoff integration increments

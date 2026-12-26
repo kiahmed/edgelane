@@ -659,7 +659,49 @@ def test_data_quality_degrades_with_missing_history():
     out = se.evaluate_readiness(thin)
     assert out["data_quality"]["iv_history"] < full["data_quality"]["iv_history"]
     assert out["confidence"] < full["confidence"]
-    assert "iv_rank_provisional_short_history" in out["avoid_if"]
+    # the watchlist ranking is in use: the history's length says nothing about the gate
+    assert "iv_rank_provisional_short_history" not in out["avoid_if"]
+    # the short history is "provisional" only while it stands in for the ranking
+    alone = clean_inputs()
+    alone["research"]["iv_history_days"] = 40
+    assert "iv_rank_provisional_short_history" in se.evaluate_readiness(alone)["avoid_if"]
+
+
+def test_the_iv_floor_gate_is_the_watchlist_ranking_never_the_past_year():
+    """Owner, 2026-12-25: the ticker's own past year is not blended in, however much
+    history there is. The saved percentile only stands in when there is no ranking."""
+    peers = [1.0, 1.1, 1.2, 1.25, 1.4]            # this ticker's IV/RV 1.352 beats 4 of 5
+    for days in (0, 40, 120, 252, 400):
+        inp = clean_inputs()
+        inp["research"]["iv_percentile"] = 5.0    # its own past year says "cheap" …
+        inp["research"]["iv_history_days"] = days
+        inp["research"]["peer_vrp_ratios"] = peers
+        out = se.evaluate_readiness(inp)
+        m = out["metrics"]
+        assert m["iv_percentile_cross_sectional"] == 80.0
+        assert m["iv_percentile_effective"] == 80.0          # … and is not read
+        assert "iv_percentile_floor" not in out["veto_reasons"]
+        assert m["iv_rank_provisional"] is False
+        assert out["data_quality"]["iv_history"] == 0.35     # does not grow with history
+    # ranked low against the watchlist: vetoed, whatever its own past year says
+    low = clean_inputs()
+    low["research"]["iv_percentile"] = 95.0
+    low["research"]["peer_vrp_ratios"] = [1.4, 1.5, 1.6, 1.7, 1.8]
+    out = se.evaluate_readiness(low)
+    assert out["metrics"]["iv_percentile_effective"] == 0.0
+    assert "iv_percentile_floor" in out["veto_reasons"]
+    # no ranking yet (the first sweep after a start): the saved percentile stands in
+    first = clean_inputs()
+    out = se.evaluate_readiness(first)
+    assert out["metrics"]["iv_percentile_cross_sectional"] is None
+    assert out["metrics"]["iv_percentile_effective"] == 62.0
+    assert out["data_quality"]["iv_history"] == 1.0
+    none = clean_inputs()
+    none["research"].pop("iv_percentile")
+    none["research"]["iv_history_days"] = 0
+    out = se.evaluate_readiness(none)
+    assert out["metrics"]["iv_percentile_effective"] is None
+    assert "volatility_history_unavailable" in out["veto_reasons"]
 
 
 # ═══════════════════════════════════════════════════════════════════════════

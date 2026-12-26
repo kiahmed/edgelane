@@ -46,7 +46,7 @@
 				and macro catalyst lockouts (CPI / FOMC prints).
 			</li>
 			<li>
-				<strong>4 tunable knobs.</strong> DTE window (7–45), IV percentile floor (≥ 40th),
+				<strong>4 tunable knobs.</strong> DTE window (7–45), IV rank floor (≥ 40th of the watch list),
 				volatility risk premium (IV/RV ≥ 1.15), and the short-delta sweet spot (0.20–0.35 Δ).
 			</li>
 			<li>

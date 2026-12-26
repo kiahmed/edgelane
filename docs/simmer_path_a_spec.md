@@ -5513,3 +5513,36 @@ safe direction.
 
 Health: `x_checks` gains `switched_off` and `recheck_due`. Tests:
 `tests/path_a/listen/test_x_recheck.py`.
+
+### 18.26 Readiness: the IV floor is the watch-list ranking; the past year is not used (owner, 2026-12-25)
+
+**The gate.** `iv_percentile_floor` (default 40) vetoes a candidate whose options are not
+rich enough. It read `iv_percentile_effective`, which was built two ways:
+
+- with fewer than 120 saved days of volatility history: the ticker's IV30/RV20 ranked
+  against the other watched tickers today (`cross_sectional_percentile`) — no history;
+- with 120 or more: that ranking blended 50/50 with the ticker's percentile against its
+  own past year.
+
+No ticker ever reached 120 days (the most on 2026-12-25 was 62), the saved readings are
+not consistent enough to rank against (taken from whichever expiry was scored in the last
+minutes), and the feature is on a two-month watch that may end in retiring it. So the
+second way is removed.
+
+**Now.** `iv_percentile_effective` is the watch-list ranking whenever there is one. The
+saved percentile only stands in when there is none — the first sweep after a start, before
+the peers' ratios exist — exactly as before. Because no ticker had 120 days, no score
+changes today.
+
+- `iv_rank_provisional` (and the card's `iv_rank_provisional_short_history` warning) is
+  true only while that stand-in is in use on a short history. Before, it was on every
+  card.
+- `data_quality.iv_history` is 0.35 whenever the ranking is in use, and no longer rises
+  with the length of a history the gate does not read.
+- `vol.cross_sectional_blend` is unused. `min_history_days` / `iv_history_days` now only
+  rate the stand-in.
+- Pages: the gate is named "IV rank floor (vs watch list)".
+
+**The local data file stays** (`market-simmer-prod.duckdb` on the engine). Moving
+readiness to Supabase was considered and put off (owner): if readiness is retired the move
+is wasted. The file was cleaned once on 2026-12-25 — see `docs/open_items.md`.

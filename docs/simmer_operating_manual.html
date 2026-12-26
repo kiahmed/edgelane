@@ -831,11 +831,13 @@
     </div>
 
     <div class="gate tunable">
-      <div class="top"><span class="num">7</span><span class="name">IV percentile floor</span><span class="badge tune">Tunable</span></div>
-      <p class="plain">Implied vol must be rich enough by its own 1-year percentile before selling premium is
-      worth it.</p>
-      <p class="detail">Default floor <strong>40</strong> (IV percentile, i.e. how often the past year was
-      cheaper). Your knob <code>min_iv_percentile</code> spans 0–100. No IV history → unknown.</p>
+      <div class="top"><span class="num">7</span><span class="name">IV rank floor (vs watch list)</span><span class="badge tune">Tunable</span></div>
+      <p class="plain">The ticker's options must be rich enough compared with the other watched tickers today
+      before selling premium is worth it.</p>
+      <p class="detail">Default floor <strong>40</strong>: its implied-to-realized volatility ratio must rank above
+      40% of the watch list's. Your knob <code>min_iv_percentile</code> spans 0–100. The ticker's own past year is
+      not used (since 2026-12-25). On the first sweep after a start there is no ranking yet → unknown, or the
+      last saved reading stands in.</p>
       <p class="tokens">Tokens: <code>iv_percentile_floor</code>, <code>volatility_history_unavailable</code> (unknown)</p>
     </div>
 
@@ -899,7 +901,7 @@
       <tr><th>Component</th><th>Weight</th><th>What it rewards</th></tr>
       <tr><td>Structural safety</td><td>0.30</td><td>Short strike beyond the dealer wall, wall strength, favorable gamma-flip side.</td></tr>
       <tr><td>Expected-move headroom</td><td>0.20</td><td>Short strike sitting comfortably beyond the expected move (in σ units).</td></tr>
-      <tr><td>Volatility richness</td><td>0.20</td><td>IV percentile/rank + IV/RV ratio + term-structure slope.</td></tr>
+      <tr><td>Volatility richness</td><td>0.20</td><td>IV rank against the watch list + IV/RV ratio + term-structure slope.</td></tr>
       <tr><td>Credit quality</td><td>0.15</td><td>Alpha (EV/max-loss) + credit-to-width efficiency + POP.</td></tr>
       <tr><td>Liquidity quality</td><td>0.10</td><td>Tight spread (in IV points) + OI depth + size at touch.</td></tr>
       <tr><td>Sentiment lean</td><td>0.05</td><td>Side selection / suppression only — never a promoter.</td></tr>

@@ -1708,7 +1708,6 @@ def compute_metrics(ctx: dict, cfg: dict) -> dict[str, Any]:
     if ivp is None and iv and hist:
         ivp = iv_percentile(iv, hist)
     enough = days >= int(v["min_history_days"])
-    provisional = ivp is not None and not enough
 
     ohlc = res.get("ohlc") or []
     ann = int(v["annualization_days"])
@@ -1764,19 +1763,19 @@ def compute_metrics(ctx: dict, cfg: dict) -> dict[str, Any]:
     if rv_forecast is None or rv_forecast <= 0:      # matches the prior `or yz`
         rv_forecast = rv_short_ref if rv_short_ref is not None else yz
 
-    # Cold start: rank IV30/RV20 across the watchlist TODAY — zero history, and
-    # on par with 252-day IVR. Blend once history exists.
+    # The IV-floor gate ranks IV30/RV20 across the watchlist TODAY — zero history,
+    # and on par with 252-day IVR. That ranking IS the gate (owner, 2026-12-25): the
+    # ticker's own past year is no longer blended in once 120 days of history exist.
+    # No ticker ever had that much, the saved readings are not consistent enough to
+    # rank against, and the feature is not worth a year of history. The saved
+    # percentile only stands in when there is no ranking at all — the first sweep
+    # after a start, before the peers' ratios exist — exactly as before.
     xs = cross_sectional_percentile(vrp, res.get("peer_vrp_ratios") or []) \
         if vrp is not None else None
-    blend_w = float(v["cross_sectional_blend"])
-    if ivp is not None and enough and xs is not None:
-        ivp_eff = (1.0 - blend_w) * ivp + blend_w * xs
-    elif ivp is not None and enough:
-        ivp_eff = ivp
-    elif xs is not None:
-        ivp_eff = xs
-    else:
-        ivp_eff = ivp if ivp is not None else None
+    ivp_eff = xs if xs is not None else ivp
+    # "provisional": the stand-in is in use and rests on a short history. With the
+    # ranking in use the history's length says nothing about the gate.
+    provisional = xs is None and ivp is not None and not enough
 
     em = expected_move(spot, atm_iv(chain, spot) or iv, dte,
                        atm_straddle_mid(chain, spot), float(v["days_per_year"]))
@@ -1805,7 +1804,7 @@ def compute_metrics(ctx: dict, cfg: dict) -> dict[str, Any]:
         "iv30": iv,
         "iv_rank": ivr,                       # DISPLAY this
         "iv_percentile": ivp,                 # GATE on this
-        "iv_percentile_effective": ivp_eff,   # blended with the cross-section
+        "iv_percentile_effective": ivp_eff,   # the cross-section; saved percentile if none
         "iv_percentile_cross_sectional": xs,
         "iv_history_days": days,
         "iv_rank_provisional": provisional,
@@ -1838,12 +1837,15 @@ def _data_quality(ctx: dict, cand: dict | None, cfg: dict) -> tuple[dict, float]
     m, res = ctx["metrics"], ctx["research"]
     v = cfg["vol"]
     days = m.get("iv_history_days") or 0
-    if days >= int(v["iv_history_days"]):
+    # Rated by what the gate actually read (compute_metrics): the cross-section
+    # whenever there is one — its rating does not grow with a history it does not
+    # use — and the saved percentile, rated by its depth, only as the stand-in.
+    if m.get("iv_percentile_cross_sectional") is not None:
+        iv_q = 0.35
+    elif days >= int(v["iv_history_days"]):
         iv_q = 1.0
     elif days >= int(v["min_history_days"]):
         iv_q = 0.6
-    elif m.get("iv_percentile_cross_sectional") is not None:
-        iv_q = 0.35                       # cross-sectional only — day-one path
     else:
         iv_q = 0.0
     rv_q = 0.0 if m.get("rv_yang_zhang") is None else (1.0 if m.get("rv_agrees") else 0.4)
