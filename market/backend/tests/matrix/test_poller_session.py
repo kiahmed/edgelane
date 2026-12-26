@@ -113,6 +113,7 @@ def test_last_snapshot_round_trip(tmp_path):
     assert poller.state.last_poll_at["SPX"] == "2026-12-18T20:59:50Z"
     # the level feed still serves the last session off-hours (admin prior-close check)
     from app.routes.internal_feed import build_feed
+    poller.state.market_open = False
     f = build_feed("SPX")
     assert f is not None and f["spx_prevclose"] == 6880.0 and f["spy_spot"] == 688.1
 

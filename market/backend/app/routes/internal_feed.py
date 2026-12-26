@@ -16,7 +16,7 @@ here, in code:
 No user-session dependency (no JWT / entitlement), and the payload is market
 data only — no account, user or broker fields, no `_`-prefixed internals.
 
-Not ready (auth passed, but no snapshot yet, or LEVEL_FEED_ENABLED is off so
+Not ready (auth passed, but no snapshot yet, an old one while the market is open, or LEVEL_FEED_ENABLED is off so
 no chain is cached): `503 {"error": "no snapshot yet"}` — a distinct status
 the level engine treats as "stale, skip this tick" without confusing it with
 a refused request.
@@ -26,13 +26,14 @@ from __future__ import annotations
 import asyncio
 import hmac
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 from fastapi.responses import JSONResponse
 
 from ..config import get_settings
-from ..poller import state as poller_state
+from ..poller import snapshot_stale, state as poller_state
 
 router = APIRouter()
 
@@ -76,8 +77,8 @@ def build_feed(symbol: str) -> dict | None:
     Read synchronously (no await) so every field comes from the same poll."""
     snap = poller_state.latest_by_symbol.get(symbol)
     contracts = poller_state.latest_contracts_by_symbol.get(symbol)
-    if not snap or contracts is None:
-        return None
+    if not snap or contracts is None or snapshot_stale(symbol):
+        return None             # stale: the engine must not trade on old prices as if live
     return {
         "symbol": symbol,
         "ts": snap.get("ts"),
@@ -100,6 +101,7 @@ def build_feed(symbol: str) -> dict | None:
 async def internal_feed(symbol: str, request: Request):
     if not _authorised(request):
         raise _not_found()
+    poller_state.level_feed_asked_at = monotonic()      # the engine is up: keep polling for it
     payload = build_feed((symbol or "").upper())
     if payload is None:
         return JSONResponse(status_code=503, content={"error": "no snapshot yet"})

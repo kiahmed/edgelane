@@ -8,11 +8,12 @@ from fastapi.testclient import TestClient
 from app import config
 from app.config import Settings
 from app.main import app
-from app.poller import state as poller_state
+from app.poller import SNAPSHOT_MAX_AGE_SEC, _utc_iso, state as poller_state
 
 TOKEN = "feed-test-token"
 SYM = "SPX"
 URL = f"/internal/feed/{SYM}"
+FRESH = _utc_iso()
 
 EXPECTED_KEYS = {
     "symbol", "ts", "spot", "expiration", "dte", "expected_move", "contracts",
@@ -37,7 +38,7 @@ def _seed() -> None:
         "engine_pick": {"strategy": "bull_put", "decision_id": 7},
         "_quote_by_symbol": {"X": {"bid": 1, "ask": 2, "mid": 1.5}},
         "market_open": True, "evaluation_active": True,
-        "ts": "2026-11-23T15:00:00Z",
+        "ts": FRESH,
     }
     poller_state.latest_contracts_by_symbol[SYM] = [
         _contract(6650, "call", 10.0, 11.0),
@@ -114,7 +115,7 @@ def test_valid_token_returns_feed(client, armed):
     assert r.status_code == 200
     body = r.json()
     assert set(body) == EXPECTED_KEYS
-    assert body["ts"] == "2026-11-23T15:00:00Z"
+    assert body["ts"] == FRESH
     assert body["spot"] == 6650.0
     assert body["expiration"] == "2026-11-23" and body["dte"] == 0.5
     assert body["expected_move"] == 38.5
@@ -158,3 +159,40 @@ def test_no_snapshot_yet_is_503_after_auth(client, monkeypatch):
 def test_snapshot_without_cached_chain_is_503(client, armed):
     poller_state.latest_contracts_by_symbol.pop(SYM, None)   # LEVEL_FEED_ENABLED off
     assert client.get(URL, headers=_h()).status_code == 503
+
+
+# ── an old snapshot is never served as live (engine started mid-session) ─────
+
+def test_old_snapshot_is_503_while_open_then_200_after_a_poll(client, armed):
+    poller_state.latest_by_symbol[SYM]["ts"] = _utc_iso(SNAPSHOT_MAX_AGE_SEC + 5)
+    for engine_off in (True, False):            # the flag clears before the poll lands
+        poller_state.engine_off = engine_off
+        assert client.get(URL, headers=_h()).status_code == 503
+    poller_state.latest_by_symbol[SYM]["ts"] = _utc_iso()
+    assert client.get(URL, headers=_h()).status_code == 200
+
+
+def test_one_failed_poll_does_not_trip_it(client, armed):
+    poller_state.latest_by_symbol[SYM]["ts"] = _utc_iso(75)
+    assert client.get(URL, headers=_h()).status_code == 200
+
+
+def test_closed_market_still_serves_the_last_session(client, armed):
+    poller_state.market_open = False
+    poller_state.latest_by_symbol[SYM]["ts"] = _utc_iso(3 * 86400)
+    assert client.get(URL, headers=_h()).status_code == 200
+
+
+def test_matrix_api_refuses_old_numbers_while_the_engine_is_off(armed):
+    from fastapi import HTTPException
+
+    from app.routes.matrix import _snapshot_or_404
+    poller_state.latest_by_symbol[SYM]["ts"] = _utc_iso(SNAPSHOT_MAX_AGE_SEC + 5)
+    poller_state.engine_off = True
+    try:
+        with pytest.raises(HTTPException) as e:
+            _snapshot_or_404(SYM)
+        assert e.value.status_code == 503
+    finally:
+        poller_state.engine_off = False
+    assert _snapshot_or_404(SYM)[0] == SYM

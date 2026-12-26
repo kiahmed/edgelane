@@ -25,7 +25,7 @@ from fastapi.responses import HTMLResponse
 
 from .. import level_accuracy, level_view
 from ..config import get_settings
-from ..poller import state as poller_state
+from ..poller import snapshot_stale, state as poller_state
 
 router = APIRouter()
 
@@ -57,6 +57,8 @@ def _snapshot_or_404(symbol: str) -> tuple[str, dict]:
     snap = (poller_state.latest_by_symbol or {}).get(sym)
     if not snap:
         raise HTTPException(404, f"no snapshot for {sym} (poller hasn't run yet)")
+    if poller_state.engine_off and snapshot_stale(sym):
+        raise HTTPException(503, f"level engine off — {sym} is paused, no current data")
     return sym, snap
 
 

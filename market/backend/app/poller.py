@@ -22,6 +22,7 @@ import asyncio
 import json
 import logging
 from datetime import date, datetime, time, timedelta, timezone
+from time import monotonic
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -56,6 +57,10 @@ class PollerState:
         self.latest_quote_by_symbol: dict[str, dict] = {}   # {SYM: {last, prevclose}}
         # poll_symbol -> _poll_all hand-off for the above (not read by routes).
         self._pending_feed: dict[str, dict] = {}
+        # Levels mode: when the level engine last asked for the feed (monotonic),
+        # and whether polling is paused because it is off (level_engine_off).
+        self.level_feed_asked_at: float | None = None
+        self.engine_off: bool = False
 
 
 # Module-level singleton — routes import this directly.
@@ -142,6 +147,35 @@ def matrix_market_state(session: tuple[time, time] | None, now: datetime) -> tup
     if t >= end:
         return False, "after_hours" + ("" if end == time(16, 0) else f" (early close {end:%H:%M})")
     return True, "open"
+
+
+# Levels mode: SPX is fetched only for the level engine, which asks for the feed
+# every ~5 s. No request for LEVEL_IDLE_SEC = the engine is off (`make
+# levels-down`) → Matrix fetches nothing until it asks again (owner, 2026-12-25).
+LEVEL_IDLE_SEC = 90.0      # off-hours the engine may ask only every 60 s
+# While the market is open, a snapshot older than this is not live. Room for a
+# slow poll or a failed one (30 s Tradier timeout + the 15 s cadence, twice).
+SNAPSHOT_MAX_AGE_SEC = 120.0
+
+
+def snapshot_stale(symbol: str) -> bool:
+    """Market open and the cached snapshot is too old to pass as current (the
+    engine was off, or it is still the previous session's). Judged by its own
+    `ts`, not by engine_off, which clears before the first new poll lands."""
+    if not state.market_open:
+        return False                    # closed: the last session's read is the right one
+    try:
+        ts = datetime.fromisoformat(str((state.latest_by_symbol.get(symbol) or {})["ts"]).replace("Z", "+00:00"))
+        return (datetime.now(timezone.utc) - ts).total_seconds() > SNAPSHOT_MAX_AGE_SEC
+    except (KeyError, TypeError, ValueError):
+        return True
+
+
+def level_engine_off(settings) -> bool:
+    if not (level_view.levels_mode(settings) and getattr(settings, "level_feed_enabled", False)):
+        return False
+    asked = state.level_feed_asked_at
+    return asked is None or monotonic() - asked > LEVEL_IDLE_SEC
 
 
 # The last in-session snapshot per symbol, kept on disk so the UI still shows
@@ -602,6 +636,19 @@ async def poll_loop(tradier_client, db, settings) -> None:
                     except Exception as e:
                         log.warning("torque signal/watcher purge failed: %s", e)
                 prev_open = open_
+                engine_off = not poll_when_closed and level_engine_off(settings)
+                if engine_off != state.engine_off:
+                    log.info("level engine %s", "off — Matrix fetches nothing" if engine_off
+                             else "on — polling again")
+                state.engine_off = engine_off
+
+                if open_ and engine_off:
+                    state.evaluation_active = False
+                    if not seeded and display_when_closed:
+                        seeded = True
+                        load_last_snapshots(settings)
+                    await asyncio.sleep(5)          # no network; notice the engine quickly
+                    continue
 
                 if not open_:
                     if poll_when_closed:
@@ -621,6 +668,8 @@ async def poll_loop(tradier_client, db, settings) -> None:
                             seeded = True
                             if load_last_snapshots(settings):
                                 log.info("market closed (%s) — showing the last session's snapshot", reason)
+                            elif engine_off:
+                                seeded = False      # nobody to read for; look again next minute
                             elif not state.latest_by_symbol:
                                 # nothing saved yet (first boot / new volume): ONE
                                 # display-only read per boot so the UI and the

@@ -943,8 +943,16 @@
     state.pollWhenClosed  = !!st.poll_when_closed;
     state.closedInterval  = Math.max(30, Number(st.closed_display_interval_sec) || 60);
     state.displayWhenClosed = st.display_when_closed !== false;
+    const wasOff = !!state.engineOff;
+    state.engineOff = !!st.level_engine_off;
+    if (!state.engineOff) state.offShown = false;
     const mkt = $('marketPill');
-    if (st.market_open) {
+    if (state.engineOff) {
+      mkt.className = 'pill bg-amber-500/20 text-amber-200';
+      mkt.innerHTML = '<span class="dot bg-amber-400"></span>Level engine off · paused';
+      mkt.title = 'The level engine is not running, so no prices are fetched. Numbers shown are from the last '
+        + 'poll. This page resumes by itself within a minute of the engine starting.';
+    } else if (st.market_open) {
       mkt.className = 'pill bg-emerald-500/20 text-emerald-200';
       mkt.innerHTML = '<span class="dot bg-emerald-400 dot-pulse"></span>Market Open';
       mkt.title = 'Regular session (Tradier market calendar: 9:30-16:00 ET, early close on half days). Live cadence.';
@@ -963,10 +971,13 @@
         : 'Market closed, but this backend is configured to poll anytime (mock / dev / forced), '
           + 'so the UI stays on full cadence.';
     }
-    if (wasOpen !== state.marketOpen || wasThrottled === undefined) _retunePolling();
+    if (wasOpen !== state.marketOpen || wasOff !== state.engineOff || wasThrottled === undefined) _retunePolling();
     // Status pill
     const sp = $('statusPill');
-    if (polling) {
+    if (state.engineOff) {
+      sp.className = 'pill bg-amber-500/20 text-amber-200';
+      sp.innerHTML = '<span class="dot bg-amber-400"></span>Paused';
+    } else if (polling) {
       sp.className = 'pill bg-emerald-500/20 text-emerald-200';
       sp.innerHTML = '<span class="dot bg-emerald-400 dot-pulse"></span>Live';
     } else {
@@ -1025,7 +1036,7 @@
     }
     // "no trade" is the engine's deliberate answer, not a gap — never hold over it
     // nor over "outside the levels, waiting for the turn" — also a deliberate read
-    const ended = ld.call === 'done' || ld.status === 'session_close' || !!ld.no_trade
+    const ended = state.engineOff || ld.call === 'done' || ld.status === 'session_close' || !!ld.no_trade
       || ld.status === 'watching_back';
     if (!_lvlHold.pick || ended) return snap;
     if (!_lvlHold.emptySince) _lvlHold.emptySince = now;
@@ -1779,11 +1790,18 @@
   // ── poll loop ──
   async function poll() {
     try {
+      // Level engine off: one last snapshot (so the old pick clears), then only
+      // /status — it reads memory; /snapshot and /accuracy each cost a DB check.
+      const idle = state.engineOff && state.offShown === state.symbol;
+      const askedOff = state.engineOff;
       const [status, snap] = await Promise.all([
         getJSON('/status').catch(e => { throw new Error(`backend unreachable: ${e.message}`); }),
-        getJSON(`/snapshot/${encodeURIComponent(state.symbol)}`).catch(e => ({ __err: e.message })),
+        idle ? null
+             : getJSON(`/snapshot/${encodeURIComponent(state.symbol)}`).catch(e => ({ __err: e.message })),
       ]);
       renderStatus(status);
+      if (askedOff && state.engineOff && snap && !snap.__err) state.offShown = state.symbol;
+      if (idle && !state.engineOff) { poll(); pollAccuracy(); return; }     // just came back
       if (snap && !snap.__err) renderSnapshot(snap);
       else if (snap && snap.__err && !state.snapshot) {
         // Only blank when there is nothing on screen yet. A transient failed
@@ -2033,6 +2051,7 @@
   }
 
   async function pollAccuracy() {
+    if (state.engineOff) return;             // nothing is being graded
     try {
       const sym = state.symbol;
       const acc = await getJSON(`/accuracy/${encodeURIComponent(sym)}`);
@@ -2725,7 +2744,7 @@
   let _pollTimer = null;
   let _userPollSecs = 5;
   function _effectivePollSecs() {
-    if (state.marketOpen === false && !state.pollWhenClosed) {
+    if (state.engineOff || (state.marketOpen === false && !state.pollWhenClosed)) {
       return state.closedInterval || 60;      // match the backend's closed cadence
     }
     return _userPollSecs;                     // open, or a poll-anytime backend
@@ -2745,7 +2764,7 @@
   // spot drift to redraw — both drop to the closed cadence with the main poll.
   let _accuracyTimer = null, _lookupTimer = null;
   function _retuneAuxTimers(secs) {
-    const throttled = state.marketOpen === false && !state.pollWhenClosed;
+    const throttled = state.engineOff || (state.marketOpen === false && !state.pollWhenClosed);
     const accMs    = (throttled ? Math.max(secs, 60) : 10) * 1000;
     const lookupMs = (throttled ? Math.max(secs, 30) : 5)  * 1000;
     clearInterval(_accuracyTimer);

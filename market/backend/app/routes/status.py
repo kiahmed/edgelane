@@ -88,6 +88,9 @@ async def status(request: Request):
         "poll_when_closed": bool(s.should_poll_when_market_closed),
         "display_when_closed": bool(s.display_when_closed),
         "closed_display_interval_sec": int(s.closed_display_interval_sec),
+        # levels mode with the level engine off: nothing is fetched; the UI stops
+        # asking for /snapshot + /accuracy (each costs a database access check)
+        "level_engine_off": poller_state.engine_off,
         "evaluation_active": poller_state.evaluation_active,
         "last_poll_at": poller_state.last_poll_at,
         "last_loop_at": poller_state.last_loop_at,
