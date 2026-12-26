@@ -34,6 +34,12 @@
 		sourceHelp,
 		addedMessage,
 		coverageLabel,
+		handlePlaceholder,
+		handlePrefix,
+		removeConfirm,
+		removeListenSource,
+		removedMessage,
+		sourceName,
 		coverageReason,
 		coverageSummary,
 		coverageTone,
@@ -177,6 +183,21 @@
 		busy = true;
 		try {
 			await setListenSourceEnabled({ ticker: s.ticker, platform: s.platform, handle: s.handle, enabled: !s.enabled });
+			await loadDetail();
+		} catch (e) {
+			formMsg = errorMessage(e);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function removeSource(s: ListenSource) {
+		if (!confirm(removeConfirm(s))) return;
+		busy = true;
+		formMsg = null;
+		try {
+			await removeListenSource({ ticker: s.ticker, platform: s.platform, handle: s.handle });
+			formMsg = removedMessage(s);
 			await loadDetail();
 		} catch (e) {
 			formMsg = errorMessage(e);
@@ -341,12 +362,14 @@
 						<div class="text-xs" title={sourceHelp(s)}>
 							<div class="flex items-center gap-2">
 								<span class="w-16 text-slate-500">{s.platform}</span>
-								<span class="min-w-0 flex-1 truncate text-slate-200" title={s.note ?? ''}>{s.platform === 'x' ? '@' : ''}{s.handle}</span>
+								<span class="min-w-0 flex-1 truncate" class:text-slate-200={s.enabled} class:text-slate-500={!s.enabled} title={s.note ?? ''}>{sourceName(s)}</span>
 								{#if s.label}<span class="text-slate-500">{s.label}</span>{/if}
 								<span class="text-slate-600">{s.origin}</span>
 								{#if s.coverage}<span class="cov cov-{coverageTone(s.coverage)}" title={s.coverage.text}>{isNotRead(s.coverage) ? '! ' : ''}{coverageLabel(s.coverage)}</span>{/if}
 								<button type="button" class="btn" disabled={busy} onclick={() => toggleSource(s)}
 									title={s.enabled ? 'switched on — click to switch it off' : 'switched off — click to switch it on'}>{s.enabled ? 'on' : 'off'}</button>
+								<button type="button" class="btn" disabled={busy} onclick={() => removeSource(s)} aria-label="remove {sourceName(s)}"
+									title="remove this source for good: it is no longer listed, and the automatic list will not bring it back (add it by hand to undo). A wire, SEC filings and the news feed are still read: they are read for every watched ticker.">×</button>
 							</div>
 							{#if coverageReason(s.coverage)}
 								<div class="pl-[4.5rem] text-[0.68rem] text-amber-300/90">{coverageReason(s.coverage)}</div>
@@ -376,7 +399,10 @@
 						<select bind:value={form.platform} class="text-xs" title="where the source lives (x = an X account). Kinds marked (not read) have no listener: a source added there is kept on file and flagged, not read (an investor-relations page is kept for reference, not flagged).">
 							{#each PLATFORMS as p (p)}<option value={p}>{p}{overview?.unread_platforms?.includes(p) ? ' (not read)' : ''}</option>{/each}
 						</select>
-						<input class="field min-w-0 flex-1" placeholder="handle or https://…" bind:value={form.handle} maxlength="300" />
+						<label class="flex min-w-0 flex-1 items-center gap-1">
+							{#if handlePrefix(form.platform)}<span class="text-xs text-slate-400" aria-hidden="true">{handlePrefix(form.platform)}</span>{/if}
+							<input class="field min-w-0 flex-1" placeholder={handlePlaceholder(form.platform)} aria-label="source" bind:value={form.handle} maxlength="300" />
+						</label>
 						<input class="field w-24" placeholder="label" bind:value={form.label} maxlength="60" />
 						<button type="submit" class="btn btn-primary" disabled={busy || !form.handle.trim()}
 							title="add this source for the selected ticker (manual sources are never changed by the automatic lists)">Add</button>

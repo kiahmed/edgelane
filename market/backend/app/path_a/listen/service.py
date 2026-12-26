@@ -13,7 +13,7 @@ One supervisor task (``run``) owns everything:
 - **Watched tickers.** The distinct symbols of active ``simmer_watchlist`` rows,
   read only and every ``refresh_s``. RQ rows are on users' watchlists, so RQ
   tickers are included.
-- **Registry.** ``store.sources(enabled_only=True)`` every ``refresh_s``; the last
+- **Registry.** ``store.sources()`` every ``refresh_s`` (the switched-on rows are used, every row not removed is listed); the last
   good set is kept if a read fails. Together with the movers map it gives
   ``models.Targets``, which goes to every listener, the router and every other
   target sink.
@@ -300,7 +300,9 @@ class ListenService:
         self.held = False
         self.active = False                    # held AND enabled: parts running
         self.tickers: dict[str, str] = {}      # watched ticker → company
-        self.sources: list[SourceRow] = []
+        self.sources: list[SourceRow] = []          # the switched-on rows: what is used
+        #: every saved row the owner has not removed, on or off: what the page lists
+        self.all_sources: list[SourceRow] = []
         self.targets = Targets()
         self._archive_closed: Optional[date] = None   # the day whose last minute-data write ran
         self._state_closed: Optional[date] = None     # the day whose last state write ran
@@ -522,7 +524,7 @@ class ListenService:
         except Exception as e:                                    # noqa: BLE001
             self._err("sources", e)
         if rows is not None:
-            self.sources = [s for s in rows if s.enabled]
+            rows = self._keep(rows)
             # the rows the X account check switched off: a rejection is judged again
             # (x_verify — "A rejection is not for ever")
             rej = getattr(self.parts.x_verify, "switched_off", None)
@@ -532,6 +534,38 @@ class ListenService:
                 self._err("x_verify_rejected", e)
                 self.off_x = []
         self.push_targets()
+
+    def _keep(self, rows: Sequence[SourceRow]) -> list[SourceRow]:
+        """Take a fresh read of the saved rows: those the owner removed are dropped
+        (they exist only so the automatic list cannot add them back), the rest are
+        what the page lists (``all_sources``) and the switched-on ones what is used
+        (``sources``). → the kept rows."""
+        kept = [s for s in rows if not getattr(s, "removed", False)]
+        self.all_sources = kept
+        self.sources = [s for s in kept if s.enabled]
+        return kept
+
+    def _rows_of(self, t: str) -> list[SourceRow]:
+        """A ticker's saved rows as the page lists them: switched on first, then the
+        ones switched off (by hand, or by the X account check)."""
+        return sorted((s for s in self.all_sources if s.ticker == t),
+                      key=lambda s: not s.enabled)
+
+    def patch_source(self, ticker: str, platform: str, handle: str, *,
+                     enabled: Optional[bool] = None, note: Optional[str] = None,
+                     drop: bool = False) -> None:
+        """Apply a change the page just saved to the rows in memory, so the page
+        shows it at once (the next refresh reads the saved rows again anyway)."""
+        from dataclasses import replace
+        t, out = str(ticker).upper(), []
+        for s in self.all_sources:
+            if (s.ticker, s.platform, s.handle) != (t, platform, handle):
+                out.append(s)
+            elif not drop:
+                out.append(replace(s, enabled=s.enabled if enabled is None else bool(enabled),
+                                   note=s.note if note is None else note))
+        self.all_sources = out
+        self.sources = [s for s in out if s.enabled]
 
     def _usable_sources(self) -> list[SourceRow]:
         v = self.parts.x_verify
@@ -669,9 +703,9 @@ class ListenService:
             rows = None
         if rows is None:
             return {"ok": False, "why": "The sources could not be read."}
+        rows = self._keep(rows)                    # the sites to match come from these
         off = list(v.switched_off(rows, due_only=False))
         await self._seed_x_usage()             # outside the window nothing has read it
-        self.sources = [s for s in rows if s.enabled]              # the sites to match
         # the admin asked: one try even inside the pause after a failed lookup
         res = await self._verify_x(off, go, force=True) if off else {}
         out: dict = {"ok": not res.get("stopped"), "why": res.get("stopped"),
@@ -1802,7 +1836,7 @@ class ListenService:
     async def ticker_detail(self, ticker: str) -> Optional[dict]:
         t = ticker.upper()
         snap = self._analyst_snapshot(t)
-        sources = [source_dict(s) for s in self.sources if s.ticker == t]
+        sources = [source_dict(s) for s in self._rows_of(t)]
         if snap is None and t not in self.tickers and not sources:
             return None
         items = (snap or {}).get("items")
@@ -1846,7 +1880,7 @@ class ListenService:
         already read them. Not ``strict``: a failure → ([], None)."""
         try:
             return coverage_mod.ticker_coverage(
-                t, [s for s in self.sources if s.ticker == t] if rows is None else rows,
+                t, self._rows_of(t) if rows is None else rows,
                 # on-demand (desk) tickers are in the targets and are read
                 watched=t in self.targets.symbols or t in self.tickers,
                 listeners=self.parts.listeners or {},

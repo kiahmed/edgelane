@@ -280,6 +280,10 @@ export const setListenSourceEnabled = (row: {
 	handle: string;
 	enabled: boolean;
 }) => postJSON<{ ok: boolean }>('/simmer/path-a/listen/sources/enable', row);
+/** Remove a source for good: it is kept hidden (not deleted), so the automatic list
+ * cannot add it back. */
+export const removeListenSource = (row: { ticker: string; platform: string; handle: string }) =>
+	postJSON<{ ok: boolean }>('/simmer/path-a/listen/sources/remove', row);
 
 export const setListenExcluded = (row: { ticker: string; excluded: boolean }) =>
 	postJSON<{ ok: boolean; exclude: string[] }>('/simmer/path-a/listen/exclude', row);
@@ -619,6 +623,43 @@ export function coverageSummary(c?: TickerCoverage | null): string {
 	if (c.off) parts.push(`${c.off} off`);
 	if (reference) parts.push(`${reference} kept for reference`);
 	return parts.join(' · ');
+}
+
+/** What stands before the add form's box: "@" where the platform's names start with
+ * it ('' for a link, a wire name, a number). */
+export function handlePrefix(platform: string): string {
+	return platform === 'x' || platform === 'stocktwits' ? '@' : '';
+}
+
+/** The add form's hint, by the kind of source picked. */
+export function handlePlaceholder(platform: string): string {
+	if (platform === 'x' || platform === 'stocktwits') return 'handle';
+	if (platform === 'edgar') return 'SEC company number (CIK)';
+	if (platform === 'wire') return 'wire name, e.g. Business Wire';
+	if (platform === 'benzinga') return 'name';
+	return 'https://…';
+}
+
+/** A source as the page names it: "@saylor", or the link / name as it is. */
+export function sourceName(s: Pick<ListenSource, 'platform' | 'handle'>): string {
+	return `${s.platform === 'x' ? '@' : ''}${s.handle}`;
+}
+
+/** Kinds read for every watched ticker whether or not the ticker lists them: taking
+ * the row away does not stop the feed. */
+const ALWAYS_READ = ['wire', 'edgar', 'benzinga'];
+
+/** The question asked before a source is removed. */
+export function removeConfirm(s: Pick<ListenSource, 'platform' | 'handle' | 'ticker'>): string {
+	const what = ALWAYS_READ.includes(s.platform)
+		? 'It will no longer be listed. The feed itself is still read: it is read for every watched ticker.'
+		: 'It will no longer be listed or listened to.';
+	return `Remove ${sourceName(s)} from ${s.ticker}? ${what} The automatic list will not bring it back; add it by hand to undo.`;
+}
+
+/** The line shown after a removal. */
+export function removedMessage(s: Pick<ListenSource, 'platform' | 'handle'>): string {
+	return `Removed ${sourceName(s)}.`;
 }
 
 /** The add form's message: a source nothing reads is said at once. */

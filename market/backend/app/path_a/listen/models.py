@@ -10,6 +10,7 @@ the watched ticker(s) → that ticker's analyst runs it through the steps
 """
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -66,6 +67,19 @@ class RawItem:
     meta: dict = field(default_factory=dict)
 
 
+#: The note of a source the owner removed (``removed_mark``). The row is kept,
+#: switched off and hidden, so the automatic source list — which never overwrites
+#: an existing row — cannot bring it back. Adding it again by hand does.
+REMOVED_RE = re.compile(r"\[removed \d{4}-\d{2}-\d{2} by hand\]")
+
+
+def removed_mark(note: Optional[str], day: Any) -> str:
+    """The note of a row the owner removes on ``day`` (its old note is kept behind
+    the mark, for the record)."""
+    old = REMOVED_RE.sub("", note or "").strip()
+    return f"[removed {day.isoformat()} by hand] {old}".strip()[:300]
+
+
 @dataclass(frozen=True)
 class SourceRow:
     """One pa_sources row."""
@@ -79,6 +93,11 @@ class SourceRow:
     note: Optional[str] = None
     id: Optional[int] = None
     built_at: Optional[datetime] = None  # when the source map last confirmed it (auto rows)
+
+    @property
+    def removed(self) -> bool:
+        """Removed by the owner: kept only so it is not added back; shown nowhere."""
+        return REMOVED_RE.search(self.note or "") is not None
 
 
 @dataclass

@@ -412,6 +412,8 @@ class HandleVerifier:
         for s in sources:
             if s.platform != "x" or s.origin == "manual" or s.enabled or by_hand(s.note):
                 continue
+            if getattr(s, "removed", False):          # removed by the owner: not ours
+                continue
             mark = read_mark(s.note)
             if mark is None or mark[0] != "no":
                 continue

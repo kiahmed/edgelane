@@ -5593,3 +5593,54 @@ production on 2026-12-25 (23 investor-relations and 7 web rows, all from the sou
 **Not built.** A button to read a company's page on demand and compare it with the last
 copy was discussed and left out: nobody would sit pressing it, and the page seldom holds
 anything the wires and filings have not already delivered.
+
+### 18.28 A source can be removed, and a switched-off source is still listed (owner, 2026-12-26)
+
+**Why.** MSTR's automatic list held the company's old account (@microstrategy). The
+account check had switched it off; the owner asked why a source known to be wrong can
+only be switched off and not deleted, and found no way to remove one on the Listeners
+tab.
+
+**A gap found on the way.** The ticker's list was built from the switched-on rows only
+(`ticker_detail` read `self.sources`). A source switched off — by hand, or by the X
+account check — vanished from the page at the next refresh: it could not be switched
+back on there, and the "rejected" label with its reason and "switch it on to follow it
+anyway" (§18.25, and the manual) never appeared. So the page could neither undo a
+switch nor show a rejection. Both were written and tested at the label level only.
+
+**What changed.**
+- `service.py`: `all_sources` = every saved row the owner has not removed, on or off;
+  `sources` = the switched-on ones, as before (what is listened to does not change).
+  Both are set in one place (`_keep`) from each read. The ticker's list and its coverage
+  labels use `_rows_of(t)`: switched-on rows first, then the ones switched off.
+- Remove (`POST /simmer/path-a/listen/sources/remove`, admin; "×" on every row, with a
+  confirmation):
+  - The row is **not** deleted, whoever added it. `upsert_auto_sources` adds whatever
+    has no row and never overwrites an existing one, so the existing row is what keeps
+    the automatic list from adding the source again; a deleted one it finds would be
+    back, switched on, at the next weekly rebuild. That holds for a hand-added source
+    too (review: found by the list → removed → added by hand → removed → rebuilt came
+    back when hand-added rows were deleted). It is switched off and its note marked
+    `[removed <date> by hand]` (`models.removed_mark`, `store.mark_source_removed`); its
+    old note stays behind the mark for the record.
+  - Switching a removed row (a second tab opened before the removal) answers 404.
+  - A wire, SEC filings and the news feed are read for every watched ticker without a
+    row (§18.22 `always_read`). Removing or switching off such a row takes it off the
+    list and does not stop the feed; the confirmation says so, and `always_read` now
+    shows the feed again once its row is off (it left out any wire the ticker had a row
+    for, which hid a still-read feed as soon as off rows were listed).
+  - A removed row (`SourceRow.removed`) is dropped when the rows are read: it is not
+    listed, not listened to, not in `off_x`, and `HandleVerifier.switched_off` skips it,
+    so the account check never judges or re-enables it. The source map still sees it
+    (it reads the rows itself), so a ticker whose rows were all removed is not rebuilt
+    every tick.
+  - Undo: add the source again by hand (`upsert_manual_source` overwrites the row and
+    its note, so it comes back as the owner's).
+- A change saved from the page shows at once (`service.patch_source`, called by the
+  switch and remove routes); the next refresh reads the saved rows again.
+- Add form: "@" stands before the box for X and StockTwits, and the hint follows the kind
+  picked (handle / https://… / SEC company number / wire name). There was no "@" before
+  the box earlier; the list has always shown X accounts with one.
+
+**Not changed.** No migration: the mark lives in the row's note. The 90-day clean-up does
+not touch `pa_sources`.

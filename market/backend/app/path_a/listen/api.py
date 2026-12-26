@@ -9,6 +9,7 @@
                                                raw response (plain text, untrusted)
     POST /simmer/path-a/listen/sources         add / overwrite a manual source
     POST /simmer/path-a/listen/sources/enable  switch a source on / off
+    POST /simmer/path-a/listen/sources/remove  remove a source for good
     POST /simmer/path-a/listen/exclude         {ticker, excluded} — stop / resume
                                                listening to a ticker (the
                                                path_a_listen_exclude row)
@@ -136,6 +137,24 @@ class SourceSwitch(BaseModel):
     enabled: bool
 
 
+class SourceRef(BaseModel):
+    ticker: str = Field(max_length=10)
+    platform: str = Field(max_length=20)
+    handle: str = Field(max_length=MAX_URL)
+
+
+def _patch(svc: Any, ticker: str, platform: str, handle: str, **kw: Any) -> None:
+    """Show a saved change on the page at once (the service's rows in memory); the
+    next refresh reads the saved rows again, so a failure here costs nothing."""
+    fn = getattr(svc, "patch_source", None)
+    if fn is None:
+        return
+    try:
+        fn(ticker, platform, handle, **kw)
+    except Exception:                                             # noqa: BLE001
+        pass
+
+
 class ExcludeIn(BaseModel):
     ticker: str = Field(max_length=10)
     excluded: bool
@@ -231,12 +250,15 @@ def build_router(*, get_service: Getter = _state) -> APIRouter:
         # again, on or off (x_verify.hand_mark). That is a rejected account switched
         # on, and also one the owner had switched on before, now switched off again.
         note = None
+        rows = await svc.store.sources(ticker=ticker)
+        if rows is None:
+            raise HTTPException(503, "could not read the source")
+        row = next((s for s in rows if s.platform == platform and s.handle == handle), None)
+        if row is not None and row.removed:
+            # removed (say, in another tab): there is nothing to switch any more
+            raise HTTPException(404, "this source was removed; add it again to use it")
         if platform == "x":
             from app.path_a.listen.x_verify import hand_mark
-            rows = await svc.store.sources(ticker=ticker)
-            if rows is None:
-                raise HTTPException(503, "could not read the source")
-            row = next((s for s in rows if s.platform == "x" and s.handle == handle), None)
             if row is not None and row.origin != "manual" and row.enabled != body.enabled:
                 note = hand_mark(row.note, datetime.now(timezone.utc).date())
         if note is not None:
@@ -246,8 +268,40 @@ def build_router(*, get_service: Getter = _state) -> APIRouter:
             done = await svc.store.set_source_enabled(ticker, platform, handle, body.enabled)
         if not done:
             raise HTTPException(503, "could not update the source")
+        _patch(svc, ticker, platform, handle, enabled=body.enabled, note=note)
         svc.request_refresh()
         return {"ok": True, "enabled": body.enabled}
+
+    @router.post(f"{PREFIX}/sources/remove", dependencies=[Depends(require_listen_admin)])
+    async def listen_remove_source(request: Request, body: SourceRef):
+        """Remove a source for good (owner, 2026-12-26). The row is not deleted,
+        whoever added it: the automatic list adds whatever has no row, so a deleted
+        source it finds would be back, switched on, at the next rebuild. It is
+        switched off, marked removed and hidden; it is never listed, listened to or
+        judged again. Adding it by hand brings it back."""
+        svc = svc_or_503(request)
+        platform = _clean_platform(body.platform)
+        ticker = _clean_ticker(body.ticker, platform)
+        try:
+            handle = normalize_handle(platform, body.handle)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        rows = await svc.store.sources(ticker=ticker)
+        if rows is None:
+            raise HTTPException(503, "could not read the source")
+        row = next((s for s in rows if s.platform == platform and s.handle == handle
+                    and not s.removed), None)
+        if row is None:
+            raise HTTPException(404, "no such source")
+        from app.path_a.listen.models import removed_mark
+        done = await svc.store.mark_source_removed(
+            ticker, platform, handle,
+            removed_mark(row.note, datetime.now(timezone.utc).date()))
+        if not done:
+            raise HTTPException(503, "could not remove the source")
+        _patch(svc, ticker, platform, handle, drop=True)
+        svc.request_refresh()
+        return {"ok": True, "removed": True}
 
     @router.post(f"{PREFIX}/x-recheck", dependencies=[Depends(require_listen_admin)])
     async def listen_x_recheck(request: Request):

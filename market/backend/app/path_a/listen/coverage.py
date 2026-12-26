@@ -290,7 +290,9 @@ def always_read(ticker: str, sources: Sequence[SourceRow], *, watched: bool,
     else:
         add("edgar", "SEC filings", "edgar",
             "8-K filings, by the company's SEC number.", last.get(("edgar", "")))
-    listed = {norm(s.handle) for s in sources if s.platform == "wire"}
+    # a wire row that is switched off does not stop the wire's general feed, which
+    # is read for every watched ticker: the feed is still shown here
+    listed = {norm(s.handle) for s in sources if s.platform == "wire" and s.enabled}
     for key, (name, state) in sorted(_wire_feeds(listeners).items()):
         if key in listed:
             continue

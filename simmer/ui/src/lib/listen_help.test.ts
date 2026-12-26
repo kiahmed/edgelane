@@ -11,6 +11,11 @@ import {
 	pillHelp,
 	sourceHelp,
 	addedMessage,
+	handlePlaceholder,
+	handlePrefix,
+	removeConfirm,
+	removedMessage,
+	sourceName,
 	coverageLabel,
 	coverageReason,
 	coverageSummary,
@@ -124,6 +129,28 @@ describe('coverage labels: is a listed source actually read?', () => {
 		expect(coverageSummary({ ...cov, listed: 0, off: 0, held: 0 })).toBe('3 of 3 read live');
 		expect(coverageSummary({ ...cov, live: 0, listed: 0, off: 0, held: 0 })).toBe('');
 		expect(coverageSummary(null)).toBe('');
+	});
+
+	it('shows the "@" before the box only where names start with it', () => {
+		expect(['x', 'stocktwits', 'ir', 'web', 'rss', 'wire', 'edgar'].map(handlePrefix)).toEqual(['@', '@', '', '', '', '', '']);
+		expect(handlePlaceholder('x')).toBe('handle');
+		expect(handlePlaceholder('ir')).toBe('https://…');
+		expect(handlePlaceholder('edgar')).toContain('CIK');
+		expect(handlePlaceholder('wire')).toContain('Business Wire');
+	});
+
+	it('asks before a source is removed, and says how to undo it', () => {
+		const auto = { ticker: 'MSTR', platform: 'x', handle: 'microstrategy', origin: 'auto' as const };
+		expect(sourceName(auto)).toBe('@microstrategy');
+		expect(sourceName({ platform: 'ir', handle: 'https://www.strategy.com/ir' })).toBe('https://www.strategy.com/ir');
+		expect(removeConfirm(auto)).toBe('Remove @microstrategy from MSTR? It will no longer be listed or listened to. The automatic list will not bring it back; add it by hand to undo.');
+		// a wire, SEC filings and the news feed are read for every watched ticker anyway
+		for (const platform of ['wire', 'edgar', 'benzinga']) {
+			const q = removeConfirm({ ticker: 'MSTR', platform, handle: 'Business Wire' });
+			expect(q).toContain('The feed itself is still read');
+			expect(q).not.toContain('listened to');
+		}
+		expect(removedMessage(auto)).toBe('Removed @microstrategy.');
 	});
 
 	it("keeps a company's own pages apart: reference, not a fault", () => {

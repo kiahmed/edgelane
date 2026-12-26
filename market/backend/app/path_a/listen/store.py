@@ -157,6 +157,17 @@ class ListenStore:
             SOURCES, {"ticker": _eq(ticker.upper()), "platform": _eq(platform),
                       "handle": _eq(handle)}, {"enabled": bool(enabled)}), False))
 
+    async def mark_source_removed(self, ticker: str, platform: str, handle: str,
+                                  note: str) -> bool:
+        """Remove a row: switched off, its note marked (``models.removed_mark``).
+        The row is never deleted, whoever added it: ``upsert_auto_sources`` adds
+        whatever has no row, so the row is what keeps the automatic list from
+        bringing the source back (a hand-added source it also finds included)."""
+        return bool(await self._guard("mark_source_removed", lambda: self._c.update_rows(
+            SOURCES, {"ticker": _eq(ticker.upper()), "platform": _eq(platform),
+                      "handle": _eq(handle)},
+            {"enabled": False, "note": note}), False))
+
     async def set_source_check(self, ticker: str, platform: str, handle: str, *,
                                note: str, enabled: Optional[bool] = None,
                                was: Optional[tuple[bool, Optional[str]]] = None) -> bool:
