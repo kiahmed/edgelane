@@ -74,9 +74,10 @@ def cover(rows=MRNA, **kw):
 def test_each_source_is_labelled_read_live_or_listed_only():
     rows, summary = cover()
     by = {(s.platform, s.handle): r for s, r in zip(MRNA, rows)}
-    assert by[("ir", MRNA[0].handle)]["state"] == "listed"
-    assert "Investor-relations pages are not read" in by[("ir", MRNA[0].handle)]["text"]
-    assert by[("web", MRNA[1].handle)]["state"] == "listed"
+    # the company's own pages are kept for reference: not read, and not a fault
+    assert by[("ir", MRNA[0].handle)]["state"] == "reference"
+    assert "the company's own website" in by[("ir", MRNA[0].handle)]["text"]
+    assert by[("web", MRNA[1].handle)]["state"] == "reference"
     assert by[("wire", "Business Wire")] == {
         "state": "live", "last_at": None,
         "text": "Read from the wire's general feed; a release is matched by its exchange "
@@ -94,9 +95,9 @@ def test_each_source_is_labelled_read_live_or_listed_only():
     cap = by[("x", "johncendpts")]
     assert cap["state"] == "held" and cap["text"] == \
         "Over the limit of 200 X accounts, so it is not followed."
-    assert {k: summary[k] for k in ("live", "listed", "off", "held")} == \
-        {"live": 3, "listed": 3, "off": 1, "held": 2}
-    assert summary["not_read"] == 5                        # listed + held: the faults
+    assert {k: summary[k] for k in ("live", "listed", "off", "held", "reference")} == \
+        {"live": 3, "listed": 1, "off": 1, "held": 2, "reference": 2}
+    assert summary["not_read"] == 3                        # listed + held: the faults
     assert summary["last_known"] is True and summary["lookback_days"] == 30
 
 
@@ -146,7 +147,7 @@ def test_a_listener_that_delivers_nothing_is_not_called_live():
 def test_an_unwatched_ticker_and_unknown_deliveries():
     rows, summary = cover(watched=False)
     assert rows[5]["state"] == "held" and "not watched" in rows[5]["text"]
-    assert rows[0]["state"] == "listed" and rows[6]["state"] == "off"
+    assert rows[0]["state"] == "reference" and rows[6]["state"] == "off"
     assert all(f["state"] == "held" for f in summary["feeds"])
     rows, summary = cover(last=None)                              # the read failed
     assert summary["last_known"] is False and rows[5]["last_at"] is None
@@ -196,9 +197,10 @@ async def test_ticker_detail_carries_the_labels_and_never_fails_on_them():
     await s.step()
     d = await s.ticker_detail("NVDA")
     assert [(r["handle"], r["coverage"]["state"]) for r in d["sources"]] == \
-        [("nvidia", "live"), ("https://nv/ir", "listed")]
+        [("nvidia", "live"), ("https://nv/ir", "reference")]
     assert d["sources"][0]["coverage"]["last_at"] == "2026-12-22T15:00:00+00:00"
-    assert d["coverage"]["live"] == 1 and d["coverage"]["listed"] == 1
+    assert d["coverage"]["live"] == 1 and d["coverage"]["reference"] == 1
+    assert d["coverage"]["listed"] == 0 and d["coverage"]["not_read"] == 0
     assert d["coverage"]["last_known"] is True
     assert [f["key"] for f in d["coverage"]["feeds"]] == ["benzinga", "edgar"]
     assert d["coverage"]["feeds"][1]["state"] == "held"   # no SEC listener in this setup
@@ -227,14 +229,16 @@ async def test_ticker_detail_carries_the_labels_and_never_fails_on_them():
 def test_the_warning_line_counts_what_is_switched_on_but_not_read():
     rows, _ = cover()
     other, _ = C.ticker_coverage("TSLA", [SourceRow("TSLA", "x", "moderna_tx"),
+                                          SourceRow("TSLA", "rss", "https://tsla/feed"),
                                           SourceRow("TSLA", "ir", "https://ir.tesla.com")],
                                  watched=True, listeners=LISTENERS, states=UP)
     w = C.fault_warning({"MRNA": rows, "TSLA": other, "NVDA": []})
-    # MRNA: 2 pages + GlobeNewswire + the account over the limit (the account waiting
-    # for the next rules sync passes by itself: not counted); TSLA: its page
-    assert w.startswith("5 sources on 2 tickers switched on but NOT read — ")
-    assert "rules yet" not in w
-    assert "2 × Investor-relations pages are not read by any listener" in w
+    # MRNA: GlobeNewswire + the account over the limit (the account waiting for the
+    # next rules sync passes by itself: not counted); TSLA: its custom feed. The
+    # companies' own pages (2 for MRNA, 1 for TSLA) are reference only: never counted.
+    assert w.startswith("3 sources on 2 tickers switched on but NOT read — ")
+    assert "rules yet" not in w and "own website" not in w and "Investor-relations" not in w
+    assert "1 × Custom RSS feeds are not read by any listener" in w
     assert "1 × This wire refuses automated readers, so it is not read" in w
     assert "1 × Over the limit of 200 X accounts, so it is not followed" in w
     assert w.endswith("Open a ticker to see which.") and "Switched off" not in w
@@ -246,11 +250,26 @@ def test_the_warning_line_counts_what_is_switched_on_but_not_read():
     many = C.fault_warning({"A": [{"state": "held", "text": f"reason {i}."} for i in range(6)]})
     assert "and 2 more reasons" in many
     assert C.fault_warning({"A": [{"state": "held", "text": "x", "transient": True}]}) is None
+    # a web page added BY HAND can be anybody's and is meant to be read: still a fault
+    hand, _ = C.ticker_coverage("NVDA", [SourceRow("NVDA", "web", "https://semianalysis.com",
+                                                   origin="manual"),
+                                         SourceRow("NVDA", "ir", "https://nv/ir", origin="manual"),
+                                         SourceRow("NVDA", "web", "https://nvidia.com/news")],
+                                watched=True, listeners=LISTENERS, states=UP)
+    assert [r["state"] for r in hand] == ["listed", "reference", "reference"]
+    assert hand[0]["text"] == "Web pages are not read by any listener."
+    assert C.fault_warning({"NVDA": hand}).startswith("1 source on 1 ticker")
+    # the page tells the reference note from a fault by its first words
+    assert C.REFERENCE_TEXT.startswith("Kept as") and hand[1]["text"] == C.REFERENCE_TEXT
+    assert not any(t.startswith("Kept as") for t in C._UNREAD.values())
+    # a ticker whose only unread sources are its own pages raises nothing
+    assert C.fault_warning({"TSLA": [other[0], other[2]]}) is None
     assert C.unread_platforms() == ("ir", "rss", "stocktwits", "web")
 
 
 async def test_the_overview_raises_unread_sources_as_a_warning():
     store = FakeStore([SourceRow("NVDA", "x", "nvidia"), SourceRow("NVDA", "ir", "https://nv/ir"),
+                       SourceRow("NVDA", "stocktwits", "nvda"),
                        SourceRow("NVDA", "web", "https://nv", enabled=False),
                        SourceRow("ZZZZ", "ir", "https://zz/ir")])       # not watched
     xl = FakeListener("x")
@@ -260,12 +279,17 @@ async def test_the_overview_raises_unread_sources_as_a_warning():
     snap = s.snapshot()
     assert snap["tickers"]["NVDA"]["not_read"] == 1
     w = [x for x in snap["warnings"] if "NOT read" in x]
-    assert w == ["1 source on 1 ticker switched on but NOT read — 1 × Investor-relations "
-                 "pages are not read by any listener. Open a ticker to see which."]
+    # the company's own page is reference only: just the StockTwits row is a fault
+    assert w == ["1 source on 1 ticker switched on but NOT read — 1 × StockTwits is not "
+                 "read by any listener. Open a ticker to see which."]
     assert snap["unread_platforms"] == ["ir", "rss", "stocktwits", "web"]
     # adding a source nothing reads is said at once; one that will be read is not
-    assert s.not_read_reason(SourceRow("NVDA", "web", "https://nv/news")) == \
-        "Web pages are not read by any listener."
+    assert s.not_read_reason(SourceRow("NVDA", "rss", "https://nv/feed")) == \
+        "Custom RSS feeds are not read by any listener."
+    assert s.not_read_reason(SourceRow("NVDA", "ir", "https://nv/ir2", origin="manual")
+                             ).startswith("Kept as the company's own website")   # a note
+    assert s.not_read_reason(SourceRow("NVDA", "web", "https://nv/news", origin="manual")) == \
+        "Web pages are not read by any listener."          # added by hand: a fault
     assert s.not_read_reason(SourceRow("NVDA", "x", "newhandle")) is None   # next refresh
     assert s.not_read_reason(SourceRow("NVDA", "x", "nvidia")) is None
     # a broken listener state never breaks the overview
@@ -279,7 +303,7 @@ async def test_the_overview_raises_unread_sources_as_a_warning():
 async def test_listening_switched_off_is_not_one_fault_per_source():
     from dataclasses import replace
     from tests.path_a.listen.test_service import ON
-    store = FakeStore([SourceRow("NVDA", "ir", "https://nv/ir")])
+    store = FakeStore([SourceRow("NVDA", "rss", "https://nv/feed")])
     s, _, _ = make(store=store, settings=replace(ON, enabled=False))
     await s.step()
     snap = s.snapshot()
@@ -389,7 +413,7 @@ def test_an_account_the_automatic_check_switched_off_says_why():
 async def test_a_desk_added_ticker_is_read_and_a_reconnect_does_not_flap_the_warning():
     # MEDIUM 2: on-demand tickers are in the targets; LOW 2: "down" for a reconnect
     store = FakeStore([SourceRow("NVDA", "x", "nvidia"), SourceRow("AMD", "x", "amd"),
-                       SourceRow("AMD", "ir", "https://amd/ir")])
+                       SourceRow("AMD", "rss", "https://amd/feed")])
     xl = FakeListener("x")
     xl.follows = lambda h: True
     xl.health = lambda: {"state": xl.state}

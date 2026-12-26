@@ -81,6 +81,11 @@ def test_company_sites_keeps_only_a_site_one_ticker_owns():
             SourceRow("DDD", "ir", "not a link")]
     assert company_sites(rows) == {"SPCX": {"spacex.com"},
                                    "MSTR": {"strategy.com", "microstrategy.com"}}
+    # a web page added by hand can be anybody's: never taken for the company's site
+    # (an investor-relations page added by hand is)
+    hand = [SourceRow("NVDA", "web", "https://semianalysis.com/nvda", origin="manual"),
+            SourceRow("NVDA", "ir", "https://investor.nvidia.com", origin="manual")]
+    assert company_sites(hand) == {"NVDA": {"nvidia.com"}}
 
 
 # ------------------------------------------------------------------ rules ---

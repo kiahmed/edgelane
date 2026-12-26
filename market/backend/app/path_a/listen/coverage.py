@@ -13,11 +13,24 @@ reach us through X alone. This module says, for each listed source:
     rejected  switched off by the automatic X account check (the reason is shown;
               switching it on by hand follows it anyway)
     na        does not apply to this ticker (a fund has no SEC company filings)
+    reference kept on file but not meant to be read: the company's own pages —
+              its investor-relations page, and a web page the source map listed
+              (``x_verify.is_company_page``; owner, 2026-12-25). A web page added
+              by hand is somebody's wish to have it read: ``listed``, a fault.
 
 ``listed`` and ``held`` are FAULTS (owner, 2026-12-24: a source that is switched on
 and not read must show as an error, not as a quiet label): the page marks the row,
-the ticker and the page's warning list, each with the reason. ``off``, ``rejected``
-and ``na`` are not faults.
+the ticker and the page's warning list, each with the reason. ``off``, ``rejected``,
+``na`` and ``reference`` are not faults.
+
+Why a company's pages are ``reference`` and not a fault (owner, 2026-12-25). No
+listener reads them and none is planned: a listed company's material news usually goes
+out on a newswire and in an SEC filing at the same moment, which are read; its own page
+repeats that, and many company sites refuse automated readers. The rows are kept
+because the X account check can use them as the company's own website
+(``x_verify.company_sites``; not a shared host, not a site two tickers share). So
+"switched on and not read" is the intended state,
+not something to fix — and showing it as a fault on every ticker hid the real ones.
 
 A fault marked ``transient`` shows on its row but is not counted on the ticker button
 or in the page's warning line: it either passes by itself within minutes (a new X
@@ -39,8 +52,10 @@ from datetime import datetime
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from app.path_a.listen.models import SourceRow
+from app.path_a.listen.x_verify import is_company_page
 
 LIVE, LISTED, OFF, HELD, NA, REJECTED = "live", "listed", "off", "held", "na", "rejected"
+REFERENCE = "reference"
 #: Switched on, and not read.
 FAULTS = frozenset({LISTED, HELD})
 #: How far back "last delivery" looks (items are cleaned up after 90 days).
@@ -58,13 +73,18 @@ _NOT_DELIVERING = {
 #: Listener key → how the page names it.
 _LISTENER_NAME = {"x": "The X listener", "wires": "The wire listener",
                   "edgar": "The SEC filings listener", "benzinga": "The news feed"}
-#: Source platforms nobody reads, and how to say so.
+#: Source platforms nobody reads, and how to say so (a fault).
 _UNREAD = {
     "ir": "Investor-relations pages are not read by any listener.",
     "web": "Web pages are not read by any listener.",
     "rss": "Custom RSS feeds are not read by any listener.",
     "stocktwits": "StockTwits is not read by any listener.",
 }
+#: The company's own pages: kept for reference, not read for news (not a fault).
+#: The page tells this note from a fault by its first words ("Kept as").
+REFERENCE_TEXT = ("Kept as the company's own website: the X account check can use it to "
+                  "recognise the company's accounts. Not read for news — press releases "
+                  "usually reach us through the newswires and SEC filings.")
 #: Wire feeds that exist but refuse automated readers (not worked around).
 _WIRE_BLOCKED = {"globenewswire": "This wire refuses automated readers, so it is not read."}
 NOT_IN_RULES = "Not in the X stream's rules yet."
@@ -181,6 +201,8 @@ def source_coverage(s: SourceRow, *, watched: bool, listeners: Mapping[str, Any]
             return _one(REJECTED, f"Switched off by the automatic X account check: {why}. "
                                   "Switch it on to follow it anyway.")
         return _one(OFF, "Switched off by hand.")
+    if is_company_page(s):
+        return _one(REFERENCE, REFERENCE_TEXT)
     if p in _UNREAD:
         return _one(LISTED, _UNREAD[p])
     if not watched:
@@ -286,13 +308,14 @@ def ticker_coverage(ticker: str, sources: Sequence[SourceRow], *, watched: bool,
                     x_targets: Optional[Mapping[str, Iterable[str]]] = None,
                     pending: Iterable[tuple[str, str]] = ()) -> tuple[list[dict], dict]:
     """→ (one coverage dict per source row, in order; the ticker's summary
-    {live, listed, off, held, rejected, not_read, last_known, lookback_days, feeds})."""
+    {live, listed, off, held, rejected, reference, not_read, last_known, lookback_days,
+    feeds})."""
     dropped, pending = tuple(dropped), tuple(pending)
     rows = [source_coverage(s, watched=watched, listeners=listeners, states=states,
                             dropped=dropped, last=last, x_cap=x_cap, x_targets=x_targets,
                             pending=pending) for s in sources]
     summary: dict = {k: sum(1 for r in rows if r["state"] == k)
-                     for k in (LIVE, LISTED, OFF, HELD, REJECTED)}
+                     for k in (LIVE, LISTED, OFF, HELD, REJECTED, REFERENCE)}
     summary.update(not_read=summary[LISTED] + summary[HELD],
                    last_known=last is not None, lookback_days=LOOKBACK_DAYS,
                    feeds=always_read(ticker, sources, watched=watched, listeners=listeners,
@@ -303,6 +326,14 @@ def ticker_coverage(ticker: str, sources: Sequence[SourceRow], *, watched: bool,
 def unread_platforms() -> tuple[str, ...]:
     """Source kinds no listener reads (the page marks them in its add form)."""
     return tuple(sorted(_UNREAD))
+
+
+def not_read_text(rows: Iterable[Mapping]) -> Optional[str]:
+    """Why a source just added will not be read (None when it will be): a settled
+    fault's reason, or the reference-only note."""
+    rows = list(rows)
+    bad = settled_faults(rows) or [r for r in rows if r.get("state") == REFERENCE]
+    return str(bad[0]["text"]) if bad else None
 
 
 def settled_faults(rows: Iterable[Mapping]) -> list[Mapping]:

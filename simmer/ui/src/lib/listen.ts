@@ -33,10 +33,11 @@ export interface ListenerHealth {
  * no listener reads that kind of source · held = meant to be read but not right now
  * (over the X account limit, the listener is down…) · off = switched off by hand ·
  * rejected = switched off by the automatic X account check · na = does not apply to
- * this ticker. listed and held are FAULTS: switched on, and not read (owner,
+ * this ticker · reference = kept on file, not meant to be read (the company's own
+ * pages: its investor-relations page, a web page the source map listed). listed and held are FAULTS: switched on, and not read (owner,
  * 2026-12-24: that must show as an error with its reason). */
 export interface SourceCoverage {
-	state: 'live' | 'listed' | 'off' | 'held' | 'na' | 'rejected';
+	state: 'live' | 'listed' | 'off' | 'held' | 'na' | 'rejected' | 'reference';
 	text: string;
 	transient?: boolean; // passes by itself, or the listener's pill shows it: not counted
 	last_at?: string | null; // when it last delivered something for the ticker
@@ -54,6 +55,7 @@ export interface TickerCoverage {
 	off: number;
 	held: number;
 	rejected?: number; // switched off by the automatic X account check
+	reference?: number; // the company's own pages: kept for reference, not read
 	not_read?: number; // listed + held: switched on, and not read
 	last_known: boolean; // false: the deliveries could not be read
 	lookback_days: number;
@@ -551,6 +553,7 @@ const COVERAGE_LABELS: Record<SourceCoverage['state'], string> = {
 	held: 'not read',
 	off: 'off',
 	rejected: 'rejected',
+	reference: 'reference',
 	na: 'n/a'
 };
 
@@ -559,7 +562,7 @@ export function isNotRead(c?: Pick<SourceCoverage, 'state'> | null): boolean {
 	return c?.state === 'listed' || c?.state === 'held';
 }
 
-/** "read live" / "not read" / "off" / "rejected" / "n/a" ('' with no label). */
+/** "read live" / "not read" / "off" / "rejected" / "reference" / "n/a" ('' with no label). */
 export function coverageLabel(c?: Pick<SourceCoverage, 'state'> | null): string {
 	return c ? (COVERAGE_LABELS[c.state] ?? '') : '';
 }
@@ -583,7 +586,7 @@ export function lastDelivery(
 	c: SourceCoverage | null | undefined,
 	cov?: Pick<TickerCoverage, 'last_known' | 'lookback_days'> | null
 ): string {
-	if (!c || ['listed', 'off', 'na', 'rejected'].includes(c.state)) return '';
+	if (!c || ['listed', 'off', 'na', 'rejected', 'reference'].includes(c.state)) return '';
 	if (c.last_at) {
 		const d = new Date(c.last_at);
 		if (!Number.isNaN(d.getTime())) {
@@ -601,25 +604,28 @@ export function lastDelivery(
 	return `nothing in ${cov?.lookback_days ?? 30} days`;
 }
 
-/** "3 of 11 read live · 5 not read · 2 rejected by the account check · 1 off" (''
- * with no sources). */
+/** "3 of 9 read live · 5 not read · 2 rejected by the account check · 1 off · 2 kept
+ * for reference" ('' with no sources). The company's own pages are kept for reference
+ * and are not counted among the sources to read. */
 export function coverageSummary(c?: TickerCoverage | null): string {
 	if (!c) return '';
 	const rejected = c.rejected ?? 0;
+	const reference = c.reference ?? 0;
 	const total = c.live + c.listed + c.off + c.held + rejected;
-	if (!total) return '';
-	const parts = [`${c.live} of ${total} read live`];
+	if (!total && !reference) return '';
+	const parts = total ? [`${c.live} of ${total} read live`] : [];
 	if (c.listed + c.held) parts.push(`${c.listed + c.held} not read`);
 	if (rejected) parts.push(`${rejected} rejected by the account check`);
 	if (c.off) parts.push(`${c.off} off`);
+	if (reference) parts.push(`${reference} kept for reference`);
 	return parts.join(' · ');
 }
 
 /** The add form's message: a source nothing reads is said at once. */
 export function addedMessage(notRead?: string | null): string {
-	return notRead
-		? `Added, but it is NOT read: ${notRead}`
-		: 'Added — listeners pick it up within a minute.';
+	if (!notRead) return 'Added — listeners pick it up within a minute.';
+	// the company's own pages are kept on purpose: a note, not a fault
+	return notRead.startsWith('Kept as') ? `Added. ${notRead}` : `Added, but it is NOT read: ${notRead}`;
 }
 
 /** The tickers a desk item named, from its decision step (or the judge's guess). */

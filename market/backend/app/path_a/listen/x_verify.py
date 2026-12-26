@@ -195,13 +195,22 @@ def site_of(url: Any) -> str:
     return "" if site in SHARED_HOSTS else site
 
 
+def is_company_page(row: Any) -> bool:
+    """Is this saved row one of the company's OWN pages? An investor-relations page
+    is; a web page is when the source map listed it. A web page added by hand can be
+    anybody's (a trade paper, a blog): it is not taken for the company's site, and it
+    is something the person wants read (``coverage``: a fault, since nothing reads it)."""
+    p = getattr(row, "platform", None)
+    return p == "ir" or (p == "web" and getattr(row, "origin", "auto") != "manual")
+
+
 def company_sites(rows: Iterable[Any]) -> dict[str, set[str]]:
-    """ticker → the sites of its saved investor-relations / web pages that belong to
-    that ticker alone. A site two tickers share (an outside host) ties an account to
+    """ticker → the sites of its own pages (``is_company_page``) that belong to that
+    ticker alone. A site two tickers share (an outside host) ties an account to
     neither and is left out."""
     by_site: dict[str, set[str]] = {}
     for r in rows or ():
-        if getattr(r, "platform", None) not in ("ir", "web") or getattr(r, "ticker", None) in (None, DESK):
+        if not is_company_page(r) or getattr(r, "ticker", None) in (None, DESK):
             continue
         site = site_of(getattr(r, "handle", ""))
         if site:

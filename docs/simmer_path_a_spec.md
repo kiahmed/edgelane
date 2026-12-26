@@ -5283,6 +5283,8 @@ reconnect.
 mapped investor-relations pages only 5 answer a plain automated request (most refuse it,
 which is not worked around), and GlobeNewswire's feed refuses too. Open with the owner:
 read the pages that allow it, or stop the source map listing kinds nothing can read.
+*Decided 2026-12-25: neither — the pages are kept as reference and are not a fault; see
+§18.27.*
 
 ### 18.23 A company name is read once, saved, and never read while the market is closed (owner, 2026-12-25)
 
@@ -5546,3 +5548,48 @@ changes today.
 **The local data file stays** (`market-simmer-prod.duckdb` on the engine). Moving
 readiness to Supabase was considered and put off (owner): if readiness is retired the move
 is wasted. The file was cleaned once on 2026-12-25 — see `docs/open_items.md`.
+
+### 18.27 A company's own pages are reference, not a fault (owner, 2026-12-25)
+
+**Why.** §18.22 marked every switched-on source nothing reads as a fault. For a company's
+own investor-relations and web pages that was the wrong call: no listener reads them and
+none is planned, so the "!" sat on every ticker for good and hid the faults that can be
+fixed. The owner's rule (a source that is configured and not working shows as a fault)
+is about things that are *meant* to work; these are not meant to be read.
+
+**Why they are not read.** A listed company's material news usually goes out on a newswire
+and in an SEC filing at the same moment, and those are read (not every one: GlobeNewswire
+refuses us, and some foreign companies file no 8-K); the company's page repeats it.
+Early or leaked news shows up on X and the news feed, never on the company's own page
+first. Most company sites also refuse automated readers (§18.22: 5 of 23 answered).
+The owner does not want another listener built unless it would add signals.
+
+**Why they are kept.** The X account check can use them as the company's own website
+(§18.25, `x_verify.company_sites`): a profile that links the site is the company's. Not
+for a page on a shared host or a site two tickers share — those tie an account to nobody.
+
+**Whose page it is** (`x_verify.is_company_page`, one rule for both the label and the
+account check): an investor-relations row, or a web row the source map listed. A web page
+added by hand can be anybody's (a trade paper, a blog) and is something the person wants
+read, so it stays a `listed` fault and is no longer taken for the company's site (before
+this, a profile linking such a page was tied to the ticker). No such row existed in
+production on 2026-12-25 (23 investor-relations and 7 web rows, all from the source map).
+
+**What changed.**
+- `coverage.py`: new state `reference` for the company's own pages (`REFERENCE_TEXT`),
+  with its own text. It is not in `FAULTS`, so it is not on the ticker button, not in the page's
+  warning line and not in `not_read`. The ticker summary counts it under `reference`.
+  `rss`, `stocktwits` and a hand-added `web` row stay `listed` (a fault): nothing reads
+  them and nothing uses them.
+- A switched-off page is still `off`; an unwatched ticker's page is `reference` too (it is
+  reference whether or not the ticker is watched).
+- Adding an investor-relations page by hand still says so at once
+  (`coverage.not_read_text`), as a note: "Added. Kept as the company's own website…", not
+  "NOT read". The page tells the note from a fault by its first words ("Kept as"; a test
+  holds the engine's text to that).
+- Page: grey "reference" label; the summary line reads "3 of 9 read live · … · 2 kept for
+  reference" and the pages are left out of the "of N".
+
+**Not built.** A button to read a company's page on demand and compare it with the last
+copy was discussed and left out: nobody would sit pressing it, and the page seldom holds
+anything the wires and filings have not already delivered.

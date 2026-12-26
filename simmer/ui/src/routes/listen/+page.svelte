@@ -332,10 +332,10 @@
 						<p class="text-xs text-slate-500">Nothing new today.</p>
 					{/each}
 
-					<h4 class="pt-2 text-xs tracking-wide text-slate-400 uppercase" title="where this ticker's news is first published: auto = found by the source map, manual = added by hand. Each one is marked read live (a listener reads it) or listed only (on file, nothing reads it).">Sources</h4>
+					<h4 class="pt-2 text-xs tracking-wide text-slate-400 uppercase" title="where this ticker's news is first published: auto = found by the source map, manual = added by hand. Each one is marked read live (a listener reads it), not read (a fault: switched on, nothing reads it) or reference (the company's own pages, kept so its X accounts can be recognised).">Sources</h4>
 					{#if coverageSummary(d?.coverage)}
 						<p class="text-[0.7rem]" class:text-amber-300={(d?.coverage?.not_read ?? 0) > 0} class:text-slate-400={!d?.coverage?.not_read}
-							title="read live = a listener reads it · not read = switched on, but nothing reads it (hover the row for why) · rejected = the automatic X account check switched it off (the reason is under the row; switch it on to follow it anyway) · off = switched off by hand">{coverageSummary(d?.coverage)}</p>
+							title="read live = a listener reads it · not read = switched on, but nothing reads it (hover the row for why) · rejected = the automatic X account check switched it off (the reason is under the row; switch it on to follow it anyway) · off = switched off by hand · reference = the company's own pages, kept so its X accounts can be recognised, not read for news">{coverageSummary(d?.coverage)}</p>
 					{/if}
 					{#each d?.sources ?? [] as s (s.platform + s.handle)}
 						<div class="text-xs" title={sourceHelp(s)}>
@@ -373,7 +373,7 @@
 					{/if}
 
 					<form class="flex flex-wrap gap-1 pt-2" onsubmit={addSource}>
-						<select bind:value={form.platform} class="text-xs" title="where the source lives (x = an X account). Kinds marked (not read) have no listener: a source added there is kept on file and flagged, not read.">
+						<select bind:value={form.platform} class="text-xs" title="where the source lives (x = an X account). Kinds marked (not read) have no listener: a source added there is kept on file and flagged, not read (an investor-relations page is kept for reference, not flagged).">
 							{#each PLATFORMS as p (p)}<option value={p}>{p}{overview?.unread_platforms?.includes(p) ? ' (not read)' : ''}</option>{/each}
 						</select>
 						<input class="field min-w-0 flex-1" placeholder="handle or https://…" bind:value={form.handle} maxlength="300" />

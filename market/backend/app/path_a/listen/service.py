@@ -1865,8 +1865,7 @@ class ListenService:
         """Why a source just added would not be read, or None when it will be. (An X
         account is not in the stream's rules until the next refresh: not a fault.)"""
         got, _ = self._coverage_rows(row.ticker, rows=[row])
-        bad = coverage_mod.settled_faults(got)
-        return str(bad[0]["text"]) if bad else None
+        return coverage_mod.not_read_text(got)
 
     async def report(self, days: int = 5) -> dict:
         days = max(1, min(int(days), 90))

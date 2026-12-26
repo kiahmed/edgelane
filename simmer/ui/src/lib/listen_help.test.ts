@@ -91,7 +91,7 @@ describe('outcome, tier, chip and source tooltips', () => {
 
 describe('coverage labels: is a listed source actually read?', () => {
 	const live = { state: 'live' as const, text: 'Followed on the X stream: every post is read.', last_at: '2026-12-24T16:05:02+00:00' };
-	const listed = { state: 'listed' as const, text: 'Investor-relations pages are not read by any listener.' };
+	const listed = { state: 'listed' as const, text: 'Custom RSS feeds are not read by any listener.' };
 	const held = { state: 'held' as const, text: 'Over the limit of 200 X accounts, so it is not followed.' };
 	const off = { state: 'off' as const, text: 'Switched off by hand.' };
 	const na = { state: 'na' as const, text: 'No SEC company number is known for this ticker.' };
@@ -126,9 +126,23 @@ describe('coverage labels: is a listed source actually read?', () => {
 		expect(coverageSummary(null)).toBe('');
 	});
 
+	it("keeps a company's own pages apart: reference, not a fault", () => {
+		const ref = { state: 'reference' as const, text: "Kept as the company's own website: the X account check can use it to recognise the company's accounts. Not read for news — press releases usually reach us through the newswires and SEC filings." };
+		expect(coverageLabel(ref)).toBe('reference');
+		expect(coverageTone(ref)).toBe('muted');
+		expect(isNotRead(ref)).toBe(false);
+		expect(coverageReason(ref)).toBe(''); // the hover text says why; no amber line
+		expect(lastDelivery(ref, cov)).toBe('');
+		// left out of the "of N": they are not sources to read
+		expect(coverageSummary({ ...cov, reference: 2 })).toBe('3 of 9 read live · 5 not read · 1 off · 2 kept for reference');
+		expect(coverageSummary({ ...cov, live: 0, listed: 0, off: 0, held: 0, reference: 1 })).toBe('1 kept for reference');
+		expect(sourceHelp({ platform: 'ir', origin: 'auto', enabled: true, coverage: ref })).toContain("reference — Kept as the company's own website");
+		expect(addedMessage(ref.text)).toBe(`Added. ${ref.text}`);
+	});
+
 	it('puts the reason in the row tooltip: switched on is not the same as read', () => {
-		const t = sourceHelp({ platform: 'ir', origin: 'auto', enabled: true, coverage: listed });
-		expect(t).toContain('not read — Investor-relations pages are not read');
+		const t = sourceHelp({ platform: 'rss', origin: 'auto', enabled: true, coverage: listed });
+		expect(t).toContain('not read — Custom RSS feeds are not read');
 		expect(t).not.toContain('listened to');
 		expect(sourceHelp({ platform: 'x', origin: 'auto', enabled: true })).toContain('on — listened to');
 	});
@@ -139,7 +153,7 @@ describe('coverage labels: is a listed source actually read?', () => {
 		expect(coverageTone(rejected)).toBe('warn');
 		expect(isNotRead(rejected)).toBe(false); // not counted as a fault
 		expect(coverageReason(rejected)).toContain('2939 followers');
-		expect(coverageReason(listed)).toContain('Investor-relations pages');
+		expect(coverageReason(listed)).toContain('Custom RSS feeds');
 		expect(coverageReason(live)).toBe('');
 		expect(coverageReason(off)).toBe('');
 		expect(lastDelivery(rejected, cov)).toBe('');
@@ -150,7 +164,7 @@ describe('coverage labels: is a listed source actually read?', () => {
 		expect(tickerChipHelp('MRNA', { company: 'Moderna', not_read: 5 })).toContain('! 5 sources switched on but not read');
 		expect(tickerChipHelp('MRNA', { company: 'Moderna', not_read: 1 })).toContain('! 1 source switched on but not read');
 		expect(tickerChipHelp('MRNA', { company: 'Moderna', not_read: 0 })).not.toContain('not read');
-		expect(addedMessage('Web pages are not read by any listener.')).toBe('Added, but it is NOT read: Web pages are not read by any listener.');
+		expect(addedMessage('StockTwits is not read by any listener.')).toBe('Added, but it is NOT read: StockTwits is not read by any listener.');
 		expect(addedMessage(null)).toBe('Added — listeners pick it up within a minute.');
 		expect(addedMessage()).toBe('Added — listeners pick it up within a minute.');
 	});

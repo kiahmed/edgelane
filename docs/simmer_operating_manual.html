@@ -432,9 +432,10 @@
     <table>
       <tr><th>Label</th><th>Meaning</th></tr>
       <tr><td><strong>read live</strong> (green)</td><td>A listener reads it. The line under it says when it last delivered something for the ticker (last 30 days).</td></tr>
-      <tr><td><strong>! not read</strong> (amber)</td><td>A fault: the source is switched on, but nothing reads it. Either no listener exists for that kind of source (investor-relations pages, web pages, GlobeNewswire, which refuses automated readers), or it is meant to be read and is not right now (over the X account limit, a wire feed that refuses us, a listener that is off, down or has no key).</td></tr>
+      <tr><td><strong>! not read</strong> (amber)</td><td>A fault: the source is switched on, but nothing reads it. Either no listener exists for that kind of source (GlobeNewswire, which refuses automated readers; a custom RSS feed; StockTwits; a web page you added by hand), or it is meant to be read and is not right now (over the X account limit, a wire feed that refuses us, a listener that is off, down or has no key).</td></tr>
       <tr><td><strong>rejected</strong> (amber)</td><td>The automatic X account check switched the account off; its reason is under the row (too few followers, nothing ties the profile to the company, the account says it is no longer active, not found). An account passes when its profile names the company or links the company's own website. A switched-off account is checked again every 7 days and switched back on by itself if it passes. Click <strong>on</strong> to follow it anyway; from then on it is yours — the check never touches it again, on or off.</td></tr>
       <tr><td><strong>off</strong> (grey)</td><td>Switched off by hand. Not a fault.</td></tr>
+      <tr><td><strong>reference</strong> (grey)</td><td>The company's own page: its investor-relations page, or a web page the automatic source list found. Kept on file because the X account check can use it to recognise the company's own accounts (a profile that links this site). It is not read for news and is not meant to be: a company's press releases usually reach us through the newswires and SEC filings. Not a fault, and not counted among the sources to read. A web page you add by hand is different: it may be anybody's, so it is not taken for the company's site and shows as <strong>! not read</strong>.</td></tr>
     </table>
     <p>A ticker with unread sources shows an amber <strong>!</strong> on its button, and the top of the page carries one
     warning with the count and the reasons. Short-lived cases are shown on the row only, not counted: an X account
@@ -1273,7 +1274,7 @@ curl -X POST "$SUPABASE_URL/auth/v1/recover?redirect_to=https://simmer.facades.t
       <tr><td>Listeners: "LLM fallback" all day</td>
           <td>The free models are rate-limited or slow. Results still come (from Gemini) but cost more; check the OpenRouter account and the LLM pill's spend vs. the $5 cap.</td></tr>
       <tr><td>Listeners: "N sources … switched on but NOT read"</td>
-          <td>Sources are on file that no listener reads (investor-relations pages, web pages, GlobeNewswire), or that should be read and are not right now. Open a ticker marked <strong>!</strong>: each amber row gives its reason. News for those tickers still arrives through X, Benzinga, SEC filings and the two wires. Switch a row off to accept the gap for that source.</td></tr>
+          <td>Sources are on file that no listener reads (GlobeNewswire, a custom RSS feed, StockTwits, a web page added by hand), or that should be read and are not right now. Open a ticker marked <strong>!</strong>: each amber row gives its reason. News for those tickers still arrives through X, Benzinga, SEC filings and the two wires. Switch a row off to accept the gap for that source.</td></tr>
       <tr><td>Listeners: "options starved"</td>
           <td>The options check isn't getting fresh quotes for that name (Tradier slow or the name has thin options). Options become neutral — trades can still go through as <em>stock only</em>.</td></tr>
       <tr><td>Listeners: X shows <code>cap</code></td>
