@@ -127,8 +127,15 @@ role (§5.1), never the service_role key.
 - `PollerState` gains `latest_contracts_by_symbol` and `latest_spy_spot`, set in
   `poll_symbol`. SPY rides the **existing quote call** (Tradier batches symbols:
   `SPX,SPY`) — no extra request — only when `LEVEL_FEED_ENABLED=true`.
-- The level engine reads the feed every `TICK_SEC` (default 20 s = the poll) and
-  ignores a feed whose `ts` hasn't advanced (no double ticks).
+- The level engine asks for the feed about every 5 s and ignores a feed whose `ts`
+  hasn't advanced (no double ticks), so ticks follow the backend's poll. Off-hours,
+  while the backend has no snapshot, it asks once a minute.
+- **Fresh or nothing (2026-12-25):** while the market is open, a snapshot whose own
+  `ts` is older than 120 s (`SNAPSHOT_MAX_AGE_SEC`) or unreadable is answered
+  `503 {"error": "no snapshot yet"}`, so an engine started mid-session waits for a
+  fresh poll instead of acting on old prices. With the market closed the last
+  session's snapshot is still served.
+- These requests are also how the backend knows the engine is running (§3.5).
 
 #### 3.3 Outputs
 
@@ -169,6 +176,37 @@ role (§5.1), never the service_role key.
 - **Order dialog:** places **the pick / card that is shown**, resolved from the
   level engine by `pick_id` (tile and grid); never falls back to a legacy candidate.
 - No layout change.
+
+#### 3.5 On demand: nothing is fetched while the engine is off (2026-12-25)
+
+The level engine is run only when it is wanted. In levels mode the backend polls SPX
+for the engine, so with the engine off Matrix goes quiet. There is no Matrix switch.
+
+- **Off:** no authorised feed request for 90 s (`LEVEL_IDLE_SEC`, `app/poller.py`), or
+  none since the backend started. Matrix then makes no quote, expiration or chain
+  request, in or out of market hours. The loop itself keeps running (it only looks at
+  memory), so the market-hours state and Torque's purge at the close still work.
+- **On:** in market hours the engine's next request resumes polling within seconds.
+- **Off before the day is finished:** the session close and the grading run inside the
+  engine, and the daily summary email (4:15 PM ET) reads from it. Restarted the same day,
+  it replays the day and closes it. Restarted a later day, it does not go back: an open
+  pick stays ungraded and that day gets no summary. The email is retried until midnight
+  ET, then dropped. So on a day it was used, stop it only after the email has gone out.
+- **Market calendar:** still read from Tradier once per weekday, engine on or off
+  (`poller.matrix_session`), plus once after a backend restart and every 10 minutes
+  while the read fails. It is kept on purpose: it tells the backend today's
+  hours, holidays and half days.
+- **`/status`** carries `level_engine_off`. The page shows **Level engine off · paused**,
+  takes one last snapshot so the old pick clears, then asks only for `/status` (memory,
+  no database) at the closed-market cadence (60 s). `/snapshot` and `/accuracy` stop,
+  because each costs an access check in the database.
+- **Matrix API** (`/matrix/*`): 503 "level engine off" while paused with old numbers in
+  market hours.
+- **A crash looks the same:** if the engine dies mid-session, Matrix pauses and says so.
+- **Not affected:** Torque, Simmer and the stop guardian keep their own Tradier and
+  database use. While the engine is off Simmer has no Matrix SPX bias to read.
+- **Scope:** levels mode with `LEVEL_FEED_ENABLED=true` only. Engine mode and
+  poll-anytime (dev / mock / `FORCE_POLL_WHEN_CLOSED`) poll as before.
 
 ### 4. Config — `facades_levels_engine.config` (KEY=VALUE, gitignored, `.example` committed)
 
@@ -589,6 +627,8 @@ positive ×0.85). Legacy bands with `BIAS_HYSTERESIS`; confidence high when
 | Passes the highest level | wait, then **down** back to it once price turns `INVALIDATION_PTS` off the high; a fresh high past it ends that call (`done` only with `OUTSIDE_MAP_BACK=false`) |
 | Levels edited mid-session | re-read next tick; strikes rebuilt; audit row |
 | Feed stale (ts not advancing) | no tick, no decision; status shows stale |
+| Engine started mid-session (2026-12-25) | the feed answers 503 until a fresh poll lands; the first tick uses current prices (§3.2) |
+| Engine off or crashed (2026-12-25) | Matrix stops fetching after 90 s and shows "Level engine off · paused" (§3.5) |
 
 ### 10. Admin page — "Level Engine Management"
 

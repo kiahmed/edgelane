@@ -28,6 +28,28 @@ make levels-run-local [CONFIG=path] [MEMORY=1]
 make levels-replay DATE=2026-11-20 [CONFIG=a.config] [CONFIG_B=b.config]
 ```
 
+### On demand (2026-12-25)
+
+The engine is run only when wanted; Matrix follows it by itself (spec Part I §3.5).
+
+```bash
+docker start facades-levels-engine   # on:  then enter the day's levels (admin page, 127.0.0.1:8790)
+docker stop facades-levels-engine    # off: the container is kept, so `docker start` brings it back
+```
+
+* **On:** in market hours Matrix resumes fetching SPX within seconds; an open page follows within about a
+  minute. Started mid-session, the engine gets no prices until a fresh poll lands (the
+  feed answers 503 for anything older than 120 s while the market is open).
+* **Off:** about 90 s after the last feed request Matrix stops fetching SPX and shows
+  "Level engine off · paused". The backend still reads the market calendar once per weekday.
+* **When to stop it:** on a day it was used, after the daily summary email (shortly after
+  4:15 PM ET). The close and grading run in the engine; stopped earlier and not started
+  again that day, an open pick stays ungraded and the day gets no summary or email.
+* `make levels-down` removes the container: bring it back with `make deploy-levels`
+  (`docker start` and `make levels-restart` need an existing container).
+* `docker start` runs the build the container was created from. After code changes use
+  `make deploy-levels`.
+
 `deploy-levels` preflight (`ops/levels_preflight.sh`, never prints secrets)
 fails if the config is missing, `LVL_DB_URL` / `INTERNAL_FEED_TOKEN` are empty,
 or `edgelane-backend` isn't running; it warns if `LEVEL_FEED_ENABLED` isn't true

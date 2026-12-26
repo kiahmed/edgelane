@@ -43,6 +43,7 @@ session since 2026-11-16 (plus the Reflex and portal sessions where they touch t
 - **Pick churn within a call:** in an up call the pick swaps between bull call / call fly / long call every few minutes as scores cross; consider stickier picks within a call (your call).
 - **Place on do-not-trade grid cards:** reviewer suggested disabling Place on grid cards rated "do not trade" (your call).
 - **Config defaults vs live:** live runs `CONTEST_WINDOW_MIN=10`, `MIN_PICK_SHOWN_MIN=10`; code/example defaults are still 30 / 15.
+- ~~**Nothing fetched while the engine is off:** Matrix's Tradier polling and the open page's database checks pause with the engine and resume with it.~~ ✅ done 2026-12-25 (reviewed; first live session still to confirm)
 - **Levels missing → no trading:** 2026-11-27 and 2026-12-01 had no levels entered; consider an alert when the session opens with no levels.
 - **Tune thresholds in replay (`make levels-scorecard`):** buffer, hold, contested, flip margin, `PICK_SWITCH_MARGIN`, `HEALTH_HYSTERESIS`, `GUESS_MARGIN`, the `PREMIUM_*` scales, combined-bias weights — all at defaults. Baseline 2026-11-27…12-03: legs 4–7, on side 41%, first call 90–169 min in; 2026-12-08 code: 11-30…12-08 legs 13–9, first call 19–84 min.
 - **Phase 4, Torque level exits** (TP at next level, SL at invalidation): paused. The patch sits in a job temp dir (`~/.claude/jobs/37780452/tmp/phase4_torque_backup/`); move it somewhere durable.
@@ -88,6 +89,7 @@ session since 2026-11-16 (plus the Reflex and portal sessions where they touch t
 - **Pre-analysis:** confirm on the first live labelled headline, then review two weeks of results.
 
 ## Platform / auth / portal
+- **One shared market calendar (proposed 2026-12-25, not built):** Matrix, Torque and Simmer each read Tradier's market calendar themselves, and Torque keeps a month at a time, so it can miss a closure announced mid-month. Proposal: the backend reads it once per weekday, saves it to the database, and every tool uses that copy (own read only if it is missing). The daily read stays whatever the level engine is doing (owner).
 - **Portal auth-link fix:** pushed (`1e5ff1f`, `f1b125b`), but the live page doesn't show it yet; deploy and verify.
 - **Token links in browser history:** always send auth emails with the product redirect (`make invite` / `make reset-password`), never the dashboard buttons.
 - **Commit discipline:** commit or push only on the owner's word; a reviewer once pushed unasked.

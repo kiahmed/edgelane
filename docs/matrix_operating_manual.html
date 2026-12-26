@@ -521,7 +521,7 @@
           <table>
             <thead><tr><th>Element</th><th>What it carries</th></tr></thead>
             <tbody>
-              <tr><td class="k">Header pills</td><td>Build version, DEVMODE, market open/closed, poller status, and the <span class="t-m">accuracy pill</span> &mdash; the engine's current win rate or the reason it is withholding one.</td></tr>
+              <tr><td class="k">Header pills</td><td>Build version, DEVMODE, market open/closed (or <em>Level engine off &middot; paused</em>, see <a href="#levels">Level calls</a>), poller status, and the <span class="t-m">accuracy pill</span> &mdash; the engine's current win rate or the reason it is withholding one.</td></tr>
               <tr><td class="k">Symbol selector</td><td>Which polled underlying you are looking at. The backend polls a configured set; you switch between them, you do not type one in.</td></tr>
               <tr><td class="k">Tabs</td><td><strong>Engine pick</strong> and <strong>Lookup</strong>. Switching is free &mdash; no provider call, same data shown two ways.</td></tr>
               <tr class="r"><td class="k band">Regime banner</td><td>Hidden by default. Appears when the evaluator flags consecutive losing picks: the engine is telling you its read has gone out of sync.</td></tr>
@@ -669,6 +669,29 @@
           <li><strong>Levels flip.</strong> Resistance held from above for 10 minutes becomes support (and vice versa), and the change is saved.</li>
           <li><strong>No forced trade.</strong> When the best structure scores &ldquo;do not trade&rdquo; the tile says <em>no trade worth taking</em> and shows no pick.</li>
           <li><strong>Chop stays fluid.</strong> A level turning contested releases a directional call.</li>
+        </ul>
+
+        <h3>Turning the engine on and off</h3>
+        <p>The level engine runs only when you want it, and Matrix follows it by itself. <em>(Updated 2026-12-25.)</em></p>
+
+        <div class="tbl-wrap">
+          <table>
+            <thead><tr><th>To</th><th>Run</th><th>What happens</th></tr></thead>
+            <tbody>
+              <tr class="g"><td class="k band">Turn on</td><td><code>docker start facades-levels-engine</code></td><td>Enter the day's levels on the engine's admin page. In market hours Matrix starts fetching SPX within seconds, and an open page resumes within about a minute.</td></tr>
+              <tr class="a"><td class="k band">Turn off</td><td><code>docker stop facades-levels-engine</code></td><td>About 90 seconds later Matrix stops fetching SPX, and the page then shows <em>Level engine off &middot; paused</em>.</td></tr>
+              <tr><td class="k band">Remove</td><td><code>make levels-down</code></td><td>Also turns it off, but deletes the container. Bring it back with <code>make deploy-levels</code>.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <ul>
+          <li><strong>On a day you used it, leave it on until the daily summary email arrives,</strong> shortly after 4:15&nbsp;PM ET. The engine does the final close and grading. Turned off earlier and not started again that day, an open pick stays ungraded and the day gets no summary or email.</li>
+          <li><strong>While it is off,</strong> Matrix fetches no prices and an open page causes no database checks. There is no pick, and any numbers on screen are from the last poll.</li>
+          <li><strong>Starting mid-session is safe.</strong> The engine waits for fresh prices before its first call.</li>
+          <li><strong>If you see <em>paused</em> and did not turn it off,</strong> the engine has stopped. Check it with <code>make levels-status</code>.</li>
+          <li><strong>Market hours are still read</strong> once every weekday (and after a backend restart), so the backend knows holidays and half days either way.</li>
+          <li><strong>Torque and Simmer keep running.</strong> Simmer only loses Matrix's SPX bias while the engine is off.</li>
         </ul>
 
         <h3>Grading</h3>
