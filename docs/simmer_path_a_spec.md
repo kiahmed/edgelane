@@ -5954,10 +5954,12 @@ Designs for listeners that are not built. Each one says what it would hear, what
 would decide, what it would cost, and how we would know whether it helps — before any of
 it runs. Work that is agreed but not done is listed in [open_items.md](open_items.md).
 
-### FL-1 Repo watch: what the labs and the core projects publish (owner, 2026-12-27) — DESIGN, NOT BUILT
+### FL-1 Repo watch: what the labs and the core projects publish (owner, 2026-12-27) — DESIGN + DRY RUN
 
 Status: a proposal, not reviewed yet (the reviewer session was offline when it was
-written). Nothing here is built. No live rule, listener or table changes.
+written). Built so far: the reading core (`app/path_a/listen/repos.py`, 27 tests) and a
+one-off dry run (`tools/path_a_repo_watch.py`). Neither is wired into the engine: no
+loop, no table, nothing on the page, no live rule or listener changed.
 
 **Goal (the owner's).** A quality read of what a short list of organisations publish on
 GitHub, taken before the market has noticed it. Not a trade by itself: knowing it early
@@ -6003,6 +6005,39 @@ login:
   organisation — a free model's daily quota is not at risk.
 - **A token is needed.** Without one GitHub allows 60 requests an hour, and some reads
   (for example, when a repository was first starred) need a login.
+
+**Dry run (2026-12-27): the last 30 days, read by the real models.** Repositories
+created since Nov 27 in three organisations (the lab, OpenAI, Ethereum; 12 read), no
+login, nothing written anywhere.
+- **First attempt: it missed the case.** GitHub cuts a big repository's full listing
+  short, depth first: the scan was shown 2 of the 223 note folders and answered "nothing
+  tradable". Fixed at the cause: a cut listing is replaced by a walk of the top two
+  levels, and a picked folder's own files are listed only when it is picked.
+- **Second attempt: it saw the folders and still said no.** Asked "is this repository
+  about something tradable?", the model looked at a readme about "rough notes" and 223
+  technical names and said no. The question was wrong. The scan now has an easier,
+  mechanical job — go through every name and pick the ones that name something traded —
+  and the judging is left to the read. With that, every model that answered (3 of 3 free
+  models, then Gemini) picked `000011-bitcoin-upgrade` and `000012-pq-zcash`, and a
+  plain code sample still read "no" 5 times out of 5.
+- **Result.** Bitcoin: direction **unclear**, strength 0.5 (→ IBIT, ETHA). Zcash:
+  unclear, 0.4 (nothing stands for it here). Everything else in the 12: no asset named,
+  or Ethereum at 0.1–0.3 for routine protocol code. So the case ranked first, and a bar
+  of strength ≥ 0.4 would have surfaced it alone — on one month and one positive case,
+  which proves nothing yet about the bar.
+- **Direction was "unclear", as feared.** The watch would have said "a major lab just
+  published a review of Bitcoin's upgrade", not "up".
+- **The easier scan over-picks, by design:** 7 of 12 were sent to the read, which then
+  found nothing in 5 of them. Costs a few extra reads; misses less.
+- **The free tier answered 4 of 23 calls** (the rest timed out and Gemini's cheapest
+  model answered, at a fraction of a cent in total). "Read by a free model" holds only
+  when the free tier is up; the fallback has to stay.
+- **A burst is real:** one organisation created 30 repositories in ten minutes
+  (`formal-papers-2000` … `-2027`). The watch needs a cap per organisation per check, the
+  rest recorded as a burst and not read.
+- **The engine's AI client refuses every call outside the listening window** (owner,
+  2026-12-22). A round-the-clock watch needs its own, separately counted allowance —
+  a change to that rule, for the owner to confirm.
 
 **What it watches — events, not commits.** Thousands of commits and pull requests land
 every day and almost none mean anything to a price. The watch is for six kinds of event:
@@ -6052,12 +6087,14 @@ been seen is in the table.
 triage routing: the free model list first, Gemini Flash when they are busy. Its own
 daily count (proposed 40 reads a day) so a noisy day can never use up the free quota the
 market desk needs. Public text only.
-1. *Scan — what is in it?* The model is given the repository's name and description, the
-   kind of event, the title or release note, the first ~1,500 characters of the readme,
-   and the **names** of its folders and files two levels down (capped at 400 names). It
-   answers: is anything here about something tradable, and which documents (at most 3)
-   say so. For `crypto-notes` this is the step that picks out the Bitcoin and Zcash
-   notes from 223 folders.
+1. *Scan — which names point at something traded?* The model is given the repository's
+   name and description, the first ~1,500 characters of the readme, and the **names** of
+   its folders and documents two levels down (capped at 400). It goes through every
+   name and picks at most 3 that name something traded — a company, a product, a crypto
+   asset, a market, a regulator. It does not judge the repository as a whole (the dry
+   run showed that question fails). A picked name must exist in the listing or it is
+   dropped. For `crypto-notes` this is the step that picks the Bitcoin and Zcash notes
+   out of 223 folders.
 2. *Read — what does it claim?* For each document the scan picked: its first ~2,500
    characters. One call each.
 
@@ -6134,5 +6171,50 @@ when Gemini stands in. Tradier: none. Load: a few dozen small requests every hal
 - **Noise from active organisations** (samples, demos, mirrors). The six kinds and the
   "tradable at all" question are the filter; the first weeks will show whether they hold.
 
-**The owner decides:** the first watch list; a GitHub token; the crypto price source;
-whether a strong event may alert at night (stage 2); 30 minutes or faster.
+**The owner decides:** the first watch list; a GitHub token (free; a read-only one with
+no permissions); the crypto price source; whether a strong event may alert at night
+(stage 2); 30 minutes or faster; and whether the watch may call a model outside the
+listening window.
+
+### FL-2 … Other listeners worth considering (owner asked, 2026-12-27) — CANDIDATES, NOT DESIGNED
+
+The owner's question: beyond US headlines and the repo watch, what are we not listening
+to — foreign markets included — and what has become possible with AI that was too
+cumbersome before? Measured against the goal (a quality signal on a watched ticker,
+early enough to act) and against what is live today: 70 X accounts, 21 newswire feeds,
+8-K / 6-K filings, Benzinga, each ticker's own minute bars and options; a market desk of
+15 X accounts (US government, the Fed, two AI labs, a few people); 07:00–16:00 ET only.
+
+**Where an edge can exist for us.** Not speed on a US headline: machines trade those in
+milliseconds and a headline is public to everyone at once (two days of listening
+produced no signal that way). The edge is where information is public but *slow to be
+understood*: in another language, another time zone, a document nobody summarises, an
+audio stream, or a second-order link ("this is about company A, so it moves company
+B"). Reading those used to need a desk of people. A model does it for cents.
+
+**What is missing, ranked for this watch list** (12 of the 18 tickers with sources are
+chip makers or chip-equipment makers):
+
+| # | Listener | What it hears | Why it fits | Cost / difficulty |
+|---|---|---|---|---|
+| 2 | **Related companies** (suppliers, customers, rivals) | News and results of companies *not* on the watch list that move the ones that are: TSMC, ASML, Samsung, SK Hynix, Tokyo Electron, the big cloud buyers' spending plans | The largest gap. Chip names move on each other's news more than on their own; today a ticker hears only its own sources. A model builds and maintains the map of who moves whom | Low: the same feeds, a wider filter, one map per ticker |
+| 3 | **Asia and Europe overnight** | Taiwan monthly sales (every company, by the 10th), Korea's 10- and 20-day chip exports, earnings and guidance of the names in #2, local-language trade press (Taiwan, Korea, Japan, China), China's export-control notices | All of it lands while New York sleeps and is in the price by the open only roughly. A translated, ranked read at 07:00 is the "morning brief" with real content | Medium: several sources, translation by the model; mostly free |
+| 4 | **Government at the source** | The Federal Register and the Commerce export-rule pages (chip export rules, the entity list), trade-office tariff notices, the Pentagon's daily contract list, FDA decisions (MRNA), court rulings on tariffs | We hear officials on X; the rule itself is often posted first, or says more than the post. Long legal text is exactly what a model reads well | Low–medium: free official feeds |
+| 5 | **Live speech** | Earnings calls, the Fed chair's press conference, keynote speeches (chip makers' product events), congressional hearings — transcribed as spoken | Stocks move mid-sentence on a call; the written headline comes a minute or more later. New with AI: cheap live transcription and judgement | Medium–high: audio streams, speech-to-text cost; most calls are after the close, when we do not trade |
+| 6 | **Model and app adoption** (extends FL-1) | New model releases on the model hubs, app-store ranks, usage rankings, benchmark boards | The January 2025 case: a Chinese lab's model was public for a week and topped the app charts over a weekend before chip stocks fell on the Monday | Low: free public pages |
+| 7 | **Prediction markets** | Sharp moves in the odds on rate cuts, tariffs, court rulings, shutdowns | A free, round-the-clock sensor that something is being learned, before a headline says what. Used as a trigger to go and look, not as a signal | Low: free public data |
+| 8 | **Short-seller reports and filings that hurt** | A handful of research firms' sites and accounts; filings beyond 8-K: share-sale registrations, insider sales, large-holder and activist filings, late-filing notices | Rare, but among the largest single-day moves a stock has. Share sales are filed after the close and hit the next open | Low: the filing listener exists; add form types and a few accounts |
+| 9 | **Operational signals** | Outage and status pages, recalls, security-breach disclosures, job-posting and layoff boards | Sometimes hours ahead of the announcement (a security firm's faulty update in July 2024 was all over outage boards before the open). Mostly not our tickers | Medium; low hit rate for this list |
+| 10 | **Crypto's own data** | Exchange inflows, large-holder moves, daily ETF flows, forced-selling totals, protocol votes | Only once crypto is something we trade; until then it reaches us through MSTR | Medium; premature |
+
+**Not recommended.** Trading foreign markets directly (a broker, currency and hours
+project of its own — use them as an input first). Economic releases (jobs, inflation):
+machines read the number in milliseconds. Paid alternative data (card spending,
+satellite images): priced for funds, slow-moving, and not about our tickers. More
+social chatter: high volume, low reliability, and easy to game.
+
+**Advice on order.** #2 and #3 first: they are about the tickers actually watched, they
+reuse what is built, and #3 gives the 07:00 start something real to open with. Then #4
+and #8 (cheap, rare, large). #6 and #7 as small record-only watches alongside FL-1. #5
+only if the above show a signal worth being seconds earlier for. Each one the FL-1 way:
+check a real past case, dry-run on history, record-only, then decide.
