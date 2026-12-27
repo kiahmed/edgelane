@@ -5819,3 +5819,28 @@ used in a decision.
 3. Scope: every relevant-with-direction headline.
 4. Surges against the headline's direction are recorded too, or the link looks better
    than it is.
+
+**Step 1 as built (2026-12-26).** `market/backend/tools/path_a_relate.py`, run by hand
+(`--since <day> --out <file outside git>`, ~15 s): selects only, plus one market-calendar
+read per month in the range for each day's real close (a half day's afternoon is not
+regular session). Its report opens with how many passing posts and trading days it rests
+on, and proves itself first: on Dec 22–24 the saved stock answers are reproduced 44/44 on
+the bars live had, and the volume baseline 43/43 from the archive alone. What it cannot
+prove: the minute of a first pass. Limits it prints rather than hides:
+- options — live's own saved answer is used where it checked a surge; elsewhere the
+  archive's answer is marked approximate, because the archive keeps 3 strikes a side
+  where live compares up to 6 (they disagree on 3 of 23 saved checks) and a reading can
+  be minutes after the surge;
+- one post on several tickers is one event (14 ticker rows were 7 posts), and a window
+  the close cuts short is not counted on either side;
+- the control's sample size is the windows that do not overlap, not the minutes.
+
+First result, Dec 22–24: 2 passing posts in regular hours with bars — too little to say
+anything about any of the three trial rules, for or against. Re-run weekly; step 3 waits.
+
+**Accuracy note (not a cause of "no signal").** The live stock check reads the minute
+bar that is still forming. On 8 of the 44 saved checks the finished bar gives the
+opposite answer — 4 live passes that the finished bar fails, 4 the other way — so the
+`strong` tier can rest on an unfinished bar, while the "big" rule already uses finished
+bars only. It went both ways and nothing shows it blocked a signal. Recorded only; any
+change there alters today's behaviour and is the owner's call.
