@@ -5644,3 +5644,178 @@ switch nor show a rejection. Both were written and tested at the label level onl
 
 **Not changed.** No migration: the mark lives in the row's note. The 90-day clean-up does
 not touch `pa_sources`.
+
+### 18.29 DESIGN, NOT BUILT — why no signal fires, and what to record to find out (owner, 2026-12-26)
+
+Status: a proposal. Nothing in this section is built. Design review rounds 1 and 2
+(2026-12-26) are folded in — they added three causes of the gap, a simpler rule to try,
+the order of work and the control — and the reviewer agrees with the design as written
+here. Step 1 (the read-only replay) may start; any build in step 3 is the owner's call.
+
+**Goal (owner).** "I want to be able to draw a relationship between volume surge and the
+past news, and news now versus possible volume surge later in the direction of the
+sentiment of the news." And: do not make options a big qualifier once volume is there.
+The point is evidence for the next rule change, not a new signal rule.
+
+**The gap, measured on 2026-12-22 … 24 (309 items, no signal).**
+- A signal needs a headline that passes the read (relevant, new, a direction,
+  |sentiment| ≥ 0.6, materiality ≥ 0.6, ≤ 15 min old) AND, within `confirm_window_s`
+  (300 s), a 1-min bar ≥ 2.5× the volume baseline before the item's own timestamp
+  (`session_baseline`: the LOWER of the 20-minute median and the session's median so
+  far) with a ≥ 0.4 % move vs the last close before the item; then options (matching side's mid +10 %, its volume
+  growth ≥ 1.5× the other side's) or a "big" stock move (5×, 0.8 %, holding).
+  Volume first is the same test, then a paid web search must find a public reason.
+- 5 headlines passed the read; all 5 ended "stock did not confirm". 6 moves were
+  confirmed by stock and options; all 6 ended "no public reason found". 22 more moves
+  passed the stock test and were dropped as "too small without options backing" without
+  being searched: 12 had the matching side up < 5 %, 5 came before the options open,
+  4 cleared +10 % and failed the volume ratio, 1 was between 5 and 10 %.
+- **The timestamp is the post's own time**, and we receive it fast (X 4 s, Benzinga
+  ~1 min, wires ~2 min). Nothing establishes when the news FIRST became public:
+  `is_new` is judged against today's own story lines only, `published_guess` is recorded
+  and unused. A post that repeats older news is measured against baselines that already
+  contain the market's reaction, and ends "stock did not confirm" — the same words as
+  "nobody cared". (The lower-of-two volume baseline limits this for volume; for price it
+  stands in full: the reference close is after the move.)
+- **A later surge is thrown away because of the earlier headline** (review). `_filter`
+  ends a volume item `repeat` ("move already explained by today's story") while a
+  material story line in its direction is live — also when that headline itself ended
+  `unconfirmed`. So after the 5-minute window comes a dead zone in which a surge in the
+  headline's direction is neither the headline's confirmation nor analysed by itself;
+  it lasts until the line is spent (≥ ~5 more minutes, longer on an active stock). FRO
+  Dec 22 was this: oil headline 12:21 ET (passed, up, unconfirmed), then +0.4 % on 5.1×
+  at 12:47, ended `repeat` and never checked.
+- **The move straddles the headline** (review; the saved NVDA row). NVDA Dec 22: S&P's
+  downgrade was posted on X at 12:05:32 ET and heard 4 s later (passed, down). The fall
+  had begun at 12:03 (`first_move_at`; `move_lead_s` 156 — the market was 2½ minutes
+  ahead of the post). Every pass of the headline's own check saw the volume (4.04×) and a
+  price that, measured from the last close before the headline's minute (134.30), was
+  +0.06 … +0.31 % — up, because that close was already near the bottom of the fall. The
+  tape's own surge item (−0.8 % over three bars, 4.0×) ended `repeat`. So the closest
+  thing to a signal in the three days failed on the reference price alone. Under
+  `own_story` this is "a surge already under way when the headline landed": its own case.
+- **"No public reason found" means "none in the 30 minutes before the move"** (review).
+  `_reason` searches from the move's start − `TAPE_WHY_LOOKBACK_MIN` (30), the prompt
+  asks only for news after that and older sources are dropped; our own stored headlines
+  are not consulted. Of the 6 such moves, one (SPCX 15:35) had a passing same-direction
+  headline of ours 93 minutes earlier; the other five had none that day.
+- A one-off test of the paid web search on three of those headlines (2026-12-26, $0.19,
+  times not yet checked by hand): TSLA "First Cybercab delivery" (Musk, 12:07 ET) was
+  first public at 10:49 ET (the customer's post) and 11:30 ET (Tesla's own account) —
+  the stock's biggest minutes were 11:32–11:33; SPCX "recovers Starship" (Benzinga,
+  Dec 23 14:01 ET) was about 23 hours old; DE's Farm Bill post was itself the first
+  report. So the search can tell the three cases apart; its times are approximate.
+- SPCX on Dec 23 shows the other half: a passing headline at 14:01, and confirmed moves
+  at 13:10 and 15:35 with no reason found — same day, same direction, never linked.
+- What exists already: `grading` on every item records `lead_s`, `first_move_at`
+  (looks back only 10 min before the publish time), `stages` (3 min before) and price
+  follow-ups to +20 min. None of it is shown in the ticker panel, and nothing links a
+  headline to a surge item or the other way round.
+
+**Rule for this design: nothing that happens today changes.** With the settings left as
+they are, every item ends exactly as it does now, and no user's paper account sees a
+different trade. A would-trade books a paper trade for every user who watches the ticker
+(`trader`), and a user who has turned `rq_only` off can have those copied to a live
+broker — so a looser rule is never tried there. It is tried on the listeners' own test
+ledger (§18.5, owner 2026-12-24), and making it live is a separate owner decision, never
+just an edit in a page.
+
+**Order of work.**
+
+**Step 1 — replay the archive (read-only; no change to the live path).** The items are
+stored, and `pa_minute_data` keeps each ticker's 1-min bars and option readings for 90
+days (bars from 2026-12-23). A script answers, for every stored day:
+- for each headline the read found relevant with a direction (passed and weak — the weak
+  ones are the comparison group): the surges before and after it, in its direction AND
+  against it, with the minutes between; how much of the move was already made when we
+  heard it; the FIRST minute the stock test passes, up to 5 / 15 / 30 min (live checks
+  every 30 s and stops at the first pass that reaches a tier, so a reading only at the
+  end misses moves that passed and faded); the price result measured from that pass
+  minute, not from the headline;
+- for each surge: the nearest earlier and later such headline, same / opposite direction;
+- how many surges were ended `repeat` under an unconfirmed headline, and what they did;
+- the "no reason" moves against the same day's stored headlines;
+- **the control.** `stock_confirms` takes the biggest bar anywhere since the item and
+  the latest close, judged separately, so over 30 minutes it passes far more often by
+  chance; a hit rate without a control means nothing.
+  - For `window`: EVERY eligible minute (no random draw, so every run gives the same
+    answer) of the same ticker, day and session, whose own 30-minute window ends before a
+    headline or starts ≥ 60 minutes after one (30 is too soon: the baseline and the price
+    still carry the reaction); minutes near a surge are NOT excluded (that would flatter
+    the headlines); matched to the time of day (within 60 min), using the ticker's other
+    days — marked — when a day has too few. Same first-pass rule; both directions, on
+    headline and control minutes alike, comparing (with − against) at headlines with
+    (with − against) at controls, which takes out a stock that trended all day. The
+    result after the pass is compared too, not only the pass rate. Neighbouring minutes
+    overlap: the sample size is ticker-days, and repeated posts of one story count once.
+  - For `own_story`: qualifying surges WITH an earlier passing headline against
+    qualifying surges WITHOUT one, on what the price did next.
+  - For `options`: stock-only passes against the ones the options confirmed.
+- **How the replay is kept honest.** It lives in `market/backend/tools/` and calls the
+  app's own `stock_confirms` / `detect_surge` / `session_baseline`, with the settings in
+  force (printed in the report), so it cannot drift from the live rules. Bars are cut at
+  each simulated minute (finished bars only; live also sees the unfinished one, so
+  timing can be off by about a minute — said in the report). **First it must reproduce
+  the past:** the stored items replayed at 300 s are compared with their saved stock
+  step, the match rate is reported and every mismatch explained, before any other number
+  is trusted. Selects only — no write, no LLM; reports stay out of git. Option readings
+  are only as dense as the archive (about every 10 minutes plus those around news): "no
+  reading" is its own answer, never neutral and never a pass.
+Surges are found by running `tape.detect_surge` over the bars, not from surge ITEMS (the
+ear has a 15-minute cooldown and polls quiet names less often). The first 5 regular
+minutes have no baseline: "not judged", never "no surge".
+
+**Step 2 — the numbers go to the owner**, with the bar for going live agreed beforehand:
+a minimum number of closed test trades per label, and the result after the spread
+against the control. Five headlines in three holiday-week days are too few to tune on.
+
+**Step 3 — build only the trial rule(s) the numbers support.** One change per label, so
+their results can be told apart:
+- `own_story`: a move qualifies (the live tiers, `strong` / `stock_only`, unchanged) and
+  today's story already holds a PASSING headline in the same direction → that headline
+  is the reason. No search, no cost, no long follow; the headline's age is recorded so a
+  cut-off comes from data. It answers the dead zone and the 30-minute search limit
+  directly, and is the simplest of the three. It has to look at the surges `_filter`
+  ends as `repeat` today — those get no stock or options check, so the trial runs its
+  own beside the filter — and it must check that the headline PASSED (a story line
+  exists for weak relevant items too).
+- `window`: `confirm_window_s` longer than 300 (the range already allows 1800).
+- `options`: `options_min_mid_pct` (10) and `options_volume_ratio` (1.5) become settings
+  — today the constants `market.MID_MIN_CHANGE_PCT` / `VOLUME_RATIO`. 0 = not required.
+  A fire with options unreadable or without a baseline is recorded as its own case
+  (today that is neutral; with 0 required, neutral becomes a trade).
+Conditions every trial rule must meet (review):
+  a. Its own partition of the test ledger, its own limits and its own totals — the test
+     trader has one holder and the same limits (2 per ticker a day, 3 open), so trial
+     trades would otherwise block the existing "unexplained" test trades and mix into
+     one total.
+  b. The veto keeps its own fixed 10 % / 1.5×. `options_contradicts` calls
+     `options_confirms` on the other side, so lowering the bar would also lower the bar
+     for "the options contradict" (at 0, unchanged premiums with more put than call
+     volume would veto an up move).
+  c. The live outcome is finished and saved when the live check ends, exactly as now
+     (an item the options vetoed twice does not go on to a trial); the trial runs
+     separately and never touches `_fires`, the story lines, `outcome` or the counters
+     (a trial entry in `_fires` would turn a later live signal into `repeat`).
+  d. Trial searches run at priority "low" with their own daily count (`why` runs at
+     "breaking", 100 % of the daily cap; the headline read at "normal", 90 %).
+  e. A trial adds option reads and test-ledger marks; they run below live confirms in
+     the shared broker budget.
+
+**Step 4 — the line in the ticker panel**, if the owner still wants it after seeing the
+replay: computed once at the closeout with one save per item (so no extra follow-ups and
+no price reads after the window closes), one line on the item's row. No new list.
+
+**B. When did it first come out** (paid search, record only; any time). For a near-miss
+headline: one grounded search for the earliest public report (publisher, URL, time).
+`first_report_daily` (default 5, 0 = off; ~6 cents each, priority "low"). An approximate
+time is kept with its link and marked approximate, left out of any average, and never
+used in a decision.
+
+**Decided in review.**
+1. Before the options open (premarket, and to 09:33 ET) the stricter "big" rule stays.
+2. A late headline with the move already made: no entry rule yet; record how much of the
+   move was made.
+3. Scope: every relevant-with-direction headline.
+4. Surges against the headline's direction are recorded too, or the link looks better
+   than it is.
