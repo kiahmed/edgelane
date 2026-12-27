@@ -2,14 +2,15 @@
 what the model makes of it (spec "Future listeners", FL-1).
 
 Read-only and one-off. It looks backwards — repositories *created* in the last N days —
-because it has no memory of what was visible before; the live watch (not built) would
-use "first seen" instead. Each one is read as the watch would read it: a scan of its
-names and readme, then the start of each document the scan picked.
+because it has no memory of what was visible before; the live watch (repo_watch.py)
+uses "first seen" instead. Each one is read exactly as the watch reads it: a scan of its
+names and readme, then a verdict on each document the scan picked.
 
     python tools/path_a_repo_watch.py --days 30 --cache /some/dir
 
-No market data is read and nothing is written to any database. The free model is asked
-first; when it does not answer, the desk's Gemini route is. GitHub is read without a
+No market data is read and nothing is written to any database. The scan goes the market
+desk's route (the cheap read model when one is configured, else the free tier); the
+verdict asks the main model. GitHub is read without a
 login unless GITHUB_TOKEN is set in the environment (60 requests an hour without one):
 ``--cache`` keeps every answer on disk so a second run costs no requests. Keys are read
 in code and never printed.
@@ -23,6 +24,7 @@ import json
 import os
 import sys
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -67,15 +69,12 @@ class Fetch:
 
 
 async def ask(llm: Any, system: str, user: str, schema: dict, stage: str
-              ) -> tuple[Optional[dict], str, str]:  # R.Ask, with the model in front
-    """→ (answer|None, model, note). The free tier first, as the owner asked; the desk's
-    route (Gemini) when it does not answer."""
-    data, err, model = await llm.free_json("*", system, user, stage=stage, max_tokens=700)
-    if data is not None:
-        return data, model or "free", ""
-    data, derr, dmodel, _tier, _cost = await llm.desk_json("*", system, user, schema,
-                                                           stage=stage, max_tokens=700)
-    return data, dmodel or "", f"free tier: {err}" + (f"; then: {derr}" if derr else "")
+              ) -> tuple[Optional[dict], str, str]:
+    """``repos.Ask`` over the engine's own call for the repo watch: the scan on the free
+    tier (then the cheap model), the verdict on the main model."""
+    data, model, err, _cost = await llm.repo_json(system, user, schema, stage=stage,
+                                                  main=(stage == "repo_verdict"))
+    return data, model or "", err or ""
 
 
 def _d(t: Optional[datetime]) -> str:
@@ -94,6 +93,7 @@ async def main() -> int:
     from app.config import get_settings
     from app.path_a.listen.service import build_llm
     s, _warns, _src = await LS.load()
+    s = replace(s, repos=replace(s.repos, reads_daily=500))   # a dry run is not the daily watch
     llm = build_llm(get_settings(), lambda: s)          # no ledger, no listening window
     cache = Path(a.cache) if a.cache else None
     if cache:
@@ -151,19 +151,22 @@ async def main() -> int:
                   f"**{'TRADABLE' if o.scan.tradable else 'no'}** — {o.scan.why}")
                 tradable += o.scan.tradable
                 for d in o.docs:
-                    if d.read is None:
-                        w(f"  - `{d.file or d.path}` — no read: {d.note}")
+                    v = d.verdict
+                    if v is None:
+                        w(f"  - `{d.file or d.path}` — no verdict: {d.note}")
                         continue
                     models[d.model or "none"] += 1
-                    got = d.read
-                    w(f"  - `{d.file}` [{d.model}] — {got.summary} (horizon: {got.horizon}"
-                      + (", a follow-up" if got.follow_up else "") + ")")
-                    for x in got.assets:
-                        w(f"    - {x.name} ({x.kind}): **{x.direction}**, strength "
-                          f"{x.strength:g}" + (f" → here: {', '.join(x.tradable_as)}"
-                                               if x.tradable_as else " → nothing tradable here"))
-                    if not got.assets:
-                        w("    - no asset named")
+                    w(f"  - `{d.file}` [{d.model}] — **{v.stance.upper()}** on "
+                      f"{v.asset or 'no asset'}: sentiment {v.sentiment:+g}, materiality "
+                      f"{v.materiality:g}, confidence {v.confidence:g}, horizon {v.horizon}"
+                      + ("" if v.is_new else ", not new"))
+                    w(f"    - what: {v.what}")
+                    w(f"    - means: {v.means}")
+                    w(f"    - evidence ({'found in the text' if v.evidence_found else 'NOT found in the text'}): {v.evidence}")
+                    for x in v.affected:
+                        w(f"    - {x.ticker} **{x.direction}** ({x.confidence:g}) — {x.why}")
+                    if v.flips_if:
+                        w(f"    - flips if: {v.flips_if}")
             w("")
         w("## Totals")
         w(f"- new repositories: {seen} · read: {read} · judged tradable: {tradable}")

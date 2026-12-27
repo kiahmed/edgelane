@@ -118,6 +118,27 @@ class DeskSettings:
 
 
 @dataclass(frozen=True)
+class RepoSettings:
+    """The repo watch (spec "Future listeners", FL-1; owner 2026-12-27): what the
+    organisations listed as GitHub sources on the market desk publish. Round the clock;
+    records what it finds and its verdict — no trade, no alert, no market data."""
+    enabled: bool = True
+    # seconds between checks of every watched organisation
+    check_s: int = 1800
+    # model calls per ET day, counted apart from everything else (the one allowance
+    # that is not held by the listening window)
+    reads_daily: int = 40
+    # newly published repositories read per organisation per check; the rest of a
+    # burst is recorded as seen and not read
+    per_check: int = 3
+    # a verdict at or above this materiality, with a stance and a ticker, is "noted";
+    # below it the item is "weak"
+    min_materiality: float = 0.2
+    # how many days of repo items the page shows
+    show_days: int = 7
+
+
+@dataclass(frozen=True)
 class TrialSettings:
     """Trial rules (spec §18.29, owner 2026-12-26): looser rules tried on the listeners'
     own test ledger only. They run after an item's own outcome is final and never change
@@ -233,6 +254,7 @@ class ListenSettings:
     llm: LLMSettings = LLMSettings()
     desk: DeskSettings = DeskSettings()
     trial: TrialSettings = TrialSettings()
+    repos: RepoSettings = RepoSettings()
 
 
 def big_thresholds(s: "ListenSettings", premarket: bool = False) -> tuple[float, float]:
@@ -462,6 +484,36 @@ _TRIAL_INTS: dict[str, tuple[int, int]] = {
 }
 
 
+_REPO_NUMS: dict[str, tuple[float, float]] = {
+    "check_s": (300, 21600),
+    "reads_daily": (0, 500),
+    "per_check": (1, 20),
+    "min_materiality": (0.0, 1.0),
+    "show_days": (1, 30),
+}
+
+
+def _repos(v: Any, warn: list[str]) -> RepoSettings:
+    d = RepoSettings()
+    if not isinstance(v, dict):
+        warn.append("repos: not an object — repo watch off")
+        return replace(d, enabled=False)
+    vals: dict[str, Any] = {}
+    for k, x in v.items():
+        if k == "enabled":
+            if isinstance(x, bool):
+                vals[k] = x
+            else:
+                warn.append(f"repos.enabled: not a bool ({x!r}) — off")
+                vals[k] = False
+        elif k in _REPO_NUMS:
+            n = _num(f"repos.{k}", x, getattr(d, k), _REPO_NUMS[k], warn)
+            vals[k] = n if k == "min_materiality" else int(n)
+        else:
+            warn.append(f"repos.{k}: unknown key ignored")
+    return replace(d, **vals)
+
+
 def _trial(v: Any, warn: list[str]) -> TrialSettings:
     d = TrialSettings()
     if not isinstance(v, dict):
@@ -542,6 +594,8 @@ def parse(raw: Any) -> tuple[ListenSettings, list[str]]:
             vals[k] = _desk(v, warn)
         elif k == "trial":
             vals[k] = _trial(v, warn)
+        elif k == "repos":
+            vals[k] = _repos(v, warn)
         else:
             warn.append(f"{k}: unknown key ignored")
     s = replace(DEFAULTS, **vals)

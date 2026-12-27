@@ -38,6 +38,8 @@ _ITEM_ID = re.compile(r"^[0-9a-f-]{8,64}$")
 
 TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 X_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
+#: A GitHub organisation's login: letters, digits and single hyphens, at most 39.
+GITHUB_ORG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.\-]{0,59}$")
 CIK_RE = re.compile(r"^\d{1,10}$")
 URL_RE = re.compile(r"^https://[^\s<>\"'`]{4,292}$")
@@ -81,6 +83,13 @@ def normalize_handle(platform: str, handle: str) -> str:
         if CIK_RE.match(h):
             return h.zfill(10)
         raise ValueError("EDGAR: the company's CIK (digits)")
+    if platform == "github":
+        # the organisation's login, or its address pasted whole
+        h = re.sub(r"^https?://(www\.)?github\.com/", "", h, flags=re.I).strip("/@ ")
+        if not GITHUB_ORG_RE.match(h):
+            raise ValueError("GitHub: the organisation's name as in github.com/<name> "
+                             "(letters, digits, hyphens)")
+        return h.lower()
     if platform in URL_PLATFORMS or h.lower().startswith("http"):
         if len(h) > MAX_URL or not URL_RE.match(h):
             raise ValueError("URL: https://… up to 300 characters")
@@ -96,11 +105,15 @@ def normalize_handle(platform: str, handle: str) -> str:
 
 
 def _clean_ticker(t: str, platform: str = "") -> str:
-    """A ticker, or ``*`` for a market-desk (global) X account."""
+    """A ticker, or ``*`` for a market-desk (global) source: an X account, or a
+    GitHub organisation (which is a market-desk source only — the repo watch)."""
     u = (t or "").strip().upper()
+    if platform == "github" and u != DESK:
+        raise HTTPException(422, "a GitHub organisation is a market-desk source ('*')")
     if u == DESK:
-        if platform != "x":
-            raise HTTPException(422, "'*' (market desk) is for X accounts only")
+        if platform not in ("x", "github"):
+            raise HTTPException(422, "'*' (market desk) is for X accounts and GitHub "
+                                     "organisations only")
         return u
     if not TICKER_RE.match(u):
         raise HTTPException(422, "bad ticker")
@@ -141,6 +154,17 @@ class SourceRef(BaseModel):
     ticker: str = Field(max_length=10)
     platform: str = Field(max_length=20)
     handle: str = Field(max_length=MAX_URL)
+
+
+def _nudge_repos(svc: Any, platform: str) -> None:
+    """A GitHub source changed: the repo watch checks again shortly (else it would be
+    up to half an hour before a new organisation is first looked at)."""
+    fn = getattr(svc, "nudge_repos", None)
+    if platform == "github" and fn is not None:
+        try:
+            fn()
+        except Exception:                                         # noqa: BLE001
+            pass
 
 
 def _patch(svc: Any, ticker: str, platform: str, handle: str, **kw: Any) -> None:
@@ -226,6 +250,7 @@ def build_router(*, get_service: Getter = _state) -> APIRouter:
         if not await svc.store.upsert_manual_source(row):
             raise HTTPException(503, "could not save the source")
         svc.request_refresh()
+        _nudge_repos(svc, platform)
         # a source nothing reads is said at once, not found out later (owner, 2026-12-24)
         why = None
         fn = getattr(svc, "not_read_reason", None)
@@ -270,6 +295,7 @@ def build_router(*, get_service: Getter = _state) -> APIRouter:
             raise HTTPException(503, "could not update the source")
         _patch(svc, ticker, platform, handle, enabled=body.enabled, note=note)
         svc.request_refresh()
+        _nudge_repos(svc, platform)
         return {"ok": True, "enabled": body.enabled}
 
     @router.post(f"{PREFIX}/sources/remove", dependencies=[Depends(require_listen_admin)])

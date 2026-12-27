@@ -285,6 +285,10 @@ def summarize(rows: Sequence[dict], *, min_materiality: float = 0.6) -> dict:
     would-trades: count, median fav/adv at +10 / +20, hits (≥ 1 % for by +20 and more
     for than against), false alarms (< 0.5 % for, or more against than for);
     pass flags: most material items heard ≤ 120 s, and most would-trades hit."""
+    # The repo watch's items are not news items: they have no lead time, no confirm
+    # and no trade, so they are counted on their own line and nowhere else here.
+    repo_rows = [r for r in rows if isinstance(r, dict) and r.get("platform") == "github"]
+    rows = [r for r in rows if not (isinstance(r, dict) and r.get("platform") == "github")]
     plat: dict[str, dict] = {}
     for r in rows:
         if not isinstance(r, dict):
@@ -333,6 +337,9 @@ def summarize(rows: Sequence[dict], *, min_materiality: float = 0.6) -> dict:
                             and not cut_by_close(r) and volume_watch_kind(r) is None)
                      for o in ("dropped", "repeat", "weak", "unconfirmed", "would_trade",
                                "error", "pending", "routed")},
+        "repo_watch": {"items": len(repo_rows),
+                       **{o: sum(1 for r in repo_rows if r.get("outcome") == o)
+                          for o in ("noted", "weak", "dropped", "error")}},
         "volume_watch": {k: sum(1 for r in rows if isinstance(r, dict)
                                 and volume_watch_kind(r) == k)
                          for k in ("not_qualified", "unexplained")},

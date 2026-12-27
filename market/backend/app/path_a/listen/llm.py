@@ -47,7 +47,7 @@ from typing import Any, Awaitable, Callable, Optional, Sequence
 from app.path_a import research
 from app.path_a.contracts import EventType
 from app.path_a.listen import prompts
-from app.path_a.listen.models import RawItem, Step, StoryLine, Verdict
+from app.path_a.listen.models import DESK, RawItem, Step, StoryLine, Verdict
 from app.path_a.listen.ports import WhyResult
 from app.path_a.listen.settings import ListenSettings
 from app.path_a.prompts import to_et
@@ -60,6 +60,11 @@ IO_MAX_CHARS = 4000
 _ROUTED_STAGES = ("listen_judge", "listen_verdict", "listen_desk")
 #: The error every LLM entry point returns outside the listening window (no call sent).
 CLOSED = "listening window closed"
+#: The repo watch's own allowance is used up for today.
+REPO_SPENT = "repo watch: today's reads are used up"
+#: True inside ``TieredLLM.repo_json``: that call is under its own allowance, so the
+#: listening window does not hold it. Task-local, so no other call is ever let through.
+_OWN_ALLOWANCE: ContextVar[bool] = ContextVar("listen_llm_own_allowance", default=False)
 
 
 def _dump(v: Any) -> str:
@@ -384,10 +389,15 @@ class TieredLLM:
         self.last_fallback = False
         self.last_ok_at: Optional[float] = None
         self._paid_refused_at: Optional[float] = None
+        # the repo watch's own allowance (repo_json): calls today (ET), and refusals
+        self._repo_day: Any = None
+        self._repo_calls = 0
+        self.repo_refused = 0
 
     def _closed(self) -> Optional[str]:
-        """"listening window closed" when no call may be sent now, else None."""
-        if self._window_open is None:
+        """"listening window closed" when no call may be sent now, else None. A call
+        made under its own allowance (``repo_json``) is not held by the window."""
+        if self._window_open is None or _OWN_ALLOWANCE.get():
             return None
         try:
             open_ = bool(self._window_open())
@@ -439,6 +449,8 @@ class TieredLLM:
         return self._mono() < self._free_busy_until
 
     def _cool_free(self, seconds: float) -> None:
+        if _OWN_ALLOWANCE.get():        # a repo-watch call never holds the live ones back
+            return
         self._free_busy_until = max(self._free_busy_until, self._mono() + seconds)
 
     def _rest_free(self) -> None:
@@ -447,6 +459,8 @@ class TieredLLM:
         first. Only ever called after a Gemini answer — when Gemini cannot answer
         (cap reached, spend not seeded, failing) every item still asks the free
         models (review 2026-12-23, MED)."""
+        if _OWN_ALLOWANCE.get():        # a repo-watch call never holds the live ones back
+            return
         self._free_down_until = self._mono() + FREE_DOWN_COOLOFF_S
         self._cool_free(FREE_DOWN_COOLOFF_S)
 
@@ -734,9 +748,10 @@ class TieredLLM:
             return None, f"gemini error: {kind}", billed, model
         cost = research.call_cost_usd(model, ex.tokens or {})
         self.ledger.settle(token, cost, self._clock())
-        self._gem_fails.pop(model, None)               # it answers: no pause, start over
-        self._gem_pause_s.pop(model, None)
-        self._gem_paused_until.pop(model, None)
+        if not _OWN_ALLOWANCE.get():                   # (a repo-watch call leaves these alone)
+            self._gem_fails.pop(model, None)           # it answers: no pause, start over
+            self._gem_pause_s.pop(model, None)
+            self._gem_paused_until.pop(model, None)
         self._ok("gemini", stage, model)
         await self._rec(self._row(ticker=ticker, stage=stage, priority=priority,
                                   backend="gemini", model=model, tokens=ex.tokens or {},
@@ -750,7 +765,13 @@ class TieredLLM:
 
         Only a call sent after the last pause ended is a new try. Calls already out
         when a pause began (a burst of headlines) fail too, but they say nothing new:
-        counting them turned one blip into a 10-minute pause (review 2026-12-24)."""
+        counting them turned one blip into a 10-minute pause (review 2026-12-24).
+
+        A repo-watch call (``repo_json``) obeys a pause but never counts toward one and
+        never lengthens one: an awkward repository must not hold back the reading of a
+        live headline (review 2026-12-27)."""
+        if _OWN_ALLOWANCE.get():
+            return
         if sent < self._gem_paused_until.get(model, 0.0):
             return
         n = self._gem_fails.get(model, 0) + 1
@@ -990,6 +1011,54 @@ class TieredLLM:
                 return raw, None, gmodel, "gemini", cost
             return None, gerr or "bad llm output", gmodel, "gemini", cost
         return None, err, model, "free", 0.0
+
+    # ------------------------------------------------ the repo watch's allowance
+
+    def repo_calls_left(self) -> int:
+        """How many repo-watch calls are left today (ET)."""
+        self._repo_roll()
+        return max(0, int(self._s().repos.reads_daily) - self._repo_calls)
+
+    def _repo_roll(self) -> None:
+        today = to_et(self._clock()).date()
+        if self._repo_day != today:
+            self._repo_day, self._repo_calls = today, 0
+
+    async def repo_json(self, system: str, user: str, schema: dict, *, stage: str,
+                        main: bool = False
+                        ) -> tuple[Optional[dict], str, Optional[str], float]:
+        """One call for the repo watch (spec "Future listeners", FL-1) → (data|None,
+        model, error|None, cost).
+
+        The repo watch runs round the clock, so its calls are the one exception to "no
+        LLM call outside the listening window" (owner, 2026-12-27) — under an allowance
+        of their own, ``repos.reads_daily`` reads per ET day, counted here (in memory:
+        a restart starts the count again). A read is one call of this function; it can
+        make two model requests when the first model fails and the next one answers.
+        Its failures leave the live calls' pauses and busy marks alone. Everything else still applies: the daily
+        cost cap, the ledger, the pauses. ``main``: the main Gemini model (the
+        verdict); else the desk's route (``desk_json``) — the cheap read model when one
+        is configured, otherwise the free tier and then Gemini."""
+        self._repo_roll()
+        if self._repo_calls >= int(self._s().repos.reads_daily):
+            self.repo_refused += 1
+            return None, "", REPO_SPENT, 0.0
+        self._repo_calls += 1
+        token = _OWN_ALLOWANCE.set(True)
+        try:
+            if main:
+                raw, err, cost, model = await self._gemini_extract(
+                    f"{system}\n\n{user}", schema, ticker=DESK, stage=stage, priority="low")
+                if err is None and isinstance(raw, str):
+                    raw = decode_json(raw)
+                if err is None and not isinstance(raw, dict):
+                    err = "bad llm output"
+                return (raw if err is None else None), model, err, cost
+            data, err, model, _tier, cost = await self.desk_json(
+                DESK, system, user, schema, stage=stage, max_tokens=700)
+            return data, model, err, cost
+        finally:
+            _OWN_ALLOWANCE.reset(token)
 
     def seed_spend(self, usd: Optional[float]) -> float:
         """Raise today's ledger spend to at least ``usd`` (the listen spend already in

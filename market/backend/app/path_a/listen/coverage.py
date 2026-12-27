@@ -72,7 +72,8 @@ _NOT_DELIVERING = {
 }
 #: Listener key → how the page names it.
 _LISTENER_NAME = {"x": "The X listener", "wires": "The wire listener",
-                  "edgar": "The SEC filings listener", "benzinga": "The news feed"}
+                  "edgar": "The SEC filings listener", "benzinga": "The news feed",
+                  "repos": "The repo watch"}
 #: Source platforms nobody reads, and how to say so (a fault).
 _UNREAD = {
     "ir": "Investor-relations pages are not read by any listener.",
@@ -203,6 +204,13 @@ def source_coverage(s: SourceRow, *, watched: bool, listeners: Mapping[str, Any]
         return _one(OFF, "Switched off by hand.")
     if is_company_page(s):
         return _one(REFERENCE, REFERENCE_TEXT)
+    if p == "github":
+        # a market-desk source, read round the clock by the repo watch (repo_watch.py)
+        at = last.get(("github", norm(s.handle)))
+        block = _listener_block("repos", states)
+        if block:
+            return _one(HELD, block, at, transient=True)
+        return _one(LIVE, "Read by the repo watch: every repository it newly publishes.", at)
     if p in _UNREAD:
         return _one(LISTED, _UNREAD[p])
     if not watched:

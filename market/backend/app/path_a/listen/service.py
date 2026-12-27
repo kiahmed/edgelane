@@ -85,6 +85,7 @@ RESTART_BACKOFF_S = (5.0, 15.0, 30.0, 60.0, 120.0)
 TEST_EXITS_KEY = "exits:test"       # the test ledger's exits loop (same rule)
 TRIAL_EXITS_KEY = "exits:trial:"    # + label: each trial rule's own exits loop (§18.29)
 TEST_STATS_EVERY_S = 300.0          # the test ledger's totals are re-read this often
+REPOS_KEY = "repos"                 # the repo watch: round the clock while the lease is held
 EXITS_KEY = "exits:paper"           # the news paper trades' exits loop (runs while the lease is held)
 CLOSEOUT_RETRY_S = 60.0
 NUDGE_MIN_GAP_S = 3.0             # watchlist-changed refreshes started right away, at most
@@ -267,6 +268,8 @@ class Parts:
     trial_alerts: Any = None          # trial_alerts.TrialAlerts: the admin's dashboard alerts
     archive: Any = None               # minute_archive.MinuteArchive (0061): collect / flush
     state: Any = None                 # ticker_state.TickerState (0063): one row per ticker
+    repos: Any = None                 # repo_watch.RepoWatch: ``run()`` round the clock while
+                                      # the lease is held (REPOS_KEY) — record only
     x_parent: Any = None              # x_parent.ParentContext: ``enrich(item)`` (a thin
                                       # reply gets the post it answers), ``health()``
 
@@ -1129,9 +1132,54 @@ class ListenService:
             else:
                 await self._cancel(key)
 
+    async def _apply_repos(self) -> None:
+        """The repo watch runs round the clock — it reads no market data and trades
+        nothing, so the listening window does not apply to it (owner, 2026-12-27). It
+        runs while this process holds the lease and both switches are on."""
+        rw = self.parts.repos
+        if rw is None:
+            return
+        if self.held and self.settings.enabled and self.settings.repos.enabled:
+            self._spawn(REPOS_KEY, rw.run)
+        else:
+            await self._cancel(REPOS_KEY)
+
+    def nudge_repos(self) -> None:
+        rw = self.parts.repos
+        if rw is not None:
+            rw.nudge()
+
+    def _repos_health(self) -> Optional[dict]:
+        """The repo watch block of the overview: its state, the organisations it is
+        given (on and off, for the page's add / pause / remove), and its recent
+        items."""
+        rw = self.parts.repos
+        if rw is None:
+            return None
+        try:
+            h = dict(rw.health())
+            # not running here on purpose / by a fault: say which, at once
+            if not self.settings.enabled:
+                h["state"], h["stalled"] = "off", None
+            elif not self.held and h.get("state") not in ("off", "no sources"):
+                h["state"] = "failing"
+                h["stalled"] = ("This engine does not hold the run lock, so the repo watch "
+                                "is not running here.")
+            known = h.pop("known", {}) or {}
+            faults = {f["org"]: f["text"] for f in h.get("faults") or []}
+            h["sources"] = [{**source_dict(s), "known": known.get(s.handle),
+                             "fault": faults.get(s.handle) if s.enabled else None}
+                            for s in self._rows_of(DESK) if s.platform == "github"]
+            h["items"] = rw.recent()
+            return h
+        except Exception as e:                                    # noqa: BLE001
+            self._err("repos", e)
+            return {"state": "unknown"}
+
     async def _apply(self) -> None:
         """Bring the running parts in line with held / enabled / the window / toggles."""
         await self._apply_exits()
+        await self._apply_repos()
         run_ok = self.held and self.settings.enabled
         should = run_ok and self.window_open
         if should:
@@ -1156,6 +1204,7 @@ class ListenService:
             self.active = False
             for key in [k for k in self._tasks
                         if k not in (EXITS_KEY, TEST_EXITS_KEY)       # exits outlive listening
+                        and k != REPOS_KEY                            # so does the repo watch
                         and not k.startswith(TRIAL_EXITS_KEY)]:
                 await self._cancel(key)
             for t, a in self.analysts.items():
@@ -1663,8 +1712,17 @@ class ListenService:
             return None
 
     def listener_states(self) -> dict[str, str]:
-        return {k: str(self._listener_health(k, v).get("state", "unknown"))
-                for k, v in self.parts.listeners.items()}
+        out = {k: str(self._listener_health(k, v).get("state", "unknown"))
+               for k, v in self.parts.listeners.items()}
+        rw = self.parts.repos
+        if rw is not None:
+            # as a listener's state reads: the coverage labels use it for GitHub rows
+            try:
+                st = str(rw.health().get("state"))
+            except Exception:                                     # noqa: BLE001
+                st = "down"
+            out["repos"] = {"off": "off", "failing": "down"}.get(st, "up")
+        return out
 
     def snapshot(self) -> dict:
         llm = None
@@ -1727,6 +1785,7 @@ class ListenService:
                 "paper": self._paper_health(),
                 "test_paper": self._test_paper_health(),
                 "trial": self._trial_health(),
+                "repos": self._repos_health(),
                 "minute_data": self._archive_health(),
                 "ticker_state": self._state_health(),
                 "history_roll_off": self.last_roll_off,
@@ -1901,8 +1960,16 @@ class ListenService:
                 self._err("items", e)
                 items = []
         coverage = await self._coverage(t, sources)
+        notes: list = []
+        if self.parts.repos is not None:
+            try:
+                notes = list(self.parts.repos.notes_for(t))
+            except Exception as e:                                # noqa: BLE001
+                self._err("repos", e)
         return {"ticker": t, "company": self.tickers.get(t, t), "watched": t in self.tickers,
                 "sources": sources, "coverage": coverage,
+                # what the repo watch recorded that names this ticker (record only)
+                "repo_notes": notes,
                 "story": (snap or {}).get("story") or [],
                 "counts": (snap or {}).get("counts") or (snap or {}).get("counters") or {},
                 "items": items}
@@ -2428,8 +2495,13 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
             tape, options, supabase, story=story_of,
             options_live=lambda at: hours.options_live(at, get_settings().options_open)))
 
+    from app.path_a.listen.repo_watch import build_repo_watch
+    repos = _try("repos", lambda: build_repo_watch(
+        app_settings, llm, store,
+        lambda: holder["svc"]._rows_of(DESK) if holder.get("svc") else [],
+        get_settings)) if llm is not None else None
     parts = Parts(router=router, listeners=listeners, make_analyst=make_analyst, llm=llm,
-                  background=background,
+                  background=background, repos=repos,
                   target_sinks=[p for p in (options,) if p is not None],
                   source_map_tick=source_map_tick, summarize=summarize, stoppers=stoppers,
                   desk=desk, publisher=publisher, x_verify=x_verify, budget=budget,

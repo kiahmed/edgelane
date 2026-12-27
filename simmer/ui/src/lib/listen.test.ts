@@ -5,6 +5,19 @@ import {
 	LISTENER_LABEL,
 	pillHelp,
 	windowBanner,
+	OUTCOME_LABEL,
+	REPO_ADDED,
+	handlePlaceholder as hp,
+	removeConfirm as rc,
+	repoDocs,
+	repoFault,
+	repoNoteFor,
+	repoScanNote,
+	repoStatus,
+	signed,
+	sourceName as sn,
+	type FlowItem as FI,
+	type RepoWatch,
 	deskTickers,
 	fmtLag,
 	itemTier,
@@ -276,5 +289,123 @@ describe('trial alerts on the dashboard', () => {
 		expect(trialAlertFault({ ...base, alerts: { state: 'failing', last_error: 'the alert could not be written' } })).toBe('Trial alerts are failing: the alert could not be written.');
 		expect(trialAlertFault({ state: 'off', labels: {}, alerts: { state: 'failing' } })).toBe('');
 		expect(trialAlertFault(null)).toBe('');
+	});
+});
+
+
+describe('repo watch (record only)', () => {
+	const step = (name: string, ok: boolean | null, reason: string, data: Record<string, unknown> = {}) =>
+		({ name, ok, reason, at: '2026-12-27T20:00:00+00:00', data }) as FI['steps'][number];
+	const verdict = (over: Record<string, unknown> = {}, ok: boolean | null = true) =>
+		step('verdict', ok, 'It shows a sound path to a quantum-safe Bitcoin.', {
+			document: 'notes/000011-bitcoin-upgrade/README.md',
+			url: 'https://github.com/anthropics/crypto-notes/blob/main/notes/000011-bitcoin-upgrade/README.md',
+			what: 'A review of a Bitcoin upgrade',
+			asset: 'bitcoin',
+			stance: 'bullish',
+			sentiment: 0.45,
+			materiality: 0.25,
+			confidence: 0.75,
+			is_new: true,
+			horizon: 'weeks',
+			evidence: 'forging is nearly as hard as brute force',
+			evidence_found: true,
+			flips_if: 'a flaw is found',
+			tickers: [
+				{ ticker: 'IBIT', direction: 'up', confidence: 0.75, why: 'direct exposure' },
+				{ ticker: 'MSTR', direction: 'up', confidence: 0.7, why: 'a large holder' },
+				{ ticker: 'JUNK', direction: 'sideways' },
+				'junk'
+			],
+			...over
+		});
+	const item = (steps: FI['steps'], outcome = 'noted') =>
+		({ id: 'i1', ticker: '*', platform: 'github', headline: 'h', heard_at: '2026-12-27T20:00:00+00:00', outcome, steps }) as FI;
+
+	it('reads each document verdict from the saved steps', () => {
+		const it = item([step('filter', true, 'names bitcoin'), verdict(), step('decision', null, 'Recorded only')]);
+		const [d] = repoDocs(it);
+		expect(d.passed).toBe(true);
+		expect([d.stance, d.asset, d.sentiment, d.materiality, d.horizon]).toEqual(['bullish', 'bitcoin', 0.45, 0.25, 'weeks']);
+		expect(d.tickers.map((t) => t.ticker)).toEqual(['IBIT', 'MSTR']); // junk rows dropped
+		expect(d.evidenceFound).toBe(true);
+		expect(repoScanNote(it)).toBe('');
+		expect(repoDocs(item([]))).toEqual([]);
+		// a made-up stance word is not shown as one
+		expect(repoDocs(item([verdict({ stance: 'moon', tickers: 'x' })]))[0]).toMatchObject({ stance: '', tickers: [] });
+	});
+
+	it('says why an item has no verdict', () => {
+		expect(repoScanNote(item([step('filter', false, 'a code sample')], 'dropped'))).toBe('a code sample');
+		expect(repoScanNote(item([step('filter', true, 'names bitcoin'), step('verdict', null, 'free tier busy', {})], 'error'))).toBe('free tier busy');
+	});
+
+	it('finds what a recorded item says about one ticker, from a passing verdict only', () => {
+		const it = item([verdict({ tickers: [{ ticker: 'COIN', direction: 'down' }] }, false), verdict()]);
+		expect(repoNoteFor(it, 'MSTR')?.hit).toMatchObject({ direction: 'up', why: 'a large holder' });
+		expect(repoNoteFor(it, 'COIN')).toBeNull(); // named only by a verdict that did not pass
+		expect(repoNoteFor(it, 'NVDA')).toBeNull();
+	});
+
+	it('signs a sentiment', () => {
+		expect([signed(0.45), signed(-0.3), signed(0), signed(null)]).toEqual(['+0.45', '−0.30', '0.00', '—']);
+	});
+
+	const base: RepoWatch = {
+		state: 'on',
+		check_s: 1800,
+		checked_at: '2026-12-27T19:50:00+00:00',
+		next_at: '2026-12-27T20:20:00+00:00',
+		new_today: 2,
+		read_today: 2,
+		noted_today: 1,
+		waiting: 0,
+		calls_left: 36,
+		calls_daily: 40,
+		faults: []
+	};
+	const now = new Date('2026-12-27T20:00:00+00:00');
+
+	it('states what the watch is doing', () => {
+		expect(repoStatus(base, now)).toBe(
+			'Checked every 30 min, round the clock · last 10 min ago · next in 20 min · today: 2 new, 2 read, 1 recorded · AI reads left today 36/40.'
+		);
+		expect(repoStatus({ ...base, checked_at: null, next_at: null, waiting: 3 }, now)).toContain('first check not done yet');
+		expect(repoStatus({ ...base, waiting: 3 }, now)).toContain('3 waiting to be read');
+		expect(repoStatus({ state: 'off' }, now)).toContain('Switched off');
+		expect(repoStatus({ state: 'no sources' }, now)).toContain('No organisation is switched on');
+	});
+
+	it('shows a watch that is on but not reading as a fault, with its reason', () => {
+		expect(repoFault(base)).toBeNull();
+		expect(repoFault({ state: 'off' })).toBeNull(); // off on purpose is not a fault
+		expect(repoFault({ ...base, state: 'failing', memory_error: 'What was seen before could not be read.' })).toBe(
+			'What was seen before could not be read.'
+		);
+		expect(repoFault({ ...base, state: 'failing', faults: [{ org: 'a', text: 'GitHub could not be reached.' }] })).toBe(
+			'No organisation could be checked: GitHub could not be reached.'
+		);
+		expect(repoFault({ ...base, waiting: 2, waiting_why: "today's AI reads for the repo watch are used up" })).toBe(
+			"2 waiting to be read: today's AI reads for the repo watch are used up."
+		);
+		expect(repoFault({ ...base, waiting: 2 })).toBeNull(); // waiting its turn: not a fault
+		expect(repoFault({ ...base, waiting: 1, waiting_why: 'GitHub refused it.' })).toBe('1 waiting to be read: GitHub refused it.');
+		expect(repoFault({ ...base, state: 'failing', stalled: 'No check has finished since Dec 27, 14:00 ET.' })).toBe(
+			'No check has finished since Dec 27, 14:00 ET.'
+		);
+		expect(repoFault({ ...base, last_error: 'an item could not be saved' })).toBe('an item could not be saved');
+		expect(repoFault({ state: 'unknown' })).toBe('Its state could not be read.');
+	});
+
+	it('names a GitHub organisation and its controls plainly', () => {
+		const s = { platform: 'github', handle: 'anthropics', ticker: '*' };
+		expect(sn(s)).toBe('github.com/anthropics');
+		expect(rc(s)).toContain('from the repo watch');
+		expect(rc(s)).not.toContain('*');
+		expect(hp('github')).toContain('anthropics');
+		expect(platformLabel('github')).toBe('GitHub');
+		expect(OUTCOME_LABEL.noted).toBe('recorded');
+		expect(REPO_ADDED).toContain('only remembers');
+		expect(windowBanner({ open: false, start: '07:00', end: '16:00', label: 'closed' })).toContain('except by the repo watch');
 	});
 });

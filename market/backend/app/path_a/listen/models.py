@@ -23,7 +23,8 @@ Platform = Literal["x", "benzinga", "edgar", "wire", "ir", "rss", "stocktwits", 
                    "options"]
 #: "tape" and "options" are item-only platforms (the market itself — no pa_sources rows).
 PLATFORMS: tuple[str, ...] = ("x", "benzinga", "edgar", "wire", "ir", "rss", "stocktwits", "web",
-                              "tape", "options")
+                              "github", "tape", "options")
+#: "github" = an organisation the repo watch follows (market desk only; repo_watch.py).
 
 #: The steps of §18.5, in order.
 StepName = Literal["filter", "judge", "verdict", "stock", "options", "decision", "paper",
@@ -38,8 +39,10 @@ DESK = "*"
 
 #: Where an item ended (matches pa_listen_items.outcome).
 Outcome = Literal["pending", "dropped", "repeat", "weak", "unconfirmed", "would_trade", "routed",
-                  "error"]
+                  "noted", "error"]
 #: "routed" = a market-desk item (ticker "*") that was handed to ticker analysts / published.
+#: "noted" = a repo-watch item (ticker "*", platform "github") whose verdict names an
+#: asset: recorded with its verdict, handed to nobody — no trade, no alert.
 
 #: A listener's health state (shown on the flow page and /healthz).
 ListenerState = Literal["off", "starting", "up", "down", "no_key", "no_credit"]

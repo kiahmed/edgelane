@@ -18,13 +18,14 @@ import math
 from datetime import date, datetime, timezone
 from typing import Any, Iterable, Optional
 
-from app.path_a.listen.models import FlowItem, SourceRow, item_row
+from app.path_a.listen.models import DESK, FlowItem, SourceRow, item_row
 
 log = logging.getLogger("edgelane.path_a.listen.store")
 
 SOURCES = "pa_sources"
 LLM_CALLS = "pa_llm_calls"
 ITEMS = "pa_listen_items"
+REPO_SEEN = "pa_repo_seen"         # the repo watch's memory: one row per organisation (0064)
 X_USAGE = "pa_x_usage"
 RUNS = "pa_runs"
 NAMES = "pa_ticker_state"          # one row per ticker: its name + last state (0063)
@@ -262,6 +263,39 @@ class ListenStore:
                       "updated_at": datetime.now(timezone.utc).isoformat()}, "day"), False))
 
     # --------------------------------------------------------------- items --
+
+    # ------------------------------------------------------------ repo watch --
+
+    async def repo_seen(self) -> Optional[dict[str, dict]]:
+        """What the repo watch has already seen: organisation → {"owner_id", "repos":
+        set of names}. None = the read failed (the watch then checks nothing: without
+        its memory every repository would look new)."""
+        rows = await self._guard("repo_seen", lambda: self._c.select_many(
+            REPO_SEEN, select="org,owner_id,repos", limit=1000), None)
+        if rows is None:
+            return None
+        out: dict[str, dict] = {}
+        for r in rows:
+            if isinstance(r, dict) and isinstance(r.get("org"), str):
+                names = r.get("repos")
+                out[r["org"]] = {"owner_id": r.get("owner_id"),
+                                 "repos": {str(n) for n in names} if isinstance(names, list)
+                                 else set()}
+        return out
+
+    async def save_repo_seen(self, org: str, owner_id: Optional[int],
+                             names: Iterable[str]) -> bool:
+        """One row per organisation: every repository name seen so far."""
+        return bool(await self._guard("save_repo_seen", lambda: self._c.upsert_row(
+            REPO_SEEN, {"org": org, "owner_id": owner_id, "repos": sorted(set(names))},
+            "org"), False))
+
+    async def repo_items(self, since_day: date, limit: int = 300) -> Optional[list[dict]]:
+        """The repo watch's saved items (market desk, platform github), newest first."""
+        return await self._paged(
+            "repo_items", ITEMS, filters={"ticker": _eq(DESK), "platform": _eq("github"),
+                                          "day": f"gte.{since_day.isoformat()}"},
+            order="heard_at.desc,id.asc", limit=max(1, min(int(limit), PAGE * MAX_PAGES)))
 
     async def save_item(self, f: FlowItem) -> bool:
         """Insert or update the item's row (id is the key)."""

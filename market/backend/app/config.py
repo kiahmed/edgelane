@@ -444,6 +444,10 @@ class Settings(BaseModel):
     x_api_key: str = Field(default="", repr=False)
     x_api_secret: str = Field(default="", repr=False)
     x_bearer_token: str = Field(default="", repr=False)
+    #   GITHUB_TOKEN  optional, for the repo watch (spec "Future listeners", FL-1): a
+    #     read-only token with no permissions. Public data needs none, but without one
+    #     GitHub allows 60 requests an hour.
+    github_token: str = Field(default="", repr=False)
     # Path A2 market desk publisher (spec §18.11): one message per market/sector-moving
     # post from a global account, to a Pub/Sub topic other apps may subscribe to.
     # Off by default; needs GCP_PROJECT and roles/pubsub.publisher on the topic.
@@ -762,7 +766,8 @@ def _coerce(raw: dict[str, str]) -> dict[str, Any]:
     for _k in ("PATH_A_WEBHOOK_SECRETS", "PATH_A_RELAY_URL", "PATH_A_RELAY_KEY",
                "PATH_A_TRADIER_STREAM_TOKEN",
                # Path A2 listeners (spec §18) — additive, listen team B
-               "OPENROUTER_API_KEY", "X_API_KEY", "X_API_SECRET", "X_BEARER_TOKEN"):
+               "OPENROUTER_API_KEY", "X_API_KEY", "X_API_SECRET", "X_BEARER_TOKEN",
+               "GITHUB_TOKEN"):
         if _k in raw:
             out[_k.lower()] = raw[_k].strip()
     if "PATH_A_STREAM_SOURCE" in raw:

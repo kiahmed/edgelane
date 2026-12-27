@@ -160,6 +160,8 @@ export interface ListenOverview {
 		daily_cap_units?: number | null;
 	};
 	desk?: DeskBlock | null;
+	/** the repo watch (null = not built) */
+	repos?: RepoWatch | null;
 	/** Stage 2 paper trades (null = not built) */
 	paper?: {
 		state: 'on' | 'off';
@@ -361,6 +363,8 @@ export interface TickerDetail extends TickerSummary {
 	watched: boolean;
 	items: FlowItem[];
 	coverage?: TickerCoverage | null;
+	/** what the repo watch recorded that names this ticker (record only) */
+	repo_notes?: FlowItem[];
 }
 
 export type ListenReport = { ok: boolean; days: number; error?: string } & Record<string, unknown>;
@@ -395,7 +399,7 @@ export const setListenExcluded = (row: { ticker: string; excluded: boolean }) =>
 /** The banner shown while the listening window is closed (null while open). */
 export function windowBanner(w: ListenWindow | undefined | null): string | null {
 	if (!w || w.open) return null;
-	return `Listening ${w.label} (window ${w.start}–${w.end} ET, trading days). Nothing is heard, polled or sent to an LLM until then.`;
+	return `Listening ${w.label} (window ${w.start}–${w.end} ET, trading days). Nothing is heard, polled or sent to an LLM until then, except by the repo watch, which runs round the clock.`;
 }
 
 /** One saved LLM call of a flow item: the prompt and the raw response, as plain text. */
@@ -593,6 +597,7 @@ export const OUTCOME_LABEL: Record<string, string> = {
 	session_ended: 'session ended',
 	would_trade: 'would trade',
 	routed: 'routed',
+	noted: 'recorded',
 	error: 'error'
 };
 
@@ -607,6 +612,7 @@ export const OUTCOME_HELP: Record<string, string> = {
 	session_ended: 'the listening window closed before it could be confirmed',
 	would_trade: 'news passed and the market confirmed it — books a paper trade (from 09:33 until 20 min before the close; the strongest calls until 10 min before)',
 	routed: 'market desk: handed to the tickers it affects',
+	noted: 'repo watch: the verdict takes a side and names what it affects. Recorded only: no trade and no alert',
 	error: 'something failed while checking this item'
 };
 
@@ -742,11 +748,13 @@ export function handlePlaceholder(platform: string): string {
 	if (platform === 'edgar') return 'SEC company number (CIK)';
 	if (platform === 'wire') return 'wire name, e.g. Business Wire';
 	if (platform === 'benzinga') return 'name';
+	if (platform === 'github') return 'organisation, e.g. anthropics';
 	return 'https://…';
 }
 
 /** A source as the page names it: "@saylor", or the link / name as it is. */
 export function sourceName(s: Pick<ListenSource, 'platform' | 'handle'>): string {
+	if (s.platform === 'github') return `github.com/${s.handle}`;
 	return `${s.platform === 'x' ? '@' : ''}${s.handle}`;
 }
 
@@ -756,6 +764,8 @@ const ALWAYS_READ = ['wire', 'edgar', 'benzinga'];
 
 /** The question asked before a source is removed. */
 export function removeConfirm(s: Pick<ListenSource, 'platform' | 'handle' | 'ticker'>): string {
+	if (s.platform === 'github')
+		return `Remove ${sourceName(s)} from the repo watch? It will no longer be checked. What it already recorded stays. Add it again to undo.`;
 	const what = ALWAYS_READ.includes(s.platform)
 		? 'It will no longer be listed. The feed itself is still read: it is read for every watched ticker.'
 		: 'It will no longer be listed or listened to.';
@@ -810,8 +820,178 @@ export function deskRead(item: Pick<FlowItem, 'steps'>): {
 
 /** Item platform as shown on the page ("options" = the options-first ear). */
 export function platformLabel(platform: string): string {
+	if (platform === 'github') return 'GitHub';
 	return platform === 'options' ? 'options flow' : platform;
 }
+
+// ---- Repo watch: what a short list of GitHub organisations newly publish, read round
+// the clock and recorded with a verdict. Record only — no trade, no alert.
+
+export interface RepoSource extends ListenSource {
+	known?: number | null; // repositories remembered so far (null = not checked yet)
+	fault?: string | null; // why its last check failed
+}
+
+export interface RepoWatch {
+	state: 'off' | 'no sources' | 'failing' | 'starting' | 'on' | 'unknown';
+	sources?: RepoSource[];
+	items?: FlowItem[];
+	checked_at?: string | null;
+	next_at?: string | null;
+	check_s?: number;
+	token?: boolean;
+	github_left?: number | null;
+	calls_left?: number | null;
+	calls_daily?: number;
+	new_today?: number;
+	read_today?: number;
+	noted_today?: number;
+	waiting?: number;
+	waiting_why?: string; // why the waiting ones were not read
+	stalled?: string | null; // no check is finishing: since when, or why
+	faults?: { org: string; text: string }[];
+	notes?: { org: string; text: string }[]; // standing limitations: read all the same
+	memory_error?: string | null;
+	last_error?: string | null;
+}
+
+export interface RepoTicker {
+	ticker: string;
+	direction: 'up' | 'down';
+	confidence?: number;
+	why?: string;
+}
+
+/** One document's verdict, as saved in a repo item's verdict step. */
+export interface RepoDoc {
+	passed: boolean | null; // true = takes a side, names a ticker, material enough; null = no answer
+	reason: string;
+	document: string;
+	url: string;
+	what: string;
+	asset: string;
+	stance: 'bullish' | 'bearish' | 'neutral' | '';
+	sentiment: number | null;
+	materiality: number | null;
+	confidence: number | null;
+	horizon: string;
+	isNew: boolean | null;
+	evidence: string;
+	evidenceFound: boolean;
+	flipsIf: string;
+	tickers: RepoTicker[];
+}
+
+export const RECORD_ONLY = 'recorded only';
+export const RECORD_ONLY_HELP =
+	'The repo watch records what it reads. It places no trade (not even on the test ledger) and sends no alert.';
+
+const _str = (v: unknown): string => (typeof v === 'string' ? v : '');
+const _num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+/** The verdicts of a repo item, one per document read, in the order read. */
+export function repoDocs(item: Pick<FlowItem, 'steps'>): RepoDoc[] {
+	return (item.steps ?? [])
+		.filter((s) => s.name === 'verdict')
+		.map((s) => {
+			const d = (s.data ?? {}) as Record<string, unknown>;
+			const stance = _str(d.stance);
+			const tickers = Array.isArray(d.tickers)
+				? (d.tickers as Record<string, unknown>[])
+						.filter((t) => t && typeof t.ticker === 'string' && (t.direction === 'up' || t.direction === 'down'))
+						.map((t) => ({
+							ticker: String(t.ticker),
+							direction: t.direction as 'up' | 'down',
+							confidence: _num(t.confidence) ?? undefined,
+							why: _str(t.why) || undefined
+						}))
+				: [];
+			return {
+				passed: s.ok ?? null,
+				reason: s.reason ?? '',
+				document: _str(d.document),
+				url: _str(d.url),
+				what: _str(d.what),
+				asset: _str(d.asset),
+				stance: stance === 'bullish' || stance === 'bearish' || stance === 'neutral' ? stance : '',
+				sentiment: _num(d.sentiment),
+				materiality: _num(d.materiality),
+				confidence: _num(d.confidence),
+				horizon: _str(d.horizon),
+				isNew: typeof d.is_new === 'boolean' ? d.is_new : null,
+				evidence: _str(d.evidence),
+				evidenceFound: d.evidence_found === true,
+				flipsIf: _str(d.flips_if),
+				tickers
+			};
+		});
+}
+
+/** Why a repo item has no verdict to show: the scan's reason (nothing here names
+ * something traded), or what failed. '' when it has one. */
+export function repoScanNote(item: Pick<FlowItem, 'steps' | 'outcome'>): string {
+	if (repoDocs(item).some((d) => d.passed !== null)) return '';
+	const failed = item.steps?.find((s) => s.name === 'verdict')?.reason;
+	return failed || item.steps?.find((s) => s.name === 'filter')?.reason || '';
+}
+
+/** What a recorded item says about one ticker: the passing verdict that names it. */
+export function repoNoteFor(
+	item: Pick<FlowItem, 'steps'>,
+	ticker: string
+): { doc: RepoDoc; hit: RepoTicker } | null {
+	for (const doc of repoDocs(item)) {
+		if (doc.passed !== true) continue;
+		const hit = doc.tickers.find((t) => t.ticker === ticker);
+		if (hit) return { doc, hit };
+	}
+	return null;
+}
+
+/** "+0.45" / "−0.30": a sentiment with its sign. */
+export function signed(v: number | null): string {
+	if (v === null) return '—';
+	return `${v > 0 ? '+' : v < 0 ? '−' : ''}${Math.abs(v).toFixed(2)}`;
+}
+
+/** The repo watch's status line: what it is doing and how much it has left. */
+export function repoStatus(r: RepoWatch, now: Date = new Date()): string {
+	const mins = (iso?: string | null): number | null => {
+		const t = iso ? new Date(iso).getTime() : NaN;
+		return Number.isNaN(t) ? null : Math.round((t - now.getTime()) / 60000);
+	};
+	const parts: string[] = [];
+	const every = r.check_s ? `every ${Math.round(r.check_s / 60)} min, round the clock` : 'round the clock';
+	if (r.state === 'off') return 'Switched off in the settings.';
+	if (r.state === 'no sources') return 'No organisation is switched on, so nothing is checked.';
+	const last = mins(r.checked_at);
+	const next = mins(r.next_at);
+	parts.push(`Checked ${every}`);
+	parts.push(last === null ? 'first check not done yet' : `last ${Math.max(0, -last)} min ago`);
+	if (next !== null) parts.push(next <= 0 ? 'next now' : `next in ${next} min`);
+	parts.push(`today: ${r.new_today ?? 0} new, ${r.read_today ?? 0} read, ${r.noted_today ?? 0} recorded`);
+	if (r.waiting) parts.push(`${r.waiting} waiting to be read`);
+	if (typeof r.calls_left === 'number' && r.calls_daily) parts.push(`AI reads left today ${r.calls_left}/${r.calls_daily}`);
+	return parts.join(' · ') + '.';
+}
+
+/** What is wrong with the repo watch, in words, or null. A watch that is switched on
+ * and not reading is a fault, shown with its reason. */
+export function repoFault(r: RepoWatch): string | null {
+	if (r.state === 'off' || r.state === 'no sources') return null;
+	if (r.memory_error) return r.memory_error;
+	if (r.stalled) return r.stalled;
+	const faults = r.faults ?? [];
+	if (r.state === 'failing' && faults.length) return `No organisation could be checked: ${faults[0].text}`;
+	if (r.state === 'unknown') return 'Its state could not be read.';
+	// switched on, new repositories seen, and not read: said with the reason
+	if ((r.waiting ?? 0) > 0 && r.waiting_why) return `${r.waiting} waiting to be read: ${r.waiting_why.replace(/\.$/, '')}.`;
+	return r.last_error || null;
+}
+
+/** The line shown after an organisation is added. */
+export const REPO_ADDED =
+	'Added. Its first check, within a minute, only remembers what it already has; from then on, each newly published repository is read.';
 
 /** The confirm tier of a would-trade decision (strong | stock_only | flow_lead). */
 export const TIER_LABEL: Record<string, string> = {

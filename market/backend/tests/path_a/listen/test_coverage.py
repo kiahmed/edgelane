@@ -438,3 +438,20 @@ async def test_a_desk_added_ticker_is_read_and_a_reconnect_does_not_flap_the_war
     assert "is down right now" in d["sources"][0]["coverage"]["text"]
     assert s.not_read_reason(SourceRow("NVDA", "x", "newhandle")) is None
     await s.shutdown()
+
+
+# ---- a GitHub organisation is read by the repo watch (FL-1)
+
+def test_a_github_source_is_read_by_the_repo_watch_whatever_the_ticker_state():
+    row = SourceRow("*", "github", "anthropics")
+    last = {("github", "anthropics"): "2026-12-27T20:00:00+00:00"}
+    got = C.source_coverage(row, watched=False, listeners={}, states={"repos": "up"}, last=last)
+    assert got["state"] == "live" and "repo watch" in got["text"]
+    assert got["last_at"] == "2026-12-27T20:00:00+00:00"
+    # the watch is switched off / failing / not built: switched on and not read — said so
+    for states, word in (({"repos": "off"}, "is switched off"), ({"repos": "down"}, "is down"),
+                         ({}, "is not running")):
+        got = C.source_coverage(row, watched=False, listeners={}, states=states)
+        assert got["state"] == "held" and got["text"].startswith("The repo watch") and word in got["text"]
+    off = SourceRow("*", "github", "anthropics", enabled=False)
+    assert C.source_coverage(off, watched=False, listeners={}, states={"repos": "up"})["state"] == "off"

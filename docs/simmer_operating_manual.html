@@ -159,6 +159,7 @@
         <li><a href="#listen-hours">Hours &amp; the nightly closeout</a></li>
         <li><a href="#listen-steps">The steps &amp; their colours</a></li>
         <li><a href="#listen-desk">Market desk &amp; ◆ tickers</a></li>
+        <li><a href="#listen-repos">Repo watch</a></li>
         <li><a href="#listen-watch">What gets watched</a></li>
         <li><a href="#listen-newstab">The News tab on a card</a></li>
         <li><a href="#listen-paper">News paper trades</a></li>
@@ -200,7 +201,7 @@
 
 <main>
   <h1>Simmer</h1>
-  <p class="small muted" style="margin:0 0 6px">Last updated 2026-12-22 — news listening, the News tab, news paper trades, readiness on the listeners' day verdict; overnight (RQ) engine on real-time quotes from 09:33, live-order control, the Performance columns, market bias on by default.</p>
+  <p class="small muted" style="margin:0 0 6px">Last updated 2026-12-27 — the repo watch (recorded only), news listening, the News tab, news paper trades, readiness on the listeners' day verdict; overnight (RQ) engine on real-time quotes from 09:33, live-order control, the Performance columns, market bias on by default.</p>
   <p class="lede">A premium-selling <strong>readiness engine</strong>. It watches your tickers and tells you
   <em>when</em> a name is conditioned to sell a credit spread — and, far more often, why it isn't.</p>
 
@@ -538,6 +539,42 @@
     President, the White House, the Fed, Treasury, SEC, FTC, Commerce, the Trade Representative, the NSA, OpenAI,
     Anthropic, and a few fast headline accounts. A company's own account and its executives are found automatically
     when its ticker is added to a watchlist, and are followed only while it is on one.</p>
+
+    <h3 id="listen-repos">Repo watch — recorded only</h3>
+    <p>A separate watch for what a short list of organisations <strong>newly publish on GitHub</strong>: the major AI
+    labs (Anthropic, OpenAI, Google DeepMind, Google Gemini, Meta Llama, DeepSeek, xAI, Mistral AI) and the Bitcoin,
+    Ethereum and Zcash projects. It exists because of December 2026: a lab published research notes on a Bitcoin
+    upgrade as a repository, with no post anywhere the listeners hear, and the price moved.</p>
+    <ol class="body">
+      <li><strong>Round the clock.</strong> Every 30 minutes, every day, nights and weekends included (a quick
+      check of what each organisation pushed to most recently; its whole list every 6 hours). It reads no
+      market data and is the one part allowed to ask a model outside 07:00–16:00, on its own small daily allowance
+      (40 reads). Everything else stays closed outside the listening window, as before.</li>
+      <li><strong>Recorded only.</strong> It places <em>no trade</em> — not a paper trade, not a test-ledger trade —
+      and sends <em>no alert</em>. It writes down what was published and what it judged, so that the reads can be
+      checked against what the price then did before anything depends on them.</li>
+      <li><strong>How a new repository is read.</strong> First a quick scan of its file and folder names for anything
+      that names something traded. Then, for each document picked, a verdict that must commit:
+      <strong>bullish, bearish or neutral</strong>, a sentiment, a materiality, the tickers it affects and which way,
+      a quote from the document as evidence, and what would flip the call.</li>
+      <li><strong>Where you see it.</strong> Listeners page → <strong>Repo watch</strong>: the last 7 days, newest
+      first. When a verdict names a ticker you watch, it also appears in that ticker's panel under
+      <strong>Repo watch · recorded only</strong>, with the direction judged for that ticker.</li>
+      <li><strong>Managing the list.</strong> In the Repo watch block each organisation has <strong>pause</strong> /
+      <strong>resume</strong> and <strong>remove</strong>, and there is a box to <strong>add</strong> one (its name as
+      in <code>github.com/&lt;name&gt;</code>). A newly added organisation's first check only remembers what it already
+      has; from then on each newly published repository is read. After a pause, whatever was published meanwhile
+      is read when it resumes.</li>
+      <li><strong>Outcomes.</strong> <code>recorded</code> — a verdict took a side and named a ticker;
+      <code>not strong</code> — neutral, small, or naming no ticker; <code>nothing traded</code> — nothing in it names
+      something traded; <code>error</code> — no answer after three tries (a model that does not answer, or a
+      document that cannot be fetched, is tried again at the next check first).</li>
+      <li><strong>When it is not working</strong> the block says so in amber, with the reason: an organisation GitHub
+      no longer has, GitHub's hourly request limit, new repositories waiting to be read and why (the day's reads used
+      up, the model not answering), or no check finished for an hour and a half. A paused
+      organisation is not a fault. An optional <code>GITHUB_TOKEN</code> in <code>edgelane_market.config</code> raises
+      GitHub's limit from 60 to 5,000 requests an hour; the watch works without one.</li>
+    </ol>
 
     <h3 id="listen-watch">What gets watched</h3>
     <ul>

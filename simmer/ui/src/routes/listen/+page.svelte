@@ -55,11 +55,21 @@
 		itemTrial,
 		itemTier,
 		platformLabel,
+		RECORD_ONLY,
+		RECORD_ONLY_HELP,
+		REPO_ADDED,
+		repoDocs,
+		repoFault,
+		repoNoteFor,
+		repoScanNote,
+		repoStatus,
+		signed,
 		type FlowItem,
 		type ListenOverview,
 		type ListenReport,
 		type ListenSource,
 		type ListenerHealth,
+		type RepoSource,
 		type LlmCall,
 		type TickerDetail
 	} from '$lib/listen';
@@ -78,9 +88,13 @@
 	let busy = $state(false);
 	let form = $state({ platform: 'x', handle: '', label: '' });
 	let formMsg = $state<string | null>(null);
+	let repoForm = $state({ handle: '', label: '' });
+	let repoMsg = $state<string | null>(null);
+	let repoOpen = $state<Record<string, boolean>>({}); // repo item id → its documents shown
 
 	const tickers = $derived(Object.keys(overview?.tickers ?? {}).sort());
 	const desk = $derived(overview?.desk ?? null);
+	const repos = $derived(overview?.repos ?? null);
 	const chips = $derived.by(() => {
 		const ls = overview?.listeners ?? {};
 		const names = [...LISTENER_ORDER.filter((n) => n in ls), ...Object.keys(ls).filter((n) => !(LISTENER_ORDER as readonly string[]).includes(n))];
@@ -234,6 +248,51 @@
 		}
 	}
 
+	// ---- repo watch: its organisations are market-desk sources (ticker '*')
+	async function repoAct(fn: () => Promise<unknown>, done: string | null) {
+		busy = true;
+		repoMsg = null;
+		try {
+			await fn();
+			repoMsg = done;
+			await loadOverview();
+		} catch (e) {
+			repoMsg = errorMessage(e);
+		} finally {
+			busy = false;
+		}
+	}
+
+	function toggleRepo(s: RepoSource) {
+		return repoAct(
+			() => setListenSourceEnabled({ ticker: '*', platform: 'github', handle: s.handle, enabled: !s.enabled }),
+			s.enabled ? `Paused ${sourceName(s)}.` : `Resumed ${sourceName(s)}: it is checked within a minute.`
+		);
+	}
+
+	function removeRepo(s: RepoSource) {
+		if (!confirm(removeConfirm(s))) return;
+		return repoAct(() => removeListenSource({ ticker: '*', platform: 'github', handle: s.handle }), removedMessage(s));
+	}
+
+	function addRepo(ev: SubmitEvent) {
+		ev.preventDefault();
+		const handle = repoForm.handle.trim();
+		if (!handle) return;
+		return repoAct(async () => {
+			await addListenSource({ ticker: '*', platform: 'github', handle, label: repoForm.label.trim() || undefined });
+			repoForm = { handle: '', label: '' };
+		}, REPO_ADDED);
+	}
+
+	function day(iso?: string | null): string {
+		if (!iso) return '—';
+		const d = new Date(iso);
+		return Number.isNaN(d.getTime())
+			? '—'
+			: d.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'America/New_York' });
+	}
+
 	function time(iso?: string | null): string {
 		if (!iso) return '—';
 		const d = new Date(iso);
@@ -360,6 +419,29 @@
 					{:else}
 						<p class="text-xs text-slate-500">Nothing new today.</p>
 					{/each}
+
+					{#if d?.repo_notes?.length}
+						<h4 class="pt-2 text-xs tracking-wide text-slate-400 uppercase" title="what an organisation on the repo watch published that was judged to affect this ticker, over the last days. {RECORD_ONLY_HELP}">
+							Repo watch <span class="rec" title={RECORD_ONLY_HELP}>{RECORD_ONLY}</span>
+						</h4>
+						{#each d.repo_notes as it (it.id)}
+							{@const n = selected ? repoNoteFor(it, selected) : null}
+							<div class="space-y-0.5 text-xs">
+								<div>
+									<span class="text-slate-500">{day(it.heard_at)}</span>
+									{#if n}<span class:text-emerald-300={n.hit.direction === 'up'} class:text-rose-300={n.hit.direction === 'down'} title="the direction judged for {selected}{n.hit.confidence !== undefined ? ` (confidence ${n.hit.confidence.toFixed(2)})` : ''}">{arrow(n.hit.direction)}</span>{/if}
+									{#if it.url}<a href={n?.doc.url || it.url} target="_blank" rel="noopener noreferrer" class="text-slate-200 hover:text-emerald-300">{it.headline}</a>{:else}<span class="text-slate-200">{it.headline}</span>{/if}
+								</div>
+								{#if n}
+									<p class="text-slate-400">
+										{n.hit.why ?? n.doc.reason}
+										<span class="text-slate-500" title="stance on {n.doc.asset || 'the asset'} · sentiment −1 to +1 · materiality 0–1: how much this could move prices">
+											· {n.doc.stance} {signed(n.doc.sentiment)} · m {n.doc.materiality?.toFixed(2) ?? '—'} · {it.author}</span>
+									</p>
+								{/if}
+							</div>
+						{/each}
+					{/if}
 
 					<h4 class="pt-2 text-xs tracking-wide text-slate-400 uppercase" title="where this ticker's news is first published: auto = found by the source map, manual = added by hand. Each one is marked read live (a listener reads it), not read (a fault: switched on, nothing reads it) or reference (the company's own pages, kept so its X accounts can be recognised).">Sources</h4>
 					{#if coverageSummary(d?.coverage)}
@@ -565,6 +647,105 @@
 			</section>
 		{/if}
 
+		{#if repos}
+			{@const fault = repoFault(repos)}
+			<section class="card space-y-2 p-3">
+				<div class="flex flex-wrap items-baseline gap-2">
+					<h3 class="text-sm font-semibold text-slate-200" title="each newly published repository of these GitHub organisations is read: a scan of its names, then a verdict on each document that names something traded. {RECORD_ONLY_HELP}">Repo watch</h3>
+					<span class="rec" title={RECORD_ONLY_HELP}>{RECORD_ONLY}</span>
+					<span class="text-xs text-slate-500">{repoStatus(repos)}</span>
+				</div>
+				{#if fault}<p class="text-xs text-amber-300">! {fault}</p>{/if}
+				<div class="flex flex-wrap gap-1 text-xs">
+					{#each repos.sources ?? [] as s (s.handle)}
+						<span class="pill flex items-baseline gap-1" class:opacity-60={!s.enabled}
+							title={`${sourceName(s)}${s.enabled ? '' : ' · paused: not checked'}${s.known != null ? ` · ${s.known} repositories remembered` : s.enabled ? ' · not checked yet' : ''}${s.fault ? ` · NOT READ: ${s.fault}` : ''}${s.origin === 'manual' ? ' · added by hand' : ''}`}>
+							{#if s.fault}<span class="font-bold text-amber-300">!</span>{/if}
+							<span class:text-slate-200={s.enabled} class:text-slate-500={!s.enabled}>{s.label || s.handle}</span>
+							{#if !s.enabled}<span class="text-slate-500">paused</span>{/if}
+							<button type="button" class="text-slate-400 hover:text-slate-100 hover:underline" disabled={busy}
+								title={s.enabled ? 'stop checking this organisation for now (it stays listed)' : 'check this organisation again'}
+								onclick={() => toggleRepo(s)}>{s.enabled ? 'pause' : 'resume'}</button>
+							<button type="button" class="text-rose-300 hover:underline" disabled={busy}
+								title="take this organisation off the repo watch" onclick={() => removeRepo(s)}>remove</button>
+						</span>
+					{:else}
+						<span class="text-slate-500">No organisation is listed.</span>
+					{/each}
+				</div>
+				{#if repos.state !== 'failing'}
+					{#each repos.faults ?? [] as f (f.org)}
+						<p class="text-xs text-amber-300">! github.com/{f.org} is not read: {f.text}</p>
+					{/each}
+				{/if}
+				{#each repos.notes ?? [] as n (n.org)}
+					<p class="text-xs text-slate-400">github.com/{n.org}: {n.text}</p>
+				{/each}
+				<form class="flex flex-wrap items-center gap-1" onsubmit={addRepo}>
+					<span class="text-xs text-slate-400" aria-hidden="true">github.com/</span>
+					<input class="field w-44" placeholder={handlePlaceholder('github')} aria-label="GitHub organisation" bind:value={repoForm.handle} maxlength="80" />
+					<input class="field w-28" placeholder="label" bind:value={repoForm.label} maxlength="60" />
+					<button type="submit" class="btn btn-primary" disabled={busy || !repoForm.handle.trim()}
+						title="watch this GitHub organisation: its first check only remembers what it already has; after that each newly published repository is read">Add</button>
+					{#if repoMsg}<span class="text-xs text-slate-400">{repoMsg}</span>{/if}
+				</form>
+				{#each repos.items ?? [] as it (it.id)}
+					{@const docs = repoDocs(it)}
+					{@const lead = docs.filter((x) => x.passed === true).sort((a, b) => (b.materiality ?? 0) - (a.materiality ?? 0))[0] ?? docs.find((x) => x.passed !== null) ?? null}
+					{@const note = repoScanNote(it)}
+					<div class="item space-y-1 border-t border-slate-700/40 pt-2">
+						<div class="flex flex-wrap items-baseline gap-2 text-xs">
+							<span class="text-slate-500">{day(it.heard_at)}</span>
+							<a class="text-slate-400 hover:text-emerald-300" href={it.url ?? undefined} target="_blank" rel="noopener noreferrer">{it.url ? it.url.replace('https://github.com/', '') : it.author}</a>
+							<span class="outcome outcome-{it.outcome}" title={it.outcome === 'dropped' ? 'nothing in it names something traded (or it came in a burst and was not read)' : it.outcome === 'weak' ? 'judged, but neutral, too small, or naming no ticker' : (OUTCOME_HELP[it.outcome] ?? '')}>{it.outcome === 'dropped' ? 'nothing traded' : (OUTCOME_LABEL[it.outcome] ?? it.outcome)}</span>
+							{#if lead?.stance}
+								<span class:text-emerald-300={lead.stance === 'bullish'} class:text-rose-300={lead.stance === 'bearish'} class:text-slate-400={lead.stance === 'neutral'}
+									title="the verdict's stance{lead.asset ? ` on ${lead.asset}` : ''} · sentiment −1 to +1">{lead.stance}{lead.asset ? ` on ${lead.asset}` : ''} {signed(lead.sentiment)}</span>
+								<span class="text-slate-500" title="materiality 0–1: how much this could move prices · confidence 0–1 · how soon it would show">m {lead.materiality?.toFixed(2) ?? '—'} · conf {lead.confidence?.toFixed(2) ?? '—'}{lead.horizon ? ` · ${lead.horizon}` : ''}{lead.isNew === false ? ' · not new' : ''}</span>
+							{/if}
+							{#if docs.length > 1}
+								<button type="button" class="text-slate-400 hover:underline" onclick={() => (repoOpen = { ...repoOpen, [it.id]: !repoOpen[it.id] })}>{repoOpen[it.id] ? 'hide' : 'all'} {docs.length} documents</button>
+							{/if}
+						</div>
+						<div class="text-sm text-slate-200">{it.headline}</div>
+						{#if note}<p class="text-xs text-slate-500">{note}</p>{/if}
+						{#each repoOpen[it.id] ? docs : lead ? [lead] : [] as doc, di (di)}
+							<div class="space-y-1 text-xs">
+								{#if repoOpen[it.id]}
+									<p class="text-slate-300">
+										{#if doc.url}<a href={doc.url} target="_blank" rel="noopener noreferrer" class="hover:text-emerald-300">{doc.document}</a>{:else}{doc.document}{/if}
+										{#if doc.stance}<span class="text-slate-500"> · {doc.stance}{doc.asset ? ` on ${doc.asset}` : ''} {signed(doc.sentiment)} · m {doc.materiality?.toFixed(2) ?? '—'}</span>{/if}
+										{#if doc.passed === null}<span class="text-amber-300"> · no verdict: {doc.reason}</span>{/if}
+									</p>
+								{:else if doc.url}
+									<p class="text-slate-500">from <a href={doc.url} target="_blank" rel="noopener noreferrer" class="hover:text-emerald-300">{doc.document}</a></p>
+								{/if}
+								{#if doc.passed !== null}
+									<p class="text-slate-400">{doc.reason}</p>
+									{#if doc.evidence}
+										<p class="text-slate-500" title={doc.evidenceFound ? 'these words are in the document' : 'these words were NOT found in the document: treat the verdict with care'}>
+											“{doc.evidence}”{#if !doc.evidenceFound}<span class="text-amber-300"> · quote not found in the document</span>{/if}
+										</p>
+									{/if}
+									<div class="flex flex-wrap gap-1">
+										{#each doc.tickers as tk, ti (ti)}
+											<span class="pill" class:text-emerald-300={tk.direction === 'up'} class:text-rose-300={tk.direction === 'down'}
+												title={`${tk.why ?? ''}${tk.confidence !== undefined ? ` · confidence ${tk.confidence.toFixed(2)}` : ''}`}>
+												{arrow(tk.direction)} {tk.ticker}
+											</span>
+										{/each}
+									</div>
+									{#if doc.flipsIf}<p class="text-slate-500">Would flip if: {doc.flipsIf}</p>{/if}
+								{/if}
+							</div>
+						{/each}
+					</div>
+				{:else}
+					<p class="text-xs text-slate-500">Nothing newly published has been read yet.</p>
+				{/each}
+			</section>
+		{/if}
+
 		<section class="card p-3">
 			<h3 class="mb-1 text-sm font-semibold text-slate-200" title="how fast news was heard and how the would-trades worked out, from the nightly closeouts">Stage 1 report <span class="font-normal text-slate-500">(last 5 days)</span></h3>
 			{#if report && report.ok}
@@ -725,6 +906,19 @@
 	}
 	.outcome-would_trade {
 		color: #4ade80;
+	}
+	.outcome-noted {
+		color: #7dd3fc;
+	}
+	.rec {
+		border: 1px solid rgba(125, 211, 252, 0.4);
+		border-radius: 0.25rem;
+		padding: 0 0.3rem;
+		font-size: 0.62rem;
+		font-weight: 500;
+		letter-spacing: 0.02em;
+		text-transform: none;
+		color: #7dd3fc;
 	}
 	.outcome-error {
 		color: #fb7185;

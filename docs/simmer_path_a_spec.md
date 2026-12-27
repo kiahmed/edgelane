@@ -5950,16 +5950,38 @@ change there alters today's behaviour and is the owner's call.
 
 ## Future listeners
 
-Designs for listeners that are not built. Each one says what it would hear, what it
+Designs for listeners beyond the news path. Each one says what it would hear, what it
 would decide, what it would cost, and how we would know whether it helps — before any of
-it runs. Work that is agreed but not done is listed in [open_items.md](open_items.md).
+it runs. FL-1's first stage is built and live; nothing else here is. Work that is agreed but not done is listed in [open_items.md](open_items.md).
 
-### FL-1 Repo watch: what the labs and the core projects publish (owner, 2026-12-27) — DESIGN + DRY RUN
+### FL-1 Repo watch: what the labs and the core projects publish (owner, 2026-12-27) — STAGE 1 BUILT, RECORD ONLY
 
-Status: a proposal, not reviewed yet (the reviewer session was offline when it was
-written). Built so far: the reading core (`app/path_a/listen/repos.py`, 27 tests) and a
-one-off dry run (`tools/path_a_repo_watch.py`). Neither is wired into the engine: no
-loop, no table, nothing on the page, no live rule or listener changed.
+Status: stage 1 is built (2026-12-27) and runs round the clock: newly published
+repositories of the watched organisations are read and recorded with a verdict. It
+places no trade, not even on the test ledger, and sends no alert. Events 2–6 of the
+table below and stages 2–4 are not built. Code: `app/path_a/listen/repos.py` (reading
+GitHub, the scan, the verdict), `repo_watch.py` (the loop, what is saved),
+`llm.py` (`repo_json`: its own allowance), migration `0064_repo_watch.sql`,
+`tools/path_a_repo_watch.py` (a dry run over the same call path).
+
+**As built, in short.**
+- **What it watches:** GitHub organisations, listed as market-desk sources (platform
+  `github`, ticker `*`). First list: Anthropic, OpenAI, Google DeepMind, Google Gemini,
+  Meta Llama, DeepSeek, xAI, Mistral AI, Bitcoin, Ethereum, Zcash. Added, paused and
+  removed on the Listeners page ("Repo watch"), like any other source.
+- **When:** every 30 minutes, every day, at any hour — while the engine holds the run
+  lock and the listening switch and `repos.enabled` are on. The listening window does
+  not apply to it; it reads no market data.
+- **What counts as new:** a repository first seen in the organisation's listing. The
+  first check of an organisation only remembers what is there and reports nothing.
+- **How it is read:** a scan of names (cheap), then a verdict on each picked document
+  (the main model). See "The read" below.
+- **Where it shows:** the "Repo watch" block of the Listeners page, and — when a verdict
+  names a watched ticker — a "Repo watch · recorded only" list in that ticker's pane.
+- **What it changes elsewhere:** nothing. Its items are saved under the market desk
+  (`*`), never under a ticker, so the News tab, the readiness feed, the trials, the
+  alerts and the grading of news items do not see them; the nightly report counts them
+  on a line of their own (`repo_watch`).
 
 **Goal (the owner's).** A quality read of what a short list of organisations publish on
 GitHub, taken before the market has noticed it. Not a trade by itself: knowing it early
@@ -6003,8 +6025,16 @@ login:
 - **Volume.** That organisation made 4 repositories public in December and about 30 in
   five months, several of them forks and mirrors. A handful of events a month per
   organisation — a free model's daily quota is not at risk.
-- **A token is needed.** Without one GitHub allows 60 requests an hour, and some reads
-  (for example, when a repository was first starred) need a login.
+- **A token is optional.** Without one GitHub allows 60 requests an hour, per network
+  address. Measured 2026-12-27: listing every repository of the eleven organisations
+  takes 21 requests (the largest has 474 repositories, 100 to a request) — twice an hour
+  that would be 42 of the 60. So a routine check reads only each organisation's 100 most
+  recently pushed repositories (11 requests) and the whole listing is read every 6
+  hours: about 26 requests an hour, leaving room for the 3–15 a new repository costs.
+  `GITHUB_TOKEN` in `edgelane_market.config` (a read-only token with no permissions)
+  raises the limit to 5,000 — and with one the whole listing is read at every check, so
+  nothing waits for the 6-hourly one; some reads not used here (when a repository was first
+  starred) need a login.
 
 **Dry run (2026-12-27): the last 30 days, read by the real models.** Repositories
 created since Nov 27 in three organisations (the lab, OpenAI, Ethereum; 12 read), no
@@ -6037,10 +6067,22 @@ login, nothing written anywhere.
   rest recorded as a burst and not read.
 - **The engine's AI client refuses every call outside the listening window** (owner,
   2026-12-22). A round-the-clock watch needs its own, separately counted allowance —
-  a change to that rule, for the owner to confirm.
+  agreed by the owner (2026-12-27) and built: `repo_json`, see "The read".
+- **The owner's objection to "unclear" (2026-12-27), and the re-run.** "It needs to
+  analyze the sentiment of the note … bullish or bearish or neutral … which assets, a
+  specific ticker or companies, it might affect the most … we should demand." The read
+  step had told the model that "unclear" was a fine answer and gave the cheapest model
+  2,500 characters. It was replaced by a verdict that must commit, on the main model,
+  over the first 12,000 characters. Re-run through the live call path: the Bitcoin note
+  → **bullish**, sentiment +0.45, materiality 0.25, confidence 0.75, IBIT / MSTR / COIN
+  up, evidence quoted from the note ("forging is nearly as hard as brute force"); the
+  Zcash note → bullish +0.5, materiality 0.4; two other repositories that the scan
+  picked → neutral, materiality ≤ 0.05, no ticker. One case, read by someone who knew
+  the outcome: it shows the question can be answered, not that the answers are right.
 
 **What it watches — events, not commits.** Thousands of commits and pull requests land
-every day and almost none mean anything to a price. The watch is for six kinds of event:
+every day and almost none mean anything to a price. The watch is for six kinds of event
+(**built: kind 1 only**; 2–6 are the design for later):
 
 | # | Event | Why it can matter |
 |---|---|---|
@@ -6055,82 +6097,138 @@ Never read: ordinary code commits, issue and pull-request discussion, build file
 dependency updates. A commit or pull-request title is read only as the "what changed" of
 an event of kind 3–5.
 
-**The watch list** is a table, not code (`pa_repo_watch`: organisation or repository,
-which of the six kinds, the paths to watch for kinds 3–5, on / off). First list, to be
-confirmed by the owner and each name checked against GitHub at build time — about 15–20
-rows: the major AI labs' organisations and their official client libraries; the Bitcoin,
-Ethereum and Zcash core and proposal repositories. An organisation is pinned by GitHub's
-numeric id, not its name, so a look-alike name can never be watched by mistake.
+**The watch list** is data, not code: rows of `pa_sources` (ticker `*`, platform
+`github`, the organisation's name), so the page's existing add / switch / remove routes
+manage it and a removed row is kept, marked, so nothing adds it back. An organisation is
+pinned by GitHub's numeric id at its first check (`pa_repo_seen.owner_id`): if the name
+later answers with a different id — renamed away and registered by someone else — it is
+not read and shows as a fault. A repository is not a row; a whole organisation is watched.
 
-**How it reads GitHub.** GitHub's public API with a read-only token (no permissions
-needed for public data; the token goes in `edgelane_market.config`, never in the
-repository). Each row costs one to three small requests per check: the organisation's
-repositories, a repository's releases, the commits touching the watched paths, its
-published advisories. Requests are conditional (the server answers "nothing changed" to
-most of them). At one check every 30 minutes this is a few thousand requests a day
-against an allowance of several thousand an hour; the cadence could be 10 minutes at no
-extra cost. Exact endpoints and limits are to be verified against GitHub's documentation
-at build time.
+**How it reads GitHub.** The public API, no login needed (see "A token is optional").
+Per check, per organisation: its 100 most recently pushed repositories (one request) —
+a repository that has just been published nearly always has a fresh push, its release
+commit. Every 6 hours, at an organisation's first check and at the first check after a
+restart: its whole listing (up to 10 pages of 100), which also finds one opened without
+a fresh push — up to 6 hours late; with a token, the whole listing every check. An
+organisation with more than 1,000 repositories cannot be listed whole: there, a
+repository counts as new only if it was created after the oldest one the listing
+reached (an old, merely active one is not "new"), and the page says so in a note. For
+each new one: the file listing (the whole tree; when GitHub cuts it short, the top two
+levels instead), the readme, and the documents the scan picks. Read failures are told
+apart from "nothing there": a refused or failed request is a retry, never an empty
+repository. When fewer than 5 requests are left in the hour, reading stops until it
+resets and says so. Only the first 200,000 bytes of a document are downloaded.
 - **Newly public is not newly created.** A repository can be created in private and
   opened later, so "new" means first seen in the listing, not its creation date. On the
   first run everything already there is recorded as known and nothing is reported.
 - Forks, mirrors, archived repositories and templates are skipped. A repository with
-  neither a readme nor any document is recorded but not read.
+  neither a readme nor any document is remembered but not read.
+- **A burst is capped.** At most `per_check` (3) new repositories of one organisation
+  are read per check. More than three times that arriving together is a burst: the
+  newest 3 are read, the rest remembered, saved as one "N more at once — not read" line,
+  and never read. Fewer — or what an outage left over — is a queue: read 3 a check,
+  the ones that have waited longest first, nothing written off.
+- **Paused or removed, then back.** What was published in between is new when the
+  organisation is checked again, and is read (under the same cap).
 
 **It runs around the clock, and reads no market data.** It is its own loop, outside the
 07:00–16:00 ET listening window, every day including weekends. It makes no Tradier
 request at any hour, so the rule "the application makes no market-data read while the
 market is closed" is kept as it stands. The engine restarts with nothing lost: what has
-been seen is in the table.
+been seen is in `pa_repo_seen`, and a repository is remembered only after its item is
+saved. If that memory cannot be read, nothing is checked (everything would look new)
+and the watch shows as failing with that reason.
 
-**The read (free tier, two steps — because of what the check above found).** The desk's
-triage routing: the free model list first, Gemini Flash when they are busy. Its own
-daily count (proposed 40 reads a day) so a noisy day can never use up the free quota the
-market desk needs. Public text only.
-1. *Scan — which names point at something traded?* The model is given the repository's
-   name and description, the first ~1,500 characters of the readme, and the **names** of
-   its folders and documents two levels down (capped at 400). It goes through every
-   name and picks at most 3 that name something traded — a company, a product, a crypto
-   asset, a market, a regulator. It does not judge the repository as a whole (the dry
-   run showed that question fails). A picked name must exist in the listing or it is
-   dropped. For `crypto-notes` this is the step that picks the Bitcoin and Zcash notes
-   out of 223 folders.
-2. *Read — what does it claim?* For each document the scan picked: its first ~2,500
-   characters. One call each.
+**The read: a scan, then a verdict.** Public text only. Both steps go through the
+watch's own allowance (`repo_json`): its own daily count (`repos.reads_daily`, 40), the
+only calls allowed outside the listening window, still inside the day's overall AI
+spending limit. Every other call in the engine stays held by the window, exactly as
+before. A read is one scan or one verdict; it can make two model requests when the first
+model fails and the next answers. The count is in memory: a restart starts it again.
+A repo-watch call obeys a pause of the model but its own failures never count toward
+one and never mark the free tier busy — an awkward repository cannot hold back the
+reading of a live headline.
+1. *Scan — which names point at something traded?* Cheap: Gemini's cheapest model first
+   (the market desk's route), the free tier when it is not configured. The model is
+   given the repository's name and description, the first ~1,500 characters of the
+   readme, and the **names** of its folders and documents two levels down (capped at
+   400). It goes through every name and picks at most 3 that name something traded — a
+   company, a product, a crypto asset, a market, a regulator. It does not judge the
+   repository as a whole (the dry run showed that question fails). A picked name must
+   exist in the listing or it is dropped. For `crypto-notes` this is the step that
+   picks the Bitcoin and Zcash notes out of 223 folders.
+2. *Verdict — what does it mean, and for what?* For each picked document: its first
+   12,000 characters, on the main model (about half a cent each). One call each. A
+   folder and its own readme are one document. When the scan finds something traded
+   but picks no document that can be read (the claim is in the readme itself, or a name
+   was copied wrongly), the verdict is made on the readme, else the description.
 
-What the second step must answer, checked in code:
-- is this about something tradable at all (most are not);
-- one line: what was published and what it claims;
-- up to three affected assets, each a stock, an ETF, a crypto asset, a sector or the
-  whole market, with a direction (up / down / **unclear**) and a strength 0–1;
-- over what horizon: hours, days, weeks;
-- new, or a follow-up to something already seen.
+**When a step does not answer.** A scan or a verdict with no answer, or a document that
+cannot be fetched, is tried again at the next check — three tries, keeping the scan and
+the verdicts already made, so nothing is paid for twice; only then is it recorded as an
+error. Our own holds are not tries, and stop reading until they lift: the day's 40 reads
+used up, the day's spending limit, a model paused after failures, GitHub's request
+limit. A finished item that cannot be saved is kept and only the save is tried again.
+While anything is waiting the page says how many and why.
 
-"Unclear" is a full answer and is recorded as such: the Dec 2026 case shows one source
-moving the same asset both ways within a month. A crypto asset is recorded under its own
-name and, as §18.18 already does, mapped to what is tradable here (IBIT / ETHA, and the
-single names the model gives, e.g. MSTR, COIN).
+What the verdict must answer — the same demands as a company headline's verdict (§18.5),
+checked in code:
+- **what** was published, in one line, and what it **means** for what is traded;
+- a **stance**: bullish, bearish or neutral. It must commit. Neutral is for a document
+  with no finding, not a way out of a hard call;
+- **sentiment** 0–1 (its sign is set from the stance in code), **materiality** 0–1,
+  **confidence** 0–1, a **horizon** (hours / days / weeks), and whether it is **new**;
+- the **asset** it is about, and up to 5 **affected tickers**, each with a direction, a
+  confidence and a reason. A ticker counts only when it is written like one (capitals,
+  or a leading `$`); a plain asset word ("bitcoin") is mapped through the market desk's
+  table to what is tradable here (§18.18). A neutral verdict names none;
+- one **evidence** quote from the document — checked against the text; a quote that is
+  not there is shown as such;
+- what would **flip** the call.
+
+**What becomes of a verdict.** One item per repository, with one of four outcomes:
+- **recorded** (`noted`): a verdict takes a side, names at least one ticker and reaches
+  `repos.min_materiality` (0.2). It is listed, and shown in the pane of each watched
+  ticker it names. Nothing else happens;
+- **not strong** (`weak`): judged, but neutral, too small, or naming no ticker;
+- **nothing traded** (`dropped`): the scan found no name pointing at something traded;
+- **error**: no answer after 3 tries (see "When a step does not answer").
+With several documents, the passing verdict of highest materiality leads the item.
 
 **A verdict is not a signal (the owner's question).** Yes: the verdict needs no volume,
 no options and no other market data — it is a read of a text, valid at any hour. That is
-all stage 1 and 2 produce. A *trade* is a different thing and still needs a price to
+all stage 1 and 2 produce ("record only": it is written down and shown, and nothing acts
+on it). A *trade* is a different thing and still needs a price to
 trade at; nothing here trades. The idea that this path should need little or no
 stock-and-options confirmation during market hours is exactly the kind of looser rule
 §18.29 says to try on the test ledger first — stage 3.
 
-**What is stored.** `pa_repo_events`, one row per event: repository, kind, a unique key,
-title, link, when it was published, when we saw it and the gap between the two, our read,
-the model, the cost. Kept 90 days with the rest of the news side. The document's text is
-not stored — title, link and our own read only, the same posture as headlines. State for
-the conditional requests lives with the watch list. One migration (0064).
+**What is stored.** One row per repository in `pa_listen_items` (ticker `*`, platform
+`github`, key `org/repo`): our one-line read as the headline, the link, when it was last
+pushed, when we saw it, the scan, each document's verdict, the cost. Kept 90 days with
+the rest of the news side. The document's text is not stored. `pa_repo_seen`: one row
+per organisation — its pinned id and every repository name seen. Migration 0064 also
+adds the source kind `github` and the outcome `noted`.
 
-**What you see.**
-- Listeners page: a "Repos" line — how many are watched, when they were last checked,
-  events and reads today. A row that cannot be read (no token, the limit, a repository
-  that is gone or renamed) shows as a fault with its reason, never a neutral label.
-- Events that the read finds tradable are listed under the market desk, newest first:
-  what was published, what it points at, which way, how strongly, and how long after
-  publication we saw it.
+**What you see (Listeners page).**
+- **"Repo watch" block**, below the market desk: when it last checked and checks next,
+  today's new / read / recorded, how many AI reads are left; each organisation with
+  **pause / resume** and **remove**, and a box to **add** one; then the items of the
+  last 7 days (`repos.show_days`), newest first — stance and asset, sentiment,
+  materiality, confidence, horizon, the affected tickers with their direction, the
+  evidence quote, what would flip it.
+- **A ticker's pane**: "Repo watch · recorded only" lists the recorded items whose
+  verdict names that ticker, with the direction judged for it and why. Only watched
+  tickers have a pane; an item naming an unwatched ticker shows in the block only.
+- **Faults, with their reason**, never a neutral label: an organisation that cannot be
+  read (gone, the request limit, a refused token, a name that changed hands), a memory
+  that cannot be read, new repositories waiting and why, no check finished for three
+  check periods, this engine not holding the run lock. A paused organisation
+  or a switched-off watch is off on purpose and is not a fault.
+
+**Settings** (the `repos` block of the listening settings row): `enabled`, `check_s`
+(1800; 300–86400), `reads_daily` (40), `per_check` (3), `min_materiality` (0.2),
+`show_days` (7).
 
 **How we will know whether it helps** (the reason to record before anything else):
 1. *Were we early?* For each event, the gap between our sighting and the first time our
@@ -6145,7 +6243,8 @@ The go-live bar for stage 2 and 3 is set by the owner from those numbers, before
 at them — as for the trial rules.
 
 **Stages.**
-1. The watch, the read, the table and the Listeners line. Record only.
+1. **Built (2026-12-27).** The watch, the scan and verdict, the tables and the Listeners
+   block. Record only. Events of kind 1 only.
 2. A dashboard alert to the admin for a strong event (the trial alerts' mechanism,
    §18.29, its own kind), and the night's events summed up when the listening day starts.
 3. In market hours: a tradable event becomes a market-desk item and runs the existing
@@ -6153,8 +6252,8 @@ at them — as for the trial rules.
 4. Not designed here: a call on index futures; crypto traded around the clock. Each needs
    its own venue and broker and is a separate decision of the owner's.
 
-**Cost.** GitHub: free. Reads: the free tier, capped per day; a few cents a day at most
-when Gemini stands in. Tradier: none. Load: a few dozen small requests every half hour.
+**Cost.** GitHub: free. Reads: capped per day (40); a scan is a fraction of a cent and a
+verdict about half a cent, so a busy day is under twenty cents and most days are zero. Tradier: none. Load: a few dozen small requests every half hour.
 
 **Risks, for the review to press on.**
 - **The text is written by strangers.** A pull-request title or a readme can be crafted to
@@ -6162,8 +6261,9 @@ when Gemini stands in. Tradier: none. Load: a few dozen small requests every hal
   for kinds 3–5 only what has been merged into the main branch, never an open proposal
   from anyone; the model's answer is data — validated, clamped, never an instruction; and
   no stage acts on a single read without the checks that stage names.
-- **Direction is the weak part.** A free model will misread reassurance as alarm some of
-  the time. Stage 1 measures that before anything depends on it.
+- **Direction is the weak part.** A model made to commit will sometimes commit wrongly:
+  it can read reassurance as alarm, and the one case it was tried on proves nothing.
+  Stage 1 measures that before anything depends on it.
 - **Price for the check on crypto.** Nothing here reads a crypto price today (Tradier has
   none). Either grade a crypto event on its ETF at the next session, or add one free
   public price read — the owner's choice; it decides how well question 2 can be answered
@@ -6171,10 +6271,12 @@ when Gemini stands in. Tradier: none. Load: a few dozen small requests every hal
 - **Noise from active organisations** (samples, demos, mirrors). The six kinds and the
   "tradable at all" question are the filter; the first weeks will show whether they hold.
 
-**The owner decides:** the first watch list; a GitHub token (free; a read-only one with
-no permissions); the crypto price source; whether a strong event may alert at night
-(stage 2); 30 minutes or faster; and whether the watch may call a model outside the
-listening window.
+**Decided by the owner (2026-12-27):** the watch may call a model outside the listening
+window, on its own allowance; the verdict must commit to a stance and name what it
+affects; record only for now. **Still the owner's to decide:** the watch list beyond the
+first eleven (editable on the page); a GitHub token (optional); the crypto price source
+for grading; whether a strong event may alert, at night too (stage 2); 30 minutes or
+faster.
 
 ### FL-2 … Other listeners worth considering (owner asked, 2026-12-27) — CANDIDATES, NOT DESIGNED
 
@@ -6197,7 +6299,7 @@ chip makers or chip-equipment makers):
 
 | # | Listener | What it hears | Why it fits | Cost / difficulty |
 |---|---|---|---|---|
-| 2 | **Related companies** (suppliers, customers, rivals) | News and results of companies *not* on the watch list that move the ones that are: TSMC, ASML, Samsung, SK Hynix, Tokyo Electron, the big cloud buyers' spending plans | The largest gap. Chip names move on each other's news more than on their own; today a ticker hears only its own sources. A model builds and maintains the map of who moves whom | Low: the same feeds, a wider filter, one map per ticker |
+| 2 | **Related companies** (suppliers, customers, rivals) | News and results of companies *not* on the watch list that move the ones that are: TSMC, ASML, Samsung, SK Hynix, Tokyo Electron, the big cloud buyers' spending plans | The largest gap. Chip names move on each other's news more than on their own; today a ticker hears only its own sources. A model builds and maintains the map of who moves whom | Low: the same feeds, a wider filter, one map per ticker. **On hold (owner, 2026-12-27): see the note under this table** |
 | 3 | **Asia and Europe overnight** | Taiwan monthly sales (every company, by the 10th), Korea's 10- and 20-day chip exports, earnings and guidance of the names in #2, local-language trade press (Taiwan, Korea, Japan, China), China's export-control notices | All of it lands while New York sleeps and is in the price by the open only roughly. A translated, ranked read at 07:00 is the "morning brief" with real content | Medium: several sources, translation by the model; mostly free |
 | 4 | **Government at the source** | The Federal Register and the Commerce export-rule pages (chip export rules, the entity list), trade-office tariff notices, the Pentagon's daily contract list, FDA decisions (MRNA), court rulings on tariffs | We hear officials on X; the rule itself is often posted first, or says more than the post. Long legal text is exactly what a model reads well | Low–medium: free official feeds |
 | 5 | **Live speech** | Earnings calls, the Fed chair's press conference, keynote speeches (chip makers' product events), congressional hearings — transcribed as spoken | Stocks move mid-sentence on a call; the written headline comes a minute or more later. New with AI: cheap live transcription and judgement | Medium–high: audio streams, speech-to-text cost; most calls are after the close, when we do not trade |
@@ -6206,6 +6308,20 @@ chip makers or chip-equipment makers):
 | 8 | **Short-seller reports and filings that hurt** | A handful of research firms' sites and accounts; filings beyond 8-K: share-sale registrations, insider sales, large-holder and activist filings, late-filing notices | Rare, but among the largest single-day moves a stock has. Share sales are filed after the close and hit the next open | Low: the filing listener exists; add form types and a few accounts |
 | 9 | **Operational signals** | Outage and status pages, recalls, security-breach disclosures, job-posting and layoff boards | Sometimes hours ahead of the announcement (a security firm's faulty update in July 2024 was all over outage boards before the open). Mostly not our tickers | Medium; low hit rate for this list |
 | 10 | **Crypto's own data** | Exchange inflows, large-holder moves, daily ETF flows, forced-selling totals, protocol votes | Only once crypto is something we trade; until then it reaches us through MSTR | Medium; premature |
+
+**#2 Related companies is on hold, on purpose (owner, 2026-12-27).** Not to be designed
+or built here yet: the map of who moves whom may come from two other projects of the
+owner's instead of being built a second time in this one. Both sit beside this
+repository and were not read for this note beyond their own descriptions:
+- `../ai_stack_development/arboryx.ai/` — Arboryx: a daily market-intelligence system
+  with parallel sector pipelines (Robotics, Crypto, AI Stack, Space & Defense, Power &
+  Energy, Strategic Minerals).
+- `../ai_stack_development/catalyst-knowledge-graph/` — a knowledge graph of catalysts.
+
+To settle before any design: what each already knows about company-to-company links,
+how fresh it is, and how this engine would read it (a table it exports, or a call). The
+same answer serves FL-1: a repo verdict names tickers from the model's own knowledge
+today; a real map would check and widen that list.
 
 **Not recommended.** Trading foreign markets directly (a broker, currency and hours
 project of its own — use them as an input first). Economic releases (jobs, inflation):

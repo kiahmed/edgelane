@@ -168,3 +168,41 @@ def test_auth_disabled_is_open(monkeypatch):
     monkeypatch.setattr(config, "_cached", Settings(auth_enabled=False))
     c, _ = client(STRANGER)
     assert c.get("/simmer/path-a/listen/overview").status_code == 200
+
+
+# ---- GitHub organisations: market-desk sources for the repo watch (FL-1)
+
+def test_a_github_organisation_is_added_paused_and_removed_on_the_desk(auth_on):
+    c, svc = client(OWNER)
+    svc.nudged = 0
+    svc.nudge_repos = lambda: setattr(svc, "nudged", svc.nudged + 1)
+    for given in ("Anthropics", "https://github.com/anthropics/", "@anthropics"):
+        r = c.post("/simmer/path-a/listen/sources",
+                   json={"ticker": "*", "platform": "github", "handle": given})
+        assert r.status_code == 200, r.text
+        row = svc.store.manual[-1]
+        assert (row["ticker"], row["platform"], row["handle"]) == ("*", "github", "anthropics")
+    assert svc.nudged == 3                         # the watch looks at it shortly, not in 30 min
+    r = c.post("/simmer/path-a/listen/sources/enable",
+               json={"ticker": "*", "platform": "github", "handle": "anthropics", "enabled": False})
+    assert r.status_code == 200 and svc.store.switched[-1] == ("*", "github", "anthropics", False)
+    assert svc.nudged == 4
+    # an X source does not wake the repo watch
+    c.post("/simmer/path-a/listen/sources", json={"ticker": "*", "platform": "x", "handle": "potus"})
+    assert svc.nudged == 4
+
+
+@pytest.mark.parametrize("body", [
+    {"ticker": "NVDA", "platform": "github", "handle": "nvidia"},       # desk only
+    {"ticker": "*", "platform": "github", "handle": "bad name"},
+    {"ticker": "*", "platform": "github", "handle": "-lead"},
+    {"ticker": "*", "platform": "github", "handle": "double--hyphen"},
+    {"ticker": "*", "platform": "github", "handle": "a" * 40},
+    {"ticker": "*", "platform": "github", "handle": "anthropics/crypto-notes"},   # an org, not a repo
+    {"ticker": "*", "platform": "wire", "handle": "businesswire"},      # the desk takes X and GitHub
+])
+def test_github_source_rejects_bad_input(auth_on, body):
+    c, svc = client(OWNER)
+    r = c.post("/simmer/path-a/listen/sources", json=body)
+    assert r.status_code == 422, (body, r.text)
+    assert not svc.store.manual
