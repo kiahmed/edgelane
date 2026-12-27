@@ -137,10 +137,42 @@
 		void refresh();
 	});
 
-	// Poll so new overnight/readiness alerts arrive (and beep) without a reload.
+	// A browser plays no sound on a page that has not been clicked or typed in since it
+	// loaded. Until then a new alert would arrive silently — so say so, instead of
+	// letting "no sound" look like "no alert".
+	let soundBlocked = $state(false);
 	$effect(() => {
-		const id = setInterval(() => void refresh(), 45000);
-		return () => clearInterval(id);
+		const ua = (navigator as Navigator & { userActivation?: { hasBeenActive: boolean } }).userActivation;
+		if (!ua || ua.hasBeenActive) return;
+		soundBlocked = true;
+		const unblock = () => {
+			soundBlocked = false;
+			window.removeEventListener('pointerdown', unblock);
+			window.removeEventListener('keydown', unblock);
+		};
+		window.addEventListener('pointerdown', unblock);
+		window.addEventListener('keydown', unblock);
+		return unblock;
+	});
+
+	// As often as the cards refresh: an alert that takes most of a minute to show up
+	// reads as "it did not fire".
+	const POLL_MS = 15000;
+
+	// Poll so new alerts arrive (and beep) without a reload. A background tab's timers
+	// are throttled or frozen by the browser, so the moment the tab is looked at again
+	// it catches up at once instead of waiting a stale interval out (what the cards'
+	// poller already does).
+	$effect(() => {
+		const id = setInterval(() => void refresh(), POLL_MS);
+		const onVisible = () => {
+			if (document.visibilityState === 'visible') void refresh();
+		};
+		document.addEventListener('visibilitychange', onVisible);
+		return () => {
+			clearInterval(id);
+			document.removeEventListener('visibilitychange', onVisible);
+		};
 	});
 
 	async function ack(a: SimmerAlert) {
@@ -203,6 +235,13 @@
 				title={muted ? 'alert sound off' : 'alert sound on'}
 				onclick={toggleMute}>{muted ? '🔇' : '🔊'}</button
 			>
+			{#if soundBlocked && !muted}
+				<span
+					class="text-[0.7rem] text-amber-300"
+					title="Your browser plays no sound on a page until you click or type in it. Alerts still appear; they are silent until then."
+					>no sound until you click this page</span
+				>
+			{/if}
 			<label class="flex items-center gap-1.5 text-[0.7rem] text-slate-400">
 				<input type="checkbox" bind:checked={unackedOnly} />
 				unread only

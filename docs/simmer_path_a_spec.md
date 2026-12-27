@@ -5927,6 +5927,16 @@ need no new route. No other user gets a row.
   they cannot push another alert off the list — accepted, not fetched separately.
 - **Page.** `AlertFeed`: a blue "trial" pill, rule · contract · entry, no score, its own
   sound; a click goes to `/listen?ticker=SYM`, which opens that ticker's panel.
+- **The list itself (2026-12-27, found with the owner's first sample alert).** The feed
+  polled every 45 s on a bare timer, which a browser throttles or freezes in a tab that
+  is not in view — so an alert could look as if it needed a reload. It now polls every
+  15 s (as the cards do) and refreshes at once on `visibilitychange` → visible. Sound: a
+  page that has had no click or key press since it loaded is not allowed to play one;
+  the list shows "no sound until you click this page" until it has. Applies to every
+  kind of alert in the list; the cues and their rules are unchanged. Checked in a real
+  browser: appears in ≤ 16 s, in ~50 ms on return to the tab, each kind plays its own
+  cue, ack removes it, a ready alert still opens its dialog, a trial alert opens
+  `/listen?ticker=SYM` with that ticker selected.
 - **Faults.** A write that fails never touches the booking; it is counted and the
   Listeners page's trial line shows it ("Trial alerts are failing: …", or "no admin user
   is set"). Switch: `trial.alerts` (default on).

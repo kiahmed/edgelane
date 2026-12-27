@@ -502,6 +502,10 @@
     trading day). Only a booked trade alerts — "looked, no trade" does not. These alerts are kept apart from the
     ready / exit / overnight alerts: neither kind ever replaces or clears the other. If an alert cannot be sent
     the trial line on this page says so. Switch: <code>trial.alerts</code>.</p>
+    <p class="detail">The Alerts list (every kind of alert) checks for new ones every 15&nbsp;s, and at once when
+    you come back to the tab — a browser slows or stops a page's timers while its tab is not in view. A browser
+    also plays no sound on a page that has not been clicked or typed in since it loaded; until then the list
+    says "no sound until you click this page", and alerts still appear, silently.</p>
     <div class="callout key">
       <p class="h">The colours mean the same thing on every step</p>
       <p style="margin:0"><span style="color:#34d399">■ green</span> passed ·
