@@ -135,6 +135,8 @@ class TrialSettings:
     # paid reason searches a day for the "options" trial's volume moves (0 = none: only
     # headlines are tried)
     search_daily: int = 5
+    # a booked trial trade shows as an alert on the admin's dashboard (trial_alerts.py)
+    alerts: bool = True
 
 
 @dataclass(frozen=True)
@@ -453,7 +455,7 @@ def _desk(v: Any, warn: list[str]) -> DeskSettings:
     return replace(d, **vals)
 
 
-_TRIAL_BOOLS = ("enabled", "own_story", "options")
+_TRIAL_BOOLS = ("enabled", "own_story", "options", "alerts")
 _TRIAL_INTS: dict[str, tuple[int, int]] = {
     "window_s": (0, 3600),
     "search_daily": (0, 50),

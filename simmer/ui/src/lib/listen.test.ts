@@ -249,3 +249,32 @@ describe('trial rules (test ledger only)', () => {
 		);
 	});
 });
+
+describe('trial alerts on the dashboard', () => {
+	it('names the rule and the contract, never a score', async () => {
+		const { isTrialAlert, trialAlertText, trialAlertHref } = await import('./listen');
+		const a = { state: 'trial', symbol: 'nvda', payload: { label: 'window', direction: 'up', side: 'call', strike: 135, entry: 2.5 } };
+		expect(isTrialAlert(a)).toBe(true);
+		expect(isTrialAlert({ state: 'ready' })).toBe(false);
+		expect(trialAlertText(a)).toBe('longer window · long call 135 @ $2.50');
+		expect(trialAlertText({ state: 'trial', symbol: 'X', payload: { label: 'options', direction: 'down' } })).toBe('options not required · long put');
+		expect(trialAlertText({ state: 'trial', symbol: 'X', payload: null })).toBe('trial rule · long call');
+		expect(trialAlertHref(a, '/listen')).toBe('/listen?ticker=NVDA');
+	});
+	it('opens the linked ticker only when it is listed', async () => {
+		const { tickerFromUrl } = await import('./listen');
+		expect(tickerFromUrl('?ticker=nvda', ['TSLA', 'NVDA'])).toBe('NVDA');
+		expect(tickerFromUrl('?ticker=ZZZZ', ['TSLA', 'NVDA'])).toBeNull();
+		expect(tickerFromUrl('', ['TSLA'])).toBeNull();
+	});
+	it('says so when the alerts are not working, and nothing when they are off on purpose', async () => {
+		const { trialAlertFault } = await import('./listen');
+		const base = { state: 'on' as const, labels: {} };
+		expect(trialAlertFault({ ...base, alerts: { state: 'on' } })).toBe('');
+		expect(trialAlertFault({ ...base, alerts: { state: 'off' } })).toBe('');
+		expect(trialAlertFault({ ...base, alerts: { state: 'no admin user set' } })).toBe('Trial alerts are not sent: no admin user is set.');
+		expect(trialAlertFault({ ...base, alerts: { state: 'failing', last_error: 'the alert could not be written' } })).toBe('Trial alerts are failing: the alert could not be written.');
+		expect(trialAlertFault({ state: 'off', labels: {}, alerts: { state: 'failing' } })).toBe('');
+		expect(trialAlertFault(null)).toBe('');
+	});
+});

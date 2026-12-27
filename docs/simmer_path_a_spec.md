@@ -5901,6 +5901,36 @@ entry).** `app/path_a/listen/trial.py`; nothing else decides anything.
   any user-facing view (tested).
 - **Not built:** B (the first-report search) and any change to a live rule.
 
+**Trial trades as dashboard alerts (owner, 2026-12-26).** `trial_alerts.py`. A booked
+trial trade writes one row per admin (`SIMMER_ADMIN_USER_IDS`) into `simmer_alerts`,
+state `trial`, `payload.path` `news_trial` — the table the dashboard's feed and its
+`ack` already use, so reading, acknowledging (per user) and the "unread only" switch
+need no new route. No other user gets a row.
+- **Kept apart from the other alerts.** Every statement this module sends names
+  `state = trial`; every query the sell-side engine makes on the table names ready / exit
+  / overnight (a test reads its source and fails if a state-less one is added). Neither
+  side can read, replace or clear the other's rows. The feed route and the ack route are
+  untouched.
+- **Same ticker again.** The new alert takes the place of the current one (`replaces` +
+  `replaced_at`, the feed's own mechanism; history stays in the table) and is unread
+  again. Alerts are placed one at a time (a lock), so two trades at the same moment
+  still leave one current alert.
+- **Never in the booking's way** (review, MEDIUM 2). `alerting(on_trial, alerts)` returns
+  the booking's answer at once and writes the alert in a task of its own (`fire_soon`):
+  the trial's step and same-move memory never wait for the database, and stopping the
+  trial does not stop the alert.
+- **Cleared** when the listening day starts: `trial` rows created before today's ET
+  midnight. `_apply` asks every step until it has worked; a failed delete is tried again
+  after 60 s and its fault stays on the page until a clear succeeds (review, MEDIUM 1).
+- **The feed's 50.** The route lists a person's newest 50 alerts of every kind. There is
+  at most one current trial alert per listened ticker, cleared daily, so in practice
+  they cannot push another alert off the list — accepted, not fetched separately.
+- **Page.** `AlertFeed`: a blue "trial" pill, rule · contract · entry, no score, its own
+  sound; a click goes to `/listen?ticker=SYM`, which opens that ticker's panel.
+- **Faults.** A write that fails never touches the booking; it is counted and the
+  Listeners page's trial line shows it ("Trial alerts are failing: …", or "no admin user
+  is set"). Switch: `trial.alerts` (default on).
+
 **Accuracy note (not a cause of "no signal").** The live stock check reads the minute
 bar that is still forming. On 8 of the 44 saved checks the finished bar gives the
 opposite answer — 4 live passes that the finished bar fails, 4 the other way — so the

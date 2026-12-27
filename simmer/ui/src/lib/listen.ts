@@ -191,6 +191,8 @@ export interface ListenOverview {
 		state: 'on' | 'off';
 		search_daily?: number;
 		labels: Record<string, TrialLabel>;
+		/** the trial trades' dashboard alerts (admin only): on / off / a fault */
+		alerts?: { state: string; sent?: number; failed?: number; last_error?: string | null } | null;
 	} | null;
 	errors?: Record<string, number>;
 }
@@ -231,6 +233,42 @@ export function trialLine(p: ListenOverview['trial']): string {
 	if (!p) return '';
 	if (p.state !== 'on') return 'Trial rules off.';
 	return 'Trial rules (test ledger only): ' + TRIAL_ORDER.map((n) => trialPart(n, p.labels?.[n])).join(' · ') + '.';
+}
+
+/** A fault with the trial trades' dashboard alerts ('' = working, or switched off on purpose). */
+export function trialAlertFault(p: ListenOverview['trial']): string {
+	const a = p?.alerts;
+	if (!p || p.state !== 'on' || !a || a.state === 'on' || a.state === 'off') return '';
+	if (a.state === 'no admin user set') return 'Trial alerts are not sent: no admin user is set.';
+	return `Trial alerts are failing: ${a.last_error || 'unknown error'}.`;
+}
+
+/** A trial trade's alert on the dashboard (the alert feed's "trial" rows). */
+export interface TrialAlertLike {
+	state: string;
+	symbol: string;
+	payload?: Record<string, unknown> | null;
+}
+export const isTrialAlert = (a: Pick<TrialAlertLike, 'state'>): boolean => a.state === 'trial';
+
+/** The row's text: "longer window · long call 101 @ $2.50". */
+export function trialAlertText(a: TrialAlertLike): string {
+	const d = (a.payload ?? {}) as Record<string, unknown>;
+	const label = TRIAL_LABEL[typeof d.label === 'string' ? d.label : ''] ?? 'trial rule';
+	const side = d.side === 'put' || d.direction === 'down' ? 'put' : 'call';
+	const strike = typeof d.strike === 'number' ? ` ${d.strike}` : '';
+	const entry = typeof d.entry === 'number' ? ` @ $${d.entry.toFixed(2)}` : '';
+	return `${label} · long ${side}${strike}${entry}`;
+}
+
+/** Where a click on the alert goes: that ticker's panel on the Listeners page. */
+export const trialAlertHref = (a: Pick<TrialAlertLike, 'symbol'>, listen: string): string =>
+	`${listen}?ticker=${encodeURIComponent(a.symbol.toUpperCase())}`;
+
+/** The ticker a link asked for (`?ticker=`), if it is one of the listed ones. */
+export function tickerFromUrl(search: string, tickers: readonly string[]): string | null {
+	const want = (new URLSearchParams(search).get('ticker') ?? '').trim().toUpperCase();
+	return want && tickers.includes(want) ? want : null;
 }
 
 /** An item's trial (its "trial" step): which rule looked at it, and booked @ $x or why not. */

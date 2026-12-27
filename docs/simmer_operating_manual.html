@@ -493,6 +493,15 @@
     being checked; if the headline then makes a signal itself, the trade stays in this ledger's totals and is
     left out when the results are compared. Making any of these the real rule is a separate decision — a trial
     result changes nothing by itself.</p>
+    <p><strong>On the dashboard.</strong> When a trial rule books a trade, the admin — and nobody else — gets a
+    <strong>trial</strong> alert in the dashboard's Alerts list: the ticker, the rule, the contract and the entry
+    price, with a sound of its own (three soft rising notes). <strong>ack</strong> works as for any alert, and it
+    is yours alone. Clicking the alert opens that ticker's panel on this page. A newer trial trade on the same
+    ticker takes the earlier alert's place ("overwrote last alert") and sounds again; every one of them stays in
+    the ticker's panel. Yesterday's trial alerts are deleted when the listening day starts (07:00&nbsp;ET on a
+    trading day). Only a booked trade alerts — "looked, no trade" does not. These alerts are kept apart from the
+    ready / exit / overnight alerts: neither kind ever replaces or clears the other. If an alert cannot be sent
+    the trial line on this page says so. Switch: <code>trial.alerts</code>.</p>
     <div class="callout key">
       <p class="h">The colours mean the same thing on every step</p>
       <p style="margin:0"><span style="color:#34d399">■ green</span> passed ·

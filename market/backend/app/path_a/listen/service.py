@@ -264,6 +264,7 @@ class Parts:
     # label → that trial rule's own ListenTrader (§18.29): its own ledger partition,
     # limits and totals; no user account
     trial_traders: dict = field(default_factory=dict)
+    trial_alerts: Any = None          # trial_alerts.TrialAlerts: the admin's dashboard alerts
     archive: Any = None               # minute_archive.MinuteArchive (0061): collect / flush
     state: Any = None                 # ticker_state.TickerState (0063): one row per ticker
     x_parent: Any = None              # x_parent.ParentContext: ``enrich(item)`` (a thin
@@ -1133,6 +1134,12 @@ class ListenService:
         await self._apply_exits()
         run_ok = self.held and self.settings.enabled
         should = run_ok and self.window_open
+        if should:
+            # yesterday's trial alerts go when the listening day starts — asked every
+            # step until it has worked (a failed delete is tried again a minute later)
+            ta, day = self.parts.trial_alerts, self._today_et()
+            if ta is not None and ta.clear_due(day):
+                self._spawn_once("once:trial_alerts_clear", lambda: ta.clear(day))
         if should and not self.active:
             today = self._today_et()
             if self._fresh_day != today:
@@ -1771,8 +1778,13 @@ class ListenService:
                              "open": h.get("open"), "booked": h.get("booked"),
                              "refused": h.get("refused"), "last_reason": h.get("last_reason"),
                              "totals": self._trial_totals.get(label)}
+        alerts = None
+        try:
+            alerts = self.parts.trial_alerts.health() if self.parts.trial_alerts else None
+        except Exception:                                         # noqa: BLE001
+            pass
         return {"state": "on" if on else "off", "labels": labels,
-                "search_daily": int(t.search_daily)}
+                "search_daily": int(t.search_daily), "alerts": alerts}
 
     def _refresh_test_totals(self) -> None:
         """Re-read the test ledger's totals now and then (from the supervisor step)."""
@@ -2278,6 +2290,15 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
             if t is not None:
                 trial_traders[label] = t
 
+    # a booked trial trade → an alert on the admin's dashboard (never anyone else's)
+    trial_alerts = None
+    if trial_traders:
+        from app.path_a.listen.trial_alerts import TrialAlerts, alerting
+        trial_alerts = TrialAlerts(
+            supabase,
+            lambda: (getattr(app_settings, "simmer_admin_user_ids", "") or "").split(","),
+            enabled=lambda: bool(get_settings().trial.alerts))
+
     async def on_trial(label: str, ticker: str, direction: Optional[str], **kw: Any) -> dict:
         t = trial_traders.get(label)
         if t is None:
@@ -2311,7 +2332,8 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
                                                   if holder.get("svc") else False),
                            flow_whys=DailyBudget(lambda: get_settings().flow_why_daily),
                            after_cutoff=after_cutoff,
-                           on_trial=on_trial if trial_traders else None,
+                           # a booked trial trade also starts its dashboard alert
+                           on_trial=alerting(on_trial, trial_alerts) if trial_traders else None,
                            trial_room=trial_room if trial_traders else None,
                            trial_whys=DailyBudget(lambda: get_settings().trial.search_daily))
 
@@ -2412,7 +2434,7 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
                   source_map_tick=source_map_tick, summarize=summarize, stoppers=stoppers,
                   desk=desk, publisher=publisher, x_verify=x_verify, budget=budget,
                   hours=hours, grader=grader, trader=trader, test_trader=test_trader,
-                  trial_traders=trial_traders,
+                  trial_traders=trial_traders, trial_alerts=trial_alerts,
                   x_parent=x_parent,
                   archive=archive, state=state)
     select_many = getattr(supabase, "select_many", None)

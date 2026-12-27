@@ -6,7 +6,10 @@
 	// Detail lives in a click-through dialog (AlertDetailModal), not a title
 	// tooltip — the payload is the raw engine envelope and dumping it as JSON on
 	// hover was unreadable at exactly the moment a decision gets made.
+	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
 	import { getJSON, postJSON } from '$lib/api';
+	import { isTrialAlert, trialAlertHref, trialAlertText } from '$lib/listen';
 	import AlertDetailModal from './AlertDetailModal.svelte';
 	import { ago, money, scoreClass, structureName } from '$lib/fmt';
 	import { toast } from '$lib/stores/toast.svelte';
@@ -77,6 +80,17 @@
 			0.62,
 			'square'
 		);
+	// TRIAL — a trial rule booked a test-ledger trade (admin only). Soft and round, three
+	// quick rising notes: clearly not one of the two cues above, and not urgent.
+	const beepTrial = () =>
+		tone(
+			[[523, 0], [659, 0.1], [784, 0.2]],
+			[[0.09, 0], [0.0001, 0.08], [0.09, 0.1], [0.0001, 0.18], [0.09, 0.2], [0.0001, 0.34]],
+			0.36,
+			'sine'
+		);
+	// A trial alert has no detail dialog: its story is the ticker's panel on Listeners.
+	const openTrial = (a: SimmerAlert) => void goto(trialAlertHref(a, resolve('/listen')));
 	function toggleMute() {
 		muted = !muted;
 		try {
@@ -106,8 +120,11 @@
 			const fresh = alerts.filter((a) => !seenIds.has(a.id));
 			for (const a of alerts) seenIds.add(a.id);
 			if (primed && fresh.length) {
-				if (fresh.some(isWarning)) beepExit();
-				if (fresh.some((a) => !isWarning(a))) beepEntry();
+				const calls = fresh.filter((a) => !isTrialAlert(a));
+				if (calls.some(isWarning)) beepExit();
+				if (calls.some((a) => !isWarning(a))) beepEntry();
+				// its own cue, after the others when a poll brings both
+				if (fresh.some(isTrialAlert)) setTimeout(beepTrial, calls.length ? 800 : 0);
 			}
 			primed = true;
 		} catch (e) {
@@ -150,7 +167,9 @@
 	};
 
 	const stateClass = (s: string) =>
-		s === 'ready'
+		s === 'trial'
+			? 'badge-directional'
+			: s === 'ready'
 			? 'badge-healthy'
 			: s === 'overnight'
 				? 'badge-thin'
@@ -204,12 +223,23 @@
 				<button
 					class="alert-row flex w-full cursor-pointer items-center gap-2 text-left text-sm"
 					type="button"
-					title="Click to see what this alert means and what to do"
-					onclick={() => (selected = a)}
+					title={isTrialAlert(a)
+						? 'A trial rule booked a trade in the test ledger — not a signal. Click to open this ticker on Listeners'
+						: 'Click to see what this alert means and what to do'}
+					onclick={() => (isTrialAlert(a) ? openTrial(a) : (selected = a))}
 				>
 					<span class="pill {stateClass(a.state)}">{a.state}</span>
 					<span class="font-bold">{a.symbol}</span>
 					<span class="text-[0.7rem] text-slate-300">{a.expiration}</span>
+					{#if isTrialAlert(a)}
+						<span class="text-[0.7rem] text-slate-300">
+							{trialAlertText(a)}{#if a.replaces}
+								<span class="text-slate-500" title="A newer trial trade on this ticker took the place of its last alert">(overwrote last alert)</span>
+							{/if}
+						</span>
+						<span class="ml-auto text-[0.7rem] text-slate-500">test ledger</span>
+						<span class="text-[0.7rem] text-slate-300">{ago(a.created_at)}</span>
+					{/if}
 					{#if a.structure}
 						<span class="text-[0.7rem] text-slate-300">
 							{callLabel(a)}{#if a.replaces}
@@ -239,13 +269,15 @@
 					<!-- Snapshot at fire time. The card beside it shows the CURRENT score,
 					     which drifts away within minutes — an alert that fired at 70 sitting
 					     next to a card reading 55 is the engine working, not a mismatch. -->
-					<span
-						class="ml-auto font-mono text-xs {scoreClass(a.score)}"
-						title="Score when this alert fired — the card shows the current score, which moves"
-						>{money(a.score, 0)}</span
-					>
-					<span class="text-[0.7rem] text-slate-300">at fire</span>
-					<span class="text-[0.7rem] text-slate-300">{ago(a.created_at)}</span>
+					{#if !isTrialAlert(a)}
+						<span
+							class="ml-auto font-mono text-xs {scoreClass(a.score)}"
+							title="Score when this alert fired — the card shows the current score, which moves"
+							>{money(a.score, 0)}</span
+						>
+						<span class="text-[0.7rem] text-slate-300">at fire</span>
+						<span class="text-[0.7rem] text-slate-300">{ago(a.created_at)}</span>
+					{/if}
 					{#if !a.acknowledged}
 						<!-- stopPropagation: ack must not also open the detail dialog -->
 						<span

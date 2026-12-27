@@ -12,6 +12,8 @@
 		deskTickers,
 		fmtLag,
 		getListenAccess,
+		tickerFromUrl,
+		trialAlertFault,
 		getListenOverview,
 		getListenReport,
 		getListenTicker,
@@ -91,7 +93,9 @@
 		try {
 			overview = await getListenOverview();
 			error = null;
-			if (!selected && tickers.length) selected = tickers[0];
+			// a link from a dashboard alert names its ticker (?ticker=): open that panel
+			if (!selected && tickers.length)
+				selected = (typeof window !== 'undefined' ? tickerFromUrl(window.location.search, tickers) : null) ?? tickers[0];
 		} catch (e) {
 			error = errorMessage(e);
 		}
@@ -264,7 +268,8 @@
 			<span class="text-xs text-slate-500" title="news paper trades are simulated; the counts are since the engine last started">
 				{overview ? paperLine(overview.paper) : ''}
 				{#if overview?.test_paper}<span title="a volume move that the stock and the options both confirmed, with no news found, is not a signal. It is booked in a separate test ledger — no user's paper account — to show what the 'needs a reason' rule keeps out. Same contract choice and exits as a news paper trade. Totals cover the last 90 days.">{testLine(overview.test_paper)}</span>{/if}
-				{#if overview?.trial}<span title="looser rules are tried here before any of them is used for real: each books into its own part of the test ledger — no user's paper account, not a signal — and never changes what an item ended as. Longer window: a headline's stock check goes on past the live window. Own earlier headline: a qualifying volume move takes our own earlier headline as its reason. Options not required: the stock confirmed and the options do not contradict. Same contract choice and exits as a news paper trade. Totals cover the last 90 days.">{trialLine(overview.trial)}</span>{/if}
+				{#if overview?.trial}<span title="looser rules are tried here before any of them is used for real: each books into its own part of the test ledger — no user's paper account, not a signal — and never changes what an item ended as. Longer window: a headline's stock check goes on past the live window. Own earlier headline: a qualifying volume move takes our own earlier headline as its reason. Options not required: the stock confirmed and the options do not contradict. Same contract choice and exits as a news paper trade. Totals cover the last 90 days. A booked trial trade also shows as a 'trial' alert on your dashboard (yours only), with its own sound; clicking it opens the ticker here.">{trialLine(overview.trial)}</span>{/if}
+				{#if overview && trialAlertFault(overview.trial)}<span class="text-amber-300" title="A trial trade is still booked and shown on this page; only its dashboard alert is affected">{trialAlertFault(overview.trial)}</span>{/if}
 				{#if overview && !overview.enabled}<span class="text-amber-300" title="the listening switch is off (settings row path_a_listen)">Listening is off.</span>{/if}
 				{#if overview && overview.enabled && overview.lease_held === false}<span class="text-amber-300" title="only the engine holding the run lock listens; another copy holds it or it is starting">Waiting for the engine lease.</span>{/if}
 			</span>

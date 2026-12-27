@@ -733,7 +733,7 @@ def test_build_listen_wires_the_trials():
     import inspect
     from app.path_a.listen import service
     src = inspect.getsource(service.build_listen)
-    assert "on_trial=on_trial if trial_traders else None" in src
+    assert "on_trial=alerting(on_trial, trial_alerts) if trial_traders else None" in src
     assert "trial_room=trial_room if trial_traders else None" in src
     assert "read_priority=TRIAL_PRIORITY" in src and "trial_account_key(label)" in src
 
