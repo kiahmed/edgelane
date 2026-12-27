@@ -366,6 +366,9 @@ class TieredLLM:
             daily_cap_usd=self._cap(), reset_hour_et=0))
         self._free_busy_until = 0.0
         self._sem = asyncio.Semaphore(MAX_CONCURRENT)
+        # a trial rule's searches go one at a time across ALL tickers: they never hold
+        # more than one of the slots above, however many moves come at once (§18.29)
+        self._trial_sem = asyncio.Semaphore(1)
         self._calls_day: Optional[date] = None
         self.calls_today = 0
         self.errors = 0
@@ -1074,14 +1077,25 @@ class TieredLLM:
             log.warning("listen grounded call failed: %s", type(e).__name__)
             return None, f"error: {type(e).__name__}", 0.0, []
 
+    async def why_trial(self, ticker: str, company: str, move_desc: str, since: datetime,
+                        now: datetime) -> WhyResult:
+        """The same reason search for a trial rule (§18.29): priority "low", so it never
+        takes the share of the day's cap kept for a live move's search; its own stage in
+        the cost ledger; and one at a time across all tickers, so a market-wide move
+        cannot fill the slots the live headline reads need."""
+        async with self._trial_sem:
+            return await self.why(ticker, company, move_desc, since, now,
+                                  priority="low", stage="listen_trial_why")
+
     async def why(self, ticker: str, company: str, move_desc: str, since: datetime,
-                  now: datetime) -> WhyResult:
+                  now: datetime, *, priority: str = "breaking",
+                  stage: str = "listen_why") -> WhyResult:
         t0 = self._mono()
         try:
             data, err, cost, _ = await self.grounded_json(
                 ticker, prompts.why_prompt(ticker, company, move_desc, since, now),
-                prompts.why_extract_prompt, prompts.WHY_SCHEMA, stage="listen_why",
-                priority="breaking")
+                prompts.why_extract_prompt, prompts.WHY_SCHEMA, stage=stage,
+                priority=priority)
             if data is None:
                 return WhyResult(None, self._step("verdict", False, err or "no answer",
                                                   data={"kind": "why"}, cost=cost,

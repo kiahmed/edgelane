@@ -35,8 +35,8 @@ from typing import Any, Awaitable, Callable, Iterable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from app.path_a.listen.hours import fresh_quote, options_cutoff, options_gate
-from app.path_a.listen.budget import (PRIORITY, SNAP_MAX_AGE_S, BudgetSkipped, at_most,
-                                      priority)
+from app.path_a.listen.budget import (PRIORITY, SNAP_MAX_AGE_S, TRIAL_PRIORITY,
+                                      BudgetSkipped, at_most, priority)
 from app.path_a.listen.listeners.base import Health, utcnow
 from app.path_a.listen.models import Targets
 from app.path_a.listen.ports import OptionLeg, OptionSnap
@@ -245,7 +245,9 @@ class OptionsWatch:
         # booking or a confirm on another (review 2026-12-23, MED 1)
         # A real trade's read has a lock of its own, so it never waits behind a
         # baseline, a confirm or a test read of the same ticker (review 2026-12-24).
-        self._locks: dict[tuple[str, bool], asyncio.Lock] = {}
+        # A trial rule's read (§18.29) has one too — the other way round: it may wait
+        # its turn for a long time, and no confirm may wait behind it.
+        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._expirations: dict[str, tuple[date, Optional[str]]] = {}   # sym → (ET day, exp)
         self.calls = 0
         self.skipped = 0
@@ -268,13 +270,16 @@ class OptionsWatch:
     async def snapshot(self, ticker: str) -> Optional[OptionSnap]:
         sym = ticker.upper()
         try:
-            key = (sym, PRIORITY.get() == "trade")
-            async with self._locks.setdefault(key, asyncio.Lock()):
+            p = PRIORITY.get()
+            lane = p if p in ("trade", TRIAL_PRIORITY) else "shared"
+            async with self._locks.setdefault((sym, lane), asyncio.Lock()):
                 # the snapshot is stamped with this moment, so what is read for it
                 # may be at most SNAP_MAX_AGE_S old (less if the caller asked for less)
                 with at_most(SNAP_MAX_AGE_S):
                     snap = await self._read(sym)
-                if snap is not None:
+                # a trial's reading is never handed to a live reader as "the latest":
+                # it may have waited, and live must read its own
+                if snap is not None and lane != TRIAL_PRIORITY:
                     self._latest[sym] = (self._mono(), snap)
                 return snap
         except asyncio.CancelledError:

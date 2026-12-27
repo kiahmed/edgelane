@@ -3,9 +3,9 @@
 // (2026-12-22) a would-trade books paper trades (simulated) — its "paper" step.
 import { getJSON, postJSON } from './api';
 
-export const STEP_ORDER = ['filter', 'judge', 'verdict', 'stock', 'options', 'decision', 'paper', 'test'] as const;
+export const STEP_ORDER = ['filter', 'judge', 'verdict', 'stock', 'options', 'decision', 'paper', 'test', 'trial'] as const;
 /** Steps that exist only on some items: no gap box when they are absent. */
-const OPTIONAL_STEPS: readonly string[] = ['judge', 'paper', 'test'];
+const OPTIONAL_STEPS: readonly string[] = ['judge', 'paper', 'test', 'trial'];
 export type StepName = (typeof STEP_ORDER)[number];
 
 export const LISTENER_ORDER = ['benzinga', 'x', 'edgar', 'wires', 'tape', 'options_flow'] as const;
@@ -186,7 +186,73 @@ export interface ListenOverview {
 			avg_pct: number | null;
 		} | null;
 	} | null;
+	/** Trial rules: looser rules tried on the test ledger only (null = not built) */
+	trial?: {
+		state: 'on' | 'off';
+		search_daily?: number;
+		labels: Record<string, TrialLabel>;
+	} | null;
 	errors?: Record<string, number>;
+}
+
+export interface TrialLabel {
+	state: 'on' | 'off';
+	rule?: string;
+	open?: number | null;
+	totals?: { trades: number; open: number; closed: number; wins: number; net_usd: number; avg_pct: number | null } | null;
+}
+
+/** The trial rules, in the order shown, with what each one tries. */
+export const TRIAL_ORDER = ['window', 'own_story', 'options'] as const;
+export const TRIAL_LABEL: Record<string, string> = {
+	window: 'longer window',
+	own_story: 'own earlier headline',
+	options: 'options not required'
+};
+export const TRIAL_HELP: Record<string, string> = {
+	window: 'a headline that passed the read but the stock did not confirm in the live window is watched on for longer; everything else is the live rule',
+	own_story: 'a volume move that qualifies takes our own earlier headline of the day, in the same direction, as its reason — also when it is older than the reason search looks back, and when the move was set aside as "already explained"',
+	options: 'the stock confirmed and the options do not contradict: the options do not have to back the move. What the options did is recorded on the item. A trial starts only after the 5-minute check, so its entry is late: the first pass (and a pass that faded) is recorded too'
+};
+
+/** One trial rule's part of the rules line: "longer window 30 min (live 5): 3 booked, 2 closed, 1 won, net +$12.00". */
+export function trialPart(name: string, l: TrialLabel | undefined): string {
+	const label = TRIAL_LABEL[name] ?? name;
+	if (!l || l.state !== 'on') return `${label} off`;
+	const rule = l.rule && l.rule !== 'on' ? ` ${l.rule}` : '';
+	const t = l.totals;
+	if (!t || !t.trades) return `${label}${rule}: none yet`;
+	const net = `${t.net_usd < 0 ? '−' : '+'}$${Math.abs(t.net_usd).toFixed(2)}`;
+	return `${label}${rule}: ${t.trades} booked, ${t.closed} closed, ${t.wins} won, net ${net}`;
+}
+
+/** The header line about the trial rules ('' = not built). */
+export function trialLine(p: ListenOverview['trial']): string {
+	if (!p) return '';
+	if (p.state !== 'on') return 'Trial rules off.';
+	return 'Trial rules (test ledger only): ' + TRIAL_ORDER.map((n) => trialPart(n, p.labels?.[n])).join(' · ') + '.';
+}
+
+/** An item's trial (its "trial" step): which rule looked at it, and booked @ $x or why not. */
+export function itemTrial(item: Pick<FlowItem, 'steps'>): { booked: boolean; label: string; text: string; help: string } | null {
+	const st = item.steps.find((s) => s.name === 'trial');
+	if (!st) return null;
+	const d = (st.data ?? {}) as Record<string, unknown>;
+	const name = typeof d.label === 'string' ? d.label : '';
+	const label = TRIAL_LABEL[name] ?? 'trial';
+	const booked = typeof d.booked === 'number' && d.booked > 0;
+	const entry = typeof d.entry === 'number' ? d.entry : null;
+	const age = typeof d.headline_age_min === 'number' ? ` · headline ${Math.round(d.headline_age_min)} min earlier` : '';
+	const late = typeof d.pass_s === 'number' && name === 'window' ? ` · ${Math.round(d.pass_s / 60)} min after heard` : '';
+	const reason = (st.reason ?? '').replace(/^no trial trade: /, '');
+	return {
+		booked,
+		label,
+		text: booked
+			? `trial (${label})${entry !== null ? ` @ $${entry.toFixed(2)}` : ''}${age}${late}`
+			: `trial (${label}): no trade — ${reason || 'not booked'}${age}`,
+		help: `${TRIAL_HELP[name] ?? ''} — test ledger only: not a signal, in no user's paper account`
+	};
 }
 
 /** The header line about the test ledger (confirmed volume moves with no news found). */
@@ -414,7 +480,8 @@ export const STEP_HELP: Record<StepName, string> = {
 	options: 'do the options agree? the matching side\'s premium and volume up vs before the news (optional)',
 	decision: 'would trade (and which tier) or not, from the steps before',
 	paper: 'was a paper trade (simulated) booked for the users watching this ticker?',
-	test: 'a volume move the stock and the options confirmed, with no news found: a test trade in the test ledger (no user account, not a signal)'
+	test: 'a volume move the stock and the options confirmed, with no news found: a test trade in the test ledger (no user account, not a signal)',
+	trial: 'a looser rule tried on this item after its own result was final: a trial trade in the test ledger, or why not (no user account, not a signal, never changes the result)'
 };
 
 const TONE_WORDS: Record<StepTone, string> = {

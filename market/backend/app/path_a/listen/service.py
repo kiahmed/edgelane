@@ -83,6 +83,7 @@ NOT_WATCHED = INDEX_SYMBOLS | BROAD_ETFS
 MAX_TICKERS = 60
 RESTART_BACKOFF_S = (5.0, 15.0, 30.0, 60.0, 120.0)
 TEST_EXITS_KEY = "exits:test"       # the test ledger's exits loop (same rule)
+TRIAL_EXITS_KEY = "exits:trial:"    # + label: each trial rule's own exits loop (§18.29)
 TEST_STATS_EVERY_S = 300.0          # the test ledger's totals are re-read this often
 EXITS_KEY = "exits:paper"           # the news paper trades' exits loop (runs while the lease is held)
 CLOSEOUT_RETRY_S = 60.0
@@ -260,6 +261,9 @@ class Parts:
                                       # ``run()`` runs whenever the lease is held (EXITS_KEY)
     test_trader: Any = None           # the test ledger's ListenTrader (volume moves with
                                       # no public reason) — its own exits loop
+    # label → that trial rule's own ListenTrader (§18.29): its own ledger partition,
+    # limits and totals; no user account
+    trial_traders: dict = field(default_factory=dict)
     archive: Any = None               # minute_archive.MinuteArchive (0061): collect / flush
     state: Any = None                 # ticker_state.TickerState (0063): one row per ticker
     x_parent: Any = None              # x_parent.ParentContext: ``enrich(item)`` (a thin
@@ -311,6 +315,7 @@ class ListenService:
         self._rolled_off: Optional[date] = None       # the day the 90-day clean-up last ran
         self.last_roll_off: Optional[dict] = None
         self._test_totals: Optional[dict] = None       # the test ledger's totals
+        self._trial_totals: dict[str, dict] = {}       # label → its partition's totals
         self._test_totals_at = float("-inf")
         self.analysts: dict[str, Any] = {}
         self.dropped_unrouted = 0
@@ -1112,7 +1117,9 @@ class ListenService:
         end stop NEW entries only (review batch 9 MED 2). Lease lost → stopped here;
         the new holder's loop re-reads the open positions from the ledger."""
         for key, tr in ((EXITS_KEY, self.parts.trader),
-                        (TEST_EXITS_KEY, self.parts.test_trader)):
+                        (TEST_EXITS_KEY, self.parts.test_trader),
+                        *((TRIAL_EXITS_KEY + label, t)
+                          for label, t in self.parts.trial_traders.items())):
             run = getattr(tr, "run", None) if tr is not None else None
             if run is None:
                 continue
@@ -1141,7 +1148,8 @@ class ListenService:
         elif not should and self.active:
             self.active = False
             for key in [k for k in self._tasks
-                        if k not in (EXITS_KEY, TEST_EXITS_KEY)]:    # exits outlive listening
+                        if k not in (EXITS_KEY, TEST_EXITS_KEY)       # exits outlive listening
+                        and not k.startswith(TRIAL_EXITS_KEY)]:
                 await self._cancel(key)
             for t, a in self.analysts.items():
                 await self._stop_analyst(t, a)
@@ -1711,6 +1719,7 @@ class ListenService:
                 "desk": self.desk_snapshot(),
                 "paper": self._paper_health(),
                 "test_paper": self._test_paper_health(),
+                "trial": self._trial_health(),
                 "minute_data": self._archive_health(),
                 "ticker_state": self._state_health(),
                 "history_roll_off": self.last_roll_off,
@@ -1739,9 +1748,35 @@ class ListenService:
         h["totals"] = self._test_totals
         return h
 
+    def _trial_health(self) -> Optional[dict]:
+        """The trial rules (§18.29): the switch, what each rule is set to, and each
+        label's own ledger totals. None when none is built."""
+        if not self.parts.trial_traders:
+            return None
+        t = self.settings.trial
+        on = bool(self.settings.enabled and self.settings.paper and t.enabled)
+        labels: dict[str, dict] = {}
+        for label, tr in self.parts.trial_traders.items():
+            if label == "window":
+                live = t.window_s > self.settings.confirm_window_s
+                rule = f"{int(t.window_s) // 60} min (live {self.settings.confirm_window_s / 60:g})"
+            else:
+                live = bool(getattr(t, label, False))
+                rule = "on" if live else "off"
+            try:
+                h = tr.health()
+            except Exception:                                     # noqa: BLE001
+                h = {}
+            labels[label] = {"state": "on" if on and live else "off", "rule": rule,
+                             "open": h.get("open"), "booked": h.get("booked"),
+                             "refused": h.get("refused"), "last_reason": h.get("last_reason"),
+                             "totals": self._trial_totals.get(label)}
+        return {"state": "on" if on else "off", "labels": labels,
+                "search_daily": int(t.search_daily)}
+
     def _refresh_test_totals(self) -> None:
         """Re-read the test ledger's totals now and then (from the supervisor step)."""
-        if self.parts.test_trader is None:
+        if self.parts.test_trader is None and not self.parts.trial_traders:
             return
         now = self._mono()
         if now - self._test_totals_at >= TEST_STATS_EVERY_S:
@@ -1749,20 +1784,27 @@ class ListenService:
             self._spawn_once("once:test_totals", self._read_test_totals)
 
     async def _read_test_totals(self) -> None:
-        from app.path_a.listen.trader import TEST_ACCOUNT_KEY, summarize_trades
-        t = self.parts.test_trader
-        store = getattr(getattr(t, "d", None), "paper", None)
-        store = getattr(store, "store", None)
-        fn = getattr(store, "paper_trades_of", None)
-        if fn is None:
-            return
-        try:
-            got = summarize_trades(await fn(TEST_ACCOUNT_KEY))
-        except Exception as e:                                    # noqa: BLE001
-            self._err("test_totals", e)
-            return
-        if got is not None:
-            self._test_totals = got
+        from app.path_a.listen.trader import (TEST_ACCOUNT_KEY, summarize_trades,
+                                              trial_account_key)
+        for label, t, key in ((None, self.parts.test_trader, TEST_ACCOUNT_KEY),
+                              *((label, t, trial_account_key(label))
+                                for label, t in self.parts.trial_traders.items())):
+            store = getattr(getattr(t, "d", None), "paper", None)
+            store = getattr(store, "store", None)
+            fn = getattr(store, "paper_trades_of", None)
+            if fn is None:
+                continue
+            try:
+                got = summarize_trades(await fn(key))
+            except Exception as e:                                # noqa: BLE001
+                self._err("test_totals", e)
+                continue
+            if got is None:
+                continue
+            if label is None:
+                self._test_totals = got
+            else:
+                self._trial_totals[label] = got
 
     def _budget_health(self) -> Optional[dict]:
         b = self.parts.budget
@@ -2106,31 +2148,37 @@ def build_trader(client: Any, get_settings: Callable[[], ListenSettings], option
 
 
 def build_test_trader(client: Any, get_settings: Callable[[], ListenSettings], options: Any,
-                      hours: Any, supabase: Any, excluded: Callable[[str], bool]) -> Any:
+                      hours: Any, supabase: Any, excluded: Callable[[str], bool], *,
+                      account_key: Optional[str] = None, holder_id: Optional[str] = None,
+                      read_priority: str = "confirm") -> Any:
     """The test ledger's trader (owner, 2026-12-24): the same entry, exits, window and
     limits as the news paper trader, over its own ledger partition, one holder that is
-    no user, and a book that writes to no user's paper account."""
+    no user, and a book that writes to no user's paper account. A trial rule (§18.29)
+    gets one of these to itself — another partition (``account_key``), so its own
+    limits and totals, and reads that wait behind live ones (``read_priority``)."""
     from app.path_a.listen.trader import (TEST_ACCOUNT_KEY, TEST_HOLDER, ListenTrader,
                                           LocalBook, TraderDeps)
     from app.path_a.paper import PaperAccount
     from app.path_a.store import PathAStore
+    key = account_key or TEST_ACCOUNT_KEY
+    who = holder_id or TEST_HOLDER
 
     async def holder(_ticker: str) -> list[str]:
-        return [TEST_HOLDER]
+        return [who]
 
     async def no_accounts(_users: Any) -> list:
         return []                                  # no row → the default stop / target
 
-    paper = PaperAccount(PathAStore(supabase), account_key=TEST_ACCOUNT_KEY,
-                         settings={"account_key": TEST_ACCOUNT_KEY, "validate_within_min": None,
+    paper = PaperAccount(PathAStore(supabase), account_key=key,
+                         settings={"account_key": key, "validate_within_min": None,
                                    "max_slippage_pct": 0.25},
                          book=LocalBook(), users_for=holder)
     return ListenTrader(TraderDeps(
         settings=get_settings, paper=paper, options=options, client=client,
         users_for=holder, accounts=no_accounts,
         is_regular=hours.is_regular, session_close=hours.session_close, excluded=excluded,
-        day_known=hours.day_known, read_priority="confirm",
-        day_trades=lambda day: paper.store.paper_trades_of_day(TEST_ACCOUNT_KEY, day)))
+        day_known=hours.day_known, read_priority=read_priority,
+        day_trades=lambda day: paper.store.paper_trades_of_day(key, day)))
 
 
 def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
@@ -2214,6 +2262,36 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
             client, get_settings, options, hours, supabase,
             lambda t: (t.upper() in holder["svc"].excluded if holder.get("svc") else False)))
 
+    # Trial rules (§18.29): one trader per label over its own partition; their reads
+    # are "core" — behind every live confirm and trade.
+    trial_traders: dict[str, Any] = {}
+    if options is not None:
+        from app.path_a.listen.budget import TRIAL_PRIORITY
+        from app.path_a.listen.trader import (TRIAL_HOLDER, TRIAL_LABELS, trial_account_key,
+                                              trial_tier)
+        for label in TRIAL_LABELS:
+            t = _try(f"trial paper ({label})", lambda label=label: build_test_trader(
+                client, get_settings, options, hours, supabase,
+                lambda t: (t.upper() in holder["svc"].excluded if holder.get("svc") else False),
+                account_key=trial_account_key(label), holder_id=TRIAL_HOLDER,
+                read_priority=TRIAL_PRIORITY))
+            if t is not None:
+                trial_traders[label] = t
+
+    async def on_trial(label: str, ticker: str, direction: Optional[str], **kw: Any) -> dict:
+        t = trial_traders.get(label)
+        if t is None:
+            return {"booked": 0, "reason": "this trial's ledger is not built"}
+        return await t.book(ticker, direction, **kw)
+
+    async def trial_room(label: str, ticker: str, direction: Optional[str]) -> Optional[str]:
+        """Why this trial could not book now (None = it could) — asked before a search
+        is paid for."""
+        t = trial_traders.get(label)
+        if t is None:
+            return "this trial's ledger is not built"
+        return await t.room(ticker, direction, tier=trial_tier(label))
+
     make_analyst = None
     if llm is not None and tape is not None and options is not None:
         from app.path_a.listen.analyst import AnalystDeps, DailyBudget, TickerAnalyst
@@ -2232,7 +2310,10 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
                            in_window=lambda now: (holder["svc"].in_window(now)
                                                   if holder.get("svc") else False),
                            flow_whys=DailyBudget(lambda: get_settings().flow_why_daily),
-                           after_cutoff=after_cutoff)
+                           after_cutoff=after_cutoff,
+                           on_trial=on_trial if trial_traders else None,
+                           trial_room=trial_room if trial_traders else None,
+                           trial_whys=DailyBudget(lambda: get_settings().trial.search_daily))
 
         def make_analyst(ticker: str, company: str) -> Any:
             return TickerAnalyst(ticker, company, deps)
@@ -2331,6 +2412,7 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
                   source_map_tick=source_map_tick, summarize=summarize, stoppers=stoppers,
                   desk=desk, publisher=publisher, x_verify=x_verify, budget=budget,
                   hours=hours, grader=grader, trader=trader, test_trader=test_trader,
+                  trial_traders=trial_traders,
                   x_parent=x_parent,
                   archive=archive, state=state)
     select_many = getattr(supabase, "select_many", None)

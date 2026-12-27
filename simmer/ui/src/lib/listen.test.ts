@@ -197,3 +197,55 @@ describe('the test ledger (volume moves with no news)', () => {
 		);
 	});
 });
+
+
+import { itemTrial, trialLine, trialPart, orderedSteps as orderedForTrial } from './listen';
+
+describe('trial rules (test ledger only)', () => {
+	it('shows which rule looked at an item, and the trade or why not', () => {
+		expect(itemTrial({ steps: [] })).toBeNull();
+		const booked = itemTrial({
+			steps: [{ name: 'trial', ok: true, reason: 'trial trade booked @ $2.50 (test ledger only, not a signal)', data: { label: 'own_story', booked: 1, entry: 2.5, headline_age_min: 93.2 } }]
+		});
+		expect(booked?.booked).toBe(true);
+		expect(booked?.text).toBe('trial (own earlier headline) @ $2.50 · headline 93 min earlier');
+		expect(booked?.help).toContain('not a signal');
+		const late = itemTrial({ steps: [{ name: 'trial', ok: true, reason: '', data: { label: 'window', booked: 1, entry: 1.2, pass_s: 840 } }] });
+		expect(late?.text).toBe('trial (longer window) @ $1.20 · 14 min after heard');
+		const none = itemTrial({
+			steps: [{ name: 'trial', ok: null, reason: 'no trial trade: the stock did not confirm in 30 min either', data: { label: 'window', booked: 0 } }]
+		});
+		expect(none?.booked).toBe(false);
+		expect(none?.text).toBe('trial (longer window): no trade — the stock did not confirm in 30 min either');
+	});
+
+	it('a trial box appears only on an item a trial looked at, and is never a failure', () => {
+		const plain = orderedForTrial({ steps: [{ name: 'filter', ok: true, reason: '' }], outcome: 'weak' });
+		expect(plain.some((x) => x.name === 'trial')).toBe(false);
+		const tried = orderedForTrial({
+			steps: [
+				{ name: 'filter', ok: false, reason: 'move already explained' },
+				{ name: 'trial', ok: null, reason: 'no trial trade: the move did not qualify' }
+			],
+			outcome: 'repeat'
+		});
+		expect(tried.find((x) => x.name === 'trial')?.tone).toBe('neutral');
+	});
+
+	it('the rules line names each rule, its setting and its own totals', () => {
+		expect(trialLine(null)).toBe('');
+		expect(trialLine({ state: 'off', labels: {} })).toBe('Trial rules off.');
+		const totals = { trades: 3, open: 1, closed: 2, wins: 1, net_usd: -12.5, avg_pct: -4.1 };
+		expect(trialPart('window', { state: 'on', rule: '30 min (live 5)', totals })).toBe(
+			'longer window 30 min (live 5): 3 booked, 2 closed, 1 won, net −$12.50'
+		);
+		expect(trialPart('options', { state: 'off' })).toBe('options not required off');
+		const line = trialLine({
+			state: 'on',
+			labels: { window: { state: 'on', rule: '30 min (live 5)', totals: null }, own_story: { state: 'on', rule: 'on', totals }, options: { state: 'off' } }
+		});
+		expect(line).toBe(
+			'Trial rules (test ledger only): longer window 30 min (live 5): none yet · own earlier headline: 3 booked, 2 closed, 1 won, net −$12.50 · options not required off.'
+		);
+	});
+});

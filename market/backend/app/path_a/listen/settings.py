@@ -118,6 +118,26 @@ class DeskSettings:
 
 
 @dataclass(frozen=True)
+class TrialSettings:
+    """Trial rules (spec §18.29, owner 2026-12-26): looser rules tried on the listeners'
+    own test ledger only. They run after an item's own outcome is final and never change
+    it; no user's paper account, no signal. One change per label."""
+    enabled: bool = True
+    # "own_story": a qualifying volume move takes today's own passing headline in the
+    # same direction as its reason (no search)
+    own_story: bool = True
+    # "options": the stock confirmed and the options do not contradict — the options'
+    # backing is not required (what they did is recorded on the item)
+    options: bool = True
+    # "window": a passing headline's stock check goes on this many seconds after we
+    # heard it instead of confirm_window_s (0 = off)
+    window_s: int = 1800
+    # paid reason searches a day for the "options" trial's volume moves (0 = none: only
+    # headlines are tried)
+    search_daily: int = 5
+
+
+@dataclass(frozen=True)
 class ListenSettings:
     enabled: bool = False                       # kill switch (fail closed)
     listeners: dict = field(default_factory=lambda: {k: True for k in LISTENERS})
@@ -210,6 +230,7 @@ class ListenSettings:
     x_daily_post_cap: float = 2000              # ≈ $10/day
     llm: LLMSettings = LLMSettings()
     desk: DeskSettings = DeskSettings()
+    trial: TrialSettings = TrialSettings()
 
 
 def big_thresholds(s: "ListenSettings", premarket: bool = False) -> tuple[float, float]:
@@ -432,6 +453,33 @@ def _desk(v: Any, warn: list[str]) -> DeskSettings:
     return replace(d, **vals)
 
 
+_TRIAL_BOOLS = ("enabled", "own_story", "options")
+_TRIAL_INTS: dict[str, tuple[int, int]] = {
+    "window_s": (0, 3600),
+    "search_daily": (0, 50),
+}
+
+
+def _trial(v: Any, warn: list[str]) -> TrialSettings:
+    d = TrialSettings()
+    if not isinstance(v, dict):
+        warn.append("trial: not an object — trial rules off")
+        return replace(d, enabled=False)
+    vals: dict[str, Any] = {}
+    for k, x in v.items():
+        if k in _TRIAL_BOOLS:
+            if isinstance(x, bool):
+                vals[k] = x
+            else:
+                warn.append(f"trial.{k}: not a bool ({x!r}) — off")
+                vals[k] = False
+        elif k in _TRIAL_INTS:
+            vals[k] = int(_num(f"trial.{k}", x, getattr(d, k), _TRIAL_INTS[k], warn))
+        else:
+            warn.append(f"trial.{k}: unknown key ignored")
+    return replace(d, **vals)
+
+
 def parse(raw: Any) -> tuple[ListenSettings, list[str]]:
     """The row's jsonb → (settings, warnings). Never raises."""
     warn: list[str] = []
@@ -490,6 +538,8 @@ def parse(raw: Any) -> tuple[ListenSettings, list[str]]:
             vals[k] = _llm(v, warn)
         elif k == "desk":
             vals[k] = _desk(v, warn)
+        elif k == "trial":
+            vals[k] = _trial(v, warn)
         else:
             warn.append(f"{k}: unknown key ignored")
     s = replace(DEFAULTS, **vals)

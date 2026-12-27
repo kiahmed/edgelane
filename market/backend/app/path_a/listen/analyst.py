@@ -109,6 +109,7 @@ from app.path_a.listen.models import (FlowItem, RawItem, Step, StoryLine, Verdic
 from app.path_a.listen.ports import JudgeLLM, OptionSnap, OptionsSource, TapeSource
 from app.path_a.listen.settings import ListenSettings, big_thresholds
 from app.path_a.listen.trader import TEST_TIER
+from app.path_a.listen.trial import Trials
 
 NO_REASON_FOUND = "no reason found (could be a fund)"   # the search ran and found nothing
 from app.simmer_news import jaccard, normalize_headline, shingles
@@ -295,6 +296,13 @@ class AnalystDeps:
     # True once no new trade can open today (trader.booking_cutoff — the calendar's
     # close minus the gap). After it a volume / options item is recorded, not analysed.
     after_cutoff: Optional[Callable[[datetime], bool]] = None
+    # Trial rules (§18.29, ``trial.py``): on_trial(label, ticker, direction, …the same
+    # call as on_would_trade) books into that label's own test-ledger partition. None =
+    # no trial runs. ``trial_whys``: the trials' own daily reason-search count.
+    on_trial: Optional[Callable[..., Awaitable[dict]]] = None
+    # trial_room(label, ticker, direction) → why that label could not book now, or None
+    trial_room: Optional[Callable[..., Awaitable[Optional[str]]]] = None
+    trial_whys: Optional["DailyBudget"] = None
 
 
 class DailyBudget:
@@ -336,6 +344,7 @@ class TickerAnalyst:
         self._fires: deque[tuple[datetime, str, str, str]] = deque(maxlen=50)
         # test trades booked: (at, direction, item id)
         self._test_fires: deque[tuple[datetime, str, str]] = deque(maxlen=50)
+        self._trials = Trials(self)                 # after-the-fact only (§18.29)
 
     # ------------------------------------------------------------ lifecycle --
 
@@ -418,6 +427,7 @@ class TickerAnalyst:
         self.counters = {}
         self._fires.clear()
         self._test_fires.clear()
+        self._trials.reset()
         self.dropped_full = 0
         return n
 
@@ -501,6 +511,9 @@ class TickerAnalyst:
         try:
             if not self._filter(f, now, s):
                 await self._save(f)
+                by = (f.step("filter").data or {}).get("explained_by") if f.step("filter") else None
+                if f.outcome == "repeat" and by:
+                    self._trial(lambda: self._trials.after_repeat(f, by))
                 return f
             await self._save(f)
             open_now = self._in_session(now)
@@ -622,7 +635,8 @@ class TickerAnalyst:
             if live:
                 self.story.bump(live[-1].item_id)
                 self._step(f, "filter", False,
-                           f"move already explained by today's story: {live[-1].gist}", data)
+                           f"move already explained by today's story: {live[-1].gist}",
+                           {**data, "explained_by": live[-1].item_id})
                 self._finish(f, "repeat")
                 return False
         else:
@@ -737,6 +751,14 @@ class TickerAnalyst:
             line.line.gist, line.line.direction = v.gist, v.direction
             line.line.materiality = v.materiality
         return v
+
+    def _trial(self, start: Callable[[], None]) -> None:
+        """Hand an item to the trial rules. Never part of the item's own path: whatever
+        goes wrong there stays there."""
+        try:
+            start()
+        except Exception as e:                                    # noqa: BLE001
+            log.warning("path_a.listen trial start %s: %s", self.ticker, type(e).__name__)
 
     def _after_cutoff(self, now: datetime) -> bool:
         fn = self.d.after_cutoff
@@ -966,6 +988,9 @@ class TickerAnalyst:
                 await self.d.sleep(max(1.0, min(s.confirm_every_s,
                                                 (deadline - now).total_seconds())))
             current = "stock"
+            # what the stock and the options reached, before any reason search — and how
+            # that search ended (for the trial rules only; nothing below reads them)
+            tier0, searched = tier, None
             data_s = {**data_s, "checks": checks, "big": big,
                       "confirm_s": round((now - t0).total_seconds(), 1),
                       "passes": passes[-PASSES_KEPT:]}
@@ -989,14 +1014,18 @@ class TickerAnalyst:
                     wait = self._step(f, "verdict", None, "", {})
                 if tier is None:
                     wait.reason = "not searched: the move did not qualify"
+                    searched = "unqualified"
                 elif self._same_move(v.direction, now, s) is not None:
                     # already called today: no search is paid for a repeat (the
                     # decision below links it to the earlier would-trade)
                     wait.reason = "not searched: the same move was already called"
+                    searched = "same_move"
                 else:
                     v2, no_reason = await self._reason(f, v.direction, wait, now, s)
                     await self._save(f)
                     if v2 is None:
+                        fail = (wait.data or {}).get("fail")
+                        searched = fail if fail in ("none", "not_searched") else "other"
                         # stock AND options confirmed, searched, nothing found
                         test_trade = (tier == "strong"
                                       and (wait.data or {}).get("found_nothing") is True)
@@ -1087,6 +1116,11 @@ class TickerAnalyst:
                     await self._save(f)
                     await self._test_trade(f, v, s)
             await self._save(f)
+            # the item's own outcome is final and saved: only now may a trial look at it
+            self._trial(lambda: self._trials.after_confirm(
+                f, v, pre, ok_s=bool(ok_s), ok_o=ok_o, contradict=bool(contradict),
+                big=bool(big), tier0=tier0, move_first=move_first, flow_lead=flow_lead,
+                searched=searched, snap=snap_now, passes=passes))
         except asyncio.CancelledError:
             raise
         except Exception as e:                                    # noqa: BLE001
@@ -1179,4 +1213,7 @@ class TickerAnalyst:
                 "day": self.story.day.isoformat(), "story": self.story.public(),
                 "items": [item_row(x) for x in reversed(items)],
                 "counters": dict(self.counters), "queue": self.queue.qsize(),
-                "dropped_full": self.dropped_full, "confirming": len(self._children)}
+                "dropped_full": self.dropped_full,
+                # live confirms only: a trial watching on is not "confirming"
+                "confirming": max(0, len(self._children) - self._trials.running),
+                "trials": self._trials.running}

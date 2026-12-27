@@ -76,6 +76,18 @@ NEAREST = 3                            # strikes considered for the entry
 TEST_ACCOUNT_KEY = "listen_test"
 TEST_HOLDER = "test"
 TEST_TIER = "unexplained"
+# Trial rules (§18.29): each label has its own ledger partition, so its own limits and
+# its own totals — a trial trade never takes a slot from the "unexplained" test trades.
+TRIAL_LABELS: tuple[str, ...] = ("own_story", "window", "options")
+TRIAL_HOLDER = "trial"
+
+
+def trial_account_key(label: str) -> str:
+    return f"listen_trial_{label}"
+
+
+def trial_tier(label: str) -> str:
+    return f"trial:{label}"
 MAX_HOLD_MIN = 480                     # never binds inside one session (15:55 does)
 QUOTE_CHUNK = 50
 
@@ -419,6 +431,40 @@ class ListenTrader:
             self.last_error = f"{type(e).__name__}"
             log.warning("listen paper: %s booking failed: %s", ticker, type(e).__name__)
             return {"booked": 0, "reason": f"booking failed ({type(e).__name__})"}
+
+    async def room(self, ticker: str, direction: Optional[str], *,
+                   tier: Optional[str] = None) -> Optional[str]:
+        """Why a booking for ``ticker`` would be refused BEFORE any price is read — the
+        same checks ``_book`` makes first (settings, excluded, the booking window, who,
+        the limits) — or None when it could go ahead. Nothing is read from the market
+        and nothing is booked or counted. (A trial rule asks before it pays for a
+        search, §18.29.)"""
+        try:
+            s = self.d.settings()
+            sym = ticker.upper()
+            now = self.d.clock()
+            if not (s.enabled and s.paper):
+                return "paper trades are off (settings)"
+            if direction not in ("up", "down"):
+                return "no direction"
+            if self.d.excluded(sym):
+                return f"{sym} is not listened to (excluded)"
+            ok, why = in_booking_window(now, s, self.d.is_regular, self.d.session_close,
+                                        self.d.day_known, tier)
+            if not ok:
+                return why
+            async with self._lock:
+                if not self._loaded:
+                    await self._load()
+                who, why = await self._who(sym)
+                if not who:
+                    return why or "nobody to book for"
+                who, why = await self._limit(sym, who, now.astimezone(ET).date(), s)
+            return None if who else (why or "trade limit reached")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                                    # noqa: BLE001
+            return f"not checked ({type(e).__name__})"
 
     async def _book(self, ticker: str, direction: Optional[str], gist: str,
                     confidence: Optional[float], tier: Optional[str],

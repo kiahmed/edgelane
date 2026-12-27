@@ -36,6 +36,9 @@ from typing import Any, Awaitable, Callable, Iterator, Optional
 log = logging.getLogger("edgelane.path_a.listen.budget")
 
 PRIORITY: ContextVar[str] = ContextVar("pa_listen_tradier_priority", default="core")
+#: a trial rule's reads (§18.29). Budgeted like "core"; named so the options reader can
+#: keep them out of the live readers' way.
+TRIAL_PRIORITY = "trial"
 #: low priority → share of the bucket that must remain for it to go ahead
 LOW_PRIORITIES: dict[str, float] = {"flow": 0.5, "baseline": 0.25}
 MIN_BACKOFF_S = 30.0
@@ -274,7 +277,11 @@ class BudgetedClient:
 # ---------------------------------------------------------------------------
 #: the listeners' priorities → the watcher's (trade, confirm, normal, background)
 WATCHER_PRIORITY: dict[str, str] = {"trade": "trade", "confirm": "confirm", "core": "normal",
-                                    "baseline": "background", "flow": "background"}
+                                    "baseline": "background", "flow": "background",
+                                    # a trial rule's reads (§18.29): they wait their turn
+                                    # like "core" — and ``OptionsWatch`` keeps them in a
+                                    # lane of their own, so no live read waits behind one
+                                    TRIAL_PRIORITY: "normal"}
 
 
 def is_quote_watcher(client: Any) -> bool:
@@ -296,6 +303,8 @@ class WatcherBudget:
         self._skips: list[tuple[float, str]] = []
 
     def note_skip(self, p: str) -> None:
+        if p == TRIAL_PRIORITY:
+            return           # a trial's shed read says nothing about the live options data
         now = self._mono()
         self._skips = [(t, x) for t, x in self._skips if now - t < STARVED_WINDOW_S]
         self._skips.append((now, p))

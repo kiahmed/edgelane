@@ -469,7 +469,30 @@
       <tr><td><strong>options</strong></td><td>Do the options agree? The matching side's premium and volume vs. before the news. <strong>Optional</strong>: neutral never blocks; only a surge the <em>other</em> way does.</td></tr>
       <tr><td><strong>decision</strong></td><td>Would trade or not, and which tier.</td></tr>
       <tr><td><strong>paper</strong></td><td>Only on a would-trade: was a paper trade booked?</td></tr>
+      <tr><td><strong>test</strong></td><td>Only on a volume move the stock and the options confirmed with no news found: a test trade in the test ledger. Not a signal.</td></tr>
+      <tr><td><strong>trial</strong></td><td>Only on an item a trial rule looked at, <em>after</em> its own result was final: a trial trade in the test ledger, or why not. It never changes the result.</td></tr>
     </table>
+    <h3 id="listen-trials">Trial rules</h3>
+    <p>A looser rule is tried here before it is ever used for real. Each trial books into its own part of the
+    <strong>test ledger</strong> — no user's paper account, no signal, nothing a broker can copy — and starts
+    only after an item's own result is final, so everything you see today ends exactly as it did before.
+    The line at the top of the page shows each rule with its own count and result.</p>
+    <table>
+      <tr><th>Rule</th><th>What it tries</th></tr>
+      <tr><td><strong>longer window</strong></td><td>A headline that passed the read but the stock did not follow within 5&nbsp;min is watched on, to 30&nbsp;min after it was heard. The stock test, the options test and the tiers are the live ones.</td></tr>
+      <tr><td><strong>own earlier headline</strong></td><td>A volume move that qualifies takes our own earlier headline of the day, in the same direction, as its reason — no search. It covers the move set aside as “already explained by today's story” (never checked otherwise) and the move whose reason search finds nothing because the headline is older than the search looks back. The headline's age is recorded.</td></tr>
+      <tr><td><strong>options not required</strong></td><td>The stock confirmed and the options do not contradict: their backing is not needed. What the options did (premium change, volume) is recorded on the item, so a threshold can be chosen from results. For a volume move the reason is still required: it is searched at low priority, a few times a day, one at a time, and only when the ledger could take the trade. <strong>Its entries are late:</strong> the rule itself would enter the first time the stock passes; a trial may only start when the 5-minute check has ended, and only if the stock still passes then. So each item also records that first pass (seconds after we heard, and the price), and a move that passed and then faded is recorded with no trade — judge the rule from those, not from this ledger's result alone.</td></tr>
+    </table>
+    <p class="detail">Each rule has its own limits (2 per ticker a day, 3 open) and its own totals, the same contract
+    choice and exits as a news paper trade, and one trade per move. A surge of the options the other way still
+    blocks, exactly as it does live. Settings row <code>path_a_listen</code>, key <code>trial</code>:
+    <code>enabled</code>, <code>window_s</code> (0 = off), <code>own_story</code>, <code>options</code>,
+    <code>search_daily</code> (paid reason searches a day for the third rule; 0 = none; the count starts again
+    after a restart). A trial's market reads wait their turn in a lane of their own, so a live check or a real
+    trade never waits behind one. An "own earlier headline" trade can be booked while that headline is still
+    being checked; if the headline then makes a signal itself, the trade stays in this ledger's totals and is
+    left out when the results are compared. Making any of these the real rule is a separate decision — a trial
+    result changes nothing by itself.</p>
     <div class="callout key">
       <p class="h">The colours mean the same thing on every step</p>
       <p style="margin:0"><span style="color:#34d399">■ green</span> passed ·

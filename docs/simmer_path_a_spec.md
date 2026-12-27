@@ -5645,12 +5645,12 @@ switch nor show a rejection. Both were written and tested at the label level onl
 **Not changed.** No migration: the mark lives in the row's note. The 90-day clean-up does
 not touch `pa_sources`.
 
-### 18.29 DESIGN, NOT BUILT — why no signal fires, and what to record to find out (owner, 2026-12-26)
+### 18.29 Why no signal fires: the replay, and trial rules on the test ledger (owner, 2026-12-26)
 
-Status: a proposal. Nothing in this section is built. Design review rounds 1 and 2
-(2026-12-26) are folded in — they added three causes of the gap, a simpler rule to try,
-the order of work and the control — and the reviewer agrees with the design as written
-here. Step 1 (the read-only replay) may start; any build in step 3 is the owner's call.
+Status: the design below was agreed with the reviewer in two rounds (2026-12-26; they
+added three causes of the gap, a simpler rule to try, the order of work and the
+control). Built: step 1 (the read-only replay) and step 3 (the trial rules, on the
+owner's word the same day) — see "as built" at the end. No live rule has changed.
 
 **Goal (owner).** "I want to be able to draw a relationship between volume surge and the
 past news, and news now versus possible volume surge later in the direction of the
@@ -5837,6 +5837,69 @@ prove: the minute of a first pass. Limits it prints rather than hides:
 
 First result, Dec 22–24: 2 passing posts in regular hours with bars — too little to say
 anything about any of the three trial rules, for or against. Re-run weekly; step 3 waits.
+
+**Step 3 as built (owner, 2026-12-26: build the trial rules now — waiting a week only
+adds replay numbers, and the trials collect what the replay cannot: option prices at the
+entry).** `app/path_a/listen/trial.py`; nothing else decides anything.
+- **Where it hooks in.** Two calls from the analyst, both after the item is saved:
+  `_trials.after_repeat` (a volume move the filter ended `repeat`; the filter now records
+  whose story line explained it, `filter.data.explained_by`) and `_trials.after_confirm`
+  at the very end of `_confirm_run`. A trial runs as its own task, catches its own
+  errors, and writes one thing on the item: a `trial` step (`ok` true = booked, null = no
+  trade and why; never false-as-failed except a booking error). Outcome, story lines,
+  `_fires`, counters, the item's own cost and verdict are never written.
+- **`window`** — a passing headline that ended "stock did not confirm": the same stock
+  test, options read, veto and tiers go on once a minute to `trial.window_s` (1800) after
+  it was heard. Records the second it passed.
+- **`own_story`** — (1) the `repeat` move: the trial runs the live check itself for the
+  live window, then needs the explaining headline to have PASSED the read; (2) the move
+  that reached a tier and whose search ended "no reason found" / "could not be looked
+  up": today's latest passing headline of ours in its direction is the reason. Records
+  the headline's age, its outcome, and `underway` (the move began before the headline
+  reached us). A headline that itself made a signal is never traded again.
+- **`options`** — the stock confirmed, no veto, no tier: the options' backing is not
+  required. Instead of a guessed threshold the item records what the options did
+  (`read`: confirm / neutral / no reading / no baseline, premium change, volumes), so a
+  bar can be chosen from results. A volume move still needs a reason: searched through
+  `llm.why_trial` — priority "low", stage `listen_trial_why`, at most
+  `trial.search_daily` (5) a day, the same pass rule as live — and the stock test must
+  still hold after the search. Not before the options open (the "big" rule stays there).
+  **This ledger does not time the rule itself** (review, MEDIUM 3): the rule would enter
+  at the first stock pass; a trial starts when the live check ends (up to 5 min later)
+  and only if the stock still passes. So every step from the live check carries
+  `first_pass_s`, `first_pass_price` (that minute's close), `price_now` and `late_s`,
+  and a pass that was gone by the end gets a step of its own (`case` `headline_faded` /
+  `move_faded` / `…_vetoed`, `faded: true`, nothing booked; on the `window` step when
+  that trial takes the item, since an item has one trial step). The replay prices the
+  rule from those; the ledger's own total is the late-entry, survivors-only figure.
+- **The review's conditions.** (a) one trader per label over its own partition
+  (`listen_trial_<label>`), holder `trial`, so its own limits and totals; (b) the veto is
+  `options_contradicts` unchanged, and `market.py` is not touched at all; (c) as above;
+  (d) as above, and (review, MEDIUM 2) trial searches go one at a time across all
+  tickers (`TieredLLM._trial_sem`), so they hold at most one of the four AI slots the
+  live read shares; a search is paid only after `ListenTrader.room` says the ledger could
+  take the trade (paper on, the window, the limits); the daily count is in memory, so a
+  restart starts it again. (e) (review, MEDIUM 1) trial reads and the trial traders'
+  bookings and marks run at priority "trial": budgeted like "core" (they wait their
+  turn), but in a lock of their own per ticker in `OptionsWatch.snapshot` — a live
+  confirm never waits behind one — and never written to the shared "latest" reading that
+  `snapshot_shared` hands to live readers. After its search the `options` trial makes no
+  price read of its own: it judges on the tape's bars and records `bar_age_s`.
+- **Which headline `own_story` takes.** The story line's own item when that is a
+  headline of ours that passed the read; otherwise today's latest passing headline in
+  that direction. Never a weak headline, never an earlier volume move's found reason,
+  and an options-flow item is never treated as a headline by any trial.
+- **A headline still being checked.** `own_story` may book while its headline is
+  "pending"; `headline_outcome` is what it was at that moment. The replay joins on
+  `headline_id` for the final outcome and leaves out trades whose headline later made a
+  signal itself — the page's totals line includes them.
+- **Switches.** `trial: {enabled, own_story, options, window_s, search_daily}`, all on by
+  default so they collect from the first session; `window_s` ≤ the live window = off.
+  A trial runs only where the service wires `on_trial`.
+- **Seen on the page.** A "Trial rules" line with each label's setting and its own
+  totals, and the item's trial tag beside its other tags in the ticker panel. Nothing in
+  any user-facing view (tested).
+- **Not built:** B (the first-report search) and any change to a live rule.
 
 **Accuracy note (not a cause of "no signal").** The live stock check reads the minute
 bar that is still forming. On 8 of the 44 saved checks the finished bar gives the
