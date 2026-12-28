@@ -220,8 +220,10 @@ def research_updates(sig: dict, fired_id: Optional[str] = None) -> dict:
     "alert" once and becomes the new id. The id is carried across quiet reads, so
     the same move can never fire twice."""
     p, vtier = sig.get("velocity_p"), sig.get("velocity_tier")
-    aid = sig.get("alert_id")
-    keep = None if fired_id is None or str(fired_id) == "" else str(fired_id)
+    # one spelling for both: the id saved before 2026-12-28 has the database's dashes
+    from app.path_a.listen.store import own_id
+    aid = own_id(sig.get("alert_id"))
+    keep = None if fired_id is None or str(fired_id) == "" else str(own_id(str(fired_id)))
     if vtier == "alert" and aid:
         if keep == str(aid):
             vtier = "warn"                     # already fired: p stays ALERT_P

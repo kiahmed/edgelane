@@ -409,3 +409,46 @@ describe('repo watch (record only)', () => {
 		expect(windowBanner({ open: false, start: '07:00', end: '16:00', label: 'closed' })).toContain('except by the repo watch');
 	});
 });
+
+describe('the plain line beside an item\'s steps', () => {
+	const st = (name: string, ok: boolean | null, reason = '', data: Record<string, unknown> = {}) => ({ name, ok, reason, data });
+	type Line = Parameters<typeof import('./listen').itemLine>[0];
+	const item = (steps: ReturnType<typeof st>[], over: Record<string, unknown> = {}) =>
+		({
+			steps,
+			outcome: 'unconfirmed',
+			heard_at: '2026-12-28T14:21:04+00:00', // 09:21 New York
+			direction: 'down',
+			...over
+		}) as unknown as Line;
+	it('says where a move stopped and that nothing trades before the open', async () => {
+		const { itemLine } = await import('./listen');
+		const faded = item([st('filter', true, 'fresh'), st('verdict', null, 'not searched'), st('stock', false, 'move -0.31% not ≥ 0.4% down (window 300 s)'), st('options', null, 'options market closed'), st('decision', false, 'not confirmed: stock did not confirm')]);
+		expect(itemLine(faded)).toBe('Stopped at stock: move -0.31% not ≥ 0.4% down (window 300 s) · before the open: nothing can be traded, by any rule.');
+		const held = item([st('filter', true), st('stock', true, 'volume 7.2×, move +0.61%'), st('decision', false, 'not confirmed: stock confirm too small without options backing')], { direction: 'up' });
+		expect(itemLine(held)).toBe('Stopped at decision: stock confirm too small without options backing · before the open: nothing can be traded, by any rule.');
+	});
+	it('gives the looser rule\'s answer when one looked at it', async () => {
+		const { itemLine } = await import('./listen');
+		const steps = [st('filter', true), st('verdict', true), st('stock', false, 'no move'), st('decision', false, 'not confirmed: stock did not confirm')];
+		const at = { heard_at: '2026-12-28T15:15:00+00:00' }; // 10:15 New York
+		expect(itemLine(item([...steps, st('trial', null, 'no trial trade: the stock did not confirm in 30 min either', { label: 'window', booked: 0 })], at))).toBe(
+			'Stopped at stock: no move · looser rule (longer window): no trade — the stock did not confirm in 30 min either.'
+		);
+		expect(itemLine(item([...steps, st('trial', true, 'trial trade', { label: 'window', booked: 1, entry: 2.5 })], at))).toBe('Stopped at stock: no move · trial trade taken (longer window).');
+		expect(itemLine(item(steps, at))).toBe('Stopped at stock: no move · no looser rule applied to it.');
+		expect(itemLine(item(steps, { heard_at: '2026-12-28T21:05:00+00:00' }))).toMatch(/after the close/);
+		// heard at 09:28, its check ended at 09:33: the market was open by then
+		const late = steps.map((s) => (s.name === 'decision' ? { ...s, at: '2026-12-28T14:33:00+00:00' } : s));
+		expect(itemLine(item(late, { heard_at: '2026-12-28T14:28:00+00:00' }))).toBe('Stopped at stock: no move · no looser rule applied to it.');
+		expect(itemLine(item(steps, { heard_at: '2026-12-28T14:28:00+00:00' }))).toMatch(/before the open/);
+	});
+	it('has no trade clause for an item with no direction, and no line for a signal or one still checking', async () => {
+		const { itemLine } = await import('./listen');
+		const weak = item([st('filter', true), st('verdict', false, 'no clear direction.')], { outcome: 'weak', direction: 'none' });
+		expect(itemLine(weak)).toBe('Stopped at verdict: no clear direction.');
+		expect(itemLine(item([st('filter', true), st('stock', false, 'x')], { outcome: 'pending' }))).toBe('');
+		expect(itemLine(item([st('filter', true), st('decision', true)], { outcome: 'would_trade' }))).toBe('');
+		expect(itemLine(item([st('filter', true)], { outcome: 'routed' }))).toBe('');
+	});
+});

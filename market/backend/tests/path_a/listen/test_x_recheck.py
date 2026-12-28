@@ -22,7 +22,9 @@ from app.path_a.listen.names import CompanyNames
 from app.path_a.listen.x_verify import (RULES_DAY, WAIT, HandleVerifier, by_hand, company_sites,
                                         hand_mark, judge_user, read_mark, site_of, with_mark)
 
-NOW = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
+# three days into the current rules: a verdict of two days ago was made under them
+NOW = datetime.combine(RULES_DAY + timedelta(days=3), datetime.min.time(),
+                       tzinfo=timezone.utc) + timedelta(hours=12)
 OLD = RULES_DAY - timedelta(days=1)                  # a verdict made under the old rules
 
 
@@ -658,3 +660,177 @@ async def test_the_days_x_count_is_read_before_the_first_check():
     await s.run_x_verify()
     assert seeded == [1] and looked and looked[-1] == ["tesla_new"]
     await s.shutdown()
+
+
+# ----------------------------------- products and people (owner, 2026-12-28) ---
+# The profiles are the shape X returned on 2026-12-28 for the accounts the name rule
+# switched off as "name/bio doesn't name Anthropic, PBC".
+
+from app.path_a.listen.x_verify import (company_anchors, company_tie,  # noqa: E402
+                                        is_company_label)
+
+BADGE = {"badge_url": "https://pbs.twimg.com/x.jpg", "description": "Anthropic",
+         "url": "https://twitter.com/AnthropicAI", "user_id": ["1353836358901501952"]}
+ANTHROPIC = user("Anthropic", "We're an AI safety and research company. Talk to our AI "
+                 "assistant @claudeai", "business", 2_179_310, "https://anthropic.com",
+                 handle="AnthropicAI")
+CLAUDE = user("Claude", "Claude is an AI assistant built by @anthropicai to be safe, accurate, "
+              "and secure.", "blue", 2_259_162, "http://claude.ai", handle="claudeai",
+              affiliation=BADGE)
+DARIO = user("Dario Amodei", "Anthropic CEO. https://t.co/qXHIf42jTl", "blue", 1_005_097,
+             handle="DarioAmodei", affiliation=BADGE)
+CLARK = user("Jack Clark", "@AnthropicAI, writer @ Import AI.  \nPast: @openai, @business "
+             "@theregister. \nNeural nets, distributed systems, weird futures.", "blue",
+             169_538, "http://jack-clark.net", handle="jackclarkSF")
+ANT = dict(aliases=["Anthropic, PBC"], ticker="ANT", sites=["anthropic.com"])
+
+
+def test_the_three_accounts_the_name_rule_switched_off():
+    # as it was: the legal name is all there is to match, and none of them spells it
+    for u, label in ((CLAUDE, "product"), (DARIO, "CEO"), (CLARK, "Co-founder & Head of Public Benefit")):
+        assert judge_user(u, label=label, **ANT) == (False, "name/bio doesn't name Anthropic, PBC")
+    kw = dict(ANT, anchors=["anthropicai"])
+    assert judge_user(CLAUDE, label="product", **kw) == (
+        True, "blue, 2259162 followers, X marks it as @anthropicai's")
+    assert judge_user(DARIO, label="CEO", **kw) == (
+        True, "blue, 1005097 followers, X marks it as @anthropicai's")
+    assert judge_user(CLARK, label="Co-founder & Head of Public Benefit", **kw) == (
+        True, "blue, 169538 followers, bio names @anthropicai")
+    # each tie alone
+    assert company_tie({**CLAUDE, "affiliation": None}, ["anthropicai"]) == "bio names @anthropicai"
+    # the company's own account is never its own anchor
+    assert company_tie(ANTHROPIC, ["anthropicai"]) == ""
+    # the floors still come first: a small account that names the company's is not it
+    small = {**CLARK, "public_metrics": {"followers_count": 900}}
+    assert judge_user(small, label="founder", **kw)[0] is False
+    fan = {**CLAUDE, "description": "Unofficial fan account of @anthropicai"}
+    assert judge_user(fan, label="product", **kw) == (False, "parody / fan / unofficial account")
+
+
+def test_a_role_beside_the_companys_name_is_not_a_tie():
+    # review 2026-12-28: every one of these passed a "role at the company" rule
+    kw = dict(label="CEO", anchors=["intel"], ticker="INTC", aliases=["Intel Corp"],
+              sites=["intel.com"])
+    for bio in ("Former CEO of Intel", "Retired. Past President of Intel", "Intel CEO",
+                "Founder of Intel Capital Advisors", "Threat Intel CEO", "CEO at Intel 471",
+                "CEO of Intel"):
+        assert judge_user(user("X", bio, "blue", 20_000), **kw)[0] is False, bio
+    # the CEO without the badge and without the company's account in the bio stays off,
+    # with the reason — the owner can switch it on by hand
+    plain = {**DARIO, "affiliation": None}
+    assert judge_user(plain, label="CEO", **ANT, anchors=["anthropicai"]) == (
+        False, "name/bio doesn't name Anthropic, PBC")
+
+
+def test_a_tie_is_to_this_company_only():
+    # another company's badge, another company's account in the bio: no tie
+    other = {**BADGE, "url": "https://twitter.com/OpenAI"}
+    u = user("Sam", "building at @openai", "blue", 900_000, affiliation=other)
+    assert company_tie(u, ["anthropicai"]) == ""
+    assert judge_user(u, label="CEO", **ANT, anchors=["anthropicai"])[0] is False
+    # a badge whose link is not an X account, or junk
+    for url in ("https://evil.example/AnthropicAI", "", None, "https://x.com/a/b", 7,
+                "https://x.com.evil.example/AnthropicAI", "https://twitter.com/AnthropicAI?x=1"):
+        assert company_tie(user("X", affiliation={"url": url}), ["anthropicai"]) == "", url
+    assert company_tie(user("X", affiliation="AnthropicAI"), ["anthropicai"]) == ""
+    # an e-mail address or a longer handle is not the company's account
+    for bio in ("write to press@anthropicai.com", "@anthropicai_fans", "x@anthropicai"):
+        assert company_tie(user("X", bio), ["anthropicai"]) == "", bio
+    # no anchor: nothing to tie to
+    assert company_tie(CLAUDE, []) == ""
+
+
+def test_an_account_the_bio_says_is_in_the_past_is_not_a_tie():
+    was = ["Investor. Past: @intel, @amd", "Former @intel engineer", "ex-@intel",
+           "Ex @Intel, now building", "formerly at @intel", "Previously @intel; angel",
+           "@amd. prev @intel", "Retired from @intel", "@intel alum", "alum of @intel",
+           "VP @amd | past @intel", "Was at @intel until 2020"]
+    for bio in was:
+        assert company_tie(user("X", bio), ["intel"]) == "", bio
+    now = ["Engineer @intel", "@Intel. Past: @amd", "Past: @amd.\nNow @intel",
+           "Formerly @amd. CTO @intel", "building at @intel | ex @amd"]
+    for bio in now:
+        assert company_tie(user("X", bio), ["intel"]) == "bio names @intel", bio
+    # the co-founder's real bio: the company's account comes before "Past:"
+    assert company_tie(CLARK, ["anthropicai", "openai"]) == "bio names @anthropicai"
+    assert company_tie(CLARK, ["openai"]) == ""                  # where he was
+
+
+def test_which_labels_are_the_companys_own_account():
+    for label in ("company", "Company", "official", "IR", "Investor Relations",
+                  "company official account", "corporate", "company / IR", "official X account"):
+        assert is_company_label(label), label
+    for label in ("activist investor", "early investor", "company president", "CEO", "product",
+                  "reporter", "investor", "", None, "founder", "Company CFO"):
+        assert not is_company_label(label), label
+
+
+def test_which_rows_are_the_companys_own_accounts():
+    ok = with_mark(None, "ok", NOW.date(), "business, 2178251 followers, links anthropic.com")
+    site = with_mark(None, "ok", NOW.date(), "none, 5023 followers, links lumentum.com")
+    words = with_mark(None, "ok", NOW.date(), "blue, 90000 followers")          # passed by a name
+    tied = with_mark(None, "ok", NOW.date(), "blue, 90000 followers, bio names @anthropicai")
+    rows = [SourceRow("ANT", "x", "AnthropicAI", label="company", note=ok),
+            SourceRow("ANT", "x", "claudeai", label="product", note=ok),          # not the company
+            SourceRow("ANT", "x", "anthropic_ir", label="IR", note=ok, enabled=False),
+            SourceRow("ANT", "x", "fake", label="company",
+                      note=with_mark(None, "no", NOW.date(), "by hand; the check said: x")),
+            SourceRow("ANT", "x", "unchecked", label="company"),
+            SourceRow("ANT", "x", "byname", label="company", note=words),
+            SourceRow("ANT", "x", "bymention", label="company", note=tied),
+            SourceRow("ANT", "x", "activist", label="activist investor", note=ok),
+            SourceRow("ANT", "x", "typed", label="official", origin="manual"),
+            SourceRow("ANT", "web", "https://anthropic.com", label="company"),
+            SourceRow(DESK, "x", "deitaone", label="company", note=ok),
+            SourceRow("LITE", "x", "Lumentum", label="Company", note=site),
+            SourceRow("MU", "x", "MicronTech", label="Company",
+                      note=with_mark(None, "ok", NOW.date(), "government, 9 followers"))]
+    assert company_anchors(rows) == {"ANT": {"anthropicai", "typed"}, "LITE": {"lumentum"},
+                                     "MU": {"microntech"}}
+
+
+async def test_a_new_tickers_rows_are_judged_in_one_run_company_first():
+    profiles = {"anthropicai": ANTHROPIC, "claudeai": CLAUDE, "darioamodei": DARIO,
+                "jackclarksf": CLARK}
+    v, _ = verifier(profiles)
+    rows = [SourceRow("ANT", "x", "claudeai", label="product"),           # before the company's
+            SourceRow("ANT", "x", "darioamodei", label="CEO"),
+            SourceRow("ANT", "x", "jackclarksf", label="Co-founder & Head of Public Benefit"),
+            SourceRow("ANT", "x", "anthropicai", label="company")]
+    res = await v.verify(rows, lambda t: ["Anthropic, PBC"], sites_for=lambda t: ["anthropic.com"])
+    assert res["rejected"] == 0 and [r["ok"] for r in res["results"]] == [True] * 4
+    # a switched-off row of an older ticker: the company's account comes from the saved rows
+    v2, _ = verifier(profiles)
+    res = await v2.verify([off("ANT", "claudeai", label="product")], lambda t: ["Anthropic, PBC"],
+                          sites_for=lambda t: ["anthropic.com"],
+                          anchors_for=lambda t: ["AnthropicAI"])
+    assert res["results"][0]["ok"] is True and v2.store.recorded[0][3] is True      # back on
+    # with no company account accepted, there is nothing to tie it to: still off
+    v3, _ = verifier(profiles)
+    res = await v3.verify([off("ANT", "jackclarksf", label="founder")], lambda t: ["Anthropic, PBC"],
+                          sites_for=lambda t: ["anthropic.com"])
+    assert res["results"][0]["ok"] is False
+
+
+async def test_an_account_that_passed_by_words_alone_does_not_let_others_in():
+    # labelled company, passes because its bio names the company — no site, no org check
+    loose = user("Rocket Lab News", "All about Rocket Lab", "blue", 90_000, handle="rocketnews")
+    friend = user("Pat", "posting with @rocketnews", "blue", 50_000, handle="pat")
+    v, _ = verifier({"rocketnews": loose, "pat": friend})
+    rows = [SourceRow("RKLB", "x", "rocketnews", label="company"),
+            SourceRow("RKLB", "x", "pat", label="CEO")]
+    res = await v.verify(rows, lambda t: ["Rocket Lab", "Rocket Lab Corp"],
+                         sites_for=lambda t: ["rocketlabcorp.com"])
+    assert [r["ok"] for r in res["results"]] == [True, False]
+    # a person labelled "company president" is not the company's account either
+    v2, _ = verifier({"boss": user("Boss", "", "business", 90_000, "https://anthropic.com",
+                                   handle="boss"), "claudeai": {**CLAUDE, "affiliation": None,
+                                   "description": "with @boss"}})
+    res = await v2.verify([SourceRow("ANT", "x", "boss", label="company president"),
+                           SourceRow("ANT", "x", "claudeai", label="product")],
+                          lambda t: ["Anthropic, PBC"], sites_for=lambda t: ["anthropic.com"])
+    assert [r["ok"] for r in res["results"]] == [True, False]
+
+
+def test_the_lookup_asks_x_for_its_organisation_badge():
+    assert "affiliation" in xs.USER_FIELDS.split(",")

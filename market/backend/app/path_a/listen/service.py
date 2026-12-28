@@ -771,10 +771,22 @@ class ListenService:
         def sites_for(t: str) -> list[str]:
             return sorted(sites.get(str(t).upper(), ()))
 
+        # the company's own accepted accounts: a product's or a person's account is
+        # tied to the company through one (x_verify.company_tie)
+        try:
+            from app.path_a.listen.x_verify import company_anchors
+            anchors = company_anchors(self.sources)
+        except Exception as e:                                    # noqa: BLE001
+            self._err("x_verify_anchors", e)
+            anchors = {}
+
+        def anchors_for(t: str) -> list[str]:
+            return sorted(anchors.get(str(t).upper(), ()))
+
         try:
             async with self._x_verify_lock:
                 res = await v.verify(rows, aliases_for, keep_going, sites_for=sites_for,
-                                     can_fail=can_fail, force=force)
+                                     can_fail=can_fail, anchors_for=anchors_for, force=force)
         except Exception as e:                                    # noqa: BLE001
             self._err("x_verify", e)
             return {}

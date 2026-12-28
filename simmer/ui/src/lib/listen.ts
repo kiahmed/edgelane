@@ -1028,3 +1028,45 @@ export function itemPaper(
 			: `no paper trade: ${typeof d.reason === 'string' && d.reason ? d.reason : 'not booked'}`;
 	return { booked, entry, contract, text };
 }
+
+/** New York hour and minute of a moment, as minutes since midnight (null when unreadable). */
+function etMinutes(iso: string | null | undefined): number | null {
+	const t = iso ? new Date(iso) : null;
+	if (!t || Number.isNaN(t.getTime())) return null;
+	const parts = new Intl.DateTimeFormat('en-US', {
+		timeZone: 'America/New_York',
+		hour: '2-digit',
+		minute: '2-digit',
+		hourCycle: 'h23'
+	}).formatToParts(t);
+	const get = (k: string) => Number(parts.find((p) => p.type === k)?.value);
+	const m = get('hour') * 60 + get('minute');
+	return Number.isFinite(m) ? m : null;
+}
+
+/**
+ * One plain line for an item that stopped, shown beside its steps: where it stopped and
+ * why, then what a looser (trial) rule made of it — or why none could trade it. '' for an
+ * item still being checked and for a signal (its own labels say it).
+ */
+export function itemLine(it: Pick<FlowItem, 'steps' | 'outcome' | 'heard_at' | 'direction'>): string {
+	if (it.outcome === 'pending' || it.outcome === 'would_trade') return '';
+	const steps = it.steps ?? [];
+	const stop = STEP_ORDER.filter((n) => n !== 'paper' && n !== 'test' && n !== 'trial')
+		.map((n) => steps.find((s) => s.name === n))
+		.find((s) => s && s.ok === false);
+	if (!stop) return '';
+	const why = (stop.reason ?? '').replace(/^not confirmed: /, '').replace(/\.$/, '');
+	const first = `Stopped at ${stop.name}${why ? `: ${why}` : ''}`;
+	if (it.direction !== 'up' && it.direction !== 'down') return `${first}.`;
+	const trial = itemTrial(it);
+	// when its check ended, not when it was heard: one heard at 09:28 is checked past the open
+	const ended = [...steps].reverse().find((s) => s.at)?.at ?? it.heard_at;
+	const m = etMinutes(ended);
+	let then: string;
+	if (trial) then = trial.booked ? `trial trade taken (${trial.label})` : trial.text.replace(/^trial \(([^)]*)\): no trade — /, 'looser rule ($1): no trade — ');
+	else if (m !== null && m < 9 * 60 + 30) then = 'before the open: nothing can be traded, by any rule';
+	else if (m !== null && m >= 16 * 60) then = 'after the close: nothing can be traded, by any rule';
+	else then = 'no looser rule applied to it';
+	return `${first} · ${then}.`;
+}

@@ -271,3 +271,17 @@ def test_public_signal_not_listening_before_the_window():
     sig = pa.build_payload("NVDA", date(2026, 12, 22), "not_watched", None, [], [],
                            now=NOW)["signal"]
     assert sig["state"] == "not_listening"
+
+
+def test_a_move_that_fired_before_the_ids_were_one_spelling_does_not_fire_again():
+    # The research cache kept the id as the database spells it (dashes); the day signal
+    # now gives it as the app does. The same move must still read "already fired".
+    from app.path_a.listen.readiness_feed import research_updates
+    sig = {"velocity_p": 0.0, "velocity_tier": "alert", "sentiment": -0.5, "items_n": 1,
+           "alert_id": "4169cf407b325356915c788c98ce9e2b"}
+    out = research_updates(sig, "4169cf40-7b32-5356-915c-788c98ce9e2b")
+    assert out["velocity_tier"] == "warn"
+    assert out["velocity_alert_id"] == "4169cf407b325356915c788c98ce9e2b"
+    # another move fires once, as before
+    out = research_updates(sig, "0658bcc2-133e-54ab-a84b-03120f313666")
+    assert out["velocity_tier"] == "alert" and out["velocity_alert_id"] == sig["alert_id"]

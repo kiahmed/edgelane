@@ -38,6 +38,29 @@ like the name; it is not proof against an impersonator, who can copy either — 
 is still the job of the follower floor and X's organisation check, which are
 unchanged.
 
+**Products and people (owner, 2026-12-28).** A company's flagship product and its
+chief executive have accounts of their own, and neither has to spell the company's
+legal name or link its site: @claudeai, the CEO and a co-founder of Anthropic were all
+switched off as "doesn't name Anthropic, PBC". Two more ties, each from what X
+itself reports about the account, each to the company's OWN account — the ticker's
+accepted row labelled company / official / IR, itself tied by the company's site or
+X's organisation check, or typed by the owner (``anchors``):
+
+- **X's organisation badge** (``affiliation``): the company's account has marked this
+  one as its own. The account cannot give itself that badge.
+- **the bio names the company's account** (``@anthropicai``) — the same thing as
+  naming the company, and exact where a one-word name ("Anthropic", "Intel") is too
+  loose to match as text. Not when the bio says it is over: a mention after "past",
+  "former", "ex" and the like in the same line or sentence does not count
+  ("Investor. Past: @intel, @amd" is not Intel).
+
+A role beside the company's short name ("Anthropic CEO") is deliberately NOT a tie
+(review, 2026-12-28): "Former CEO of Intel", "CEO at Intel 471", "CEO of Target
+Hospitality" and "Growth Strategy President" all read the same.
+
+The floors above (followers or X's organisation check, parody, inactive, protected)
+are unchanged and come first: these only answer *which company*, as the name does.
+
 A row that fails is kept but disabled, with the reason in its note. A row that
 passes gets a ``[x:ok <date> …]`` mark in its note. Results are cached per
 handle for ``CACHE_DAYS`` (memory, and the note mark across restarts). Manual
@@ -87,13 +110,34 @@ CACHE_DAYS = 7
 #: booked toward the day's X cap before the call).
 LOOKUP_RETRY_S = 15 * 60
 #: The day the rules below last changed. A verdict marked before it is judged again.
-RULES_DAY = date(2026, 12, 25)
+RULES_DAY = date(2026, 12, 28)
 BATCH = 100
 TRUSTED_TYPES = frozenset({"business", "government"})
 #: Labels that claim the account IS the company or one of its people.
 IDENTITY_RE = re.compile(
     r"\b(company|official|corporate|ceo|cfo|coo|cto|chief|exec\w*|president|chair\w*|"
     r"founder|ir|investor[s]?)\b", re.I)
+#: Labels of the company's OWN account: an accepted row with one is the anchor the
+#: product and people accounts are tied to (``company_ties``).
+_OWN_WORDS = frozenset({"company", "official", "corporate", "ir"})
+_OWN_FILL = frozenset({"the", "main", "account", "x", "twitter", "news", "investor",
+                       "investors", "relations", "and", "&", "/"})
+#: A bio's way of saying it is over: an account named after one of these, in the same
+#: line or sentence, is where the person WAS.
+PAST_RE = re.compile(r"(?<![A-Za-z])(?:past|former|formerly|ex|previously|previous|prev|"
+                     r"alum|alumni|alumnus|alumna|retired|was|until)(?![A-Za-z])", re.I)
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_@])@([A-Za-z0-9_]{1,15})(?![A-Za-z0-9_])")
+_STRONG_MARK_RE = re.compile(r"\[x:ok \d{4}-\d{2}-\d{2} (?:(?:business|government),|[^\]]*, links )")
+
+
+def is_company_label(label: Optional[str]) -> bool:
+    """Is this the label of the company's OWN account — "company", "official", "IR",
+    "investor relations", "company official account" — and nothing else? "Company
+    president", "activist investor" and "early investor" are people."""
+    words = re.findall(r"[a-z&/]+", str(label or "").lower())
+    if not words or not set(words) <= (_OWN_WORDS | _OWN_FILL):
+        return False
+    return bool(set(words) & _OWN_WORDS) or {"investor", "relations"} <= set(words)
 #: Labels that are NOT the company (no name/bio match needed).
 NOT_IDENTITY_RE = re.compile(r"\b(reporter|analyst|journalist|correspondent|editor|writer)s?\b",
                              re.I)
@@ -255,6 +299,69 @@ def _carries_company(user: Mapping[str, Any], site: str, aliases: Iterable[str],
     return bool(names and _names_match(user, names)) or _cashtag(user, ticker)
 
 
+def _handle_of(url: Any) -> str:
+    """'https://twitter.com/AnthropicAI' → 'anthropicai' ('' for anything else)."""
+    m = re.match(r"^(?:https?://)?(?:www\.)?(?:twitter|x)\.com/@?([A-Za-z0-9_]{1,15})/?$",
+                 str(url or "").strip())
+    return m.group(1).lower() if m else ""
+
+
+def _bio_mentions(user: Mapping[str, Any]) -> set[str]:
+    """The accounts the bio names with an @ as where the account IS now: one that
+    follows "past", "former", "ex" … in the same line or sentence is left out."""
+    out: set[str] = set()
+    for part in re.split(r"[\n\r.;|•·]+", str(user.get("description") or "")):
+        for m in _MENTION_RE.finditer(part):
+            if PAST_RE.search(part[:m.start()]) or \
+                    re.match(r"\s*(?:alum|alumni|alumnus|alumna)(?![A-Za-z])", part[m.end():], re.I):
+                continue
+            out.add(m.group(1).lower())
+    return out
+
+
+def company_tie(user: Mapping[str, Any], anchors: Iterable[str]) -> str:
+    """How this account is tied to the company through the company's own account(s)
+    ``anchors``, in the words the note keeps; '' when it is not. An account is never
+    its own anchor."""
+    me = str(user.get("username") or "").lower()
+    own = {str(a or "").strip().lstrip("@").lower() for a in anchors or ()} - {"", me}
+    aff = user.get("affiliation") if isinstance(user.get("affiliation"), dict) else {}
+    h = _handle_of(aff.get("url"))
+    if h and h in own:
+        return f"X marks it as @{h}'s"
+    hit = sorted(_bio_mentions(user) & own)
+    return f"bio names @{hit[0]}" if hit else ""
+
+
+def _own_proof(user: Optional[Mapping[str, Any]], sites: Iterable[str]) -> bool:
+    """Is this account the company's by more than words: X's organisation check, or
+    the company's own site on its profile? Only such an account is an anchor — one
+    that passed by a name or a mention must not let others in."""
+    if not user:
+        return False
+    return str(user.get("verified_type") or "").lower() in TRUSTED_TYPES or \
+        bool(_site_match(user, sites))
+
+
+def company_anchors(rows: Iterable[Any]) -> dict[str, set[str]]:
+    """ticker → its own accepted X accounts: a row labelled as the company's own
+    (``is_company_label``), switched on, not removed, that the owner typed or that the
+    check passed on X's organisation check or the company's site (its mark says so)."""
+    out: dict[str, set[str]] = {}
+    for r in rows or ():
+        if getattr(r, "platform", None) != "x" or getattr(r, "ticker", None) in (None, DESK):
+            continue
+        if not getattr(r, "enabled", False) or getattr(r, "removed", False):
+            continue
+        if not is_company_label(getattr(r, "label", None)):
+            continue
+        if getattr(r, "origin", "auto") == "manual" or \
+                _STRONG_MARK_RE.search(getattr(r, "note", None) or ""):
+            out.setdefault(str(r.ticker).upper(), set()).add(
+                str(r.handle).strip().lstrip("@").lower())
+    return out
+
+
 def is_identity_label(label: Optional[str]) -> bool:
     """True unless the label says reporter / analyst / journalist (missing or unknown
     labels claim to be the company — fail closed)."""
@@ -298,10 +405,12 @@ def _cashtag(user: Mapping[str, Any], ticker: Optional[str]) -> bool:
 def judge_user(user: Optional[Mapping[str, Any]], *, label: Optional[str] = None,
                aliases: Sequence[str] = (), check_identity: bool = True,
                ticker: Optional[str] = None, sites: Sequence[str] = (),
-               named: bool = True,
+               named: bool = True, anchors: Sequence[str] = (),
                now: Optional[datetime] = None) -> tuple[Optional[bool], str]:
     """One looked-up account against one row → (ok, reason). ``sites``: the company's
     own sites (``company_sites``) — a profile that links one is tied to the company.
+    ``anchors``: the company's own accepted X accounts — the tie of a product's or a
+    person's account (``company_tie``).
     ``named`` False = the company's name has not been read: a row that can only be
     judged by it gets (None, ``WAIT``) — not a verdict."""
     if not user:
@@ -338,6 +447,9 @@ def judge_user(user: Optional[Mapping[str, Any]], *, label: Optional[str] = None
             weak = [a for a in aliases if len(" ".join(str(a or "").split())) >= 2]
             if weak and _names_match(nm, weak):
                 return True, f"{vt}, {followers} followers"
+        tie = company_tie(user, anchors)
+        if tie:
+            return True, f"{vt}, {followers} followers, {tie}"
         if not names and not ticker:
             return (False, "can't confirm company (no aliases to match)") if named else (None, WAIT)
         if not (_cashtag(user, ticker) or (names and _names_match(user, names))):
@@ -426,11 +538,14 @@ class HandleVerifier:
                      keep_going: Callable[[], bool] = lambda: True, *,
                      sites_for: Callable[[str], Sequence[str]] = lambda t: (),
                      can_fail: Callable[[str], bool] = lambda t: True,
+                     anchors_for: Callable[[str], Sequence[str]] = lambda t: (),
                      force: bool = False) -> dict:
         """Look up the rows' handles (cache first, ≤ 100 a call), judge each row and
         record the result on it. ``sites_for``: a ticker's own sites (``company_sites``).
         ``can_fail(ticker)`` False = its company name has not been read: a row that
-        needs the name waits (nothing recorded). A switched-off row that passes is
+        needs the name waits (nothing recorded). ``anchors_for``: a ticker's own
+        accepted company accounts (the rows judged here that pass as the company's
+        are added: a new ticker's rows are all judged in one run). A switched-off row that passes is
         switched back on. After a lookup that gave nothing, no lookup is made for
         ``retry_s`` (``force`` — an admin's own request — tries once anyway).
         Never raises. → {"checked", "rejected", "waiting",
@@ -463,17 +578,34 @@ class HandleVerifier:
                 for h in need[i:i + BATCH]:
                     self._cache[h] = Check(user=got.get(h), at=now)
             day = self._clock().date()
+
+            def judge(s: SourceRow, h: str, anchors: Sequence[str] = ()):
+                desk = s.ticker == DESK
+                aliases = [] if desk else list(aliases_for(s.ticker) or ())
+                sites = [] if desk else list(sites_for(s.ticker) or ())
+                return judge_user(self._cache[h].user, label=s.label, aliases=aliases,
+                                  ticker=s.ticker, check_identity=not desk, sites=sites,
+                                  named=desk or bool(can_fail(s.ticker)),
+                                  anchors=anchors,
+                                  now=self._clock())
+
+            # the company's own accounts among these rows: judged first, on their own
+            own: dict[str, set[str]] = {}
             for s in rows:
                 h = s.handle.strip().lstrip("@").lower()
-                c = self._cache.get(h)
-                if c is None:
+                if s.ticker == DESK or h not in self._cache or not is_company_label(s.label):
                     continue
-                aliases = [] if s.ticker == DESK else list(aliases_for(s.ticker) or ())
-                sites = [] if s.ticker == DESK else list(sites_for(s.ticker) or ())
-                ok, why = judge_user(c.user, label=s.label, aliases=aliases, ticker=s.ticker,
-                                     check_identity=s.ticker != DESK, sites=sites,
-                                     named=s.ticker == DESK or bool(can_fail(s.ticker)),
-                                     now=self._clock())
+                if judge(s, h)[0] and _own_proof(self._cache[h].user,
+                                                 sites_for(s.ticker) or ()):
+                    own.setdefault(s.ticker, set()).add(h)
+            for s in rows:
+                h = s.handle.strip().lstrip("@").lower()
+                if h not in self._cache:
+                    continue
+                anchors = () if s.ticker == DESK else sorted(
+                    {str(a).strip().lstrip("@").lower() for a in anchors_for(s.ticker) or ()}
+                    | own.get(s.ticker, set()))
+                ok, why = judge(s, h, anchors)
                 out["results"].append({"ticker": s.ticker, "handle": h, "ok": ok, "why": why,
                                        "was_on": bool(s.enabled)})
                 if ok is None:                   # not a verdict: the row waits

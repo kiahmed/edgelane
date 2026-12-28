@@ -340,3 +340,63 @@ def test_plain_and_labels():
     assert public_api.source_label("tape", None) == "Volume spike"
     assert public_api.source_label("wire", None) == "Press wire"
     assert public_api.source_label("options", None) == "Options flow"
+
+
+# ------------------------------------------------------- owner 2026-12-28 --
+
+class _Db:
+    """The database's side of ``ListenStore``: a uuid comes back with dashes."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    async def select_many(self, table, select="*", filters=None, order=None, limit=1000,
+                          offset=0):
+        return [dict(r) for r in self.rows][offset:offset + limit]
+
+
+def _spike(n, hhmm, outcome="unconfirmed", **kw):
+    hid = f"{n:08x}7b325356915c788c98ce9e2b"
+    base = dict(id=hid, platform="tape", author=None, verdict=None, url=None, outcome=outcome,
+                headline=f"NVDA -0.5% on 11.{n}× volume", item_key=f"tape-{n}",
+                heard_at=f"2026-12-22T{hhmm}:04+00:00",
+                steps=[step("filter", True), step("stock", False), step("decision", False)])
+    return row(**(base | kw))
+
+
+def test_a_saved_item_and_its_copy_in_memory_are_one_row():
+    # The app's id is 32 hex digits; the database hands the same id back with dashes.
+    # Read as it came, every row showed twice (ANT, 2026-12-28).
+    from app.path_a.listen.store import ListenStore, own_id
+    hid = "4169cf407b325356915c788c98ce9e2b"
+    dashed = "4169cf40-7b32-5356-915c-788c98ce9e2b"
+    assert own_id(dashed) == hid and own_id(hid) == hid and own_id("a1") == "a1"
+    assert own_id(None) is None
+    mem = row(id=hid)
+    snap = {"day": DAY.isoformat(), "items": [mem], "story": []}
+    store = ListenStore(_Db([row(id=dashed), row(id="0658bcc2-133e-54ab-a84b-03120f313666",
+                                                 heard_at="2026-12-22T15:00:00+00:00")]))
+    c, _ = client(FakeService(snap=snap, store=store), user={"auth": "admin"})
+    body = c.get(URL.format("NVDA")).json()
+    assert body["pills"]["heard_n"] == 2
+    assert len(body["items"]) == 2 and len(body["earlier"]) == 1
+
+
+def test_plain_volume_spikes_are_counted_in_one_line_not_listed():
+    rows = [_spike(1, "13:33"), _spike(2, "13:48"), _spike(3, "14:21"),      # before 09:30 ET
+            _spike(4, "14:29"),
+            _spike(5, "14:30"), _spike(6, "15:10"),                          # since the open
+            _spike(7, "15:11", outcome="repeat"), _spike(8, "15:12", outcome="dropped"),
+            # a spike a reason was found for keeps its row
+            _spike(9, "16:00", verdict={"gist": "Guidance cut", "direction": "down",
+                                        "materiality": 0.7, "sentiment": -0.7}),
+            row(id="n1", heard_at="2026-12-22T16:30:00+00:00")]
+    body = public_api.build_payload("NVDA", DAY, "listening", None, rows, [], now=NOW)
+    assert body["volume_spikes"] == {"before_open": 4, "since_open": 4}
+    gists = [e["gist"] for e in body["earlier"]] + [i["gist"] for i in body["items"]]
+    assert not any((g or "").startswith("Volume spike") for g in gists)
+    assert "Guidance cut" in gists
+    assert body["pills"]["heard_n"] == 10                 # they are still counted as heard
+    # none today: no line
+    assert public_api.build_payload("NVDA", DAY, "listening", None, [row()], [],
+                                    now=NOW)["volume_spikes"] is None

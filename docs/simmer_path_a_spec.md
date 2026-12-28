@@ -1394,6 +1394,9 @@ with `NewsPath.svelte` (circles / dot strip) and `NewsChart.svelte` (SVG).
 - **Earlier today** (`earlier`, ≤ 8, newest first, not the latest): rows with our
   own words — material, a model gist (also weak ones), the tape / options ears' own
   line ("Volume spike −0.8% on 3.1× volume"), or a repeat of one ("Same story: …").
+  A volume spike with nothing more to say — no reason found, nothing traded — is not
+  a row: they are counted in one line (`volume_spikes`: before the open / since;
+  "4 volume spikes before the open"; owner, 2026-12-28).
   X posts dropped before any read have no gist of ours and are not listed (counted in
   "Heard today"). Each row: time, the 7-dot strip, gist · source, an outcome word
   (Traded / Confirmed / Repeat / Weak / Not confirmed / Cut off by close / Stale /
@@ -5515,6 +5518,52 @@ safe direction.
 
 Health: `x_checks` gains `switched_off` and `recheck_due`. Tests:
 `tests/path_a/listen/test_x_recheck.py`.
+
+#### 18.25a Products and people: tied through the company's own account (owner, 2026-12-28)
+
+ANT's source list came back right — the company, its flagship product (@claudeai), its
+CEO and a co-founder — and the check switched the last three off as "name/bio doesn't
+name Anthropic, PBC". None of them spells the legal name, none links the company's
+site, and the one-word name is too loose to match as text.
+
+Two more ties, each to the company's **own** account: the ticker's accepted X row
+labelled as the company's own ("company", "official", "IR", "investor relations" —
+not "company president" or "activist investor"; `x_verify.is_company_label`) that is
+itself proven by X's organisation check or the company's site on its profile, or was
+typed by the owner (`company_anchors`). The same kind of row judged in the same run
+counts too, and is judged first. An account that passed by a name or a mention is
+never an anchor, so one wrong row cannot let others in.
+
+1. **X's organisation badge** (`affiliation` on the looked-up profile): the company's
+   account has marked this one as its own. The account cannot give itself the badge.
+2. **The bio names the company's account** (`@anthropicai`) as where the account is
+   now. A mention after "past", "former", "ex", "previously", "retired" … in the same
+   line or sentence, or followed by "alum", does not count ("Investor. Past: @intel,
+   @amd" is not Intel). Free text is never fully covered: "Past:" on the line above
+   the mention, "used to run chips at @intel" and "left @intel in 2021" still tie.
+   So after any re-check, the rows switched on with "bio names @…" as the reason are
+   listed for the owner to look over.
+
+A role beside the company's short name ("Anthropic CEO") is **not** a tie. It was
+tried and reviewed out the same day: "Former CEO of Intel", "CEO at Intel 471", "CEO
+of Target Hospitality" and "Growth Strategy President" all read the same, and none of
+the three accounts needed it. A chief executive with no badge and no company account
+in the bio stays off with the reason, for the owner to switch on by hand.
+
+The floors are unchanged and come first (followers or X's organisation check, parody,
+inactive, protected). With no accepted company account there is nothing to tie to, and
+the row stays off with its reason. `RULES_DAY` moved to 2026-12-28, so every earlier
+verdict is judged once more; a row the owner switched by hand stays the owner's.
+
+The source-list prompt now asks by name for the founders and for each main product's
+own account, with the labels `founder` and `product`. Every X row is a real handle that
+is looked up: one that does not exist is rejected as "not found or suspended" — there
+are no placeholder sources.
+
+No LLM is asked whether an account is genuine: what an account writes about itself is
+the thing an impersonator controls. If genuine accounts are still switched off after
+this, the next step is one question to the model about the *row* ("is this the
+company's product or one of its key people?") for rows that fail on this one point.
 
 ### 18.26 Readiness: the IV floor is the watch-list ranking; the past year is not used (owner, 2026-12-25)
 

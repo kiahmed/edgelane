@@ -25,7 +25,8 @@
 		tierLabel,
 		type NewsToday,
 		type NodeState,
-		type RichItem
+		type RichItem,
+		spikesLine
 	} from '$lib/news';
 	import { errorMessage } from '$lib/api';
 	import { safeHref } from '$lib/fmt';
@@ -98,6 +99,7 @@
 		!!data && !!empty && (data.state === 'excluded' || data.state === 'off' || data.state === 'not_watched')
 	);
 	const earlier = $derived((data?.earlier ?? []).slice(0, 8));
+	const spikes = $derived(spikesLine(data?.volume_spikes));
 	const live = $derived(data ? listeningPill(data) : null);
 	const sent = $derived(sentimentPill(data?.signal));
 	const dirClass = (d: string | null | undefined) =>
@@ -270,6 +272,12 @@
 					</div>
 				{/each}
 			</div>
+		{/if}
+
+		{#if spikes}
+			<p class="text-xs text-[#94a3b8]" title="Moments today when this stock traded far more than usual; no separate news item for them.">
+				{spikes}
+			</p>
 		{/if}
 
 		{#if data.latest || earlier.length}

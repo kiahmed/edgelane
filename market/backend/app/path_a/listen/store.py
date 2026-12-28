@@ -66,6 +66,18 @@ def source_from_row(r: dict) -> Optional[SourceRow]:
         return None
 
 
+def own_id(v: Any) -> Any:
+    """A flow item's id as the app writes it: 32 hex digits (``models.flow_id``). The
+    database keeps it as a uuid and hands it back with dashes — the same id, spelled
+    another way. Read as it came, a saved item and its copy in memory look like two
+    items (the News tab showed every row twice, 2026-12-28), and a step that names
+    another item (``repeat_of``, ``headline_id``) never finds it."""
+    s = str(v) if isinstance(v, str) else ""
+    if len(s) == 36 and s.count("-") == 4:
+        return s.replace("-", "").lower()
+    return v
+
+
 class ListenStore:
     def __init__(self, client: Any):
         self._c = client
@@ -88,6 +100,15 @@ class ListenStore:
                 break
             offset += n
         return out
+
+    async def _items(self, what: str, **kw) -> Optional[list[dict]]:
+        """Saved flow items, with their ids as the app writes them (``own_id``)."""
+        rows = await self._paged(what, ITEMS, **kw)
+        if rows is not None:
+            for r in rows:
+                if "id" in r:
+                    r["id"] = own_id(r["id"])
+        return rows
 
     async def _guard(self, what: str, make, default):
         try:
@@ -292,9 +313,9 @@ class ListenStore:
 
     async def repo_items(self, since_day: date, limit: int = 300) -> Optional[list[dict]]:
         """The repo watch's saved items (market desk, platform github), newest first."""
-        return await self._paged(
-            "repo_items", ITEMS, filters={"ticker": _eq(DESK), "platform": _eq("github"),
-                                          "day": f"gte.{since_day.isoformat()}"},
+        return await self._items(
+            "repo_items", filters={"ticker": _eq(DESK), "platform": _eq("github"),
+                                   "day": f"gte.{since_day.isoformat()}"},
             order="heard_at.desc,id.asc", limit=max(1, min(int(limit), PAGE * MAX_PAGES)))
 
     async def save_item(self, f: FlowItem) -> bool:
@@ -318,7 +339,7 @@ class ListenStore:
             filters["day"] = _eq(day.isoformat())
         elif since_day:
             filters["day"] = f"gte.{since_day.isoformat()}"
-        return await self._paged("items", ITEMS, filters=filters, order="heard_at.desc,id.asc",
+        return await self._items("items", filters=filters, order="heard_at.desc,id.asc",
                                  limit=max(1, min(int(limit), PAGE * MAX_PAGES)))
 
     async def last_heard(self, ticker: str, since_day: date) -> Optional[list[dict]]:
@@ -333,8 +354,8 @@ class ListenStore:
                             limit: int = PAGE * MAX_PAGES) -> Optional[list[dict]]:
         """Items still ``pending`` since ``since_day`` (all pages; the start's stale
         close and the closeout read every one before closing any). None = read failed."""
-        return await self._paged(
-            "pending_items", ITEMS,
+        return await self._items(
+            "pending_items",
             filters={"outcome": "eq.pending", "day": f"gte.{since_day.isoformat()}"},
             order="heard_at.asc,id.asc", limit=max(1, int(limit)))
 

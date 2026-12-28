@@ -266,8 +266,9 @@ def test_payload_latest_earlier_and_pills():
     assert b["latest"]["gist"] == "S&P cuts Nvidia's credit rating to AA-"
     assert b["latest"]["summary"]["at"] == "Stock" and b["latest"]["chart"]["source"] == "follow_ups"
     words = [(e["gist"], e["outcome_word"]) for e in b["earlier"]]
-    assert words == [("Volume spike -0.8% on 3.1× volume", "Repeat"),
-                     ("S&P cuts Nvidia's credit rating to AA-", "Traded")]
+    # a volume spike with nothing more to say is counted in one line, not listed
+    assert words == [("S&P cuts Nvidia's credit rating to AA-", "Traded")]
+    assert b["volume_spikes"] == {"before_open": 0, "since_open": 1}
     assert b["pills"] == {"sources": ["Benzinga", "X 2"], "heard_n": 4, "material_n": 2,
                           "paper_booked_n": 1}
     text = str(b)

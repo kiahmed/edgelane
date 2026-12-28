@@ -193,3 +193,15 @@ describe('news tab: pills, path and chart', () => {
 		expect(chartGeo(null, 'NVDA')).toBeNull();
 	});
 });
+
+describe('the volume spike line', () => {
+	it('counts them in one line, before the open and since', async () => {
+		const { spikesLine } = await import('./news');
+		expect(spikesLine({ before_open: 4, since_open: 0 })).toBe('4 volume spikes before the open');
+		expect(spikesLine({ before_open: 4, since_open: 2 })).toBe('4 volume spikes before the open · 2 since the open');
+		expect(spikesLine({ before_open: 0, since_open: 1 })).toBe('1 volume spike since the open');
+		expect(spikesLine(null)).toBe('');
+		expect(spikesLine(undefined)).toBe('');
+		expect(spikesLine({ before_open: 0, since_open: 0 })).toBe('');
+	});
+});

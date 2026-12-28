@@ -38,6 +38,8 @@ export interface NewsToday {
 	items: NewsItem[];
 	/** Earlier rows today with our own words to show (material or not), newest first. */
 	earlier?: RichItem[];
+	/** Volume spikes with nothing more to say (no reason found, nothing traded): counted, not listed. */
+	volume_spikes?: { before_open: number; since_open: number } | null;
 	pills?: NewsPills | null;
 	watch_result: {
 		count: number;
@@ -415,4 +417,16 @@ export function chartGeo(c: NewsChart | null | undefined, symbol: string, w = 66
 		moveLabel: c.move_min != null ? `move ${clockAt(c.t0, c.move_min)}` : '',
 		aria: `${symbol} price from ${clockAt(c.t0, x0)} to ${clockAt(c.t0, x1)}, ${move} from when the news was heard`
 	};
+}
+
+/** The one line for today's plain volume spikes: "4 volume spikes before the open · 2 since the open". */
+export function spikesLine(v: NewsToday['volume_spikes']): string {
+	const n = (x: unknown) => (typeof x === 'number' && x > 0 ? Math.floor(x) : 0);
+	const before = n(v?.before_open);
+	const since = n(v?.since_open);
+	const word = (k: number) => `${k} volume spike${k === 1 ? '' : 's'}`;
+	if (before && since) return `${word(before)} before the open · ${since} since the open`;
+	if (before) return `${word(before)} before the open`;
+	if (since) return `${word(since)} since the open`;
+	return '';
 }

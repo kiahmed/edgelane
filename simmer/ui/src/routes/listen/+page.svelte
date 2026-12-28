@@ -52,6 +52,7 @@
 		testLine,
 		itemTest,
 		trialLine,
+		itemLine,
 		itemTrial,
 		itemTier,
 		platformLabel,
@@ -543,6 +544,7 @@
 										{s.name}
 									</button>
 								{/each}
+								{#if itemLine(it)}<span class="self-center pl-1 text-xs text-slate-400">{itemLine(it)}</span>{/if}
 							</div>
 							{#if openStep[it.id]}
 								{@const st = it.steps.find((x) => x.name === openStep[it.id])}

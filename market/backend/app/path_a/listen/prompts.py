@@ -189,7 +189,9 @@ def source_map_prompt(ticker: str, company: str) -> str:
             "published. Search the web and list, with the exact handle or URL:\n"
             "1. the company's official X (Twitter) account and its investor-relations X "
             "account if any;\n"
-            "2. the X accounts of the CEO and key executives who post company news;\n"
+            "2. the X accounts of the CEO, the founders and the key executives who post "
+            "company news, and the X account of each main product or platform that has "
+            "one of its own (the flagship the company is known for);\n"
             "3. up to 3 reporters or analysts on X who regularly break this company's "
             "news;\n"
             "4. the newswire the company issues press releases on (PR Newswire, Business "
@@ -223,7 +225,8 @@ def source_map_free_prompt(ticker: str, company: str) -> tuple[str, str]:
             + "\nIf you are not sure an account exists or is active, leave it out.\n"
             'Answer with ONE JSON object: {"sources": [{"platform": "x"|"wire"|"ir"|"web", '
             '"handle": "username without @ | newswire name | https URL", '
-            '"label": "company|CEO|CFO|IR|reporter|…", "confidence": 0..1}]}')
+            '"label": "company|IR|CEO|CFO|founder|product|reporter|…", '
+            '"confidence": 0..1}]}')
     return SOURCE_MAP_SYSTEM, user
 
 
@@ -232,7 +235,8 @@ def source_map_extract_prompt(note: str, grounding: Sequence[tuple[str, str]]) -
     return ("Turn this research note into JSON sources. platform: x (handle = the X "
             "username without @), wire (handle = the newswire name), ir (handle = the "
             "https URL of the investor-relations news page), web (handle = https URL). "
-            "label: who it is (company, CEO, CFO, IR, reporter …). confidence 0..1 that "
+            "label: who it is (company, IR, CEO, CFO, founder, product, reporter …). "
+            "confidence 0..1 that "
             "the handle is correct and active.\n\n"
             f"{DATA_NOTE}\n\nNote:\n{fence(_clip(note, 4000))}\n\nLinks:\n{fence(links)}")
 

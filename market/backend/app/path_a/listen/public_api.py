@@ -298,6 +298,41 @@ def _notable(row: dict, gist_of: dict) -> bool:
     return bool(rid and gist_of.get(rid))
 
 
+OPEN_ET = (9, 30)                   # the regular open, New York time
+
+
+def plain_spike(row: dict) -> bool:
+    """A volume spike with nothing more to say: no reason was found for it and nothing
+    was traded on it. It happened — that is all the row would tell — so the News tab
+    counts these in one line instead of listing each (owner, 2026-12-28)."""
+    if row.get("platform") != "tape" or is_material(row):
+        return False
+    v = row.get("verdict") if isinstance(row.get("verdict"), dict) else {}
+    return not plain(v.get("gist"), 200) and public_paper(row) is None
+
+
+def spike_counts(rows: list[dict]) -> Optional[dict]:
+    """How many plain volume spikes today, before the open and since: every one that
+    is not listed is counted, whatever became of it — it happened. None when there
+    were none."""
+    before = since = 0
+    for r in rows:
+        if not plain_spike(r):
+            continue
+        try:
+            at = datetime.fromisoformat(str(r.get("heard_at") or "").replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        local = at.astimezone(ET)
+        if (local.hour, local.minute) < OPEN_ET:
+            before += 1
+        else:
+            since += 1
+    return {"before_open": before, "since_open": since} if before or since else None
+
+
 def rich_item(row: dict, symbol: str, gist_of: dict, bars: Any = None,
               now: Optional[datetime] = None, paper_on: bool = False) -> dict:
     """public_item + its decision path, the sentence under it, the outcome word and
@@ -336,7 +371,7 @@ def build_payload(symbol: str, day: date, state: str, opens_at: Optional[str],
     latest = rich_item(material[0], symbol, gist_of, bars, now, paper_on) if material else None
     earlier = [rich_item(r, symbol, gist_of, bars, now, paper_on) for r in
                [r for r in rows if r is not (material[0] if material else None)
-                and _notable(r, gist_of)][:MAX_EARLIER]]
+                and _notable(r, gist_of) and not plain_spike(r)][:MAX_EARLIER]]
     fires = [r for r in material if r.get("outcome") == "would_trade"]
     watch = None
     grading = None
@@ -359,6 +394,7 @@ def build_payload(symbol: str, day: date, state: str, opens_at: Optional[str],
             "opens_at": opens_at if state == "closed" else None,
             "has_news": bool(material), "theme": theme,
             "latest": latest, "items": items, "earlier": earlier,
+            "volume_spikes": spike_counts(rows),
             "watch_result": watch, "grading": grading,
             "pills": {"sources": list(sources or []), "heard_n": len(rows),
                       "material_n": len(material), "paper_booked_n": booked},
