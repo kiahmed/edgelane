@@ -58,12 +58,10 @@ describe('step legend + tooltips', () => {
 		expect(reading.map((s) => s.tone)).toEqual(['pass', 'wait', 'skip', 'skip', 'skip']);
 	});
 
-	it('builds "<Step>: <what> — <state> — <reason>", grey boxes included', () => {
+	it('builds "<Step>: <one short sentence>", grey boxes included', () => {
 		const t = stepTitle('stock', step('stock', false, 'move +0.31% not ≥ 0.4% down'), 'fail');
-		expect(t.startsWith('Stock: ')).toBe(true);
-		expect(t).toContain('failed — stopped here');
-		expect(t).toContain('move +0.31%');
-		expect(stepTitle('options', undefined, 'skip')).toMatch(/^Options: .+ — not reached$/);
+		expect(t).toBe('Stock: Price rose 0.31%; it needed to fall 0.4%.');
+		expect(stepTitle('options', undefined, 'skip')).toBe('Options: not reached.');
 	});
 });
 

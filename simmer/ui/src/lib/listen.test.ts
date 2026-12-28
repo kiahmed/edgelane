@@ -222,14 +222,15 @@ describe('trial rules (test ledger only)', () => {
 		});
 		expect(booked?.booked).toBe(true);
 		expect(booked?.text).toBe('trial (own earlier headline) @ $2.50 · headline 93 min earlier');
-		expect(booked?.help).toContain('not a signal');
+		expect(booked?.help).toBe('Trial trade taken — a test, not a signal. Looser rule tried: own earlier headline. A test only, not a signal.');
 		const late = itemTrial({ steps: [{ name: 'trial', ok: true, reason: '', data: { label: 'window', booked: 1, entry: 1.2, pass_s: 840 } }] });
 		expect(late?.text).toBe('trial (longer window) @ $1.20 · 14 min after heard');
 		const none = itemTrial({
 			steps: [{ name: 'trial', ok: null, reason: 'no trial trade: the stock did not confirm in 30 min either', data: { label: 'window', booked: 0 } }]
 		});
 		expect(none?.booked).toBe(false);
-		expect(none?.text).toBe('trial (longer window): no trade — the stock did not confirm in 30 min either');
+		expect(none?.text).toBe('trial (longer window): no trade');
+		expect(none?.help).toBe('Still no price follow-through after 30 minutes. Looser rule tried: longer window. A test only, not a signal.');
 	});
 
 	it('a trial box appears only on an item a trial looked at, and is never a failure', () => {
@@ -424,31 +425,127 @@ describe('the plain line beside an item\'s steps', () => {
 	it('says where a move stopped and that nothing trades before the open', async () => {
 		const { itemLine } = await import('./listen');
 		const faded = item([st('filter', true, 'fresh'), st('verdict', null, 'not searched'), st('stock', false, 'move -0.31% not ≥ 0.4% down (window 300 s)'), st('options', null, 'options market closed'), st('decision', false, 'not confirmed: stock did not confirm')]);
-		expect(itemLine(faded)).toBe('Stopped at stock: move -0.31% not ≥ 0.4% down (window 300 s) · before the open: nothing can be traded, by any rule.');
+		expect(itemLine(faded)).toBe('Price fell 0.31%; needed 0.4% within 5 minutes. Before the open: nothing can be traded.');
 		const held = item([st('filter', true), st('stock', true, 'volume 7.2×, move +0.61%'), st('decision', false, 'not confirmed: stock confirm too small without options backing')], { direction: 'up' });
-		expect(itemLine(held)).toBe('Stopped at decision: stock confirm too small without options backing · before the open: nothing can be traded, by any rule.');
+		expect(itemLine(held)).toBe('No signal: a small move, and options did not back it. Before the open: nothing can be traded.');
 	});
 	it('gives the looser rule\'s answer when one looked at it', async () => {
 		const { itemLine } = await import('./listen');
 		const steps = [st('filter', true), st('verdict', true), st('stock', false, 'no move'), st('decision', false, 'not confirmed: stock did not confirm')];
 		const at = { heard_at: '2026-12-28T15:15:00+00:00' }; // 10:15 New York
 		expect(itemLine(item([...steps, st('trial', null, 'no trial trade: the stock did not confirm in 30 min either', { label: 'window', booked: 0 })], at))).toBe(
-			'Stopped at stock: no move · looser rule (longer window): no trade — the stock did not confirm in 30 min either.'
+			'No move. Looser rule: still no price follow-through after 30 minutes.'
 		);
-		expect(itemLine(item([...steps, st('trial', true, 'trial trade', { label: 'window', booked: 1, entry: 2.5 })], at))).toBe('Stopped at stock: no move · trial trade taken (longer window).');
-		expect(itemLine(item(steps, at))).toBe('Stopped at stock: no move · no looser rule applied to it.');
-		expect(itemLine(item(steps, { heard_at: '2026-12-28T21:05:00+00:00' }))).toMatch(/after the close/);
+		// the owner's DDOG row: "the stock passed at 60 s, then the stock faded before the live check ended"
+		expect(itemLine(item([...steps, st('trial', null, 'no trial trade: the stock passed at 60 s, then the stock faded before the live check ended', { label: 'options', booked: 0 })], at))).toBe(
+			'No move. Looser rule: price followed after 1 minute, then faded before the check ended.'
+		);
+		expect(itemLine(item([...steps, st('trial', true, 'trial trade', { label: 'window', booked: 1, entry: 2.5 })], at))).toBe('No move. Looser rule: trial trade taken — a test, not a signal.');
+		expect(itemLine(item(steps, at))).toBe('No move. No looser rule applied.');
+		expect(itemLine(item(steps, { heard_at: '2026-12-28T21:05:00+00:00' }))).toMatch(/After the close/);
 		// heard at 09:28, its check ended at 09:33: the market was open by then
 		const late = steps.map((s) => (s.name === 'decision' ? { ...s, at: '2026-12-28T14:33:00+00:00' } : s));
-		expect(itemLine(item(late, { heard_at: '2026-12-28T14:28:00+00:00' }))).toBe('Stopped at stock: no move · no looser rule applied to it.');
-		expect(itemLine(item(steps, { heard_at: '2026-12-28T14:28:00+00:00' }))).toMatch(/before the open/);
+		expect(itemLine(item(late, { heard_at: '2026-12-28T14:28:00+00:00' }))).toBe('No move. No looser rule applied.');
+		expect(itemLine(item(steps, { heard_at: '2026-12-28T14:28:00+00:00' }))).toMatch(/Before the open/);
 	});
 	it('has no trade clause for an item with no direction, and no line for a signal or one still checking', async () => {
 		const { itemLine } = await import('./listen');
 		const weak = item([st('filter', true), st('verdict', false, 'no clear direction.')], { outcome: 'weak', direction: 'none' });
-		expect(itemLine(weak)).toBe('Stopped at verdict: no clear direction.');
+		expect(itemLine(weak)).toBe('Not clearly good or bad news.');
 		expect(itemLine(item([st('filter', true), st('stock', false, 'x')], { outcome: 'pending' }))).toBe('');
 		expect(itemLine(item([st('filter', true), st('decision', true)], { outcome: 'would_trade' }))).toBe('');
 		expect(itemLine(item([st('filter', true)], { outcome: 'routed' }))).toBe('');
+	});
+});
+
+describe('one short plain sentence per step', () => {
+	const st = (name: string, ok: boolean | null, reason = '', data: Record<string, unknown> = {}) => ({ name, ok, reason, data });
+	it('turns every reason the engine has given into a few plain words', async () => {
+		const { plainStep } = await import('./listen');
+		const cases: [string, boolean | null, string, string][] = [
+			['filter', true, 'fresh: 3.2 min old', 'Heard in time, 3 minutes after it came out.'],
+			['filter', false, 'too short (3 chars)', 'Too short to mean anything.'],
+			['filter', false, 'repeat of an earlier item today', 'Same story as an earlier one today.'],
+			['filter', false, "move already explained by today's story: Oil jumps", "Today's news already explains this move."],
+			['filter', false, 'stale: 22.0 min old > 15', 'Old news — it reached us too late.'],
+			['filter', false, 'reply to a non-global account (@x)', 'A reply to someone else — not news.'],
+			['verdict', true, 'down, sentiment -0.80, materiality 0.70', 'Read as bad news that matters.'],
+			['verdict', true, 'up, sentiment +0.80, materiality 0.70', 'Read as good news that matters.'],
+			['verdict', false, 'not relevant; not new; no clear direction; sentiment +0.00 weaker than ±0.6', 'Not about this company.'],
+			['verdict', false, 'not new; sentiment +0.20 weaker than ±0.6', 'Already known — not new.'],
+			['verdict', false, 'no clear direction; sentiment +0.00 weaker than ±0.6; materiality 0.30 < 0.6', 'Not clearly good or bad news.'],
+			['verdict', false, 'materiality 0.30 < 0.6', 'Too minor to move the stock.'],
+			['verdict', false, 'no reason found (searched 30 min back)', 'No news found behind the move.'],
+			['verdict', null, 'not searched: the move did not qualify', 'Not searched: the price move was too small.'],
+			['verdict', false, 'not searched: after the last time a trade can open today', 'Too late in the day to trade — not searched.'],
+			['judge', false, 'free tier error: timeout', 'The AI read failed.'],
+			['stock', true, 'volume 7.2×, move +0.61%', 'Price rose 0.61% on 7.2× the usual volume.'],
+			['stock', true, 'volume 3.0×, move -0.80%', 'Price fell 0.8% on 3× the usual volume.'],
+			['stock', false, 'move -0.31% not ≥ 0.4% down (window 300 s)', 'Price fell 0.31%; needed 0.4% within 5 minutes.'],
+			['stock', false, 'move +0.24% not ≥ 0.4% up (window 300 s)', 'Price rose 0.24%; needed 0.4% within 5 minutes.'],
+			// it went the other way: that must not read as if it should have passed
+			['stock', false, 'move +0.92% not ≥ 0.4% down (window 300 s)', 'Price rose 0.92%; it needed to fall 0.4%.'],
+			['stock', false, 'move -0.50% not ≥ 0.4% up', 'Price fell 0.5%; it needed to rise 0.4%.'],
+			['stock', false, 'move +0.00% not ≥ 0.4% up (window 300 s)', 'Price did not move; it needed to rise 0.4%.'],
+			// no data and broken checks are faults, never a market result
+			['stock', false, 'no bars since the item', 'No price data to check.'],
+			['stock', false, 'not enough bars before the item', 'No price data to check.'],
+			['stock', false, 'prices could not be re-read', 'No price data to check.'],
+			['stock', false, 'ReadTimeout: x', 'This check failed: ReadTimeout.'],
+			['stock', true, 'move +0.92% (volume not judged: no regular baseline)', 'Price rose 0.92%; volume could not be judged.'],
+			['options', false, 'ReadTimeout: x', 'This check failed: ReadTimeout.'],
+			['options', false, 'options contradict: puts mid +12%', 'Options traders bet against the move.'],
+			['options', null, 'neutral: no matching calls strikes in both snapshots', 'No options data to compare.'],
+			['options', null, 'neutral: expiration changed (2026-12-28 → 2026-12-29)', 'No options data to compare.'],
+			['options', null, 'no option baseline before the item — taken now (neutral)', 'No earlier options reading to compare with.'],
+			['paper', false, 'booking failed (ReadTimeout)', 'This check failed: the trade could not be booked.'],
+			['test', false, 'booking failed (ReadTimeout)', 'This check failed: the trade could not be booked.'],
+			['judge', false, 'bad llm output', 'The AI read failed.'],
+			['verdict', false, 'HTTPStatusError: 503', 'This check failed: HTTPStatusError.'],
+			// a headline that says "error" or "timeout" is not a failed read
+			['verdict', true, 'reason: Export control error forces recall', 'News was found behind the move.'],
+			['judge', null, 'm=0.30 Fed official speaks on timeout', 'M=0.30 Fed official speaks on timeout.'],
+			['decision', true, 'same move as an earlier would-trade (Nvidia export curbs) — not counted again', 'Same move as an earlier signal; not counted again.'],
+			['stock', false, 'volume 1.2× < 2×; move -0.31% not ≥ 0.4% down (window 300 s)', 'Not enough trading volume behind the move.'],
+			['options', null, 'options market closed — options open 09:33 ET', 'The options market was closed.'],
+			['options', null, 'not read yet (stock not confirmed)', 'Not checked: the stock did not follow.'],
+			['options', null, 'neutral: calls mid +2% < 5%', 'Options traders did not pick a side.'],
+			['options', true, 'calls mid +12%, volume 900 vs 300', 'Options traders backed the move.'],
+			['decision', false, 'not confirmed: stock did not confirm', 'No signal: the price did not follow through.'],
+			['decision', false, 'not confirmed: stock confirm too small without options backing', 'No signal: a small move, and options did not back it.'],
+			['decision', false, 'not confirmed: no public reason found for the move', 'No signal: no news behind the move.'],
+			['decision', false, 'session ended — not confirmed inside the listening window', 'No signal: the trading day ended first.'],
+			
+			['trial', null, 'no trial trade: the stock passed at 60 s, then the stock faded before the live check ended', 'Price followed after 1 minute, then faded before the check ended.'],
+			['trial', null, 'no trial trade: the stock passed at 1 s, then the stock faded before the live check ended', 'Price followed after 1 second, then faded before the check ended.'],
+			['trial', null, 'no trial trade: the stock did not confirm in 30 min either', 'Still no price follow-through after 30 minutes.'],
+			['trial', null, 'no trial trade: no reason found', 'No news found behind the move.'],
+			['trial', null, "no trial trade: the stock confirmed late, too small without the options' backing", 'Followed late, but too small without options support.'],
+			['trial', false, 'no trial trade: market closed', 'The market was closed.']
+		];
+		for (const [name, ok, reason, want] of cases) {
+			const got = plainStep(name, st(name, ok, reason));
+			if (reason.startsWith('m=')) {
+				expect(got, reason).toBe(want); // shown as it is: no sentence of ours
+				continue;
+			}
+			expect(got, reason).toBe(want);
+			expect(got.split(/\s+/).length, got).toBeLessThanOrEqual(11);
+		}
+	});
+	it('shows a reason it does not know as it is, and says when a step was not reached', async () => {
+		const { plainStep, stepTitle } = await import('./listen');
+		expect(plainStep('decision', st('decision', false, 'some new reason'))).toBe('Some new reason.');
+		expect(plainStep('trial', st('trial', null, 'no trial trade: something else'))).toBe('Something else.');
+		expect(plainStep('options', undefined)).toBe('Not reached.');
+		expect(stepTitle('stock', st('stock', false, 'move -0.31% not ≥ 0.4% down (window 300 s)'), 'fail')).toBe('Stock: Price fell 0.31%; needed 0.4% within 5 minutes.');
+		// with no matching reason there is no sentence of ours: a pass or a failure is never invented
+		expect(plainStep('stock', st('stock', false, 'something new'))).toBe('Something new.');
+		expect(plainStep('options', st('options', false, 'something new'))).toBe('Something new.');
+		expect(plainStep('options', st('options', true, ''))).toBe('Passed.');
+		expect(plainStep('paper', st('paper', false, 'no users watching'))).toBe('No users watching.');
+		expect(plainStep('decision', st('decision', true, 'would trade: strong', { tier: 'strong' }))).toBe('Signal: the market confirmed the news.');
+		expect(stepTitle('options', undefined, 'skip')).toBe('Options: not reached.');
+		expect(stepTitle('verdict', undefined, 'wait')).toBe('Verdict: checking now.');
 	});
 });

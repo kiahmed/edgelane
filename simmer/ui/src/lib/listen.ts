@@ -284,14 +284,11 @@ export function itemTrial(item: Pick<FlowItem, 'steps'>): { booked: boolean; lab
 	const entry = typeof d.entry === 'number' ? d.entry : null;
 	const age = typeof d.headline_age_min === 'number' ? ` · headline ${Math.round(d.headline_age_min)} min earlier` : '';
 	const late = typeof d.pass_s === 'number' && name === 'window' ? ` · ${Math.round(d.pass_s / 60)} min after heard` : '';
-	const reason = (st.reason ?? '').replace(/^no trial trade: /, '');
 	return {
 		booked,
 		label,
-		text: booked
-			? `trial (${label})${entry !== null ? ` @ $${entry.toFixed(2)}` : ''}${age}${late}`
-			: `trial (${label}): no trade — ${reason || 'not booked'}${age}`,
-		help: `${TRIAL_HELP[name] ?? ''} — test ledger only: not a signal, in no user's paper account`
+		text: booked ? `trial (${label})${entry !== null ? ` @ $${entry.toFixed(2)}` : ''}${age}${late}` : `trial (${label}): no trade`,
+		help: `${plainStep('trial', st)} Looser rule tried: ${label}. A test only, not a signal.`
 	};
 }
 
@@ -534,12 +531,128 @@ const TONE_WORDS: Record<StepTone, string> = {
 	skip: 'not reached'
 };
 
-/** A step box's tooltip: "<Step>: <what it checks> — <state> — <reason>". */
+/** "60 s" → "1 minute", "45 s" → "45 seconds", "300 s" → "5 minutes". */
+function span(seconds: number): string {
+	const n = Math.max(0, Math.round(seconds));
+	if (n < 60) return `${n} second${n === 1 ? '' : 's'}`;
+	const m = Math.round(n / 60);
+	return `${m} minute${m === 1 ? '' : 's'}`;
+}
+
+const num = (re: RegExp, text: string): number | null => {
+	const m = re.exec(text);
+	return m ? Math.abs(Number(m[1])) : null;
+};
+
+/**
+ * What happened at a step, in one short plain sentence (owner, 2026-12-28: "so a dummy can
+ * understand, not more than 8 to 10 words"). The engine's own reason, with its numbers,
+ * stays one click away (click the step). A reason this does not know is shown as it is.
+ */
+export function plainStep(name: string, step: FlowStep | undefined): string {
+	if (!step) return 'Not reached.';
+	const r = (step.reason ?? '').trim();
+	const low = r.toLowerCase();
+	const d = (step.data ?? {}) as Record<string, unknown>;
+	const raw = (): string => {
+		const t = r.replace(/^no trial trade: /, '').replace(/^not confirmed: /, '');
+		return t ? `${t[0].toUpperCase()}${t.slice(1)}${/[.!?]$/.test(t) ? '' : '.'}` : step.ok ? 'Passed.' : step.ok === false ? 'Stopped here.' : 'Did not count either way.';
+	};
+	// A check that broke is a fault, never a market result (owner: what is not working
+	// shows as a fault). By its shape, at the START of the reason only: a headline may
+	// say "error" or "timeout" too.
+	const broke = /^(\w*(?:Error|Timeout|Exception))\b/.exec(r);
+	if (broke) return `This check failed: ${broke[1]}.`;
+	if (/^booking failed/.test(low)) return 'This check failed: the trade could not be booked.';
+	const read = (): string => {
+		// the AI read (judge / verdict)
+		if (low.startsWith('reason:')) return 'News was found behind the move.';
+		if (low.startsWith('m=')) return '';
+		if (/^(?:\w+ ){0,3}error\b|^bad llm output|^unreadable|^no answer/.test(low)) return 'The AI read failed.';
+		if (low.startsWith('no reason found')) return 'No news found behind the move.';
+		if (low.includes('after the last time a trade can open')) return 'Too late in the day to trade — not searched.';
+		if (low.includes('did not qualify')) return 'Not searched: the price move was too small.';
+		if (low.includes('checked first')) return 'The price move is checked first.';
+		if (step.ok === true) return low.startsWith('down,') ? 'Read as bad news that matters.' : low.startsWith('up,') ? 'Read as good news that matters.' : '';
+		if (low.includes('not relevant')) return 'Not about this company.';
+		if (low.includes('not new')) return 'Already known — not new.';
+		if (low.includes('no clear direction') || low.includes('sentiment')) return 'Not clearly good or bad news.';
+		if (low.includes('materiality')) return 'Too minor to move the stock.';
+		return '';
+	};
+	let out = '';
+	if (name === 'filter') {
+		const age = num(/^fresh: ([\d.]+) min/, low);
+		if (step.ok && age !== null) out = `Heard in time, ${span(age * 60)} after it came out.`;
+		else if (low.startsWith('too short')) out = 'Too short to mean anything.';
+		else if (low.startsWith('move already explained')) out = "Today's news already explains this move.";
+		else if (low.startsWith('repeat')) out = 'Same story as an earlier one today.';
+		else if (low.startsWith('reply to')) out = 'A reply to someone else — not news.';
+		else if (low.startsWith('stale')) out = 'Old news — it reached us too late.';
+		else if (low.startsWith('empty')) out = 'Nothing to read.';
+	} else if (name === 'judge' || name === 'verdict') {
+		out = read();
+	} else if (name === 'stock') {
+		const mv = /move ([-+]?[\d.]+)%/.exec(low);
+		const move = mv ? Number(mv[1]) : null;
+		const need = /not ≥ ([\d.]+)% (up|down)/.exec(low);
+		const win = num(/window (\d+) s/, low);
+		const vol = num(/volume ([\d.]+)×/, low);
+		const went = (x: number) => (x > 0 ? `rose ${x}%` : x < 0 ? `fell ${-x}%` : 'did not move');
+		if (/no bars since|not enough bars|could not be re-read/.test(low)) out = 'No price data to check.';
+		else if (step.ok === true && move !== null && low.includes('volume not judged')) out = `Price ${went(move)}; volume could not be judged.`;
+		else if (step.ok === true && move !== null && vol !== null) out = `Price ${went(move)} on ${vol}× the usual volume.`;
+		else if (step.ok === false && /volume [\d.]+× </.test(low)) out = 'Not enough trading volume behind the move.';
+		else if (step.ok === false && move !== null && need) {
+			const want = need[2] === 'up' ? 1 : -1;
+			if (move * want > 0) out = `Price ${went(move)}; needed ${need[1]}%${win ? ` within ${span(win)}` : ''}.`;
+			else out = `Price ${went(move)}; it needed to ${want > 0 ? 'rise' : 'fall'} ${need[1]}%.`;
+		}
+	} else if (name === 'options') {
+		if (low.startsWith('options market closed')) out = 'The options market was closed.';
+		else if (low.startsWith('not read yet')) out = 'Not checked: the stock did not follow.';
+		else if (/no matching|expiration changed|no option snapshot/.test(low)) out = 'No options data to compare.';
+		else if (low.startsWith('no option baseline')) out = 'No earlier options reading to compare with.';
+		else if (low.startsWith('options contradict')) out = 'Options traders bet against the move.';
+		else if (low.startsWith('neutral')) out = 'Options traders did not pick a side.';
+		else if (step.ok === true && /^(calls|puts) mid/.test(low)) out = 'Options traders backed the move.';
+	} else if (name === 'decision') {
+		if (low.startsWith('same move as an earlier')) out = 'Same move as an earlier signal; not counted again.';
+		else if (low.includes('too small without options')) out = 'No signal: a small move, and options did not back it.';
+		else if (low.includes('stock did not confirm')) out = 'No signal: the price did not follow through.';
+		else if (low.includes('no public reason')) out = 'No signal: no news behind the move.';
+		else if (low.startsWith('session ended')) out = 'No signal: the trading day ended first.';
+		else if (low.includes('options contradict')) out = 'No signal: options traders bet against it.';
+		else if (step.ok === true && d.tier) out = 'Signal: the market confirmed the news.';
+	} else if (name === 'paper') {
+		if (Number(d.booked) > 0) out = 'A paper trade was opened.';
+	} else if (name === 'test') {
+		if (step.ok === true && low.startsWith('test trade booked')) out = 'Test trade taken — not a real signal.';
+	} else if (name === 'trial') {
+		const at = num(/passed at (\d+) s/, low);
+		const mins = num(/in (\d+) min either/, low);
+		if (Number(d.booked) > 0) out = 'Trial trade taken — a test, not a signal.';
+		else if (at !== null && low.includes('options turned')) out = `Price followed after ${span(at)}, then options turned against it.`;
+		else if (at !== null && low.includes('faded')) out = `Price followed after ${span(at)}, then faded before the check ended.`;
+		else if (mins !== null) out = `Still no price follow-through after ${mins} minutes.`;
+		else if (low.includes('confirmed late')) out = 'Followed late, but too small without options support.';
+		else if (low.includes('no reason found')) out = 'No news found behind the move.';
+		else if (low.includes('did not qualify')) out = 'The price move was too small.';
+		else if (low.includes('too small without')) out = 'Move too small without options support.';
+		else if (low.includes('market closed')) out = 'The market was closed.';
+		else if (low.includes('searches are used')) out = "Today's trial news searches are used up.";
+		else if (low.includes('already made a signal')) out = 'The headline already made its own signal.';
+		else if (low.includes('options contradict')) out = 'Options traders bet against the move.';
+		else if (low.includes('points another way')) out = 'The news found points the other way.';
+	}
+	return out || raw();
+}
+
+/** A step box's tooltip: "<Step>: <one short sentence>" (click the step for the full reason). */
 export function stepTitle(name: string, step: FlowStep | undefined, tone: StepTone): string {
-	const what = STEP_HELP[name as StepName] ?? '';
-	const head = `${name[0]?.toUpperCase() ?? ''}${name.slice(1)}: ${what}`;
-	const reason = step?.reason?.trim();
-	return [head, TONE_WORDS[tone], reason].filter(Boolean).join(' — ');
+	const head = `${name[0]?.toUpperCase() ?? ''}${name.slice(1)}`;
+	if (tone === 'wait') return `${head}: checking now.`;
+	return `${head}: ${tone === 'skip' ? 'not reached.' : plainStep(name, step)}`;
 }
 
 /** Steps in display order, with gaps for steps the item never reached. On a pending item
@@ -1056,17 +1169,17 @@ export function itemLine(it: Pick<FlowItem, 'steps' | 'outcome' | 'heard_at' | '
 		.map((n) => steps.find((s) => s.name === n))
 		.find((s) => s && s.ok === false);
 	if (!stop) return '';
-	const why = (stop.reason ?? '').replace(/^not confirmed: /, '').replace(/\.$/, '');
-	const first = `Stopped at ${stop.name}${why ? `: ${why}` : ''}`;
-	if (it.direction !== 'up' && it.direction !== 'down') return `${first}.`;
+	const first = plainStep(stop.name, stop);
+	if (it.direction !== 'up' && it.direction !== 'down') return first;
 	const trial = itemTrial(it);
 	// when its check ended, not when it was heard: one heard at 09:28 is checked past the open
 	const ended = [...steps].reverse().find((s) => s.at)?.at ?? it.heard_at;
 	const m = etMinutes(ended);
 	let then: string;
-	if (trial) then = trial.booked ? `trial trade taken (${trial.label})` : trial.text.replace(/^trial \(([^)]*)\): no trade — /, 'looser rule ($1): no trade — ');
-	else if (m !== null && m < 9 * 60 + 30) then = 'before the open: nothing can be traded, by any rule';
-	else if (m !== null && m >= 16 * 60) then = 'after the close: nothing can be traded, by any rule';
-	else then = 'no looser rule applied to it';
-	return `${first} · ${then}.`;
+	const ts = steps.find((s) => s.name === 'trial');
+	if (trial && ts) then = `Looser rule: ${plainStep('trial', ts).replace(/^./, (c) => c.toLowerCase())}`;
+	else if (m !== null && m < 9 * 60 + 30) then = 'Before the open: nothing can be traded.';
+	else if (m !== null && m >= 16 * 60) then = 'After the close: nothing can be traded.';
+	else then = 'No looser rule applied.';
+	return `${first} ${then}`;
 }
