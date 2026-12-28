@@ -32,6 +32,7 @@
 		OUTCOME_HELP,
 		outcomeKey,
 		tickerChipHelp,
+		storyMark,
 		TIER_HELP,
 		sourceHelp,
 		addedMessage,
@@ -371,6 +372,11 @@
 			{#each tickers as t (t)}
 				<button type="button" class="sub-tab" class:active={t === selected} onclick={() => pick(t)}
 					title={tickerChipHelp(t, overview?.tickers[t])}>
+					{#if storyMark(overview?.tickers[t]?.story)}
+						{@const sm = storyMark(overview?.tickers[t]?.story)}
+						<span class="mr-1 text-[0.65rem]" class:text-emerald-300={sm?.direction === 'up'} class:text-rose-300={sm?.direction === 'down'}
+							class:text-slate-300={sm?.direction === 'none'} class:opacity-50={sm?.spent}>{sm?.glyph}</span>
+					{/if}
 					{t}
 					{#if overview?.tickers[t]?.on_demand}<span class="ml-1 text-sky-300">◆</span>{/if}
 					{#if overview?.tickers[t]?.rq}<span class="ml-1 text-[0.6rem] text-slate-500">RQ</span>{/if}

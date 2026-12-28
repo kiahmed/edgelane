@@ -91,6 +91,7 @@ CLOSEOUT_RETRY_S = 60.0
 NUDGE_MIN_GAP_S = 3.0             # watchlist-changed refreshes started right away, at most
 HOURS_PREFETCH_MAX_S = 10.0       # the calendar read inside a supervisor step
 ROLL_OFF_MAX_S = 60.0             # the 90-day clean-up call
+BUDGET_MAIL_RETRY_S = 600.0       # a "budget used up" mail that did not go out: next try
 ARCHIVE_CLOSE_MAX_S = 300.0       # the closeout's last minute-data write, in all
 STATE_CLOSE_MAX_S = 60.0          # the closeout's last ticker-state write, all tries
 STATE_CLOSE_TRIES = 3             # a failed last write is tried again this often …
@@ -268,6 +269,8 @@ class Parts:
     trial_alerts: Any = None          # trial_alerts.TrialAlerts: the admin's dashboard alerts
     archive: Any = None               # minute_archive.MinuteArchive (0061): collect / flush
     state: Any = None                 # ticker_state.TickerState (0063): one row per ticker
+    #: (subject, detail) -> sent? — the operator's inbox (``_admin_notice``)
+    notify_admin: Optional[Callable[[str, str], Awaitable[bool]]] = None
     repos: Any = None                 # repo_watch.RepoWatch: ``run()`` round the clock while
                                       # the lease is held (REPOS_KEY) — record only
     x_parent: Any = None              # x_parent.ParentContext: ``enrich(item)`` (a thin
@@ -305,6 +308,8 @@ class ListenService:
         self.settings: ListenSettings = FAIL_CLOSED
         self.settings_source = "none"
         self.warnings: list[str] = []
+        self._budget_mailed: Optional[tuple] = None  # (day, cap) the "budget used up" mail went for
+        self._budget_tried_at: Optional[float] = None  # monotonic: the last try to send it
         self.held = False
         self.active = False                    # held AND enabled: parts running
         self.tickers: dict[str, str] = {}      # watched ticker → company
@@ -1479,6 +1484,58 @@ class ListenService:
         out["x"] = dict(xu) if isinstance(xu, Mapping) else None
         return out
 
+    def _budget_notice(self) -> None:
+        """The day's AI budget refuses reads → one email to the admin (owner,
+        2026-12-28: what stops working is told to the admin, not left as a label on a
+        page). The trigger is the refusal itself (``TieredLLM.budget_refusal``), not
+        "the cap is spent": headline reads stop at 90 % of it. Once per New York day
+        and cap; a mail that did not go out is tried again after
+        ``BUDGET_MAIL_RETRY_S``. Sent in its own task: a slow mail server never holds
+        the tick."""
+        llm, send = self.parts.llm, self.parts.notify_admin
+        fn = getattr(llm, "budget_refusal", None)
+        if fn is None or send is None:
+            return
+        try:
+            r = fn(self.clock())
+            if not r:
+                return
+            key = (r["day"], r["cap"])
+            t = self._mono()
+            if self._budget_mailed == key or (self._budget_tried_at is not None
+                                              and t - self._budget_tried_at < BUDGET_MAIL_RETRY_S):
+                return
+            if self._spawn_once("once:budget_mail", lambda: self._budget_mail(key, dict(r))):
+                self._budget_tried_at = t
+        except Exception as e:                                    # noqa: BLE001
+            self._err("budget_notice", e)
+
+    async def _budget_mail(self, key: tuple, r: Mapping) -> None:
+        spent, cap = float(r["spent"]), float(r["cap"])
+        if r.get("priority") == "breaking":
+            # a search costs far more than a final check, so one can be refused while
+            # a cheap check still fits: say what is known, not "every read" (review)
+            what = ("Headline reads and news searches are refused until midnight New "
+                    "York time: headlines heard meanwhile are not read and cannot "
+                    "become signals.")
+        else:
+            what = ("Headline reads are refused until midnight New York time: headlines "
+                    "heard meanwhile are not read and cannot become signals. The last "
+                    "10 % of the budget is kept for the final check of an item already "
+                    "under way.")
+        try:
+            sent = await self.parts.notify_admin(
+                "Simmer news: today's AI budget is used up",
+                f"The news listeners' AI budget refused a read at ${spent:.2f} of "
+                f"${cap:.2f} today.\n\n{what}\n"
+                "The budget resets by itself at midnight New York time.\n"
+                "To read again today, raise the daily AI limit (Listeners settings: "
+                "llm.daily_cap_usd).")
+            if sent:
+                self._budget_mailed = key
+        except Exception as e:                                    # noqa: BLE001
+            self._err("budget_mail", e)
+
     async def _desk_call(self, name: str) -> None:
         fn = getattr(self.parts.desk, name, None) if self.parts.desk is not None else None
         if fn is None:
@@ -1515,6 +1572,8 @@ class ListenService:
                     await self._desk_call("tick")
             self.window_open = self.in_window()
             await self._apply()
+            if self.held:
+                self._budget_notice()
             day = self._closeout_due(self.clock())
             if day is not None:
                 self._spawn_once("once:closeout", lambda d=day: self.closeout(d))
@@ -2077,6 +2136,23 @@ def _try(name: str, make: Callable[[], Any]) -> Any:
         return None
 
 
+def _admin_notice(app_settings: Any) -> Callable[[str, str], Awaitable[bool]]:
+    """The operator's inbox (SUPPORT_EMAIL), sent as Simmer. NOT through
+    ``emailer.notify_admin``: that helper lets one admin mail out per hour for the
+    whole process and the live-order alerts share it, so a routine mail of ours could
+    hold one of those back (review 2026-12-28). The caller keeps its own limit."""
+    async def send(subject: str, detail: str) -> bool:
+        from html import escape
+        from app import emailer
+        to = str(getattr(app_settings, "support_email", "") or "")
+        if not to:
+            return False
+        return bool(await emailer.send_email(
+            to, f"[admin] {subject}", f"<pre>{escape(detail)}</pre>",
+            from_email=str(getattr(app_settings, "simmer_alert_from_email", "") or "") or None))
+    return send
+
+
 def build_alpaca(app_settings: Any) -> Any:
     from app.path_a.listen.listeners.alpaca_news import AlpacaNewsListener
     return AlpacaNewsListener(app_settings)
@@ -2520,7 +2596,7 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
                   hours=hours, grader=grader, trader=trader, test_trader=test_trader,
                   trial_traders=trial_traders, trial_alerts=trial_alerts,
                   x_parent=x_parent,
-                  archive=archive, state=state)
+                  archive=archive, state=state, notify_admin=_admin_notice(app_settings))
     select_many = getattr(supabase, "select_many", None)
 
     async def fetch_settings() -> Optional[list]:

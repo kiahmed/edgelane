@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -414,3 +414,127 @@ async def test_build_listen_assembles_every_real_part():
     a = p.make_analyst("NVDA", "Nvidia")
     assert type(a).__name__ == "TickerAnalyst" and a.company == "Nvidia"
     assert isinstance(p.summarize([]), dict)
+
+
+# ------------------------------------------ the AI budget is used up: one email ---
+class BudgetLLM:
+    """What the service asks of the AI client: today's first refused read, or None."""
+    def __init__(self, refused=True, cap=5.0, priority="normal"):
+        self.r = {"day": date(2026, 12, 22), "cap": cap, "priority": priority,
+                  "spent": 4.5, "count": 1} if refused else None
+
+    def budget_refusal(self, now=None):
+        return dict(self.r) if self.r else None
+
+    def health(self):
+        return {"state": "capped" if self.r else "up"}
+
+
+def mailer(answer=True):
+    sent, box = [], [answer]
+
+    async def notify(subject, detail):
+        sent.append((subject, detail))
+        return box[0]
+    return notify, sent, box
+
+
+async def test_a_refused_read_mails_the_admin_once_a_day():
+    notify, sent, _ = mailer()
+    llm = BudgetLLM(refused=False)
+    s, state, _ = make(llm=llm, notify_admin=notify)
+    await s.step(); await tick()
+    assert sent == []                                   # nothing refused: nothing
+    llm.r = BudgetLLM().r
+    for _ in range(3):
+        await s.step(); await tick()
+    assert len(sent) == 1                               # once, not on every tick
+    subject, body = sent[0]
+    assert subject == "Simmer news: today's AI budget is used up"
+    assert "$4.50 of $5.00" in body and "midnight New York time" in body
+    assert "last 10 %" in body                          # reads stop at 90 %: said so
+    # the owner raises the limit and it is used up again the same day → told again
+    llm.r = {**llm.r, "cap": 8.0, "spent": 7.2}
+    state.t = 10_000.0
+    await s.step(); await tick()
+    assert len(sent) == 2 and "$7.20 of $8.00" in sent[1][1]
+    # the next day
+    llm.r = {**llm.r, "day": date(2026, 12, 23)}
+    state.t = 20_000.0
+    await s.step(); await tick()
+    assert len(sent) == 3
+
+
+async def test_the_whole_budget_gone_says_every_read_is_refused():
+    notify, sent, _ = mailer()
+    s, _, _ = make(llm=BudgetLLM(priority="breaking"), notify_admin=notify)
+    await s.step(); await tick()
+    assert "Headline reads and news searches are refused" in sent[0][1]
+    assert "last 10 %" not in sent[0][1] and "Every" not in sent[0][1]
+
+
+async def test_a_budget_mail_that_did_not_go_out_waits_then_tries_again():
+    notify, sent, box = mailer(answer=False)
+    s, state, _ = make(llm=BudgetLLM(), notify_admin=notify)
+    for _ in range(4):
+        await s.step(); await tick()
+    assert len(sent) == 1                               # not every tick: it waits
+    state.t = svc_mod.BUDGET_MAIL_RETRY_S + 1
+    await s.step(); await tick()
+    assert len(sent) == 2
+    box[0] = True
+    state.t = 2 * svc_mod.BUDGET_MAIL_RETRY_S + 2
+    await s.step(); await tick()
+    state.t = 4 * svc_mod.BUDGET_MAIL_RETRY_S
+    await s.step(); await tick()
+    assert len(sent) == 3                               # it went out: no more
+
+
+async def test_the_budget_mail_never_holds_or_breaks_a_tick():
+    notify, sent, _ = mailer()
+    s, _, _ = make(held=False, llm=BudgetLLM(), notify_admin=notify)
+    await s.step(); await tick()
+    assert sent == []                                   # another engine owns the listeners
+
+    gate = asyncio.Event()
+
+    async def slow(subject, detail):
+        await gate.wait()                               # a mail server that hangs
+        return True
+
+    s2, _, _ = make(llm=BudgetLLM(), notify_admin=slow)
+    await asyncio.wait_for(s2.step(), 1.0)              # the tick does not wait for it
+    await asyncio.wait_for(s2.step(), 1.0)
+    gate.set(); await tick()
+
+    async def boom(subject, detail):
+        raise RuntimeError("smtp down")
+
+    s3, _, _ = make(llm=BudgetLLM(), notify_admin=boom)
+    await s3.step(); await tick()                       # contained
+    s4, _, _ = make(llm=BudgetLLM())                    # no mail hook wired: nothing
+    await s4.step()
+    s5, _, _ = make(llm=SimpleNamespace(health=lambda: {}), notify_admin=notify)
+    await s5.step()                                     # an AI client without the fact
+
+
+async def test_the_admin_mail_goes_to_the_support_inbox_and_not_through_the_shared_limit(monkeypatch):
+    from app import emailer
+    got = []
+
+    async def send_email(to, subject, html, **kw):
+        got.append((to, subject, html, kw))
+        return True
+
+    async def never(*a, **kw):
+        raise AssertionError("the shared hourly admin limiter must not be used")
+
+    monkeypatch.setattr(emailer, "send_email", send_email)
+    monkeypatch.setattr(emailer, "notify_admin", never)
+    send = svc_mod._admin_notice(SimpleNamespace(support_email="ops@example.com",
+                                                     simmer_alert_from_email="alerts@example.com"))
+    assert await send("Subject", "a <b> & c") is True
+    assert got == [("ops@example.com", "[admin] Subject", "<pre>a &lt;b&gt; &amp; c</pre>",
+                    {"from_email": "alerts@example.com"})]
+    none = svc_mod._admin_notice(SimpleNamespace(support_email=""))
+    assert await none("Subject", "x") is False and len(got) == 1

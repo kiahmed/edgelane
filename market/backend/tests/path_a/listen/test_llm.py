@@ -214,6 +214,80 @@ async def test_verdict_paid_tier_and_cost_settled():
     assert "max_price" in post.bodies[0]["provider"]
 
 
+async def test_free_busy_and_a_used_up_budget_says_the_budget():
+    # owner, 2026-12-28: a used-up budget is never shown as "the free AI was busy"
+    llm, post, _ = make([(429, "r"), (429, "r")], s=settings(daily_cap_usd=0.01))
+    llm.ledger.add(0.01, NOW)                                       # today's budget is gone
+    v, step = await llm.judge("RKLB", "Rocket Lab", item(), [], NOW)
+    assert v is None and step.ok is False and step.reason == "cost cap"
+
+
+async def test_a_refused_headline_read_is_remembered_before_the_cap_is_spent():
+    # review 2026-12-28: headline reads stop at 90 % of the cap, and spend then settles
+    # under it — "spent >= cap" never comes, so the refusal itself is the fact
+    llm, post, _ = make([(429, "r"), (429, "r")], s=settings(daily_cap_usd=5.0))
+    assert llm.budget_refusal(NOW) is None and llm.state()[0] != "capped"
+    llm.ledger.add(4.5, NOW)                                        # 90 % of today's budget
+    v, step = await llm.judge("RKLB", "Rocket Lab", item(), [], NOW)
+    assert v is None and step.reason == "cost cap"
+    r = llm.budget_refusal(NOW)
+    assert r and (r["priority"], r["spent"], r["cap"], r["count"]) == ("normal", 4.5, 5.0, 1)
+    assert llm.ledger.spent(NOW) < 5.0                              # the cap is NOT spent
+    state, detail = llm.state()
+    assert state == "capped" and "headline reads" in detail and "$4.50 / $5.00" in detail
+    # a second refusal is counted, the first one's figures are kept
+    await llm.judge("RKLB", "Rocket Lab", item(), [], NOW)
+    assert llm.budget_refusal(NOW)["count"] == 2 and llm.budget_refusal(NOW)["spent"] == 4.5
+    # the next day it is gone
+    assert llm.budget_refusal(NOW + timedelta(days=1)) is None
+
+
+async def test_a_read_refused_only_by_calls_in_flight_is_not_a_used_up_budget():
+    # review 2026-12-28: $4.30 spent, four searches in flight holding $0.06 each → a
+    # headline read is refused NOW, but they settle at $0.01 and the next read is
+    # allowed. Nothing is "refused until midnight": no record, no capped pill.
+    llm, post, _ = make([(429, "r"), (429, "r"), (429, "r"), (429, "r"), (429, "r"), (429, "r")],
+                        s=settings(daily_cap_usd=5.0))
+    llm.ledger.add(4.30, NOW)
+    tokens = [llm.ledger.reserve("breaking", NOW, 0.06) for _ in range(4)]
+    assert all(tokens) and llm.ledger.spent(NOW) == pytest.approx(4.54)
+    v, step = await llm.judge("RKLB", "Rocket Lab", item(), [], NOW)
+    assert v is None and step.reason == "cost cap"                  # refused right now
+    assert llm.budget_refusal(NOW) is None and llm.state()[0] != "capped"
+    for t in tokens:
+        llm.ledger.settle(t, 0.01, NOW)
+    assert llm.ledger.spent(NOW) == pytest.approx(4.34) and llm.ledger.held(NOW) == 0.0
+    assert llm.ledger.allows("normal", NOW, 0.01)                   # reads go on
+    # the same refusal on settled spend IS the budget
+    llm.ledger.add(0.16, NOW)                                       # $4.50 = 90 %
+    await llm.judge("RKLB", "Rocket Lab", item(), [], NOW)
+    r = llm.budget_refusal(NOW)
+    assert r and r["spent"] == pytest.approx(4.5) and llm.state()[0] == "capped"
+
+
+async def test_a_refusal_is_forgotten_when_the_limit_is_changed_and_low_work_is_not_noted():
+    cap = [5.0]
+
+    class S:
+        def __call__(self):
+            return settings(daily_cap_usd=cap[0])
+    llm = L.TieredLLM(settings=S(), openrouter_key="k", gemini=None, post=FakePost([]),
+                      record=None, fetch_time=None, clock=lambda: NOW, monotonic=lambda: 0.0)
+    llm.ledger.set_cap(5.0)
+    llm.ledger.add(5.0, NOW)                            # the whole budget, settled
+    llm._note_refusal("low", NOW)                       # background work: refused at 70 % by design
+    assert llm.budget_refusal(NOW) is None
+    llm._note_refusal("normal", NOW)
+    assert llm.budget_refusal(NOW)["priority"] == "normal"
+    llm._note_refusal("breaking", NOW)                  # the whole budget is gone
+    assert llm.budget_refusal(NOW)["priority"] == "breaking"
+    cap[0] = 8.0                                        # the owner raises the limit
+    assert llm.budget_refusal(NOW) is None
+    cap[0] = 0.0                                        # paid tier off by setting: never noted
+    llm._note_refusal("normal", NOW)
+    assert llm.budget_refusal(NOW) is None
+
+
 async def test_cost_cap_refuses_paid():
     llm, post, _ = make([], s=settings(daily_cap_usd=0.0))
     v, step = await llm.verdict("RKLB", "Rocket Lab", item(), [], [], NOW)

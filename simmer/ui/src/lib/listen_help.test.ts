@@ -82,6 +82,10 @@ describe('outcome, tier, chip and source tooltips', () => {
 		expect(tickerChipHelp('XOM', { on_demand: true, counts: {} })).toContain('market desk for today');
 		expect(tickerChipHelp('KLAC', { rq: true, counts: { would_trade: 1 } })).toContain('overnight (RQ)');
 		expect(tickerChipHelp('NVDA', { company: 'NVIDIA', counts: {} })).toBe('NVDA — NVIDIA · on a watchlist');
+		// a story today is named first, so the row of tickers can be read without opening each
+		expect(
+			tickerChipHelp('MU', { company: 'Micron', counts: {}, story: [{ gist: 'Export curbs', direction: 'down', live: true }] })
+		).toBe('MU — Micron · ▼ story today: 1 line, latest down · on a watchlist');
 		expect(sourceHelp({ platform: 'x', origin: 'manual', enabled: true })).toContain('added by hand');
 		expect(sourceHelp({ platform: 'x', origin: 'auto', enabled: false })).toContain('off — not listened to');
 	});
@@ -192,5 +196,36 @@ describe('coverage labels: is a listed source actually read?', () => {
 		expect(addedMessage('StockTwits is not read by any listener.')).toBe('Added, but it is NOT read: StockTwits is not read by any listener.');
 		expect(addedMessage(null)).toBe('Added — listeners pick it up within a minute.');
 		expect(addedMessage()).toBe('Added — listeners pick it up within a minute.');
+	});
+});
+
+describe("a ticker's story mark", () => {
+	it('is there only when the ticker has a story today', async () => {
+		const { storyMark } = await import('./listen');
+		expect(storyMark(undefined)).toBeNull();
+		expect(storyMark([])).toBeNull();
+		expect(storyMark([{ gist: '  ' }])).toBeNull();
+	});
+	it("shows the latest live line's direction and how many lines there are", async () => {
+		const { storyMark } = await import('./listen');
+		const m = storyMark([
+			{ gist: 'Guidance raised', direction: 'up', live: true },
+			{ gist: 'Export curbs', direction: 'down', live: true }
+		]);
+		expect(m).toMatchObject({ glyph: '▼', direction: 'down', lines: 2, spent: false });
+		expect(m?.help).toBe('▼ story today: 2 lines, latest down');
+		expect(storyMark([{ gist: 'Guidance raised', direction: 'up' }])).toMatchObject({ glyph: '▲', lines: 1 });
+		expect(storyMark([{ gist: 'CEO interview', direction: 'none' }])?.help).toBe('■ story today: 1 line, latest no direction');
+	});
+	it('a spent line does not set the direction while a live one exists, and all-spent is faded', async () => {
+		const { storyMark } = await import('./listen');
+		const mixed = storyMark([
+			{ gist: 'Guidance raised', direction: 'up', live: true },
+			{ gist: 'Old rumour', direction: 'down', live: false }
+		]);
+		expect(mixed).toMatchObject({ glyph: '▲', spent: false, lines: 2 });
+		const spent = storyMark([{ gist: 'Old rumour', direction: 'down', live: false }]);
+		expect(spent).toMatchObject({ glyph: '▼', spent: true });
+		expect(spent?.help).toBe('▼ story today: 1 line, latest down (all spent)');
 	});
 });

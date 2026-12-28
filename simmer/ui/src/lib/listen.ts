@@ -746,12 +746,42 @@ export function outcomeKey(item: Pick<FlowItem, 'steps' | 'outcome'>): string {
 	return any ? 'session_ended' : 'unconfirmed';
 }
 
+/**
+ * The mark before a ticker's name when it has a story today (owner, 2026-12-28: see
+ * from the row of tickers which ones have a story, without opening each). The arrow is
+ * the latest line's direction; `spent` = every line is spent (shown faded). null = no
+ * story today.
+ */
+export function storyMark(
+	story: StoryLine[] | null | undefined
+): { glyph: string; direction: 'up' | 'down' | 'none'; lines: number; spent: boolean; help: string } | null {
+	const lines = (story ?? []).filter((l) => l && (l.gist ?? '').trim());
+	if (!lines.length) return null;
+	const live = lines.filter((l) => l.live !== false);
+	const last = (live.length ? live : lines)[(live.length ? live : lines).length - 1];
+	const direction = last.direction === 'up' || last.direction === 'down' ? last.direction : 'none';
+	const glyph = direction === 'up' ? '▲' : direction === 'down' ? '▼' : '■';
+	const n = `${lines.length} line${lines.length === 1 ? '' : 's'}`;
+	const way = direction === 'none' ? 'no direction' : direction;
+	return {
+		glyph,
+		direction,
+		lines: lines.length,
+		spent: !live.length,
+		help: `${glyph} story today: ${n}, latest ${way}${live.length ? '' : ' (all spent)'}`
+	};
+}
+
 /** A ticker chip's tooltip: where the ticker came from and its marks. */
 export function tickerChipHelp(
 	t: string,
-	s: (Partial<Pick<TickerSummary, 'on_demand' | 'rq' | 'company' | 'not_read'>> & { counts?: Record<string, number> }) | undefined
+	s:
+		| (Partial<Pick<TickerSummary, 'on_demand' | 'rq' | 'company' | 'not_read' | 'story'>> & { counts?: Record<string, number> })
+		| undefined
 ): string {
 	const parts = [s?.company && s.company !== t ? `${t} — ${s.company}` : t];
+	const mark = storyMark(s?.story);
+	if (mark) parts.push(mark.help);
 	if (s?.on_demand) parts.push('◆ added by the market desk for today only (not on a watchlist)');
 	else if (s?.rq) parts.push('on the overnight (RQ) board');
 	else parts.push('on a watchlist');

@@ -369,6 +369,9 @@ class TieredLLM:
         self._mono = monotonic
         self.ledger = research.CostLedger(research.CostPolicy(
             daily_cap_usd=self._cap(), reset_hour_et=0))
+        #: the first headline read / final check the day's budget refused (see
+        #: ``budget_refusal``): {"day", "cap", "priority", "spent", "count"}
+        self._budget_refusal: Optional[dict] = None
         self._free_busy_until = 0.0
         self._sem = asyncio.Semaphore(MAX_CONCURRENT)
         # a trial rule's searches go one at a time across ALL tickers: they never hold
@@ -438,6 +441,45 @@ class TieredLLM:
 
     def _cap(self) -> float:
         return float(self._s().llm.daily_cap_usd)
+
+    def _note_refusal(self, priority: str, now: datetime, est: float = 0.0) -> None:
+        """The day's budget just refused a call. Reads stop BEFORE the cap is spent —
+        a headline read ("normal") at 90 % of it, and any call whose estimate would
+        cross its line — so "spent >= cap" is not when the listeners go blind; this
+        is (review 2026-12-28). Background work ("low": account lists, the desk's
+        cheap route, trial searches) is refused from 70 % by design and is not noted.
+
+        Noted only when the refusal also stands on SETTLED spend: other calls in
+        flight hold their estimates (a grounded search about $0.20, four at once),
+        which are above what they will cost — a call refused only because of those is
+        allowed again a moment later, and "refused until midnight" would be untrue."""
+        cap = self._cap()
+        if cap <= 0 or priority == "low":
+            return                        # cap 0 = the paid tier is off by setting
+        settled = max(0.0, self.ledger.spent(now) - self.ledger.held(now))
+        line = self.ledger.policy.threshold(priority)
+        if settled < line - 1e-9 and settled + max(0.0, est) <= line + 1e-9:
+            return                        # only the reservations in flight refused it
+        day = self.ledger.day_key(now)
+        r = self._budget_refusal
+        if r is not None and r["day"] == day and r["cap"] == cap:
+            r["count"] += 1
+            if priority == "breaking":
+                r["priority"] = "breaking"
+            return
+        self._budget_refusal = {"day": day, "cap": cap, "priority": priority,
+                                "spent": round(settled, 4), "count": 1}
+
+    def budget_refusal(self, now: Optional[datetime] = None) -> Optional[dict]:
+        """Today's first refused headline read / final check, or None. Gone on a new
+        ledger day and when the cap setting is changed (a raised cap reads again)."""
+        r = self._budget_refusal
+        if r is None:
+            return None
+        now = now or self._clock()
+        if r["day"] != self.ledger.day_key(now) or r["cap"] != self._cap():
+            return None
+        return dict(r)
 
     def _count(self, now: datetime) -> None:
         d = to_et(now).date()
@@ -600,6 +642,7 @@ class TieredLLM:
                 return None, gate, 0.0
             token = self.ledger.reserve(priority, now, est)
             if token is None:
+                self._note_refusal(priority, now, est)
                 return None, "cost cap", 0.0
         t0 = self._mono()
         self._count(now)
@@ -719,6 +762,7 @@ class TieredLLM:
         est = self._gemini_extract_estimate(prompt, be)
         token = self.ledger.reserve(priority, now, est)
         if token is None:
+            self._note_refusal(priority, now, est)
             return None, "cost cap", 0.0, model
         t0 = self._mono()
         sent = t0
@@ -859,7 +903,9 @@ class TieredLLM:
                 return v, step
             r, err, cost = await self._or_raw("paid", system, user, ticker=ticker,
                                               stage="listen_judge_escalated", priority="normal")
-            if err == "cost cap":
+            if err == "cost cap" and self._cap() <= 0:
+                # the paid tier is switched off (cap 0): the free tier being busy is the
+                # whole reason. A used-up budget keeps its own reason (owner, 2026-12-28)
                 err = "free tier busy"
             return self._to_verdict("judge", r.text if r else None, r.model if r else "",
                                     "paid", err, cost, t0, {"escalated": True})
@@ -1096,6 +1142,7 @@ class TieredLLM:
             est = self._gemini_grounded_estimate()
             token = self.ledger.reserve(priority, now, est)
             if token is None:
+                self._note_refusal(priority, now, est)
                 return None, "cost cap", 0.0, []
             model = str(getattr(self.gemini, "model", "gemini"))
             t0 = self._mono()
@@ -1223,7 +1270,9 @@ class TieredLLM:
         fallback  the cheap read failed so the bigger model (or OpenRouter paid)
                   answered. Without it: free tier busy / out of quota so Gemini answers
                   desk / judge, or Gemini failed so OpenRouter paid answered the verdict
-        capped    today's listen spend reached the daily cap: billed calls refused
+        capped    today's listen spend reached the daily cap, or the budget already
+                  refused a headline read / final check today (they stop before the
+                  cap is spent — ``budget_refusal``): billed calls refused
         down      no backend configured, or nothing has answered today"""
         now = self._clock()
         spent, cap = self.ledger.spent(now), self._cap()
@@ -1231,6 +1280,12 @@ class TieredLLM:
             return "down", "no LLM key configured"
         if cap > 0 and spent >= cap - 1e-6:
             return "capped", f"daily cap reached (${spent:.2f} / ${cap:.2f}); free tier only"
+        r = self.budget_refusal(now)
+        if r is not None:
+            what = ("headline reads and news searches" if r["priority"] == "breaking"
+                    else "headline reads")
+            return "capped", (f"today's budget refuses {what} (first refused at "
+                              f"${r['spent']:.2f} / ${cap:.2f})")
         recent = 3600.0
         t = self._mono()
         refused = self._paid_refused_at is not None and t - self._paid_refused_at < recent

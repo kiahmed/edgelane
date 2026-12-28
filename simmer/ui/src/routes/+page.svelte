@@ -13,6 +13,7 @@
 	import { rqBoardNote } from '$lib/rqBoard';
 	import { readSnap, snapOgImage, snapHref } from '$lib/snap';
 	import { page } from '$app/state';
+	import { closeNote, getSession, type MarketSession } from '$lib/session';
 
 	let selected = $state<string | null>(null);
 
@@ -24,6 +25,27 @@
 		const rows = watchlist.rows.filter((r) => r.readiness);
 		return (snap.symbol ? rows.find((r) => r.symbol === snap.symbol) : rows[0]) ?? null;
 	});
+
+	// End-of-day note beside the ready count (from 10 minutes before the close): today's
+	// session comes from the backend's market calendar, re-read every 5 minutes so a new
+	// day is picked up; the clock ticks every 20 s. A failed read shows no note.
+	let session = $state<MarketSession | null>(null);
+	let nowMs = $state(Date.now());
+	$effect(() => {
+		if (snap.snap) return;
+		const read = () =>
+			getSession()
+				.then((s) => (session = s))
+				.catch(() => {});
+		read();
+		const a = setInterval(read, 5 * 60_000);
+		const b = setInterval(() => (nowMs = Date.now()), 20_000);
+		return () => {
+			clearInterval(a);
+			clearInterval(b);
+		};
+	});
+	const endNote = $derived(closeNote(session, nowMs));
 
 	// `?symbol=SYM` (non-snap) deep link — the click-through from a social post.
 	// Focus that ticker and open its card. One-shot so a later "show all" or a
@@ -153,6 +175,9 @@
 				{:else}
 					<span class="font-bold text-emerald-300">{readyCount} ready</span>
 					<span class="text-slate-500">· {evaluated.length - readyCount} held back</span>
+				{/if}
+				{#if endNote}
+					<span class="pl-2 text-xs text-amber-300/90">{endNote}</span>
 				{/if}
 				{#if selected}
 					<button

@@ -137,6 +137,14 @@ class MarketHours:
                   if d < today - timedelta(days=max(3, int(back)) + 1)]:
             self._days.pop(d, None)
 
+    def session_of(self, d: date) -> Optional[tuple[bool, datetime]]:
+        """(trading day?, regular close — a half day's early close) of ET day ``d`` as
+        READ from the market calendar; None when that day was not read. Never the
+        weekday fallback: a caller that tells people when the market closes must not
+        guess."""
+        x = self._days.get(d)
+        return None if x is None else (bool(x.trading), x.close)
+
     def day_known(self, now: datetime) -> bool:
         """``now``'s ET day was read from the market calendar (not the weekday
         09:30–16:00 fallback). The paper trader books only on a known day: on a

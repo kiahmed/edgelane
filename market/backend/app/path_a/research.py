@@ -194,6 +194,11 @@ class CostLedger:
         self._roll(now)
         return self._spent
 
+    def held(self, now: datetime) -> float:
+        """Today's reservations still in flight (booked estimates not yet settled)."""
+        self._roll(now)
+        return sum(est for day, est in self._held.values() if day == self._day)
+
     def set_cap(self, usd: float) -> None:
         self.policy.daily_cap_usd = max(0.0, float(usd))
 

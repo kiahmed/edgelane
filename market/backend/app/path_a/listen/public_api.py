@@ -23,7 +23,7 @@ import asyncio
 import html
 import re
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo
 
@@ -34,6 +34,10 @@ from app.entitlements import ensure_tool
 
 ET = ZoneInfo("America/New_York")
 PATH = "/simmer/news/{symbol}/today"
+#: NOT under /simmer/news/: routes/simmer.py has "/simmer/news/{symbol}", mounted first,
+#: which would answer "/simmer/news/session" as a ticker (review 2026-12-28)
+SESSION_PATH = "/simmer/market-session"
+SESSION_LOOKAHEAD = 7            # days searched for the next trading day (hours.LOOKAHEAD_DAYS)
 SYMBOL_RE = re.compile(r"^[A-Z][A-Z.\-]{0,9}$")
 CACHE_S = 15.0
 CACHE_MAX = 500
@@ -51,6 +55,38 @@ _PLATFORM_LABEL = {"benzinga": "Benzinga", "tape": "Volume spike", "options": "O
                    "ir": "Investor relations", "rss": "News feed", "web": "Web"}
 
 Getter = Callable[[Request], Any]
+
+
+def session_payload(svc: Any, now: datetime) -> dict:
+    """Today's market session, for the dashboard's end-of-day note (owner, 2026-12-28:
+    "these signals are only valid until market close today"). Straight from the market
+    calendar the listeners read (``hours.MarketHours``, the one source for market
+    hours): whether today is a trading day, its regular close (a half day's early
+    close) and the next trading day. A day the calendar has not read is None — the
+    page then shows no note instead of a guessed closing time."""
+    day = now.astimezone(ET).date()
+    out: dict = {"day": day.isoformat(), "trading": None, "close": None, "next_day": None}
+    fn = getattr(getattr(getattr(svc, "parts", None), "hours", None), "session_of", None)
+    if fn is None:
+        return out
+    try:
+        today = fn(day)
+        if today is None:
+            return out
+        trading, close = bool(today[0]), today[1]
+        nxt = None
+        for i in range(1, SESSION_LOOKAHEAD + 1):
+            d = fn(day + timedelta(days=i))
+            if d is None:
+                break                             # not read: do not guess past it
+            if d[0]:
+                nxt = (day + timedelta(days=i)).isoformat()
+                break
+        return {"day": day.isoformat(), "trading": trading,
+                "close": close.isoformat() if trading and close is not None else None,
+                "next_day": nxt}
+    except Exception:                                             # noqa: BLE001
+        return out
 
 
 async def require_news_access(user: dict = Depends(get_current_user)) -> dict:
@@ -565,6 +601,10 @@ def build_router(*, get_service: Getter = _service, get_store: Getter = _default
         return build_payload(sym, day, state, opens_at, rows, story, min_mat(svc),
                              clock(), bars=tape_bars(svc, sym),
                              sources=source_labels(svc, sym), paper_on=paper_on(svc))
+
+    @router.get(SESSION_PATH, dependencies=[Depends(require_news_access)])
+    async def session_today(request: Request):
+        return session_payload(get_service(request), clock())
 
     @router.get(PATH, dependencies=[Depends(require_news_access)])
     async def news_today(request: Request, symbol: str):

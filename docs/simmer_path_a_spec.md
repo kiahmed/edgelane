@@ -1688,6 +1688,55 @@ moves a call to the paid OpenRouter tier, and with no Gemini configured the step
 as before. A closed listening window is never handed on. Health: `llm.free_down`,
 `llm.last_free_error`.
 
+**The dashboard's end-of-day note** (owner, 2026-12-28: "from 3:50 pm ET every day …
+the following signals are only valid until market close today. Check back tomorrow for
+new plays"). Beside "N ready · M held back" every user sees, from 10 minutes before the
+close, "These signals are valid only until today's close (4:00 PM ET). Check back
+tomorrow for new plays.", and from the close to midnight New York time "Today's signals
+ended at the close. Check back tomorrow for new plays." The closing time is not written
+into the page: `GET /simmer/market-session` (`public_api.session_payload`, same login gate
+as the News tab; not under `/simmer/news/`, where the older `/simmer/news/{symbol}`
+route would answer it as a ticker) gives today's session as READ from the market calendar
+(`MarketHours.session_of`) — trading day or not, the regular close (a half day's early
+close, so the note starts at 12:50 PM then) and the next trading day ("tomorrow", or
+"on Monday" before a weekend or a holiday). A day the calendar has not read gives nulls
+and the page shows no note: never a guessed time. Not a trading day: no note. The page
+re-reads the session every 5 minutes (`simmer/ui/src/lib/session.ts`).
+
+**A used-up AI budget is told to the admin, under its own name** (owner, 2026-12-28:
+"we can't have that" — the page said the free AI was busy when the day's budget was
+gone). Two parts:
+
+- *The reason.* An escalated first read that the cap refuses keeps the reason
+  `cost cap` (the page: "Not read: today's AI budget is used up."). It is renamed
+  `free tier busy` only when the cap is 0, i.e. the paid tier is switched off by
+  setting, where the busy free tier is the whole reason.
+- *When.* Not "the cap is spent": `CostLedger` refuses a headline read (`normal`) at
+  90 % of the cap, and any call whose estimate would cross its line, and the real cost
+  is then lower — so spend settles under the cap and `spent >= cap` rarely comes
+  (review 2026-12-28, measured with a $5 cap: reads stop at $4.497). The fact is the
+  refusal itself: `TieredLLM._note_refusal` remembers the day's first refused
+  `normal` or `breaking` call (`budget_refusal()`: day, cap, priority, spent, count).
+  A refusal is noted only when it also stands on settled spend (spent minus the
+  estimates other calls in flight still hold, plus this call's estimate): a read
+  refused only by reservations is allowed again a moment later.
+  It is gone on a new ledger day and when the cap setting changes. Background work
+  (`low`: account lists, trial searches, the desk's own route) is refused from 70 % by
+  design and is not noted. The LLM pill uses the same fact: `capped` from the first
+  refused read, with the figures.
+- *The email.* `ListenService._budget_notice` runs on every supervisor tick while the
+  lease is held: with a refusal on record it sends one mail to the operator's inbox
+  (`SUPPORT_EMAIL`, sent as Simmer), once per New York day and cap (a raised cap that
+  is used up again is told again). The mail says which reads are refused and that the
+  last 10 % is kept for the final check. It is sent in its own task (a slow mail
+  server never holds the tick), and one that did not go out is tried again after
+  `BUDGET_MAIL_RETRY_S` (10 min). It does NOT go through `emailer.notify_admin`: that
+  helper lets one admin mail out per hour for the whole process and the live-order
+  alerts share it, so a routine mail of ours could hold one of those back. What was
+  mailed is kept in memory: a restart on a day already over budget sends it once more
+  after the next refused read. No call is added. Other faults (a listener down, X out
+  of credit) are on the page only.
+
 **A watchlist change is followed right away** (owner, 2026-12-23: a ticker added on the
 dashboard was not on the Listeners page until a refresh). The service re-reads the
 watchlist every `refresh_s` (60 s), so a new ticker could take over a minute to be

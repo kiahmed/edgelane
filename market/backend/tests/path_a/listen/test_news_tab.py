@@ -400,3 +400,76 @@ def test_plain_volume_spikes_are_counted_in_one_line_not_listed():
     # none today: no line
     assert public_api.build_payload("NVDA", DAY, "listening", None, [row()], [],
                                     now=NOW)["volume_spikes"] is None
+
+
+# ------------------------------------- today's session, for the dashboard's note ---
+def _hours(days):
+    from app.path_a.listen.hours import MarketHours, _Day
+    h = MarketHours()
+    for d, trading, close in days:
+        h._days[d] = _Day(d, trading, None, close)
+    return h
+
+
+def test_session_says_todays_close_and_the_next_trading_day():
+    from datetime import date as D, datetime as DT, timedelta as TD
+    from types import SimpleNamespace as NS
+    day = NOW.astimezone(public_api.ET).date()
+    half = DT.combine(day, DT.min.time().replace(hour=13), tzinfo=public_api.ET)
+    # a half day today, then a holiday, a weekend, and the next session
+    h = _hours([(day, True, half), (day + TD(days=1), False, None), (day + TD(days=2), False, None),
+                (day + TD(days=3), True, None)])
+    got = public_api.session_payload(NS(parts=NS(hours=h)), NOW)
+    assert got == {"day": day.isoformat(), "trading": True, "close": half.isoformat(),
+                   "next_day": (day + TD(days=3)).isoformat()}
+    # not a trading day: no close
+    h2 = _hours([(day, False, None), (day + TD(days=1), True, None)])
+    got = public_api.session_payload(NS(parts=NS(hours=h2)), NOW)
+    assert (got["trading"], got["close"], got["next_day"]) == (False, None, (day + TD(days=1)).isoformat())
+    # the next day was not read: no guess
+    h3 = _hours([(day, True, None)])
+    got = public_api.session_payload(NS(parts=NS(hours=h3)), NOW)
+    assert got["trading"] is True and got["close"] and got["next_day"] is None
+
+
+def test_session_is_empty_when_the_calendar_was_not_read():
+    from types import SimpleNamespace as NS
+    from app.path_a.listen.hours import MarketHours
+    day = NOW.astimezone(public_api.ET).date().isoformat()
+    empty = {"day": day, "trading": None, "close": None, "next_day": None}
+    assert public_api.session_payload(NS(parts=NS(hours=MarketHours())), NOW) == empty   # never the weekday guess
+    assert public_api.session_payload(None, NOW) == empty
+    assert public_api.session_payload(NS(parts=NS(hours=None)), NOW) == empty
+
+    class Broken:
+        def session_of(self, d):
+            raise RuntimeError("x")
+    assert public_api.session_payload(NS(parts=NS(hours=Broken())), NOW) == empty
+
+
+def test_session_route_needs_a_login(auth_on):
+    from types import SimpleNamespace as NS
+    day = NOW.astimezone(public_api.ET).date()
+    svc = NS(parts=NS(hours=_hours([(day, True, None)])))
+    c, _ = client(svc)
+    assert c.get(public_api.SESSION_PATH).status_code in (401, 403)
+    c, _ = client(svc, user={"auth": "admin"})
+    r = c.get(public_api.SESSION_PATH)
+    assert r.status_code == 200 and r.json()["trading"] is True and r.json()["day"] == day.isoformat()
+
+
+@pytest.mark.parametrize("role", ["simmer", "all"])
+def test_in_the_real_app_the_session_address_reaches_the_session_route(role):
+    # review 2026-12-28: under /simmer/news/ the older "/simmer/news/{symbol}" route,
+    # mounted first, answered it as a ticker. Checked on the app's own routes
+    # (main.mount_routers), not on this router alone.
+    from app import main
+    app = FastAPI()
+    main.mount_routers(app, role)
+    app.dependency_overrides[get_current_user] = lambda: {"auth": "admin"}
+    c = TestClient(app, raise_server_exceptions=False)
+    r = c.get(public_api.SESSION_PATH)
+    assert r.status_code == 200 and set(r.json()) == {"day", "trading", "close", "next_day"}
+    # and the address it must not have: that one is answered by the ticker route
+    old = c.get("/simmer/news/session")
+    assert not (old.status_code == 200 and set(old.json()) == {"day", "trading", "close", "next_day"})
