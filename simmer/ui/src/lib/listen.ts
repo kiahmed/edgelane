@@ -567,7 +567,14 @@ export function plainStep(name: string, step: FlowStep | undefined): string {
 	const read = (): string => {
 		// the AI read (judge / verdict)
 		if (low.startsWith('reason:')) return 'News was found behind the move.';
-		if (low.startsWith('m=')) return '';
+		// the market desk's read: "m=0.80 market-wide <gist>" / "not market-moving: <gist>"
+		if (low.startsWith('m=')) return step.ok === true ? 'Read as market news that matters.' : step.ok === false ? 'Too minor to move the market.' : '';
+		if (low.startsWith('not market-moving')) return 'Not market-moving news.';
+		if (low.startsWith('repeat of')) return 'Same story as an earlier one today.';
+		// the read did not happen: a fault, never a verdict on the news
+		if (low === 'free tier busy') return 'Not read: the free AI was busy.';
+		if (low === 'no llm') return 'Not read: no AI is set up.';
+		if (low === 'cost cap') return "Not read: today's AI budget is used up.";
 		if (/^(?:\w+ ){0,3}error\b|^bad llm output|^unreadable|^no answer/.test(low)) return 'The AI read failed.';
 		if (low.startsWith('no reason found')) return 'No news found behind the move.';
 		if (low.includes('after the last time a trade can open')) return 'Too late in the day to trade — not searched.';
@@ -583,7 +590,8 @@ export function plainStep(name: string, step: FlowStep | undefined): string {
 	let out = '';
 	if (name === 'filter') {
 		const age = num(/^fresh: ([\d.]+) min/, low);
-		if (step.ok && age !== null) out = `Heard in time, ${span(age * 60)} after it came out.`;
+		if (step.ok && age !== null && low.includes('no publish time')) out = 'Heard in time; its publish time is unknown.';
+		else if (step.ok && age !== null) out = `Heard in time, ${span(age * 60)} after it came out.`;
 		else if (low.startsWith('too short')) out = 'Too short to mean anything.';
 		else if (low.startsWith('move already explained')) out = "Today's news already explains this move.";
 		else if (low.startsWith('repeat')) out = 'Same story as an earlier one today.';

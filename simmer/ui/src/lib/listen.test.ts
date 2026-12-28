@@ -505,6 +505,14 @@ describe('one short plain sentence per step', () => {
 			// a headline that says "error" or "timeout" is not a failed read
 			['verdict', true, 'reason: Export control error forces recall', 'News was found behind the move.'],
 			['judge', null, 'm=0.30 Fed official speaks on timeout', 'M=0.30 Fed official speaks on timeout.'],
+			['judge', false, 'm=0.30 Fed official speaks on timeout', 'Too minor to move the market.'],
+			['judge', true, 'm=0.80 market-wide Fed cuts rates by 50 bp, error in earlier report', 'Read as market news that matters.'],
+			['judge', false, 'not market-moving: a chart of the day', 'Not market-moving news.'],
+			['judge', false, 'repeat of an earlier post today: Fed cuts rates', 'Same story as an earlier one today.'],
+			['judge', false, 'free tier busy', 'Not read: the free AI was busy.'],
+			['verdict', false, 'no llm', 'Not read: no AI is set up.'],
+			['verdict', false, 'cost cap', "Not read: today's AI budget is used up."],
+			['filter', true, 'fresh: 0.0 min old (no publish time — heard time used)', 'Heard in time; its publish time is unknown.'],
 			['decision', true, 'same move as an earlier would-trade (Nvidia export curbs) — not counted again', 'Same move as an earlier signal; not counted again.'],
 			['stock', false, 'volume 1.2× < 2×; move -0.31% not ≥ 0.4% down (window 300 s)', 'Not enough trading volume behind the move.'],
 			['options', null, 'options market closed — options open 09:33 ET', 'The options market was closed.'],
@@ -525,7 +533,7 @@ describe('one short plain sentence per step', () => {
 		];
 		for (const [name, ok, reason, want] of cases) {
 			const got = plainStep(name, st(name, ok, reason));
-			if (reason.startsWith('m=')) {
+			if (reason.startsWith('m=') && ok === null) {
 				expect(got, reason).toBe(want); // shown as it is: no sentence of ours
 				continue;
 			}
