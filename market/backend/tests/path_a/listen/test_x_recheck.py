@@ -700,9 +700,10 @@ def test_the_three_accounts_the_name_rule_switched_off():
     assert company_tie({**CLAUDE, "affiliation": None}, ["anthropicai"]) == "bio names @anthropicai"
     # the company's own account is never its own anchor
     assert company_tie(ANTHROPIC, ["anthropicai"]) == ""
-    # the floors still come first: a small account that names the company's is not it
+    # the follower floor still comes first for an account that is not one of the
+    # company's people (those: test_the_companys_people_need_no_followers…)
     small = {**CLARK, "public_metrics": {"followers_count": 900}}
-    assert judge_user(small, label="founder", **kw)[0] is False
+    assert judge_user(small, label="product", **kw)[0] is False
     fan = {**CLAUDE, "description": "Unofficial fan account of @anthropicai"}
     assert judge_user(fan, label="product", **kw) == (False, "parody / fan / unofficial account")
 
@@ -834,3 +835,110 @@ async def test_an_account_that_passed_by_words_alone_does_not_let_others_in():
 
 def test_the_lookup_asks_x_for_its_organisation_badge():
     assert "affiliation" in xs.USER_FIELDS.split(",")
+
+
+DD = dict(aliases=["Datadog", "Datadog, Inc."], ticker="DDOG", sites=["datadoghq.com"])
+# DDOG's co-founder and chief executive, as X returned him on 2026-12-28: 4,063
+# followers, the company's badge, the company's site. Switched off on the follower floor.
+POMEL = user("Olivier Pomel", "Co-founder at Datadog.\r\nFormer Education data wrangler.",
+             "blue", 4_063, "http://datadoghq.com", handle="oliveur",
+             affiliation={"url": "https://twitter.com/datadoghq", "description": "Datadog"})
+
+
+def test_xs_badge_stands_in_for_the_follower_floor():
+    # a product's account is not a person: for it the floor holds, unless X vouches
+    small = {**POMEL, "username": "datadogapm", "name": "Datadog APM"}
+    assert judge_user({**small, "affiliation": None}, label="product", **DD) == (
+        False, "blue check, 4063 followers < 5000")
+    assert judge_user({**small, "affiliation": None, "description": "by @datadoghq"},
+                      label="product", **DD, anchors=["datadoghq"])[0] is False     # a mention: no
+    assert judge_user(small, label="product", **DD, anchors=["datadoghq"]) == (
+        True, "blue, 4063 followers, links datadoghq.com")
+    assert judge_user({**small, "url": None, "entities": {}}, label="product", **DD,
+                      anchors=["datadoghq"]) == (
+        True, "blue, 4063 followers, X marks it as @datadoghq's")
+    # another company's badge is no voucher
+    assert judge_user({**small, "affiliation": {"url": "https://twitter.com/someoneelse"}},
+                      label="product", **DD, anchors=["datadoghq"])[0] is False
+    # the other floors still hold with the badge
+    assert judge_user({**small, "protected": True}, label="product", **DD,
+                      anchors=["datadoghq"])[0] is False
+    assert judge_user({**small, "description": "Parody of Datadog"}, label="product", **DD,
+                      anchors=["datadoghq"]) == (False, "parody / fan / unofficial account")
+
+
+def test_the_companys_people_need_no_followers_when_the_profile_says_who_they_are():
+    from app.path_a.listen.x_verify import is_person_label
+    for label in ("CEO", "Co-founder", "co founder", "Founder & CEO", "CTO", "CFO",
+                  "Co-founder & Head of Public Benefit", "Chief Scientist", "President",
+                  "Executive Chairman", "VP Engineering", "chief executive"):
+        assert is_person_label(label), label
+    for label in ("reporter", "analyst", "company", "IR", "product", "", None, "official",
+                  "investor relations", "former CEO", "ex-CEO", "past president",
+                  "retired chairman", "GM", "GM product", "GM official news", "rival CEO",
+                  "customer CEO", "short seller founder", "activist investor founder",
+                  "CEO fan account", "executive team news", "key executive", "head of sales",
+                  "director"):
+        assert not is_person_label(label), label
+    plain = {**POMEL, "affiliation": None}                      # no badge at all
+    for label in ("CEO", "Co-founder"):
+        assert judge_user(plain, label=label, **DD) == (
+            True, "blue, 4063 followers, links datadoghq.com")
+    # barely known is fine: 40 followers, an old account, and the bio gives the role at
+    # the company's own account
+    quiet = user("Pat Lee", "CTO @datadoghq", "none", 40, handle="patlee")
+    assert judge_user(quiet, label="CTO", **DD, anchors=["datadoghq"]) == (
+        True, "none, 40 followers, bio names @datadoghq")
+    # a new account that says it is the chief executive is how a fake starts
+    fresh = {**plain, "created_at": (NOW - timedelta(days=200)).strftime("%Y-%m-%dT00:00:00.000Z")}
+    assert judge_user(fresh, label="CEO", **DD, now=NOW) == (
+        False, "4063 followers < 5000 and the account is under 2 years old")
+    assert judge_user({**plain, "created_at": ""}, label="CEO", **DD, now=NOW)[0] is False
+    # ...unless X itself vouches for it
+    assert judge_user({**fresh, "affiliation": POMEL["affiliation"]}, label="CEO", **DD,
+                      anchors=["datadoghq"], now=NOW)[0] is True
+    # an old, empty account is nobody's
+    squat = user("sanjay", "", "none", 6, handle="sanjaymehrotra")
+    assert judge_user(squat, label="CEO", aliases=["Micron Technology"], ticker="MU",
+                      sites=["micron.com"], anchors=["microntech"]) == (
+        False, "6 followers < 5000 and the profile gives no role at the company")
+    # parody, protected and inactive are refused whatever the label
+    assert judge_user({**plain, "description": "Parody. Co-founder at Datadog."}, label="CEO",
+                      **DD) == (False, "parody / fan / unofficial account")
+    assert judge_user({**plain, "protected": True}, label="CEO", **DD)[0] is False
+    # a reporter is not one of the company's people: the floor holds
+    assert judge_user(plain, label="reporter", **DD) == (
+        False, "blue check, 4063 followers < 5000")
+    # nor is a former chief executive, nor anybody on the market desk
+    assert judge_user(plain, label="former CEO", **DD) == (
+        False, "blue check, 4063 followers < 5000")
+    assert judge_user(plain, label="CEO", check_identity=False) == (
+        False, "blue check, 4063 followers < 5000")
+
+
+def test_the_label_alone_does_not_make_a_small_account_the_companys_person():
+    # review 2026-12-28: label CEO, 30 followers, an account from 2015 — the label is the
+    # source map's guess, and every one of these named the company and passed
+    kw = dict(label="CEO", aliases=["Micron Technology"], ticker="MU", sites=["micron.com"],
+              anchors=["microntech"])
+    no = ["Long $MU since 2016. Not advice", "Process engineer at Micron Technology",
+          "Former CFO of Micron Technology", "Retired from Micron Technology",
+          "I complain about @microntech SSDs", "Ask @microntech why my RAM died",
+          "Sales rep @microntech",
+          # the past word in the same line as the role
+          "CEO of Micron Technology until 2017", "ex CTO @microntech, now angel investor",
+          # the role and the company in different sentences
+          "CEO. I buy from Micron Technology", "Founder of Acme.\nLong $MU",
+          "President of my local club | I like @microntech SSDs"]
+    for bio in no:
+        u = user("Pat", bio, "none", 30, made="2015-01-01", handle="pat")
+        ok, why = judge_user(u, **kw)
+        assert ok is False and why == "30 followers < 5000 and the profile gives no role at the company", bio
+    yes = ["CEO of Micron Technology", "President & CEO, Micron Technology",
+           "CTO @microntech", "Co-founder $MU", "Dad. Runner.\nChief Executive Officer @MicronTech"]
+    for bio in yes:
+        assert judge_user(user("Pat", bio, "none", 30, made="2015-01-01", handle="pat"),
+                          **kw)[0] is True, bio
+    # with 5,000 followers nothing changes: the old rule (a tie is enough) still applies
+    big = user("Pat", "Process engineer at Micron Technology", "none", 9_000, handle="pat")
+    assert judge_user(big, **kw)[0] is True

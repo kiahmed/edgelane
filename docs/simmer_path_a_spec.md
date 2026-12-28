@@ -5536,6 +5536,9 @@ never an anchor, so one wrong row cannot let others in.
 
 1. **X's organisation badge** (`affiliation` on the looked-up profile): the company's
    account has marked this one as its own. The account cannot give itself the badge.
+   So the badge also stands in for the follower floor (DDOG's chief executive has
+   4,063 followers, the company's badge and the company's site; he was switched off
+   as "4063 followers < 5000"). A mention does not: anybody can write one.
 2. **The bio names the company's account** (`@anthropicai`) as where the account is
    now. A mention after "past", "former", "ex", "previously", "retired" … in the same
    line or sentence, or followed by "alum", does not count ("Investor. Past: @intel,
@@ -5543,6 +5546,29 @@ never an anchor, so one wrong row cannot let others in.
    the mention, "used to run chips at @intel" and "left @intel in 2021" still tie.
    So after any re-check, the rows switched on with "bio names @…" as the reason are
    listed for the owner to look over.
+
+**The company's people need no followers (owner, 2026-12-28).** "There could be
+important companies where it's growing, people barely even know the CEO." A row whose
+label is one of the company's people — chief executive, founder, co-founder, CTO, an
+officer (`is_person_label`; not a reporter, not the company's own account, not a
+product, not a "former" anything) — has no follower floor. In its place, three things:
+
+- **the profile itself says who it is**: it links the company's site, or its bio gives
+  a top role (CEO, CTO, chief …, president, chair, founder) in the same line or
+  sentence as the company's name, cashtag or own account, with no "past" word there
+  (`says_role`). The label alone is the source map's guess: "Long $MU since 2016",
+  "Process engineer at Micron Technology" and "Ask @microntech why my RAM died" all
+  name the company and are not its chief executive;
+- **the account is at least two years old** (`PERSON_MIN_AGE_DAYS`) — a guard added in
+  the build, not asked for by the owner: a fresh account claiming to be a chief
+  executive is how a fake starts, and its posts would be read as the company's;
+- **the tie to the company**, as for any other row.
+
+X's badge waives all of it. Parody, protected and inactive accounts are refused as
+before; a product's account keeps the floor unless it carries the badge. **What stays
+open:** somebody who writes "CEO of Micron Technology" on an old account passes, and
+so does an employee whose profile links the company's site. Text cannot settle that;
+the rows a re-check switches on are listed for the owner.
 
 A role beside the company's short name ("Anthropic CEO") is **not** a tie. It was
 tried and reviewed out the same day: "Former CEO of Intel", "CEO at Intel 471", "CEO

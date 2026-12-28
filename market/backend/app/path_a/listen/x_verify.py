@@ -15,6 +15,12 @@ check run. A handle passes when:
   company in its handle, name or bio** (the site's own name — ``monolithicpower`` for
   monolithicpower.com — a company alias, or the cashtag: a link alone is not enough
   for an account this small), and
+  — or, for one of the company's people (chief executive, founder, officer:
+  ``is_person_label``), no followers at all (owner, 2026-12-28: a growing company's
+  chief executive can be all but unknown) when the profile itself says so — it links
+  the company's site, or its bio gives a top role at the company (``says_role``) — and
+  the account is at least ``PERSON_MIN_AGE_DAYS`` old —
+  or X's organisation badge from the company's own account (below), and
 - its name and bio don't call it a parody / fan / unofficial / satire account,
   or "not affiliated" (every row, the desk's globals too), and
 - its bio doesn't say the account is no longer active (every row), and
@@ -47,7 +53,9 @@ accepted row labelled company / official / IR, itself tied by the company's site
 X's organisation check, or typed by the owner (``anchors``):
 
 - **X's organisation badge** (``affiliation``): the company's account has marked this
-  one as its own. The account cannot give itself that badge.
+  one as its own. The account cannot give itself that badge — so it also stands in
+  for the follower floor (a chief executive with 4,000 followers is still the chief
+  executive). The mention below does not: anybody can write one.
 - **the bio names the company's account** (``@anthropicai``) — the same thing as
   naming the company, and exact where a one-word name ("Anthropic", "Intel") is too
   loose to match as text. Not when the bio says it is over: a mention after "past",
@@ -105,6 +113,11 @@ MIN_FOLLOWERS = 5000
 #: that stands in for MIN_FOLLOWERS. Impersonators are new accounts; this one is not.
 SITE_MIN_FOLLOWERS = 500
 SITE_MIN_AGE_DAYS = 730
+#: One of the company's people (``is_person_label``) needs no followers at all — a
+#: growing company's chief executive can be all but unknown (owner, 2026-12-28). What
+#: stands in for the crowd is time: the account must be this old. A fresh account that
+#: says it is somebody's chief executive is how a fake starts.
+PERSON_MIN_AGE_DAYS = 730
 CACHE_DAYS = 7
 #: After a lookup that gave nothing: no new lookup for this long (each one is
 #: booked toward the day's X cap before the call).
@@ -138,6 +151,21 @@ def is_company_label(label: Optional[str]) -> bool:
     if not words or not set(words) <= (_OWN_WORDS | _OWN_FILL):
         return False
     return bool(set(words) & _OWN_WORDS) or {"investor", "relations"} <= set(words)
+#: Labels of one of the company's PEOPLE: its chief executive, a founder, an officer.
+PERSON_RE = re.compile(
+    r"(?<![a-z])(ceo|cfo|coo|cto|cio|cmo|cpo|cro|chief|president|chair\w*|"
+    r"(?:co-?\s?)?founders?|officer|vp|svp|evp)(?![a-z])", re.I)
+#: … and words that make such a label somebody else: who the person WAS, another
+#: company's person, an outsider, an account about them.
+NOT_PERSON_RE = re.compile(
+    r"(?<![a-z])(former|formerly|ex|past|retired|rival|competitor|customer|supplier|"
+    r"investor|activist|seller|fan|product|news|team)(?![a-z])", re.I)
+#: The roles a bio has to give, beside the company, for a small account to be taken
+#: as one of the company's people (``says_role``).
+TOP_ROLE_RE = re.compile(
+    r"(?<![A-Za-z])(ceo|cfo|coo|cto|cio|chief|president|chair(?:man|woman|person)?|"
+    r"(?:co-?\s?)?founder)(?![A-Za-z])", re.I)
+_PART_RE = re.compile(r"[\n\r.;|•·]+")
 #: Labels that are NOT the company (no name/bio match needed).
 NOT_IDENTITY_RE = re.compile(r"\b(reporter|analyst|journalist|correspondent|editor|writer)s?\b",
                              re.I)
@@ -310,7 +338,7 @@ def _bio_mentions(user: Mapping[str, Any]) -> set[str]:
     """The accounts the bio names with an @ as where the account IS now: one that
     follows "past", "former", "ex" … in the same line or sentence is left out."""
     out: set[str] = set()
-    for part in re.split(r"[\n\r.;|•·]+", str(user.get("description") or "")):
+    for part in _PART_RE.split(str(user.get("description") or "")):
         for m in _MENTION_RE.finditer(part):
             if PAST_RE.search(part[:m.start()]) or \
                     re.match(r"\s*(?:alum|alumni|alumnus|alumna)(?![A-Za-z])", part[m.end():], re.I):
@@ -323,14 +351,24 @@ def company_tie(user: Mapping[str, Any], anchors: Iterable[str]) -> str:
     """How this account is tied to the company through the company's own account(s)
     ``anchors``, in the words the note keeps; '' when it is not. An account is never
     its own anchor."""
+    h = badge_of(user, anchors)
+    if h:
+        return f"X marks it as @{h}'s"
+    hit = sorted(_bio_mentions(user) & _others(user, anchors))
+    return f"bio names @{hit[0]}" if hit else ""
+
+
+def _others(user: Mapping[str, Any], anchors: Iterable[str]) -> set[str]:
     me = str(user.get("username") or "").lower()
-    own = {str(a or "").strip().lstrip("@").lower() for a in anchors or ()} - {"", me}
+    return {str(a or "").strip().lstrip("@").lower() for a in anchors or ()} - {"", me}
+
+
+def badge_of(user: Mapping[str, Any], anchors: Iterable[str]) -> str:
+    """The company's own account whose organisation badge X shows on this one ('' if
+    none). The badge is given by that account, through X — never by this one."""
     aff = user.get("affiliation") if isinstance(user.get("affiliation"), dict) else {}
     h = _handle_of(aff.get("url"))
-    if h and h in own:
-        return f"X marks it as @{h}'s"
-    hit = sorted(_bio_mentions(user) & own)
-    return f"bio names @{hit[0]}" if hit else ""
+    return h if h and h in _others(user, anchors) else ""
 
 
 def _own_proof(user: Optional[Mapping[str, Any]], sites: Iterable[str]) -> bool:
@@ -360,6 +398,36 @@ def company_anchors(rows: Iterable[Any]) -> dict[str, set[str]]:
             out.setdefault(str(r.ticker).upper(), set()).add(
                 str(r.handle).strip().lstrip("@").lower())
     return out
+
+
+def is_person_label(label: Optional[str]) -> bool:
+    """Is this row one of the company's own people — "CEO", "Co-founder & Head of
+    Public Benefit", "CTO"? Not a reporter or an analyst, not the company's own account
+    and not a product's."""
+    s = str(label or "")
+    return bool(PERSON_RE.search(s)) and not NOT_PERSON_RE.search(s) and \
+        not NOT_IDENTITY_RE.search(s) and not is_company_label(s)
+
+
+def says_role(user: Mapping[str, Any], aliases: Iterable[str], ticker: Optional[str],
+              anchors: Iterable[str]) -> bool:
+    """Does the bio itself give a top role AT the company — the role and the company
+    (its name, its cashtag or its own account) in the same line or sentence, with no
+    word there that says it is over? "CTO @datadoghq" does. "Long $MU since 2016",
+    "Process engineer at Micron Technology", "Former CFO of Micron Technology" and
+    "Ask @microntech why my RAM died" do not. This is not a tie (a role beside a
+    one-word name is everywhere): it is a second condition on an account that already
+    has one."""
+    names = _strong_aliases(aliases)
+    own = _others(user, anchors)
+    for part in _PART_RE.split(str(user.get("description") or "")):
+        if not TOP_ROLE_RE.search(part) or PAST_RE.search(part):
+            continue
+        here = {"description": part}
+        if (names and _names_match(here, names)) or _cashtag(here, ticker) or \
+                {m.group(1).lower() for m in _MENTION_RE.finditer(part)} & own:
+            return True
+    return False
 
 
 def is_identity_label(label: Optional[str]) -> bool:
@@ -424,11 +492,29 @@ def judge_user(user: Optional[Mapping[str, Any]], *, label: Optional[str] = None
         followers = 0
     claims = check_identity and is_identity_label(label)
     site = _site_match(user, sites) if claims else ""
-    if vt not in TRUSTED_TYPES and followers < MIN_FOLLOWERS:
+    # The follower floor is there because anybody can open an account and call it a
+    # company's chief executive. X's organisation badge is the company's own proven
+    # account saying "this one is ours": that account needs no crowd to vouch for it
+    # (DDOG's CEO, 4,063 followers, 2026-12-28).
+    vouched = bool(claims and badge_of(user, anchors))
+    if vt not in TRUSTED_TYPES and followers < MIN_FOLLOWERS and not vouched:
+        age = _age_days(user, now or _utcnow())
         small_own = (site and followers >= SITE_MIN_FOLLOWERS
-                     and _age_days(user, now or _utcnow()) >= SITE_MIN_AGE_DAYS
+                     and age >= SITE_MIN_AGE_DAYS
                      and _carries_company(user, site, aliases, ticker))
-        if not small_own:
+        # One of the company's people: no follower floor. In its place, the profile
+        # itself has to say so — it links the company's site, or its bio gives a top
+        # role at the company — and the account must not be new. The label alone is
+        # the source map's guess: without this, an employee, a shareholder or a
+        # customer who names the company would pass as its chief executive.
+        person = claims and is_person_label(label)
+        if person and age < PERSON_MIN_AGE_DAYS:
+            return False, (f"{followers} followers < {MIN_FOLLOWERS} and the account is "
+                           f"under {PERSON_MIN_AGE_DAYS // 365} years old")
+        if person and not (site or says_role(user, aliases, ticker, anchors)):
+            return False, (f"{followers} followers < {MIN_FOLLOWERS} and the profile "
+                           "gives no role at the company")
+        if not small_own and not person:
             return False, f"{vt} check, {followers} followers < {MIN_FOLLOWERS}"
     who = f"{user.get('name') or ''} {user.get('description') or ''}"
     if PARODY_RE.search(who):
