@@ -150,6 +150,9 @@ class TrialSettings:
     # "options": the stock confirmed and the options do not contradict — the options'
     # backing is not required (what they did is recorded on the item)
     options: bool = True
+    # "weak_reason" (§18.31): a volume move the stock AND the options confirmed whose
+    # search found a reason in the move's direction that is below the news bar
+    weak_reason: bool = True
     # "window": a passing headline's stock check goes on this many seconds after we
     # heard it instead of confirm_window_s (0 = off)
     window_s: int = 1800
@@ -534,7 +537,7 @@ def _desk(v: Any, warn: list[str]) -> DeskSettings:
     return replace(d, **vals)
 
 
-_TRIAL_BOOLS = ("enabled", "own_story", "options", "alerts")
+_TRIAL_BOOLS = ("enabled", "own_story", "options", "weak_reason", "alerts")
 _TRIAL_INTS: dict[str, tuple[int, int]] = {
     "window_s": (0, 3600),
     "search_daily": (0, 50),

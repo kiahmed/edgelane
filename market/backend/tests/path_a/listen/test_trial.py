@@ -535,6 +535,157 @@ async def test_options_trial_reason_must_pass_the_same_bar_and_the_daily_count()
     assert not trial.calls and f.step("trial") is None
 
 
+# ------------------------------------------------------------- weak_reason ----
+# Spec §18.31 (owner, 2026-12-29): SPCX's move was confirmed by the stock and the options,
+# a reason was found and rated materiality 0.50 against 0.60 — and no ledger saw it.
+
+WEAK = dict(materiality=0.5, gist="A TV host's trust opened a position")
+
+
+class SlowWhy(FakeLLM):
+    """The search takes time (the clock moves on), and may come back unrated."""
+
+    def __init__(self, *a, clock=None, takes_min=0, rated=None, **kw):
+        super().__init__(*a, **kw)
+        self.clock, self.takes_min, self.rated = clock, takes_min, rated
+
+    async def why(self, ticker, company, move_desc, since, now):
+        self.calls.append("why")
+        if self.clock is not None and self.takes_min:
+            self.clock.t = self.clock.t + timedelta(minutes=self.takes_min)
+        data = {} if self.rated is None else {"rated": self.rated}
+        return WhyResult(self.w, Step("verdict", self.w is not None, "searched", self.clock.t
+                                      if self.clock is not None else now, data=data,
+                                      cost_usd=0.01, latency_s=60.0 * self.takes_min),
+                         [{"url": "https://example.com/x", "published_at": "2026-12-22T14:51:00+00:00"}])
+
+
+async def test_weak_reason_books_a_confirmed_move_whose_reason_is_below_the_bar():
+    trial, test = Calls(), Calls(labelled=False)
+    a, _, _ = make(FakeLLM(why=verdict(**WEAK)), day(30), trial=trial, test=test,
+                   settings=NO_WINDOW)
+    f = await run(a, move(HEARD))
+    await a.stop()
+    untouched(a, f, "unconfirmed", {"unconfirmed": 1})              # the live outcome stands
+    assert "too weak" in f.step("verdict").reason and not a.story.lines   # and no story line
+    assert not test.calls                                           # not the "no reason" ledger's case
+    (label, _, direction, kw), = trial.calls
+    assert (label, direction, kw["gist"]) == ("weak_reason", "up", WEAK["gist"])
+    assert kw["tier"] == trial_tier("weak_reason")
+    d = f.step("trial").data
+    assert f.step("trial").ok is True and d["label"] == "weak_reason" and d["tier"] == "strong"
+    assert (d["sentiment"], d["materiality"], d["min_materiality"]) == (0.8, 0.5, DEFAULTS.min_materiality)
+    assert d["failed"] == ["materiality"] and d["faded"] is False and d["stock"] is True
+    # where a rule that needs no reason would have entered: the pass that reached the tier
+    assert d["tier_pass_s"] == f.step("stock").data["passes"][-1]["s"]
+    assert isinstance(d["tier_pass_price"], float) and isinstance(d["price_now"], float)
+    assert d["sources"] == [{"url": "https://example.com/x"}] and d["gist"] == WEAK["gist"]
+    # the search took no time here: no bar is newer than the live check's last pass,
+    # and the record says so
+    assert d["bars_fresh"] is False and d["recheck"] == "no newer price since the search"
+    assert d["last_bar_at"] and d["test_trade_of"] is None and d["trial_of"] is None
+    # the live path only WROTE more on its own step
+    r = f.step("verdict").data
+    assert r["fail"] == "weak" and r["rating"]["materiality"] == 0.5 and r["unrated"] is False
+
+
+async def test_weak_reason_names_which_test_failed_and_keeps_both_numbers():
+    trial = Calls()
+    a, _, _ = make(FakeLLM(why=verdict(sentiment=0.3, materiality=0.4)), day(30), trial=trial,
+                   settings=NO_WINDOW)
+    f = await run(a, move(HEARD))
+    await a.stop()
+    d = f.step("trial").data
+    assert d["failed"] == ["sentiment", "materiality"] and (d["sentiment"], d["materiality"]) == (0.3, 0.4)
+    assert len(trial.calls) == 1
+
+
+async def test_weak_reason_records_a_stock_only_move_and_books_nothing():
+    trial = Calls()
+    a, _, _ = make(FakeLLM(why=verdict(**WEAK)), day(30), trial=trial,
+                   options=neutral_options(), settings=NO_WINDOW)
+    f = await run(a, move(HEARD))
+    await a.stop()
+    st = f.step("trial")
+    assert not trial.calls and st.ok is None and "recorded only" in st.reason
+    assert st.data["tier"] == "stock_only" and st.data["booked"] == 0
+    assert st.data["failed"] == ["materiality"] and st.data["tier_pass_price"] is not None
+    untouched(a, f, "unconfirmed", {"unconfirmed": 1})
+
+
+async def test_an_unrated_reason_is_not_a_weak_one():
+    """A rating the answer did not give is read as 0.0: an unreadable answer, not this rule's."""
+    trial = Calls()
+    a, clock, _ = make(None, day(30), trial=trial, settings=NO_WINDOW)
+    a.d.llm = SlowWhy(why=verdict(sentiment=0.0, materiality=0.0), clock=clock, rated=False)
+    f = await run(a, move(HEARD))
+    await a.stop()
+    st = f.step("trial")
+    assert not trial.calls and st.data["unrated"] is True and st.data["booked"] == 0
+    assert "without a rating" in st.reason and f.step("verdict").data["unrated"] is True
+
+
+async def test_weak_reason_is_only_a_reason_in_the_moves_direction_that_is_below_the_bar():
+    for why in (verdict("down", **WEAK), verdict("none", **WEAK), None):
+        trial = Calls()
+        a, _, _ = make(FakeLLM(why=why), day(30), trial=trial, settings=NO_WINDOW)
+        f = await run(a, move(HEARD))
+        await a.stop()
+        assert not [c for c in trial.calls if c[0] == "weak_reason"]
+        assert f.step("trial") is None or f.step("trial").data["label"] != "weak_reason"
+    # a reason that passes is a signal, never a trial
+    trial, real = Calls(), Calls(labelled=False)
+    a, _, _ = make(FakeLLM(why=verdict()), day(30), trial=trial, real=real, settings=NO_WINDOW)
+    f = await run(a, move(HEARD))
+    await a.stop()
+    assert f.outcome == "would_trade" and not trial.calls and f.step("trial") is None
+    assert f.step("verdict").data["rating"]["materiality"] == 0.8      # recorded there too
+    # switched off: nothing is written
+    off = replace(NO_WINDOW, trial=replace(NO_WINDOW.trial, weak_reason=False))
+    trial = Calls()
+    a, _, _ = make(FakeLLM(why=verdict(**WEAK)), day(30), trial=trial, settings=off)
+    f = await run(a, move(HEARD))
+    await a.stop()
+    assert not trial.calls and f.step("trial") is None
+
+
+async def test_weak_reason_drops_a_move_that_faded_during_the_search():
+    trial = Calls()
+    a, clock, _ = make(None, faded_day(), trial=trial, settings=NO_WINDOW)
+    a.d.llm = SlowWhy(why=verdict(**WEAK), clock=clock, takes_min=6)
+    f = await run(a, move(HEARD))
+    await a.stop()
+    st = f.step("trial")
+    assert not trial.calls and st.ok is None and "faded during the search" in st.reason
+    assert st.data["faded"] is True and st.data["booked"] == 0 and st.data["search_s"] == 360.0
+    assert st.data["bars_fresh"] is True                            # judged on newer prices
+    assert st.data["tier_pass_price"] != st.data["price_now"]
+    untouched(a, f, "unconfirmed", {"unconfirmed": 1})
+
+
+async def test_weak_reason_says_so_when_it_holds_on_a_newer_price_and_books_one_per_move():
+    trial = Calls()
+    a, clock, _ = make(None, day(30), trial=trial, settings=NO_WINDOW)
+    a.d.llm = SlowWhy(why=verdict(**WEAK), clock=clock, takes_min=2)
+    f = await run(a, move(HEARD))
+    assert f.step("trial").data["recheck"] == "still passes on a newer price"
+    assert f.step("trial").data["bars_fresh"] is True and len(trial.calls) == 1
+    clock.t = clock.t + timedelta(minutes=1)
+    g = await run(a, move(clock.t, started=T0 + timedelta(minutes=30), key="tape-2"))
+    await a.stop()
+    if g.step("trial") is not None:                                 # the same move again
+        assert g.step("trial").data.get("same_move_of") == f.id and len(trial.calls) == 1
+
+
+def test_weak_reason_is_a_label_with_its_own_ledger_and_switch():
+    assert "weak_reason" in TRIAL_LABELS and trial_account_key("weak_reason") == "listen_trial_weak_reason"
+    assert TrialSettings().weak_reason is True
+    s, warn = LS.parse({"enabled": True, "trial": {"weak_reason": False}})
+    assert s.trial.weak_reason is False and s.trial.own_story is True and not warn
+    s, warn = LS.parse({"enabled": True, "trial": {"weak_reason": "no"}})
+    assert s.trial.weak_reason is False and warn                    # not a bool: off, and said
+
+
 # ------------------------------------------------------------ the guarantees ----
 
 async def test_one_trial_trade_per_move_and_a_failure_stays_in_the_trial():
@@ -678,7 +829,8 @@ async def test_each_trial_has_its_own_ledger_limits_and_totals():
         tr.d.clock = clock
         traders[label] = tr
     keys = {tr.d.paper.account_key for tr in traders.values()}
-    assert keys == {"listen_trial_own_story", "listen_trial_window", "listen_trial_options"}
+    assert keys == {"listen_trial_own_story", "listen_trial_window", "listen_trial_options",
+                    "listen_trial_weak_reason"}
     assert TEST_ACCOUNT_KEY not in keys
     w = traders["window"]
     assert isinstance(w.d.paper.book, LocalBook) and w.d.read_priority == "trial"

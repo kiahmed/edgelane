@@ -259,7 +259,7 @@ describe('trial rules (test ledger only)', () => {
 			labels: { window: { state: 'on', rule: '30 min (live 5)', totals: null }, own_story: { state: 'on', rule: 'on', totals }, options: { state: 'off' } }
 		});
 		expect(line).toBe(
-			'Trial rules (test ledger only): longer window 30 min (live 5): none yet · own earlier headline: 3 booked, 2 closed, 1 won, net −$12.50 · options not required off.'
+			'Trial rules (test ledger only): longer window 30 min (live 5): none yet · own earlier headline: 3 booked, 2 closed, 1 won, net −$12.50 · options not required off · weak reason off.'
 		);
 	});
 });
@@ -556,6 +556,11 @@ describe('one short plain sentence per step', () => {
 		const { plainStep, stepTitle } = await import('./listen');
 		expect(plainStep('decision', st('decision', false, 'some new reason'))).toBe('Some new reason.');
 		expect(plainStep('trial', st('trial', null, 'no trial trade: something else'))).toBe('Something else.');
+		// the weak-reason rule (a confirmed move whose news was rated too minor)
+		expect(plainStep('trial', st('trial', null, 'no trial trade: the move faded during the search (the options now contradict the move)'))).toBe('The move faded while the news was looked up.');
+		expect(plainStep('trial', st('trial', null, 'no trial trade: the reason found came without a rating'))).toBe('The news found came without a rating.');
+		expect(plainStep('trial', st('trial', null, 'no trial trade: recorded only — the options did not back this move (this rule books stock and options confirmed)'))).toBe('Recorded only: options did not back the move.');
+		expect(plainStep('trial', st('trial', null, 'no trial trade: no trade can open now'))).toBe('Too late in the day to trade.');
 		expect(plainStep('options', undefined)).toBe('Not reached.');
 		expect(stepTitle('stock', st('stock', false, 'move -0.31% not ≥ 0.4% down (window 300 s)'), 'fail')).toBe('Stock: Price fell 0.31%; needed 0.4% within 5 minutes.');
 		// with no matching reason there is no sentence of ours: a pass or a failure is never invented

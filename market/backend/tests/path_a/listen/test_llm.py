@@ -359,6 +359,14 @@ async def test_why_fresh_dated_source_gives_verdict():
     assert w.verdict and w.verdict.direction == "up" and w.step.ok
     assert w.sources and w.sources[0]["publisher"] == "Business Wire"
     assert llm.ledger.spent(NOW) > 0
+    assert w.step.data["rated"] is True
+    # a rating the answer did not give is read as 0.0 — and said, so it is never taken
+    # for a reason judged weak (spec §18.31)
+    for missing in ("sentiment", "materiality"):
+        llm, _, _ = make([], key="", gemini=_why_backend({**payload, missing: None}))
+        w = await llm.why("RKLB", "Rocket Lab", "up 3% in 5 min", since, NOW)
+        assert w.verdict is not None and getattr(w.verdict, missing) == 0.0
+        assert w.step.data["rated"] is False
 
 
 async def test_why_stale_sources_dropped():

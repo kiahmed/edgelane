@@ -78,7 +78,7 @@ TEST_HOLDER = "test"
 TEST_TIER = "unexplained"
 # Trial rules (§18.29): each label has its own ledger partition, so its own limits and
 # its own totals — a trial trade never takes a slot from the "unexplained" test trades.
-TRIAL_LABELS: tuple[str, ...] = ("own_story", "window", "options")
+TRIAL_LABELS: tuple[str, ...] = ("own_story", "window", "options", "weak_reason")
 TRIAL_HOLDER = "trial"
 
 

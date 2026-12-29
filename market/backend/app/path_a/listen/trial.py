@@ -14,6 +14,12 @@ broker copies — one change per label, so the results can be told apart:
                 rules drop: the move the filter ends "repeat" while that headline's story
                 line is live (it is then never checked at all), and the move whose
                 30-minute search finds nothing while the headline is older than that.
+- ``weak_reason`` (§18.31, owner 2026-12-29) a volume move the stock AND the options
+                confirmed (tier ``strong``) whose search found a reason pointing the
+                move's way that is below the news bar. Until this label no ledger saw
+                that case: the "unexplained" test trade needs "nothing found", and
+                ``own_story`` only takes a search that found nothing. No search of its
+                own. A ``stock_only`` move is recorded, not booked.
 - ``options``   the stock confirmed and the options do not contradict: their backing is
                 not required. What the options did is recorded on the item, so a
                 threshold can be chosen later from data instead of guessed now.
@@ -381,7 +387,8 @@ class Trials:
         and the options reached (before any reason search); ``searched`` is how a volume
         move's search ended: None (not a volume move, or a reason was found), "none"
         (searched, nothing), "not_searched" (cap / error), "same_move", "unqualified",
-        or "other" (a reason was found and rejected). ``passes``: every pass of the
+        "weak" (a reason in the move's direction, below the news bar), or "other" (a
+        reason was found and rejected for another cause). ``passes``: every pass of the
         live check ({"s", "stock", "contra", "move", "x"})."""
         from app.path_a.listen.analyst import MARKET_ITEMS
         if flow_lead or f.outcome != "unconfirmed" or v.direction not in ("up", "down"):
@@ -402,6 +409,8 @@ class Trials:
         if tier0 is not None:
             if searched in ("none", "not_searched") and self._on("own_story"):
                 self._spawn(self._own_story_unexplained(f, v, tier0, searched), "own_story")
+            elif searched == "weak" and self._on("weak_reason"):
+                self._spawn(self._weak_reason(f, v, tier0, pre, passes), "weak_reason")
         elif searched == "unqualified" and self._on("options"):
             if clean:
                 self._spawn(self._options_move(f, v, pre, snap, first), "options")
@@ -436,6 +445,83 @@ class Trials:
                              "already made a signal", {**facts, "booked": 0})
             return
         await self._book(f, "own_story", v.direction, h.verdict.gist or h.item.headline, facts)
+
+    async def _weak_reason(self, f: FlowItem, v: Verdict, tier0: str,
+                           pre: Optional[OptionSnap], passes: Optional[list]) -> None:
+        """A qualifying move whose search found a reason in its direction that is below
+        the news bar (§18.31). ``strong`` is booked; ``stock_only`` is recorded. The
+        search already ran: none is made here, and — like every trial — no price read
+        of its own, so how old the newest bar is goes on the record."""
+        a = self.a
+        s = a.d.settings()
+        now = a.d.clock()
+        st = next((x for x in f.steps if x.name == "verdict"), None)
+        d = dict(getattr(st, "data", None) or {})
+        r = dict(d.get("rating") or {})
+        sent, mat = r.get("sentiment"), r.get("materiality")
+        gist = str(d.get("gist") or "")[:300]
+        since = f.item.published_at or f.item.heard_at
+        # the pass that reached the tier: where a rule that needs no reason at all
+        # would enter — before the search. Only these fields can price that.
+        hit = (passes or [{}])[-1] or {}
+        tier_at = f.item.heard_at + timedelta(seconds=float(hit.get("s") or 0))
+        bars = a.d.tape.bars(a.ticker)
+        last = bars[-1] if bars else None
+        h = self.own_headline(v.direction, f.item.heard_at, s)
+        other = {x: fid for x in TRIAL_LABELS if x != "weak_reason"
+                 and (fid := self._same_move(x, v.direction, now, s)) is not None}
+        facts: dict[str, Any] = {
+            "tier": tier0, "case": "weak_reason",
+            "tier_pass_s": hit.get("s"), "tier_pass_price": self._price_at(tier_at),
+            "tier_pass_move_pct": hit.get("move"), "tier_pass_surge_x": hit.get("x"),
+            "search_s": round(float(st.latency_s), 1)
+            if st is not None and isinstance(st.latency_s, (int, float)) else None,
+            "price_now": float(last.close) if last is not None else None,
+            "last_bar_at": last.ts.isoformat() if last is not None else None,
+            "bar_age_s": round((now - last.ts).total_seconds()) if last is not None else None,
+            # a bar begun after the live check's last pass (the search started then):
+            # without one the re-check below judges the bars the live check already
+            # judged. (A bar begun after the search ENDED cannot exist yet — the trial
+            # runs the moment the search ends.)
+            "bars_fresh": bool(last is not None and last.ts > tier_at),
+            "sentiment": sent, "materiality": mat, "confidence": r.get("confidence"),
+            "min_sentiment": s.min_sentiment, "min_materiality": s.min_materiality,
+            "gist": gist, "sources": list(d.get("sources") or [])[:3],
+            "headline_id": h.id if h is not None else None,
+            "test_trade_of": a._test_move(v.direction, now, s),
+            "trial_of": other or None}
+        rated = all(isinstance(x, (int, float)) and not isinstance(x, bool) and x == x
+                    for x in (sent, mat))
+        if d.get("unrated") or not rated:
+            # a rating the answer did not give was read as 0.0: not a reason judged weak
+            await self._note(f, "weak_reason", None, "no trial trade: the reason found "
+                             "came without a rating", {**facts, "unrated": True, "booked": 0})
+            return
+        facts["failed"] = ([x for x, low in (("sentiment", abs(sent) < s.min_sentiment),
+                                             ("materiality", mat < s.min_materiality)) if low])
+        if tier0 != "strong":
+            await self._note(f, "weak_reason", None, "no trial trade: recorded only — the "
+                             "options did not back this move (this rule books stock and "
+                             "options confirmed)", {**facts, "booked": 0})
+            return
+        if not a._options_live(now) or a._after_cutoff(now):
+            await self._note(f, "weak_reason", None, "no trial trade: no trade can open now",
+                             {**facts, "booked": 0})
+            return
+        c = await self._check(f, v.direction, since, pre, now, need_tier=False)
+        facts.update(stock=c["stock"], options=c["options"], move_pct=c["move_pct"],
+                     surge_x=c["surge_x"], faded=bool(not c["stock"] or c["contradict"]))
+        if facts["faded"]:
+            then = ("the stock no longer passes" if not c["stock"]
+                    else "the options now contradict the move")
+            await self._note(f, "weak_reason", None,
+                             f"no trial trade: the move faded during the search ({then})",
+                             {**facts, "booked": 0})
+            return
+        # said on the record, never as "still holds", when no bar is newer than the search
+        facts["recheck"] = ("still passes on a newer price" if facts["bars_fresh"]
+                            else "no newer price since the search")
+        await self._book(f, "weak_reason", v.direction, gist or f.item.headline, facts)
 
     async def _window(self, f: FlowItem, v: Verdict, pre: Optional[OptionSnap],
                       first: Optional[dict] = None) -> None:

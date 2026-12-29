@@ -1236,6 +1236,11 @@ class TieredLLM:
                 return WhyResult(None, self._step("verdict", False, "no reason found",
                                                   data=step_data, cost=cost,
                                                   latency=self._mono() - t0), sources)
+            # a rating the answer did not give becomes 0.0 below; say so, or it reads as
+            # a reason judged weak (spec §18.31)
+            step_data = {**step_data,
+                         "rated": _number(data.get("sentiment")) is not None
+                         and _number(data.get("materiality")) is not None}
             payload = {"relevant": True, "is_new": True,
                        "direction": data.get("direction") or "none",
                        "sentiment": data.get("sentiment")

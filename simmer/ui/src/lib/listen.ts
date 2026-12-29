@@ -207,16 +207,18 @@ export interface TrialLabel {
 }
 
 /** The trial rules, in the order shown, with what each one tries. */
-export const TRIAL_ORDER = ['window', 'own_story', 'options'] as const;
+export const TRIAL_ORDER = ['window', 'own_story', 'options', 'weak_reason'] as const;
 export const TRIAL_LABEL: Record<string, string> = {
 	window: 'longer window',
 	own_story: 'own earlier headline',
-	options: 'options not required'
+	options: 'options not required',
+	weak_reason: 'weak reason'
 };
 export const TRIAL_HELP: Record<string, string> = {
 	window: 'a headline that passed the read but the stock did not confirm in the live window is watched on for longer; everything else is the live rule',
 	own_story: 'a volume move that qualifies takes our own earlier headline of the day, in the same direction, as its reason — also when it is older than the reason search looks back, and when the move was set aside as "already explained"',
-	options: 'the stock confirmed and the options do not contradict: the options do not have to back the move. What the options did is recorded on the item. A trial starts only after the 5-minute check, so its entry is late: the first pass (and a pass that faded) is recorded too'
+	options: 'the stock confirmed and the options do not contradict: the options do not have to back the move. What the options did is recorded on the item. A trial starts only after the 5-minute check, so its entry is late: the first pass (and a pass that faded) is recorded too',
+	weak_reason: 'a volume move the stock and the options both confirmed, where news was found behind it but rated too minor to count. Until this rule such a move left no record at all. A move the options did not back is recorded, not traded'
 };
 
 /** One trial rule's part of the rules line: "longer window 30 min (live 5): 3 booked, 2 closed, 1 won, net +$12.00". */
@@ -651,6 +653,10 @@ export function plainStep(name: string, step: FlowStep | undefined): string {
 		const at = num(/passed at (\d+) s/, low);
 		const mins = num(/in (\d+) min either/, low);
 		if (Number(d.booked) > 0) out = 'Trial trade taken — a test, not a signal.';
+		else if (low.includes('faded during the search')) out = 'The move faded while the news was looked up.';
+		else if (low.includes('without a rating')) out = 'The news found came without a rating.';
+		else if (low.includes('recorded only')) out = 'Recorded only: options did not back the move.';
+		else if (low.includes('no trade can open now')) out = 'Too late in the day to trade.';
 		else if (at !== null && low.includes('options turned')) out = `Price followed after ${span(at)}, then options turned against it.`;
 		else if (at !== null && low.includes('faded')) out = `Price followed after ${span(at)}, then faded before the check ended.`;
 		else if (mins !== null) out = `Still no price follow-through after ${mins} minutes.`;

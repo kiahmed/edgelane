@@ -6185,6 +6185,145 @@ per 180 s.
 wins, then the remembered ticker if it is still listened to, then the first
 (`listen.firstTicker`).
 
+### 18.31 Trial `weak_reason`: a confirmed move whose reason was found but is below the news bar (owner, 2026-12-29)
+
+Status: the design was reviewed the same day (the reviewer confirmed the diagnosis in
+the code and asked for six changes, all in the text below). Built on the owner's word
+"At least the trial needs to work so we could measure things" — see "as built" at the
+end. No live rule has changed.
+
+**What happened (SPCX, 2026-12-29).** The stock climbed from 153.59 at 10:00 ET to
+158.28 by 10:45 (+3.05 %). The volume watch fired at 10:10–10:11 (3.5× volume), the
+stock check passed, the options check passed (tier `strong`), and the reason search
+found a 9:51 AM article pointing up — rated materiality 0.50 against a bar of 0.60.
+`analyst._reason` ended it `fail: "weak"`, the item ended `unconfirmed`, and **nothing
+measured it**:
+
+- the "unexplained" test trade books only when the search found nothing
+  (`found_nothing`) — here it found something;
+- `_confirm_run` handed the trials `searched = "other"`; the `own_story` trial takes
+  only `"none"` / `"not_searched"`, the `options` trial only moves that did not qualify.
+
+The same day MRNA's 11:01 move (stock and options confirmed, search found nothing) did
+book its test trade. So the best-confirmed kind of move leaves a record when no reason
+is found and none when a real but ordinary reason is found.
+
+**The rule to try — one change, one label.**
+
+`weak_reason`: a volume move that reached the tier `strong` (stock AND options
+confirmed, the live tests unchanged) and whose search found a reason that points the
+way the stock moved but fails `passes` (sentiment or materiality below the news bar) is
+booked on its own ledger partition (`listen_trial_weak_reason`).
+
+- **`strong` only is booked.** That is the owner's population ("the engine is
+  certain"), it is what the nearest comparison (the "unexplained" ledger) takes, and
+  inside one label the per-ticker and open-trade limits are shared, so `stock_only`
+  trades would take slots from `strong` ones. A `stock_only` move with a weak reason
+  gets the same `trial` step with the same facts and `booked: 0` ("recorded only"); the
+  replay can price it from the bars.
+- **No new search and no new model call.** The search already ran; the trial uses its
+  verdict.
+- **The entry is the rule's own**, not a late one: the label cannot be known before the
+  search ends. Like every trial it makes no price read of its own: it runs the same
+  stock test and options read as the other labels (`Trials._check`, one pass) on the
+  bars the tape holds, and records the last bar's time and whether any bar began after
+  the live check's last pass (`bars_fresh` — the search started at that pass; a bar
+  begun after the search ENDED cannot exist yet, the trial runs the moment it ends).
+  When none did, the re-check judged the bars the live check already judged and the
+  step says "no newer price since the search" — never "still holds".
+- **A move that faded during the search** (the stock no longer passes, or the options
+  now contradict) books nothing and gets its own step: `faded: true`, `booked: 0`, the
+  same prices.
+- **An unrated reason is not a weak one.** `llm.why` turns a MISSING sentiment or
+  materiality into 0.0, which would read as "weak". `_reason` now records whether both
+  ratings were present; when one was not, the step is `unrated: true`, `booked: 0` —
+  an unreadable answer, not this rule's case.
+- **Not included** (each would be a different rule, so a different label if ever
+  wanted): a reason that points the other way (`fail: "direction"`), a reason that
+  points neither way (`fail: "no_direction"`), an answer that could not be read, a
+  search that did not run.
+- **One per move** (the label's own same-move memory, `same_move_min`), the ledger's
+  own limits — as every label.
+- **Setting:** `trial.weak_reason` (bool, default on) beside `own_story` / `options`.
+- **Alert:** a booked trade raises the same admin-only dashboard trial alert as the
+  other labels (`trial_alerts`), linking to the ticker on the Listeners page.
+- **Page:** label "weak reason", with its totals beside the other three.
+
+**What is recorded** (the item's `trial` step), so the replay can price the rule and
+answer "what if the bar were 0.5" without another run:
+
+| field | what |
+|---|---|
+| `tier` | `strong` / `stock_only` — what the live check reached |
+| `tier_pass_s`, `tier_pass_price` | the LAST entry of the live check's passes: seconds after we heard, that minute's close. A rule that needs no reason at all would enter here, before the search — only these fields can price that |
+| `search_s` | how long the search took |
+| `price_now`, `last_bar_at`, `bar_age_s`, `bars_fresh`, `recheck` | at the trial |
+| `faded`, `stock`, `options` | the re-check: what the stock test and the options read said |
+| `sentiment`, `materiality`, `confidence` | the reason's ratings (both numbers, whichever failed) |
+| `min_sentiment`, `min_materiality`, `failed` | the bars in force and which tests failed |
+| `gist`, `sources` | the reason and its source URLs with their publish times |
+| `headline_id` | our own passing headline of the day in that direction, if any |
+| `test_trade_of`, `trial_of` | an "unexplained" test trade or another label's trade on the same move |
+| booking | contract, entry, quantity, or why not |
+
+`_reason` is the only live-path code touched, and only to WRITE more on the step it
+already writes (`rating`, `gist`, `unrated`); nothing it returns or decides changes.
+
+**What stays exactly as it is.** The live rule (a volume move is a signal only with a
+reason that passes the news bar), the item's outcome (`unconfirmed`), the story lines
+(`_reason` adds none on "weak"), the would-trade memory (`_fires`), the "unexplained"
+test ledger and its conditions, every other label, the options veto. The §18.29 safety
+conditions a–e apply unchanged; (d) does not arise because no search is made.
+
+**Why its own label and not the "unexplained" ledger.** That ledger answers one
+question — what does "needs a public reason" keep out when there is NO reason. A move
+with a weak reason is a different population. Mixing them would make both unreadable.
+
+**What it is for, and what it is not.** The owner is leaning toward a second kind of
+signal: a move the engine is sure about that does not need strong news. This label
+adds one more slice of that population. It does NOT complete it: not covered are a
+reason pointing neither way, a reason against the move, a search that did not run, an
+unreadable answer, and `stock_only` moves. The ledgers also overlap — a `strong` move
+with nothing found AND an earlier headline of ours books in both `unexplained` and
+`own_story` — so their totals cannot be added. And they do not enter alike:
+`unexplained` books right after the search with no re-check, `weak_reason` drops moves
+that faded. **So the comparison is made by the replay, from the tier pass, not from
+ledger totals.**
+
+**The replay tool.** `tools/path_a_relate.py` does not read `trial` steps today.
+Pricing this label (entry at `tier_pass_price` and at the booking, the same exits,
+against the control) is a change to that tool, to be made before the first evaluation.
+
+**The bar, agreed before the numbers are judged (§18.29 step 2: "agreed beforehand")
+— PROPOSED 2026-12-29, the owner confirms.** Like the three earlier labels the rule
+runs on the test ledger meanwhile (owner, same day: "at least the trial needs to work
+so we could measure things"); no evaluation is made and nothing is proposed for
+promotion until the owner has confirmed a bar. Nothing is promoted on fewer than **30 closed trades** across this label
+and `unexplained` together, counted by the replay from the tier pass. The proposal to
+make it a signal type of its own goes to the owner only if those trades show a
+positive average result after costs AND at least half of them were profitable; below
+either, the rule is dropped or changed and the count starts again.
+
+**Not in this change — open owner decisions, each a separate rule:**
+
+1. *Re-check during the 15-minute pause.* After the volume watch fires on a ticker it
+   skips that ticker for `TAPE_COOLDOWN_MIN` (15). SPCX fired at 10:10; 10:14–10:19,
+   when the move grew, was not looked at. A re-check there would have LOOKED again —
+   it would probably have found the same article and the same rating; SPCX was not
+   lost to the pause.
+2. *Slow climb.* The trigger needs one 1-minute bar at ≥ 2.5× volume. SPCX rose
+   steadily from 10:00 with no such bar until 10:10 — 11 minutes late. A trigger on
+   the move and volume summed over several minutes would see it.
+3. *The first ten minutes after the open.* The baseline is the previous 20 minutes
+   and needs 5 regular bars; MRNA's +3.9 % in the first ten minutes had nothing to be
+   compared with.
+
+**As built.** `trader.TRIAL_LABELS` + `weak_reason`; `settings.TrialSettings.weak_reason`;
+`analyst._reason` records `rating` / `gist` / `unrated` on the verdict step and
+`_confirm_run` hands the trials `searched = "weak"`; `trial.Trials._weak_reason`;
+`listen.ts` label "weak reason". No migration (`pa_paper_trades.account_key` has no
+check).
+
 ## Future listeners
 
 Designs for listeners beyond the news path. Each one says what it would hear, what it

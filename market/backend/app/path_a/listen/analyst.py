@@ -799,6 +799,14 @@ class TickerAnalyst:
             into.data["found_nothing"] = reason.startswith("no reason found")
             return None, ("no public reason found for the move" if searched
                           else "the reason could not be looked up")
+        # What the reason was rated, for the record (spec §18.31: the trial rules and
+        # the replay read it; nothing below is decided from these fields).
+        into.data["rating"] = {"sentiment": v.sentiment, "materiality": v.materiality,
+                               "confidence": v.confidence,
+                               "min_sentiment": s.min_sentiment,
+                               "min_materiality": s.min_materiality}
+        into.data["gist"] = (v.gist or "")[:300]
+        into.data["unrated"] = (st.data or {}).get("rated") is False
         if v.direction not in ("up", "down"):
             # news WAS found, it just points neither way (mixed / unclear): never
             # "no reason found" (review 2026-12-24, MED)
@@ -1025,7 +1033,7 @@ class TickerAnalyst:
                     await self._save(f)
                     if v2 is None:
                         fail = (wait.data or {}).get("fail")
-                        searched = fail if fail in ("none", "not_searched") else "other"
+                        searched = fail if fail in ("none", "not_searched", "weak") else "other"
                         # stock AND options confirmed, searched, nothing found
                         test_trade = (tier == "strong"
                                       and (wait.data or {}).get("found_nothing") is True)
