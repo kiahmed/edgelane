@@ -52,6 +52,9 @@ describe('sources & costs helpers', () => {
 		expect(credentialText(false)).toBe('missing');
 		expect(credentialText(null)).toBe('none needed');
 		expect(sourceFault({ credential: false, state: 'up', detail: '' })).toBe('its key is missing');
+		expect(sourceFault({ credential: true, state: 'key_rejected', detail: 'Alpaca rejected the key (402 auth failed)' })).toBe(
+			'key rejected: Alpaca rejected the key (402 auth failed)'
+		);
 		expect(sourceFault({ credential: true, state: 'down', detail: 'X rate limit (429) — retry in 60s' })).toBe(
 			'down: X rate limit (429) — retry in 60s'
 		);

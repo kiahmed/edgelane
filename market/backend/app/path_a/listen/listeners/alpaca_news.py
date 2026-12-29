@@ -30,7 +30,11 @@ NO_KEY_RECHECK_S = 300.0
 LIMIT_BACKOFF_S = 300.0           # 406 connection limit exceeded
 SUBSCRIPTION_BACKOFF_S = 900.0    # 409 insufficient subscription
 HANDSHAKE_TIMEOUT_S = 15.0
-AUTH_CODES = frozenset({401, 402, 404})   # not authenticated / auth failed / auth timeout
+KEY_REFUSED_CODE = 402                    # "auth failed": the key itself is refused
+# 401 "not authenticated" / 404 "auth timeout": the sign-in did not complete. That says
+# nothing about the key (review 2026-12-29: a timeout must never tell the owner, in
+# red, to replace a key that may be fine) — it is retried with the normal backoff.
+AUTH_RETRY_CODES = frozenset({401, 404})
 
 
 class WS(Protocol):
@@ -50,6 +54,10 @@ async def default_connect(url: str) -> WS:
 
 class AuthFailed(Exception):
     pass
+
+
+class AuthNotDone(Exception):
+    """The sign-in did not complete (401 / 404): retried — not a verdict on the key."""
 
 
 class LimitExceeded(Exception):
@@ -114,8 +122,10 @@ def _error_of(msg: dict) -> Optional[tuple[int, str]]:
 
 
 def _raise_for(code: int, text: str) -> None:
-    if code in AUTH_CODES:
+    if code == KEY_REFUSED_CODE:
         raise AuthFailed(f"{code} {text}")
+    if code in AUTH_RETRY_CODES:
+        raise AuthNotDone(f"{code} {text}")
     if code == 406:
         raise LimitExceeded(f"{code} {text}")
     if code == 409:
@@ -187,8 +197,14 @@ class AlpacaNewsListener:
                 raise
             except AuthFailed as e:
                 self._health.error(f"auth failed: {e}")
-                self._health.set("no_key", f"auth failed ({e})")
+                self._health.set("key_rejected", f"Alpaca rejected the key ({e}) — it needs "
+                                                 "a new one in the config")
                 wait = NO_KEY_RECHECK_S
+            except AuthNotDone as e:
+                self._health.error(f"sign-in: {e}")
+                wait = min(BACKOFF_MAX_S, 2.0 ** attempt)
+                attempt += 1
+                self._health.set("down", f"sign-in did not complete ({e}) — retry in {wait:.0f}s")
             except LimitExceeded as e:
                 self._health.error(str(e))
                 self._health.set("down", "connection limit exceeded — another client holds "

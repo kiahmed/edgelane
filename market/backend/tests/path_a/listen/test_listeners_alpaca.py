@@ -101,12 +101,28 @@ async def test_set_targets_never_resubscribes():
     assert len([m for m in conns[0].sent if m["action"] == "subscribe"]) == 1
 
 
-async def test_auth_failure_is_no_key_with_long_wait():
+async def test_a_key_the_provider_refuses_is_key_rejected_never_no_key():
+    """2026-12-29: Alpaca refused a configured key and the page said "no API key
+    configured" — a different fault, with a different fix."""
     frames = [HANDSHAKE[0], [{"T": "error", "code": 402, "msg": "auth failed"}]]
     lst, _, _, sl = make([frames], stop_after=1)
     await run_until_cancelled(lst, Collector())
     assert sl.calls == [300.0]
-    assert sl.states[0][0] == "no_key"
+    assert sl.states[0][0] == "key_rejected"
+    assert "rejected the key" in sl.states[0][1] and "402" in sl.states[0][1]
+
+
+async def test_a_sign_in_that_did_not_complete_is_retried_and_says_nothing_about_the_key():
+    """Review 2026-12-29: 404 "auth timeout" and 401 "not authenticated" were shown as a
+    refused key — in red, telling the owner to replace a key that may be fine."""
+    for code, msg in ((404, "auth timeout"), (401, "not authenticated")):
+        frames = [HANDSHAKE[0], [{"T": "error", "code": code, "msg": msg}]]
+        lst, _, _, sl = make([frames, frames], stop_after=2)
+        await run_until_cancelled(lst, Collector())
+        assert [s for s, _ in sl.states] == ["down", "down"]
+        assert f"sign-in did not complete ({code} {msg})" in sl.states[0][1]
+        assert "key" not in sl.states[0][1].lower()
+        assert sl.calls == [1.0, 2.0]                               # the normal backoff, not 300 s
 
 
 async def test_connection_limit_is_down_with_five_minute_backoff():

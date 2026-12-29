@@ -45,7 +45,12 @@ Outcome = Literal["pending", "dropped", "repeat", "weak", "unconfirmed", "would_
 #: asset: recorded with its verdict, handed to nobody — no trade, no alert.
 
 #: A listener's health state (shown on the flow page and /healthz).
-ListenerState = Literal["off", "starting", "up", "down", "no_key", "no_credit"]
+# "no_key": none is configured. "key_rejected": one IS configured and the provider
+# refuses it (regenerated, revoked, account reset) — a different fault with a
+# different fix, never worded as "no key" (owner, 2026-12-29: Alpaca refused the key
+# and the page said "no API key configured").
+ListenerState = Literal["off", "starting", "up", "down", "no_key", "key_rejected",
+                        "no_credit"]
 
 MAX_TEXT = 2000          # item text kept in memory / sent to the LLM, chars
 MAX_HEADLINE = 400

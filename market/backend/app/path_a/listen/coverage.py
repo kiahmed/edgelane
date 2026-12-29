@@ -65,6 +65,7 @@ LOOKBACK_DAYS = 30
 _NOT_DELIVERING = {
     "off": "is switched off",
     "no_key": "has no key",
+    "key_rejected": "has a key the provider rejects",
     "no_credit": "is out of credit",
     "down": "is down right now (it reconnects by itself)",
     "capped": "has reached today's limit",

@@ -216,11 +216,40 @@ async def test_no_keys_is_no_key_and_never_calls_x():
     assert fake.log == [] and sl.states[0][0] == "no_key" and sl.calls == [300.0]
 
 
-async def test_rejected_keys_are_no_key():
+async def test_a_minted_token_that_gets_a_401_is_renewed_once_before_any_verdict():
+    """Review 2026-12-29: a 401 on the stream can be an expired or revoked token we
+    minted — it showed "X rejected the credentials" in red for five minutes."""
+    fake = FakeX(stream=lambda req: httpx.Response(401, json={"title": "Unauthorized"}))
+    mono = Mono()
+    lst, sl = make(fake, stop_after=3, mono=mono)
+
+    def on(n):                                                      # the clock moves with each wait
+        mono.t += sl.calls[-1]
+    sl.on_sleep = on
+    await run_until_cancelled(lst, Collector())
+    assert sl.states[0][0] == "down" and "X refused the access token" in sl.states[0][1]
+    assert sl.calls[0] == xs.HTTP_START_S and fake.token_calls >= 2   # a new token was asked for
+    # the fresh token is refused too, seconds later: now it is the credentials
+    assert sl.states[1][0] == "key_rejected" and sl.calls[1] == 300.0
+    assert "rejected the credentials" in sl.states[1][1]
+    # five minutes on, the next 401 is a first one again (a new token is tried)
+    assert sl.states[2][0] == "down"
+    assert TOKEN not in json.dumps(sl.states)
+
+
+async def test_a_configured_bearer_that_gets_a_401_is_refused_at_once():
+    fake = FakeX(stream=lambda req: httpx.Response(401, json={"title": "Unauthorized"}))
+    lst, sl = make(fake, creds={"x_bearer_token": TOKEN})
+    await run_until_cancelled(lst, Collector())
+    assert sl.states[0][0] == "key_rejected" and sl.calls == [300.0] and fake.token_calls == 0
+
+
+async def test_rejected_keys_are_key_rejected_never_no_key():
     fake = FakeX(token_status=403)
     lst, sl = make(fake)
     await run_until_cancelled(lst, Collector())
-    assert sl.states[0][0] == "no_key"
+    assert sl.states[0][0] == "key_rejected" and "rejected" in sl.states[0][1]
+    assert sl.calls and sl.calls[0] == 300.0                        # the same long wait
 
 
 async def test_no_handles_means_no_connection():

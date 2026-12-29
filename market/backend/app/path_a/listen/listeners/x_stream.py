@@ -18,7 +18,9 @@ Auth: ``x_bearer_token`` if set, else an app-only token minted from
 ``x_api_key`` / ``x_api_secret`` (``POST /oauth2/token``, client credentials).
 Held in memory only; never logged.
 
-States: ``no_key`` (no credentials / rejected), ``no_credit`` (X says the
+States: ``no_key`` (no credentials), ``key_rejected`` (credentials are configured
+and X refuses them — a token request rejected, a configured bearer answered 401, or
+a token we minted answered 401 twice in a row), ``no_credit`` (X says the
 credits are depleted / spend cap / usage cap — retried every 15 min), ``off``
 (no handles to follow → no connection, no cost), ``up``, ``down``.
 Backoff per X's guidance: network errors linear 250 ms → 16 s; HTTP errors
@@ -83,6 +85,7 @@ RATE_START_S, RATE_MAX_S = 60.0, 960.0
 CONN_LIMIT_FLAT_TRIES = 10       # "connection limit": one try a minute this often, then doubling
 RATE_RESET_SLACK_S = 2.0         # past the reset time X named, before the next try
 RATE_RESET_MIN_S = 15.0          # never sooner than this, whatever the reset time says
+STALE_TOKEN_WINDOW_S = 120.0     # a second 401 this soon, on a freshly minted token: refused
 MAX_DOUBLINGS = 16               # 2 ** n is capped here: the counters outlive a task restart, and
                                  # days of refusals must not overflow a float inside the handler
 CONN_LIMIT_MARKERS = ("toomanyconnections", "maximum allowed connection")
@@ -313,6 +316,16 @@ class NoKey(Exception):
     pass
 
 
+class KeyRejected(NoKey):
+    """Credentials are configured and X refuses them — not "no key"."""
+
+
+class TokenStale(NoKey):
+    """A token minted from key + secret answered 401 once: it may only have expired or
+    been revoked. It is dropped and a new one is asked for at the next try — not yet a
+    verdict on the credentials."""
+
+
 class NoCredit(Exception):
     pass
 
@@ -376,6 +389,8 @@ class XStreamListener:
         self.stall_s = stall_s
         self._client: Optional[httpx.AsyncClient] = None
         self._bearer: Optional[str] = None
+        self._bearer_minted = False         # from key + secret (not a configured bearer)
+        self._unauth_at: Optional[float] = None   # when a minted token last got a 401
         self._desired: list[dict] = []
         self._synced: Optional[tuple[str, ...]] = None     # rule values last applied
         self._synced_at: Optional[float] = None
@@ -646,7 +661,7 @@ class XStreamListener:
             return self._bearer
         bearer, key, secret = self._creds()
         if bearer:
-            self._bearer = bearer
+            self._bearer, self._bearer_minted = bearer, False
             return bearer
         if not (key and secret):
             raise NoKey("X_API_KEY / X_API_SECRET not set")
@@ -656,7 +671,7 @@ class XStreamListener:
             body = _json_or_text(r)
             if is_credit_problem(body):
                 raise NoCredit("credits depleted")
-            raise NoKey(f"token request rejected ({r.status_code})")
+            raise KeyRejected(f"token request rejected ({r.status_code})")
         if r.status_code != 200:
             raise HTTPFail(r.status_code, "token request")
         try:
@@ -665,8 +680,24 @@ class XStreamListener:
             tok = None
         if not tok:
             raise HTTPFail(r.status_code, "token response without access_token")
-        self._bearer = str(tok)
+        self._bearer, self._bearer_minted = str(tok), True
         return self._bearer
+
+    def _unauthorized(self, what: str) -> NoKey:
+        """A 401 on a call or on the stream; the token is dropped either way. A
+        configured bearer: refused. A token we minted may only have expired (review
+        2026-12-29) — a first 401 asks for a new one; another within
+        ``STALE_TOKEN_WINDOW_S``, so on the fresh token, is a refusal. By the clock, not
+        a counter a later success would have to clear: a rules call that works must not
+        let a stream that keeps answering 401 retry every few seconds for ever."""
+        minted = self._bearer_minted
+        self._bearer = None
+        now = self._mono()
+        again = self._unauth_at is not None and now - self._unauth_at < STALE_TOKEN_WINDOW_S
+        self._unauth_at = now
+        if minted and not again:
+            return TokenStale(f"{what}: X refused the access token")
+        return KeyRejected(f"{what}: unauthorized")
 
     async def _auth_headers(self) -> dict:
         return {"Authorization": f"Bearer {await self._token()}"}
@@ -676,8 +707,7 @@ class XStreamListener:
         if is_credit_problem(body):
             raise NoCredit(f"{what}: credits depleted / spend cap")
         if r.status_code == 401:
-            self._bearer = None
-            raise NoKey(f"{what}: unauthorized")
+            raise self._unauthorized(what)
         if r.status_code >= 400:
             raise HTTPFail(r.status_code, what)
         return body
@@ -777,8 +807,16 @@ class XStreamListener:
                 continue
             except NoKey as e:
                 self._health.error(str(e))
-                self._health.set("no_key", str(e))
                 wait = NO_KEY_RECHECK_S
+                if isinstance(e, TokenStale):
+                    wait = HTTP_START_S
+                    self._health.set("down", f"{e} — a new one is requested "
+                                             f"(retry in {wait:.0f}s)")
+                elif isinstance(e, KeyRejected):
+                    self._health.set("key_rejected", f"X rejected the credentials ({e}) — "
+                                     "check the key and the app in the X developer console")
+                else:
+                    self._health.set("no_key", str(e))
             except NoCredit as e:
                 self._health.set("no_credit", f"{e} — add credits in the X developer console")
                 wait = NO_CREDIT_RETRY_S
@@ -829,8 +867,7 @@ class XStreamListener:
                 if is_credit_problem(body):
                     raise NoCredit("stream: credits depleted / spend cap")
                 if r.status_code == 401:
-                    self._bearer = None
-                    raise NoKey("stream: unauthorized")
+                    raise self._unauthorized("stream")
                 raise HTTPFail(r.status_code, "stream", problem=problem_brief(body),
                                conn_limit=r.status_code == 429 and is_conn_limit(body),
                                reset_at=_header_num(r.headers, "x-rate-limit-reset"),

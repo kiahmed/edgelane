@@ -5304,7 +5304,9 @@ what is listened to). Each source row gets `coverage = {state, text, last_at}`:
 A fault can be `transient`: it shows on its row, but is not counted on the ticker button
 or in the warning line. Transient = it passes by itself within minutes (a new X account
 waiting for its check or the rules sync, a feed that timed out once) or the listener's own
-pill already shows it (down / off / no key / cap). A wire feed answering HTTP 4xx is not
+pill already shows it (down / off / no key / key rejected / cap; "key rejected" —
+a configured key the provider refuses — is its own state since 2026-12-29, red, and
+never worded as "no key"). A wire feed answering HTTP 4xx is not
 transient. Counting listener outages per source made the warning flap on every X
 reconnect.
 

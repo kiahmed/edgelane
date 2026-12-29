@@ -132,7 +132,7 @@ export function todayDetail(s: Pick<CostSource, 'key' | 'today'>): string {
 export function sourceFault(s: Pick<CostSource, 'credential' | 'state' | 'detail'>): string | null {
 	if (s.credential === false) return 'its key is missing';
 	const st = s.state ?? '';
-	if (['down', 'no_key', 'no_credit', 'cap', 'failing'].includes(st))
+	if (['down', 'no_key', 'key_rejected', 'no_credit', 'cap', 'failing'].includes(st))
 		return s.detail ? `${st.replace('_', ' ')}: ${s.detail}` : st.replace('_', ' ');
 	return null;
 }

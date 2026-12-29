@@ -22,7 +22,7 @@ export const LISTENER_LABEL: Record<string, string> = {
 };
 
 export interface ListenerHealth {
-	state: string; // off | starting | up | down | no_key | no_credit | fallback | capped | closed
+	state: string; // off | starting | up | down | no_key | key_rejected | no_credit | fallback | capped | closed
 	detail?: string;
 	last_item_at?: string | null;
 	items_today?: number;
@@ -473,6 +473,7 @@ export function pillHelp(name: string, h: ListenerHealth | undefined): string {
 		down: 'not working right now',
 		off: 'switched off',
 		no_key: 'no API key configured',
+		key_rejected: 'the provider refused the API key or the app — see the reason',
 		no_credit: 'the account has no credit',
 		cap: "today's spend cap reached",
 		fallback: 'answering through the backup model (billed)',
@@ -502,6 +503,7 @@ export function stateTone(state: string | undefined): 'good' | 'warn' | 'bad' | 
 		case 'capped':
 			return 'warn';
 		case 'down':
+		case 'key_rejected':
 			return 'bad';
 		case 'closed':
 		default:

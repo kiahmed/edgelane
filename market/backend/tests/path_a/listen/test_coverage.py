@@ -124,6 +124,7 @@ def test_the_feeds_read_for_every_watched_ticker():
 
 def test_a_listener_that_delivers_nothing_is_not_called_live():
     for state, words in (("off", "is switched off"), ("no_key", "has no key"),
+                         ("key_rejected", "has a key the provider rejects"),
                          ("no_credit", "is out of credit"), ("down", "is down right now"),
                          ("capped", "today's limit")):
         rows, summary = cover(states={**UP, "x": state, "benzinga": state})

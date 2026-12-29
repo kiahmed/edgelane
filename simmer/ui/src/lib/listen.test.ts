@@ -73,6 +73,13 @@ describe('listen helpers', () => {
 		expect(stateTone('up')).toBe('good');
 		expect(stateTone('no_credit')).toBe('warn');
 		expect(stateTone('down')).toBe('bad');
+		// a key the provider refuses is a fault in red with its own words — never "no key"
+		expect(stateTone('key_rejected')).toBe('bad');
+		expect(stateTone('no_key')).toBe('warn');
+		const rej = pillHelp('benzinga', { state: 'key_rejected', detail: 'Alpaca rejected the key (402 auth failed)' });
+		expect(rej).toContain('the provider refused the API key or the app — see the reason');
+		expect(rej).toContain('402 auth failed');
+		expect(rej).not.toContain('no API key configured');
 		expect(stateTone('off')).toBe('idle');
 		expect(stateTone(undefined)).toBe('idle');
 	});
