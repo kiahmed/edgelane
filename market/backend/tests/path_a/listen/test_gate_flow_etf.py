@@ -333,6 +333,29 @@ async def test_options_watch_shares_a_recent_snapshot():
 
 # ------------------------------------------------------------------ ETFs --
 
+def test_changing_the_pace_never_changes_what_counts_as_unusual_flow():
+    """Review 2026-12-29: the pace can be changed on the page in mid-session. The same
+    trading must read the same at any pace, and a real burst must still be seen."""
+    from dataclasses import replace
+    from app.path_a.listen.listeners.options_flow import FLOW_REF_S
+    assert FLOW_REF_S == DEFAULTS.flow_poll_s == 180.0            # nothing changes at the default
+    slow = replace(DEFAULTS, flow_poll_s=1800.0)
+    steady = {"calls": [300.0] * 6, "puts": [0.0] * 6}            # 300 contracts per 180 s all day
+    # (_pair's volume is per strike, 4 strikes)
+    # the same steady trading, now read once in 30 minutes: 3,000 contracts in 1,800 s
+    hit, d = detect_flow(*_pair(850, call_mid_now=2.5, gap_s=1800), steady, slow)
+    assert hit is None and d["calls"] == pytest.approx(300.0)     # still 300 per 180 s: not unusual
+    # and the default pace reads it the same way
+    assert detect_flow(*_pair(175, call_mid_now=2.5, gap_s=180), steady, DEFAULTS)[0] is None
+    # a real burst (10× the day's rate) is seen at either pace
+    assert detect_flow(*_pair(850, call_mid_now=2.5, gap_s=180), steady, DEFAULTS)[0]["vol_x"] == 10.0
+    assert detect_flow(*_pair(7600, call_mid_now=2.5, gap_s=1800), steady, slow)[0]["vol_x"] == 10.0
+    assert detect_flow(*_pair(850, call_mid_now=2.5, gap_s=180), steady, slow)[0]["vol_x"] == 10.0
+    # the contracts floor is per 180 s too: a quiet name (120 per 180 s) never passes it
+    quiet = {"calls": [0.0] * 6, "puts": [0.0] * 6}
+    assert detect_flow(*_pair(400, call_mid_now=2.5, gap_s=1800), quiet, slow)[0] is None
+
+
 def test_etfs_for_sector_and_market_map():
     got = etfs_for([{"name": "Semiconductors", "direction": "down"}], True, "down")
     assert got == [("SPY", "down", "market-wide"), ("QQQ", "down", "market-wide"),

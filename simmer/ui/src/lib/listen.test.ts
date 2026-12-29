@@ -281,6 +281,17 @@ describe('trial alerts on the dashboard', () => {
 		expect(tickerFromUrl('?ticker=ZZZZ', ['TSLA', 'NVDA'])).toBeNull();
 		expect(tickerFromUrl('', ['TSLA'])).toBeNull();
 	});
+	it('the first panel: a link wins, then the ticker opened last time, then the first', async () => {
+		const { firstTicker } = await import('./listen');
+		const list = ['ANT', 'MRNA', 'SPCX'];
+		expect(firstTicker('', 'MRNA', list)).toBe('MRNA');
+		expect(firstTicker('', ' mrna ', list)).toBe('MRNA');
+		expect(firstTicker('?ticker=SPCX', 'MRNA', list)).toBe('SPCX'); // a dashboard alert's link
+		expect(firstTicker('', 'COGT', list)).toBe('ANT'); // not listened to any more
+		expect(firstTicker('', null, list)).toBe('ANT');
+		expect(firstTicker('?ticker=ZZZZ', null, list)).toBe('ANT');
+		expect(firstTicker('', 'MRNA', [])).toBeNull();
+	});
 	it('says so when the alerts are not working, and nothing when they are off on purpose', async () => {
 		const { trialAlertFault } = await import('./listen');
 		const base = { state: 'on' as const, labels: {} };

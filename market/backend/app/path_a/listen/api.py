@@ -184,6 +184,11 @@ class ExcludeIn(BaseModel):
     excluded: bool
 
 
+class PaceIn(BaseModel):
+    setting: str = Field(max_length=40)
+    seconds: Optional[float] = None         # None = back to the default
+
+
 def _state(request: Request) -> Any:
     return getattr(request.app.state, "path_a_listen", None)
 
@@ -351,6 +356,23 @@ def build_router(*, get_service: Getter = _state) -> APIRouter:
         if new is None:
             raise HTTPException(503, "could not save the exclude list")
         return {"ok": True, "ticker": ticker, "excluded": body.excluded, "exclude": new}
+
+    @router.post(f"{PREFIX}/pace", dependencies=[Depends(require_listen_admin)])
+    async def listen_pace(request: Request, body: PaceIn):
+        """How often one polled source is read ("Sources & costs"). The value is kept
+        in the page's own settings row; ``seconds`` null removes it (the default)."""
+        from app.path_a.listen.settings import PACE_RANGES
+        svc = svc_or_503(request)
+        rng = PACE_RANGES.get(body.setting)
+        if rng is None:
+            raise HTTPException(422, "not a pace that can be changed")
+        sec = body.seconds
+        if sec is not None and not (sec == sec and rng[0] <= sec <= rng[1]):
+            raise HTTPException(422, f"between {rng[0]:g} and {rng[1]:g} seconds")
+        new = await svc.set_pace(body.setting, sec)
+        if new is None:
+            raise HTTPException(503, "could not save the pace")
+        return {"ok": True, "setting": body.setting, "seconds": sec, "pace": new}
 
     return router
 

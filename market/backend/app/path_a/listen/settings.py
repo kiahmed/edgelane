@@ -44,7 +44,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field, replace
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Mapping, Optional
 
 log = logging.getLogger("edgelane.path_a.listen.settings")
 
@@ -313,6 +313,63 @@ _RANGES: dict[str, tuple[float, float]] = {
     "x_max_handles": (0, 1000),
     "x_daily_post_cap": (0, 100_000),
 }
+#: How often each polled source is read: the settings the Listeners page may change
+#: ("Sources & costs"; owner, 2026-12-29). Setting → (lowest, highest) seconds. The
+#: page writes its OWN row (section ``path_a_listen_pace``, {"<setting>": seconds}) —
+#: the path_a_listen row is never written by the page; a value in the pace row wins
+#: over the one in path_a_listen. The SEC and wire feeds had a pace fixed in code
+#: (60 s, still the default); 30 s is the floor for a public feed we must not hammer.
+PACE_SECTION = "path_a_listen_pace"
+PACE_RANGES: dict[str, tuple[float, float]] = {
+    "tape_poll_s": (60, 600),
+    "tape_slow_poll_s": (60, 1800),
+    "tape_quiet_poll_s": (60, 1800),
+    "flow_poll_s": (60, 1800),
+    "edgar_poll_s": (30, 1800),
+    "wires_poll_s": (30, 1800),
+    "repos.check_s": (300, 21600),
+}
+#: Pace settings that are not a ListenSettings field: setting → the listener it paces.
+PACE_LISTENERS = {"edgar_poll_s": "edgar", "wires_poll_s": "wires"}
+
+
+def parse_pace(raw: Any) -> Optional[dict[str, float]]:
+    """The pace row's jsonb → {setting: seconds}, each inside its range. An unknown
+    setting or a value that is not a number is left out. None = not an object (the
+    caller keeps its last good row)."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return None
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, float] = {}
+    for k, v in raw.items():
+        rng = PACE_RANGES.get(k)
+        if rng is None or isinstance(v, bool) or not isinstance(v, (int, float)):
+            continue
+        try:
+            sec = float(v)                      # an absurd integer overflows here
+        except (OverflowError, ValueError):
+            continue
+        if sec != sec:
+            continue
+        out[k] = float(min(max(sec, rng[0]), rng[1]))
+    return out
+
+
+def with_pace(s: "ListenSettings", pace: Mapping[str, float]) -> "ListenSettings":
+    """``s`` with the pace row laid over it (the fields ListenSettings holds)."""
+    vals: dict[str, Any] = {}
+    for k, v in pace.items():
+        if k == "repos.check_s":
+            vals["repos"] = replace(s.repos, check_s=int(v))
+        elif k in PACE_RANGES and k not in PACE_LISTENERS:
+            vals[k] = float(v)
+    return replace(s, **vals) if vals else s
+
+
 _LLM_RANGES: dict[str, tuple[float, float]] = {
     "paid_max_price_prompt": (0.0, 50.0),
     "paid_max_price_completion": (0.0, 200.0),

@@ -6135,17 +6135,55 @@ network was back. A refused connect is not billed.
 
 **Sources & costs.** `GET /simmer/path-a/listen/costs` (listen admin) → `costs.build`:
 one row per source (X, Gemini, OpenRouter, Benzinga, press wires, SEC filings, volume
-watch, options flow, repository watch) with `connects_to`, `how`, `pace` (seconds +
-the setting name, or none when fixed in code), health state, `credential`
+watch, options flow, repository watch) with `connects_to`, `how`, `pace` (seconds, the
+setting name, its allowed range and its default), health state, `credential`
 (true / false / null — never a value), and `today_usd` / `since_usd` / `since_day`.
 X = `pa_x_usage` rows × X's list prices (today takes the larger of the saved row and
 the stream's live count). Model providers = `pa_llm_calls.cost_usd` summed per backend;
 calls before today's New York midnight are totalled once per day and kept in memory,
 today's are read each time. An unread figure is `null` ("not read"), never 0, and makes
-the total `null`. `pa_x_usage` is kept for good; `pa_llm_calls` is cleaned at 90 days
-(`pa_roll_off`), so a model total covers at most 90 days and says its first day — a
-keep-for-good daily totals table is an open owner decision (it needs a migration).
-The pace is shown, not edited there (open owner decision).
+the total `null`.
+
+*Kept for good* (owner, 2026-12-29; migration 0065). `pa_x_usage` is one row per day and
+never cleaned up. `pa_llm_calls` is cleaned at 90 days (`pa_roll_off`), so each finished
+day's total per provider is written to `pa_cost_days (day, source, usd, calls,
+searches)` — New York days, totals only, not in `pa_roll_off`. `service._costs_before`
+does it once per ET day, whichever comes first: the costs view being opened, or the
+daily clean-up (`_roll_off_history` keeps the days first and does not clean up when
+that failed — the clean-up removes the calls the totals are counted from). Only the
+calls from the newest kept day on are read (`costs.last_day`), so the read stays one
+or two days of calls however many are on file.
+`costs.merge_days`: of a kept day and the same day counted again from the calls on
+file, the one with more calls wins, so a total never goes down once the clean-up has
+cut into a day. A failed read of the kept table makes the figure `null`; a failed
+write is tried again at the next request.
+
+*Pace* (owner, 2026-12-29). `POST /simmer/path-a/listen/pace {setting, seconds|null}`
+(listen admin) changes how often one polled source is read; `null` removes the page's
+value. Allowed settings and ranges are `settings.PACE_RANGES` (volume watch ×3, options
+flow, SEC filings, press wires, repository watch); anything else, or a value outside
+its range, is refused (422). The values live in the page's own row (section
+`path_a_listen_pace`) — the `path_a_listen` row is never written by the page; the pace
+row wins. `service._apply_pace` lays it over the settings after every settings read
+(`settings.with_pace`) and onto the SEC and wire listeners' `poll_s` (their pace was a
+code constant, 60 s, still the default). `refresh_settings` reads the pace row first
+and assigns the settings once, with it laid over. A change applies from the source's
+next read — a listener finishes the wait it is in — and survives a restart. An
+unreadable pace row keeps the last good values and is never overwritten. X and the news
+feed are live streams: no pace.
+
+The pace changes only how often a source is read, never what it finds. For the options
+flow that needed one change (review 2026-12-29): `detect_flow` scaled each volume delta
+to one `flow_poll_s` interval, so a pace changed in mid-session compared new deltas
+with a history scaled to the old pace and with a contracts floor meant for the old
+interval. Deltas are now scaled to a fixed reference interval (`FLOW_REF_S` = 180 s,
+the default pace — nothing changes at the default); `flow_min_contracts` is contracts
+per 180 s.
+
+*Last ticker.* The Listeners page keeps the ticker last opened in the browser
+(`localStorage` key `simmer_listen_ticker`); on opening the page: a link's `?ticker=`
+wins, then the remembered ticker if it is still listened to, then the first
+(`listen.firstTicker`).
 
 ## Future listeners
 

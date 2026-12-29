@@ -267,6 +267,17 @@ export function trialAlertText(a: TrialAlertLike): string {
 export const trialAlertHref = (a: Pick<TrialAlertLike, 'symbol'>, listen: string): string =>
 	`${listen}?ticker=${encodeURIComponent(a.symbol.toUpperCase())}`;
 
+/** Where the Listeners page keeps the ticker last opened (this browser only). */
+export const LAST_TICKER_KEY = 'simmer_listen_ticker';
+
+/** Which ticker panel to open first: the one a link names, else the one opened last
+ *  time if it is still listened to, else the first (owner, 2026-12-29: coming back
+ *  from another tab always jumped to the first ticker). */
+export function firstTicker(search: string, saved: string | null | undefined, tickers: readonly string[]): string | null {
+	const s = (saved ?? '').trim().toUpperCase();
+	return tickerFromUrl(search, tickers) ?? (s && tickers.includes(s) ? s : null) ?? tickers[0] ?? null;
+}
+
 /** The ticker a link asked for (`?ticker=`), if it is one of the listed ones. */
 export function tickerFromUrl(search: string, tickers: readonly string[]): string | null {
 	const want = (new URLSearchParams(search).get('ticker') ?? '').trim().toUpperCase();

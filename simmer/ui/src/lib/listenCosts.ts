@@ -2,13 +2,18 @@
 // how often it is read, and what it has cost today and since the first record
 // (GET /simmer/path-a/listen/costs — admin only). Pure helpers here; the table is
 // ListenCosts.svelte.
-import { getJSON } from './api';
+import { getJSON, postJSON } from './api';
 
 export interface Pace {
 	label: string;
 	seconds: number;
-	/** the name in the listeners' settings row; null = fixed in code */
+	/** the name sent to change it; null = cannot be changed */
 	setting: string | null;
+	/** the lowest and highest seconds it accepts */
+	min?: number | null;
+	max?: number | null;
+	/** what it goes back to when the page's own value is removed */
+	default?: number | null;
 }
 
 export interface CostSource {
@@ -39,9 +44,32 @@ export interface ListenCosts {
 	total: { today_usd: number | null; since_usd: number | null; since_day: string | null };
 	x_prices: { post_usd: number; lookup_usd: number };
 	call_history_days: number;
+	/** finished days are kept for good (false: an AI total covers the last 90 days only) */
+	kept_for_good?: boolean;
+	/** the pace settings changed on this page */
+	pace_set?: string[];
 }
 
 export const getListenCosts = () => getJSON<ListenCosts>('/simmer/path-a/listen/costs');
+
+/** Change how often a polled source is read; `seconds` null = back to the default. */
+export const setListenPace = (row: { setting: string; seconds: number | null }) =>
+	postJSON<{ ok: boolean; pace: Record<string, number> }>('/simmer/path-a/listen/pace', row);
+
+/** What was typed for a pace → the seconds to send, or why not. A bound input may hand
+ *  over a number, or null when emptied — never only a string (review 2026-12-29). */
+export function paceInput(
+	text: string | number | null | undefined,
+	p: Pick<Pace, 'min' | 'max'>
+): { seconds: number } | { error: string } {
+	const t = String(text ?? '').trim();
+	const v = Number(t);
+	if (!t || !Number.isFinite(v)) return { error: 'a number of seconds' };
+	const lo = p.min ?? 1;
+	const hi = p.max ?? 86_400;
+	if (v < lo || v > hi) return { error: `between ${lo} and ${hi} seconds` };
+	return { seconds: Math.round(v) };
+}
 
 /** Money as shown: an unread figure says so; cents get four decimals so a $0.0047 day
  *  does not read as free. */
@@ -67,10 +95,11 @@ export function howOften(s: Pick<CostSource, 'how' | 'pace'>): string[] {
 	return [s.how];
 }
 
-export function paceHelp(s: Pick<CostSource, 'pace'>): string {
-	return s.pace
-		.map((p) => `${p.label}: ${every(p.seconds)} — ${p.setting ? `setting ${p.setting}` : 'fixed in the code'}`)
-		.join('\n');
+export function paceHelp(p: Pace, changed: boolean): string {
+	if (!p.setting) return 'fixed in the code';
+	const range = p.min != null && p.max != null ? `${p.min}–${p.max} s` : '';
+	const def = p.default != null ? `default ${every(p.default).replace('every ', '')}` : '';
+	return [changed ? 'changed on this page' : '', def, range ? `allowed ${range}` : ''].filter(Boolean).join(' · ');
 }
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];

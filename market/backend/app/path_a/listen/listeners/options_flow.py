@@ -27,10 +27,12 @@ Polling (light on Tradier on purpose):
 Unusual activity on one side (calls = up, puts = down), against the previous
 snapshot of the same ticker, same expiration and ET day — all must hold:
 
-- the side's volume delta, scaled to one ``flow_poll_s`` interval, is ≥
-  ``flow_volume_x`` × max(median of that side's earlier deltas today,
-  ``flow_min_contracts``), with at least ``MIN_HISTORY`` earlier deltas (the
-  opening burst never counts);
+- the side's volume delta, scaled to one reference interval (``FLOW_REF_S``, 180 s —
+  NOT the pace: the pace can be changed on the page in mid-session, and a delta
+  scaled to the new pace is not comparable with the day's history scaled to the old
+  one, nor with the contracts floor), is ≥ ``flow_volume_x`` × max(median of that
+  side's earlier deltas today, ``flow_min_contracts``), with at least
+  ``MIN_HISTORY`` earlier deltas (the opening burst never counts);
 - the side's average mid rose ≥ ``flow_premium_pct`` %;
 - the stock (snapshot spot) has NOT yet moved ``move_min_pct`` that way;
 - the other side did not spike too (both at once = a volatility event, no direction).
@@ -90,6 +92,11 @@ def _side_delta(old: Sequence[OptionLeg], new: Sequence[OptionLeg]) -> tuple[int
     return dv, (sum(chg) / len(chg) if chg else None)
 
 
+#: Volume deltas are compared per this many seconds — the default pace, so nothing
+#: changes at the default. ``flow_min_contracts`` is contracts per this interval.
+FLOW_REF_S = 180.0
+
+
 def detect_flow(prev: OptionSnap, now: OptionSnap, history: dict[str, Sequence[float]],
                 s: ListenSettings) -> tuple[Optional[dict], dict[str, float]]:
     """Pure rule. → (hit or None, this interval's scaled deltas per side).
@@ -100,7 +107,7 @@ def detect_flow(prev: OptionSnap, now: OptionSnap, history: dict[str, Sequence[f
         return None, {}
     if prev.at.astimezone(ET).date() != now.at.astimezone(ET).date():
         return None, {}
-    scale = float(s.flow_poll_s) / elapsed
+    scale = FLOW_REF_S / elapsed                # per reference interval, whatever the pace
     sides: dict[str, dict] = {}
     deltas: dict[str, float] = {}
     for name, a, b in (("calls", prev.calls, now.calls), ("puts", prev.puts, now.puts)):

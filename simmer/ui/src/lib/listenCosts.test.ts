@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { credentialText, dayLabel, every, howOften, paceHelp, sourceFault, todayDetail, usd } from './listenCosts';
+import { credentialText, dayLabel, every, howOften, paceHelp, paceInput, sourceFault, todayDetail, usd } from './listenCosts';
 
 describe('sources & costs helpers', () => {
 	it('money: unread is said, small amounts keep their cents', () => {
@@ -30,10 +30,10 @@ describe('sources & costs helpers', () => {
 			]
 		};
 		expect(howOften(tape)).toEqual(['tickers with a live story: every 60 s', 'the other tickers: every 2 min']);
-		expect(paceHelp(tape)).toBe(
-			'tickers with a live story: every 60 s — setting tape_poll_s\nthe other tickers: every 2 min — setting tape_slow_poll_s'
-		);
-		expect(paceHelp({ pace: [{ label: 'each feed', seconds: 60, setting: null }] })).toBe('each feed: every 60 s — fixed in the code');
+		const p = { label: 'each feed', seconds: 60, setting: 'wires_poll_s', min: 30, max: 1800, default: 60 };
+		expect(paceHelp(p, false)).toBe('default 60 s · allowed 30–1800 s');
+		expect(paceHelp({ ...p, seconds: 120 }, true)).toBe('changed on this page · default 60 s · allowed 30–1800 s');
+		expect(paceHelp({ label: 'x', seconds: 60, setting: null }, false)).toBe('fixed in the code');
 	});
 	it('dates', () => {
 		expect(dayLabel('2026-12-22', '2026-12-29')).toBe('Dec 22');
@@ -58,5 +58,20 @@ describe('sources & costs helpers', () => {
 		expect(sourceFault({ credential: true, state: 'no_credit', detail: '' })).toBe('no credit');
 		expect(sourceFault({ credential: true, state: 'up', detail: 'following 47 handles' })).toBeNull();
 		expect(sourceFault({ credential: null, state: null, detail: '' })).toBeNull();
+	});
+	it('a typed pace: whole seconds inside the allowed range, or the reason', () => {
+		const p = { min: 30, max: 1800 };
+		expect(paceInput('90', p)).toEqual({ seconds: 90 });
+		expect(paceInput(' 45.4 ', p)).toEqual({ seconds: 45 });
+		expect(paceInput('', p)).toEqual({ error: 'a number of seconds' });
+		expect(paceInput('fast', p)).toEqual({ error: 'a number of seconds' });
+		expect(paceInput('10', p)).toEqual({ error: 'between 30 and 1800 seconds' });
+		expect(paceInput('5000', p)).toEqual({ error: 'between 30 and 1800 seconds' });
+		// what a bound input can hand over: a number, or null when emptied
+		expect(paceInput(90, p)).toEqual({ seconds: 90 });
+		expect(paceInput(10, p)).toEqual({ error: 'between 30 and 1800 seconds' });
+		expect(paceInput(null, p)).toEqual({ error: 'a number of seconds' });
+		expect(paceInput(undefined, p)).toEqual({ error: 'a number of seconds' });
+		expect(paceInput(Number.NaN, p)).toEqual({ error: 'a number of seconds' });
 	});
 });

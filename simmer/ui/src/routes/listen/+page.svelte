@@ -13,7 +13,8 @@
 		deskTickers,
 		fmtLag,
 		getListenAccess,
-		tickerFromUrl,
+		firstTicker,
+		LAST_TICKER_KEY,
 		trialAlertFault,
 		getListenOverview,
 		getListenReport,
@@ -112,8 +113,9 @@
 			overview = await getListenOverview();
 			error = null;
 			// a link from a dashboard alert names its ticker (?ticker=): open that panel
+			// … else the ticker opened last time, if it is still listened to; else the first
 			if (!selected && tickers.length)
-				selected = (typeof window !== 'undefined' ? tickerFromUrl(window.location.search, tickers) : null) ?? tickers[0];
+				selected = typeof window !== 'undefined' ? firstTicker(window.location.search, savedTicker(), tickers) : tickers[0];
 		} catch (e) {
 			error = errorMessage(e);
 		}
@@ -175,8 +177,23 @@
 		};
 	});
 
+	// The last ticker opened is kept in this browser (private mode or a full store: it
+	// is simply not remembered).
+	function savedTicker(): string | null {
+		try {
+			return localStorage.getItem(LAST_TICKER_KEY);
+		} catch {
+			return null;
+		}
+	}
+
 	function pick(t: string) {
 		selected = t;
+		try {
+			localStorage.setItem(LAST_TICKER_KEY, t);
+		} catch {
+			/* not remembered */
+		}
 		detail = null;
 		detailError = null;
 		void loadDetail();

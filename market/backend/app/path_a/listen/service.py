@@ -312,6 +312,9 @@ class ListenService:
         self._budget_mailed: Optional[tuple] = None  # (day, cap) the "budget used up" mail went for
         self._budget_tried_at: Optional[float] = None  # monotonic: the last try to send it
         self._cost_before: Optional[tuple] = None    # (ET day, model-call totals before that day)
+        self.pace_row: dict[str, float] = {}         # the path_a_listen_pace row (last good)
+        self._settings_base: Optional[ListenSettings] = None   # the settings row, pace not laid over
+        self._poll_default: dict[str, float] = {}    # listener key → the pace it was built with
         self.held = False
         self.active = False                    # held AND enabled: parts running
         self.tickers: dict[str, str] = {}      # watched ticker → company
@@ -460,7 +463,53 @@ class ListenService:
             if src != "error" or attempt:
                 break
             await self._sleep(1.0)
-        self.settings, self.warnings, self.settings_source = s, list(warn), src
+        # The page's pace row is read BEFORE the settings are swapped, and they are
+        # assigned once with it laid over: a listener starting a cycle meanwhile never
+        # sees the row's own pace for a moment (review 2026-12-29).
+        await self.refresh_pace()
+        self._settings_base = s
+        self.settings = listen_settings.with_pace(s, self.pace_row)
+        self.warnings, self.settings_source = list(warn), src
+        self._apply_pace()
+
+    async def refresh_pace(self) -> None:
+        """Read the page's pace row; a failed or malformed read keeps the last good one."""
+        fn = getattr(self.store, "pace_row", None)
+        if fn is None:
+            return
+        try:
+            got = await fn()
+        except Exception as e:                                    # noqa: BLE001
+            self._err("pace", e)
+            return
+        if got is not None:
+            self.pace_row = dict(got)
+
+    def _apply_pace(self) -> None:
+        """Lay the pace row over the settings, and onto the two listeners whose pace is
+        not a settings field (SEC filings, press wires: read at their next wait)."""
+        if self._settings_base is not None:
+            self.settings = listen_settings.with_pace(self._settings_base, self.pace_row)
+        listeners = getattr(self.parts, "listeners", None) or {}
+        for setting, key in listen_settings.PACE_LISTENERS.items():
+            lst = listeners.get(key)
+            cur = getattr(lst, "poll_s", None)
+            if lst is None or isinstance(cur, bool) or not isinstance(cur, (int, float)):
+                continue
+            self._poll_default.setdefault(key, float(cur))
+            lst.poll_s = float(self.pace_row.get(setting, self._poll_default[key]))
+
+    async def set_pace(self, setting: str, seconds: Optional[float]) -> Optional[dict[str, float]]:
+        """Change how often one polled source is read (None = back to the default).
+        → the new pace row; None = not saved."""
+        fn = getattr(self.store, "set_pace", None)
+        if fn is None:
+            return None
+        new = await fn(setting, seconds)
+        if new is not None:
+            self.pace_row = dict(new)
+            self._apply_pace()
+        return new
 
     async def read_tickers(self) -> Optional[list[str]]:
         """Distinct active watchlist symbols (read only). None = read failed."""
@@ -1700,6 +1749,22 @@ class ListenService:
         roll = getattr(self.store, "roll_off", None)
         if roll is None or self._rolled_off == day:
             return
+        # Finished days' model costs go to the kept table first: nobody may have opened
+        # the costs view for months, and the clean-up removes the calls they come from.
+        if getattr(self.store, "cost_days", None) is not None:
+            try:
+                kept = await asyncio.wait_for(self._costs_before(self._today_et()), ROLL_OFF_MAX_S)
+                kept = kept is not None and self._cost_before is not None
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:                                # noqa: BLE001
+                self._err("cost_days", e)
+                kept = False
+            if not kept:                       # tried again at the next closeout
+                self.last_roll_off = {"day": day.isoformat(), "deleted": None, "ok": False}
+                log.warning("path_a.listen: daily cost totals not saved for %s — the 90-day "
+                            "clean-up waits", day.isoformat())
+                return
         self._rolled_off = day
         try:
             n = await asyncio.wait_for(roll(), ROLL_OFF_MAX_S)
@@ -2101,10 +2166,7 @@ class ListenService:
         change, so they are totalled once per ET day and kept; today's are read each time."""
         day = self._today_et()
         start = datetime.combine(day, time.min, tzinfo=ET).astimezone(timezone.utc)
-        if self._cost_before is None or self._cost_before[0] != day:
-            rows = await self.store.llm_cost_rows(None, start)
-            self._cost_before = (day, costs_mod.sum_calls(rows)) if rows is not None else None
-        before = self._cost_before[1] if self._cost_before is not None else None
+        before = await self._costs_before(day)
         today_rows = await self.store.llm_cost_rows(start, None)
         today = costs_mod.sum_calls(today_rows) if today_rows is not None else None
         listeners = self.parts.listeners or {}
@@ -2120,7 +2182,48 @@ class ListenService:
             health={k: self._listener_health(k, v) for k, v in listeners.items()},
             repos_health=self._repos_health(), consts=consts,
             x_days=await self.store.x_usage_days(), x_live=x_live,
-            calls_before=before, calls_today=today)
+            calls_before=before, calls_today=today, base=self._settings_base,
+            pace_defaults=self._poll_default, pace_set=self.pace_row,
+            kept=getattr(self.store, "cost_days", None) is not None)
+
+    async def _costs_before(self, day: date) -> Optional[dict]:
+        """Model-call totals of every day before ``day``, per provider — and the place
+        finished days are written to the kept table (``pa_cost_days``) before the
+        90-day clean-up can remove their calls. Worked out once per ET day; None = a
+        read failed (the figure is then "not read", and it is tried again)."""
+        if self._cost_before is not None and self._cost_before[0] == day:
+            return self._cost_before[1]
+        start = datetime.combine(day, time.min, tzinfo=ET).astimezone(timezone.utc)
+        read = getattr(self.store, "cost_days", None)
+        if read is None:                       # no kept table here: the calls on file only
+            rows = await self.store.llm_cost_rows(None, start)
+            if rows is None:
+                return None
+            totals = costs_mod.sum_calls(rows)
+            self._cost_before = (day, totals)
+            return totals
+        stored = await read()
+        if stored is None:
+            return None
+        # Only the calls from the newest kept day on are read (that day again: it may
+        # have been half written). Older days come from the kept table alone, so the
+        # read stays small however many calls are on file (review 2026-12-29: a read of
+        # everything fails above its row limit, and the clean-up would then wait for good).
+        last = costs_mod.last_day(stored, before=day)
+        since = datetime.combine(last, time.min, tzinfo=ET).astimezone(timezone.utc) \
+            if last is not None else None
+        rows = await self.store.llm_cost_rows(since, start)
+        if rows is None:
+            return None
+        days, save = costs_mod.merge_days(stored, costs_mod.by_day(rows), before=day)
+        saved = await self.store.save_cost_days(save) if save else True
+        totals = costs_mod.sum_days(days)
+        if saved:                              # not kept after a failed write: tried again
+            self._cost_before = (day, totals)
+        else:
+            log.warning("path_a.listen: %d daily cost totals were not saved — trying again",
+                        len(save))
+        return totals
 
     async def report(self, days: int = 5) -> dict:
         days = max(1, min(int(days), 90))

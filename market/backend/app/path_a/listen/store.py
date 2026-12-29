@@ -27,6 +27,9 @@ LLM_CALLS = "pa_llm_calls"
 ITEMS = "pa_listen_items"
 REPO_SEEN = "pa_repo_seen"         # the repo watch's memory: one row per organisation (0064)
 X_USAGE = "pa_x_usage"
+COST_DAYS = "pa_cost_days"       # one row per day and model provider, kept for good (0065)
+COST_DAYS_MAX_WRITE = 400        # rows written in one go (a first fill is ~2 a day)
+PACE_SECTION = "path_a_listen_pace"
 COST_PAGE = 1000                 # rows per read of the cost view
 COST_MAX_PAGES = 200             # 200 000 model calls in 90 days: far above any real day count
 RUNS = "pa_runs"
@@ -84,6 +87,7 @@ class ListenStore:
     def __init__(self, client: Any):
         self._c = client
         self._exclude_lock = asyncio.Lock()     # one read-modify-write of the exclude row
+        self._pace_lock = asyncio.Lock()        # … and of the pace row
 
     async def _paged(self, what: str, table: str, *, filters: dict, order: str,
                      select: str = "*", limit: int = PAGE * MAX_PAGES) -> Optional[list[dict]]:
@@ -328,6 +332,32 @@ class ListenStore:
                   COST_MAX_PAGES * COST_PAGE)
         return None
 
+    async def cost_days(self) -> Optional[list[dict]]:
+        """Every kept daily total ({day, source, usd, calls, searches}), oldest first.
+        None = the read failed."""
+        out: list[dict] = []
+        for page in range(40):
+            rows = await self._guard("cost_days", lambda: self._c.select_many(
+                COST_DAYS, select="day,source,usd,calls,searches", order="day.asc,source.asc",
+                limit=COST_PAGE, offset=page * COST_PAGE), None)
+            if rows is None:
+                return None
+            out += [r for r in rows if isinstance(r, dict)]
+            if len(rows) < COST_PAGE:
+                return out
+        return None
+
+    async def save_cost_days(self, rows: list[dict]) -> bool:
+        """Write daily totals (an upsert on day + source). False = at least one was not
+        saved, or there were more than we write in one go — the caller tries again."""
+        ok = True
+        for row in rows[:COST_DAYS_MAX_WRITE]:
+            ok = bool(await self._guard("save_cost_days", lambda r=row: self._c.upsert_row(
+                COST_DAYS, r, "day,source"), False)) and ok
+            if not ok:
+                break
+        return ok and len(rows) <= COST_DAYS_MAX_WRITE
+
     # --------------------------------------------------------------- items --
 
     # ------------------------------------------------------------ repo watch --
@@ -477,6 +507,35 @@ class ListenStore:
             return None
         from app.path_a.listen.settings import _exclude
         return list(_exclude(raw["tickers"], []))
+
+    # --------------------------------------------------------------- pace --
+
+    async def pace_row(self) -> Optional[dict[str, float]]:
+        """The ``path_a_listen_pace`` row ({} = no row yet). None = the read failed or
+        the row is malformed (the caller keeps its last good values)."""
+        from app.path_a.listen.settings import parse_pace
+        rows = await self._guard("pace_read", lambda: self._c.select_many(
+            SETTINGS_TABLE, filters={"section": _eq(PACE_SECTION)}, limit=1), None)
+        if rows is None:
+            return None
+        if not rows:
+            return {}
+        return parse_pace(rows[0].get("settings") if isinstance(rows[0], dict) else None)
+
+    async def set_pace(self, setting: str, seconds: Optional[float]) -> Optional[dict[str, float]]:
+        """Set one pace (``seconds`` None = remove it: back to the default) in the pace
+        row — an upsert on section; the path_a_listen row is never written. → the new
+        row; None = not saved (a row that can't be read is never overwritten)."""
+        async with self._pace_lock:
+            cur = await self.pace_row()
+            if cur is None:
+                return None
+            new = {k: v for k, v in cur.items() if k != setting}
+            if seconds is not None:
+                new[setting] = float(seconds)
+            ok = await self._guard("pace_write", lambda: self._c.upsert_row(
+                SETTINGS_TABLE, {"section": PACE_SECTION, "settings": new}, "section"), False)
+            return new if ok else None
 
     async def set_excluded(self, ticker: str, excluded: bool) -> Optional[list[str]]:
         """Add / remove ``ticker`` in the exclude row (an upsert on section — the
