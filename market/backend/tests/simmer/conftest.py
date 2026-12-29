@@ -377,6 +377,7 @@ def _reset_watcher_state():
 
     def _reset():
         sw.state.latest_by_key.clear()
+        sw.state.auto_key.clear()
         sw.state.last_sweep_at = None
         sw.state.last_error = None
         sw.state.last_error_by_symbol.clear()

@@ -8,7 +8,7 @@
 	import { watchlist } from '$lib/stores/watchlist.svelte';
 	import { toast } from '$lib/stores/toast.svelte';
 	import { decisionBadgeClass, DECISION_LABEL, money, scoreClass, structureName } from '$lib/fmt';
-	import { rowStatus } from '$lib/watchlistFilter';
+	import { rowStatus, unreadLabel } from '$lib/watchlistFilter';
 	import type { WatchlistRow } from '$lib/types';
 
 	let {
@@ -126,7 +126,9 @@
 							title="Overnight engine's current call">{structureName(row.overnight_call)}</span>
 						<span class="font-mono text-xs {scoreClass(row.overnight_conf ?? null)}">{money(row.overnight_conf ?? null, 0)}</span>
 					{:else}
-						<span class="pill bg-slate-700 text-slate-400" title="No sweep result yet for this symbol">pending</span>
+						{@const u = unreadLabel(row, watchlist.status)}
+						<span class="pill {u.fault ? 'bg-amber-500/20 text-amber-200' : 'bg-slate-700 text-slate-400'}" title={u.help}
+							>{#if u.fault}! {/if}{u.text}</span>
 					{/if}
 					{#each overrideChips(row) as chip (chip)}
 						<span

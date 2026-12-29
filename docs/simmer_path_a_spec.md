@@ -6072,6 +6072,81 @@ opposite answer — 4 live passes that the finished bar fails, 4 the other way �
 bars only. It went both ways and nothing shows it blocked a signal. Recorded only; any
 change there alters today's behaviour and is the owner's call.
 
+### 18.30 Watch-list first reading, the X connection, and what the sources cost (owner, 2026-12-29)
+
+Four things the owner raised on 2026-12-29, the morning of a network outage.
+
+**Auto-pick = the next available expiry.** `simmer_watcher.choose_expiration` returns the
+nearest listed expiry that has not passed and that the DTE window (`dte_min`..`dte_max`)
+allows; today's own expiry counts until the day is over, as for a pin. When the window
+allows none: the nearest one not yet passed. (Before: the one closest to 30 days.) The
+`recommended` mark of `GET /simmer/expirations/{symbol}` is the same function.
+
+Two consequences of a row changing its contract, both handled in the sweep (review
+2026-12-29):
+
+- *A contract that still carries an open alert keeps being read.* The exit check and the
+  erosion chip only look at the contracts read in a pass, so a user who acted on a
+  `ready` alert for the old contract would hear nothing more. `_follow_open_alerts`
+  reads `simmer_alerts` (state `ready` / `exit`, not replaced, not expired, not the
+  overnight engine's) and analyses each such contract of a swept symbol that this pass
+  did not read (`persist=False`, `keep_book=True`, at most `FOLLOW_MAX` = 40).
+  `process_alerts(..., followed=)` gives them the exit check and the erosion chip only —
+  never a new `ready` alert, never an event; they are never put in `latest_by_key`, so
+  they are no card and are not in `/simmer/ready`. It ends when the contract expires.
+  Paper and live positions do not depend on these alerts (they close through their own
+  loops), so nothing else needed following.
+- *The replaced contract does not stay `ready`.* The prune at the end of a sweep keeps,
+  for a watched symbol, only: the keys read in the pass, pinned pairs, the stored card a
+  closed-market row shows, each auto row's own last key (`state.auto_key`, remembered
+  per symbol so a pinned pair of the same symbol can never stand in for it; after a
+  restart, the newest unexpired key that is no pinned pair's), and readings made since
+  the pass began. `GET /simmer/ready` also skips
+  any expired expiration, so a restart (which reloads stored readings before the first
+  sweep) cannot publish one.
+
+**First reading at once.** A ticker added or re-pinned during the session
+(`POST` / `PATCH /simmer/watchlist`) is read immediately by `simmer_watcher.first_reading`
+instead of waiting for the next sweep. It is the on-demand analysis (`persist=False`):
+it only fills an empty slot of `state.latest_by_key`, writes no readiness / calibration
+row, sends no alert and no event. It reads only a pair the next sweep would read
+(`watchlist_union`), and only when `read_state()` is "now" — the one answer to "is a
+watched pair being read right now": `closed` · `opening` (before `OPENING_READ`) ·
+`setup` · `paused` (sweep switched off) · `now`. `/simmer/status` carries it as
+`readiness_reads` (+ `opening_read`), and the row label follows it
+(`watchlistFilter.unreadLabel`): "reads at open", "reads at 9:33", "! not reading",
+"reading…", or "! not read" when the last try failed. An auto row is read unless its
+own pick is already stored (another contract of the symbol — a pin just cleared — is
+not its reading). The request waits `FIRST_READING_WAIT_S` (5 s); a slower one finishes
+in the background and is dropped after 45 s, which shows on the row as a failed read.
+
+**X refused connection (429).** `listeners/x_stream.py`: X's own short words are kept
+(`problem_brief`: title / detail / connection_issue), shown in the health line and logged
+once per kind of failure. `rate_wait` decides the wait: "connection limit" (X still
+holds our previous connection) → 60 s flat for `CONN_LIMIT_FLAT_TRIES` (10), then
+doubling; a rate limit naming `x-rate-limit-reset` with nothing remaining → until that
+time + 2 s (min 15 s, ignored when past or beyond 16 min); otherwise 60 s doubling to
+960 s as before (the doubling is capped at 2^16, so days of refusals cannot overflow).
+The counters and the moment of the next try live on the listener, so a
+task restarted by a lease stand-down / retake finishes the wait instead of starting from
+zero. Cause on 2026-12-29: a 53-minute DNS outage, four lease flaps, each restarting
+the stream; the last refusals were waited out blindly (60+120+240+480 s) after the
+network was back. A refused connect is not billed.
+
+**Sources & costs.** `GET /simmer/path-a/listen/costs` (listen admin) → `costs.build`:
+one row per source (X, Gemini, OpenRouter, Benzinga, press wires, SEC filings, volume
+watch, options flow, repository watch) with `connects_to`, `how`, `pace` (seconds +
+the setting name, or none when fixed in code), health state, `credential`
+(true / false / null — never a value), and `today_usd` / `since_usd` / `since_day`.
+X = `pa_x_usage` rows × X's list prices (today takes the larger of the saved row and
+the stream's live count). Model providers = `pa_llm_calls.cost_usd` summed per backend;
+calls before today's New York midnight are totalled once per day and kept in memory,
+today's are read each time. An unread figure is `null` ("not read"), never 0, and makes
+the total `null`. `pa_x_usage` is kept for good; `pa_llm_calls` is cleaned at 90 days
+(`pa_roll_off`), so a model total covers at most 90 days and says its first day — a
+keep-for-good daily totals table is an open owner decision (it needs a migration).
+The pace is shown, not edited there (open owner decision).
+
 ## Future listeners
 
 Designs for listeners beyond the news path. Each one says what it would hear, what it

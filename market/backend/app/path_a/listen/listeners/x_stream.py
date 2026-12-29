@@ -23,6 +23,18 @@ credits are depleted / spend cap / usage cap — retried every 15 min), ``off``
 (no handles to follow → no connection, no cost), ``up``, ``down``.
 Backoff per X's guidance: network errors linear 250 ms → 16 s; HTTP errors
 exponential 5 s → 320 s; 429 exponential from 60 s.
+
+A refused connection (429) is handled by what X says, not blindly (owner, 2026-12-29:
+after a network outage the stream stayed down ~15 minutes on 60 → 120 → 240 → 480 s):
+- X's own words are kept (``problem_brief``), shown in the health line and logged;
+- "connection limit" (X still holds our previous connection — it never saw it close):
+  one try a minute, not doubled, because X frees it on its own;
+- a rate limit that names its reset time: wait until then, no longer;
+- anything else: the 60 s doubling above.
+The waiting state lives on the listener, not in ``_run``: the service restarts the task
+when the engine lease is lost and retaken, and a restart must not start hammering X
+from zero again. A refused connect is not billed — X bills per post delivered and per
+lookup.
 """
 from __future__ import annotations
 
@@ -68,6 +80,14 @@ IDLE_RECHECK_S = 60.0            # no handles: look again this often
 NET_STEP_S, NET_MAX_S = 0.25, 16.0
 HTTP_START_S, HTTP_MAX_S = 5.0, 320.0
 RATE_START_S, RATE_MAX_S = 60.0, 960.0
+CONN_LIMIT_FLAT_TRIES = 10       # "connection limit": one try a minute this often, then doubling
+RATE_RESET_SLACK_S = 2.0         # past the reset time X named, before the next try
+RATE_RESET_MIN_S = 15.0          # never sooner than this, whatever the reset time says
+MAX_DOUBLINGS = 16               # 2 ** n is capped here: the counters outlive a task restart, and
+                                 # days of refusals must not overflow a float inside the handler
+CONN_LIMIT_MARKERS = ("toomanyconnections", "maximum allowed connection")
+PROBLEM_FIELDS = ("title", "detail", "connection_issue")
+MAX_PROBLEM_CHARS = 160
 MAX_ERROR_BODY = 4096
 USERS_URL = f"{API}/2/users/by"
 POST_URL = f"{API}/2/tweets"
@@ -174,6 +194,50 @@ def is_credit_problem(body: Any) -> bool:
     return any(m in t for m in CREDIT_MARKERS)
 
 
+def is_conn_limit(body: Any) -> bool:
+    """X refuses a second connection while it still holds our previous one."""
+    t = problem_text(body)
+    return any(m in t for m in CONN_LIMIT_MARKERS)
+
+
+def problem_brief(body: Any) -> str:
+    """X's own short words for a refusal — the problem's title / detail /
+    connection_issue only (an X problem body carries no secret), one line, capped."""
+    parts: list[str] = []
+    probs = [body] if isinstance(body, dict) else []
+    if isinstance(body, dict) and isinstance(body.get("errors"), list):
+        probs += [e for e in body["errors"] if isinstance(e, dict)]
+    for p in probs:
+        for k in PROBLEM_FIELDS:
+            v = p.get(k)
+            if isinstance(v, str) and v.strip() and v.strip() not in parts:
+                parts.append(v.strip())
+    if not parts and isinstance(body, str):
+        parts.append(body.strip())
+    return clean_line(" — ".join(parts), MAX_PROBLEM_CHARS) if parts else ""
+
+
+def _header_num(headers: Any, name: str) -> Optional[float]:
+    try:
+        v = float(headers.get(name))
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return v if v == v and abs(v) != float("inf") else None      # not NaN / inf
+
+
+def rate_wait(tries: int, *, conn_limit: bool, reset_at: Optional[float],
+              remaining: Optional[float], now: float) -> float:
+    """Seconds to wait after a 429, on the ``tries``-th refusal in a row (0 = first)."""
+    if conn_limit:
+        over = max(0, tries - CONN_LIMIT_FLAT_TRIES + 1)
+        return min(RATE_MAX_S, RATE_START_S * 2 ** min(over, MAX_DOUBLINGS))
+    if reset_at is not None and (remaining is None or remaining <= 0):
+        until = reset_at - now + RATE_RESET_SLACK_S
+        if 0 < until <= RATE_MAX_S:
+            return max(RATE_RESET_MIN_S, until)
+    return min(RATE_MAX_S, RATE_START_S * 2 ** min(max(0, tries), MAX_DOUBLINGS))
+
+
 def _parent_ref(refs: Sequence[Any]) -> dict:
     """The post this one answers (a reply's parent first, else the quoted post) —
     its id comes with every stream line at no charge. {} when there is none."""
@@ -254,9 +318,15 @@ class NoCredit(Exception):
 
 
 class HTTPFail(Exception):
-    def __init__(self, status: int, detail: str = ""):
+    def __init__(self, status: int, detail: str = "", *, problem: str = "",
+                 conn_limit: bool = False, reset_at: Optional[float] = None,
+                 remaining: Optional[float] = None):
         super().__init__(f"{status} {detail}".strip())
         self.status = status
+        self.problem = problem            # X's own short words (``problem_brief``)
+        self.conn_limit = conn_limit      # X still holds our previous connection
+        self.reset_at = reset_at          # epoch seconds X named for the rate limit
+        self.remaining = remaining
 
 
 def _lookup_reason(e: BaseException) -> str:
@@ -327,6 +397,12 @@ class XStreamListener:
         self._rule_retry_at: Optional[float] = None
         self._session_ok = False
         self._ever_synced = False
+        # Reconnect waits, kept across ``run()`` calls (see the module note): failures
+        # in a row per kind, and the moment before which no connection is tried.
+        self._net_n = self._http_n = self._rate_n = 0
+        self._hold_until: Optional[float] = None          # monotonic
+        self._hold_why = ""
+        self._failing = ""                                # the failure last logged
         self.dropped_handles = 0
 
     # ------------------------------------------------------------- surface --
@@ -643,8 +719,26 @@ class XStreamListener:
             self._rule_retry_at = None
         return True
 
+    def _connected(self) -> None:
+        """A connection was accepted (200): every wait starts over."""
+        if self._failing:
+            log.info("x stream: connected again (was: %s)", self._failing)
+        self._net_n = self._http_n = self._rate_n = 0
+        self._hold_until, self._hold_why, self._failing = None, "", ""
+
+    def _failed(self, what: str, wait: float) -> None:
+        """Remember the wait (a restarted task honours it) and log the failure once
+        per kind — an outage retries every few seconds and must not fill the log."""
+        self._hold_until, self._hold_why = self._mono() + wait, what
+        if what != self._failing:
+            self._failing = what
+            log.warning("x stream: %s — retrying (next try in %.0fs)", what, wait)
+
     async def _run(self, emit: Emit) -> None:
-        net_n = http_n = rate_n = 0
+        left = (self._hold_until - self._mono()) if self._hold_until is not None else 0.0
+        if left > 0:                       # restarted while waiting: finish the wait
+            self._health.set("down", f"{self._hold_why} — retry in {left:.0f}s")
+            await self._sleep(left)
         while True:
             if not self._have_creds():
                 self._health.set("no_key", "X_API_KEY / X_API_SECRET not set")
@@ -668,7 +762,7 @@ class XStreamListener:
                 await self.sync_rules(force=not self._ever_synced)
                 self._health.set("starting", "connecting")
                 await self._stream(emit)
-                net_n = http_n = rate_n = 0          # it connected (200): backoffs reset
+                self._connected()                    # it connected (200): backoffs reset
                 if not self._desired:                # closed because the handles went
                     continue                         # away: clear our rules, go idle
                 wait = NET_STEP_S
@@ -691,27 +785,36 @@ class XStreamListener:
             except HTTPFail as e:
                 self._health.error(str(e))
                 if self._session_ok:                 # it was up: start the backoff over
-                    net_n = http_n = rate_n = 0
+                    self._connected()
                 if e.status == 429:
-                    wait = min(RATE_MAX_S, RATE_START_S * 2 ** rate_n)
-                    rate_n += 1
+                    wait = rate_wait(self._rate_n, conn_limit=e.conn_limit, reset_at=e.reset_at,
+                                     remaining=e.remaining, now=self._clock().timestamp())
+                    self._rate_n += 1
+                    what = ("X still holds our previous connection (429)" if e.conn_limit
+                            else "X rate limit (429)")
                 else:
-                    wait = min(HTTP_MAX_S, HTTP_START_S * 2 ** http_n)
-                    http_n += 1
-                self._health.set("down", f"HTTP {e} — retry in {wait:.0f}s")
+                    wait = min(HTTP_MAX_S, HTTP_START_S * 2 ** min(self._http_n, MAX_DOUBLINGS))
+                    self._http_n += 1
+                    what = f"HTTP {e}"
+                if e.problem:
+                    what = f"{what}: {e.problem}"
+                self._failed(what, wait)
+                self._health.set("down", f"{what} — retry in {wait:.0f}s")
             except (httpx.TransportError, StreamError) as e:
                 self._health.error(type(e).__name__)
                 if self._session_ok:                 # it was up: start the backoff over
-                    net_n = http_n = rate_n = 0
-                net_n += 1
-                wait = min(NET_MAX_S, NET_STEP_S * net_n)
+                    self._connected()
+                self._net_n += 1
+                wait = min(NET_MAX_S, NET_STEP_S * self._net_n)
+                self._failed(type(e).__name__, wait)
                 self._health.set("down", f"{type(e).__name__} — retry in {wait:.2f}s")
             except Exception as e:                                # noqa: BLE001
                 self._health.error(type(e).__name__)
                 if self._session_ok:
-                    net_n = http_n = rate_n = 0
-                wait = min(HTTP_MAX_S, HTTP_START_S * 2 ** http_n)
-                http_n += 1
+                    self._connected()
+                wait = min(HTTP_MAX_S, HTTP_START_S * 2 ** min(self._http_n, MAX_DOUBLINGS))
+                self._http_n += 1
+                self._failed(type(e).__name__, wait)
                 self._health.set("down", f"{type(e).__name__} — retry in {wait:.0f}s")
             await self._sleep(wait)
 
@@ -728,10 +831,14 @@ class XStreamListener:
                 if r.status_code == 401:
                     self._bearer = None
                     raise NoKey("stream: unauthorized")
-                raise HTTPFail(r.status_code, "stream")
+                raise HTTPFail(r.status_code, "stream", problem=problem_brief(body),
+                               conn_limit=r.status_code == 429 and is_conn_limit(body),
+                               reset_at=_header_num(r.headers, "x-rate-limit-reset"),
+                               remaining=_header_num(r.headers, "x-rate-limit-remaining"))
             self._health.connected_at = self._clock()
             self._health.set("up", f"following {len(self._handles)} handles")
             self._session_ok = True
+            self._connected()                        # accepted: every wait starts over
             async for line in r.aiter_lines():
                 got_any = True
                 if not self._desired:

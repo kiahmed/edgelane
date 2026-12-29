@@ -27,6 +27,8 @@ LLM_CALLS = "pa_llm_calls"
 ITEMS = "pa_listen_items"
 REPO_SEEN = "pa_repo_seen"         # the repo watch's memory: one row per organisation (0064)
 X_USAGE = "pa_x_usage"
+COST_PAGE = 1000                 # rows per read of the cost view
+COST_MAX_PAGES = 200             # 200 000 model calls in 90 days: far above any real day count
 RUNS = "pa_runs"
 NAMES = "pa_ticker_state"          # one row per ticker: its name + last state (0063)
 CLOSEOUT_STAGE = "listen_closeout"
@@ -282,6 +284,49 @@ class ListenStore:
         return bool(await self._guard("save_x_usage", lambda: self._c.upsert_row(
             X_USAGE, {"day": day.isoformat(), "posts": int(posts), "lookups": int(lookups),
                       "updated_at": datetime.now(timezone.utc).isoformat()}, "day"), False))
+
+    async def x_usage_days(self) -> Optional[list[dict]]:
+        """Every stored day of X usage ({day, posts, lookups}), oldest first. The table
+        is one row per ET day and is kept for good. None = the read failed."""
+        out: list[dict] = []
+        for page in range(40):                              # 40 000 days: never reached
+            rows = await self._guard("x_usage_days", lambda: self._c.select_many(
+                X_USAGE, select="day,posts,lookups", order="day.asc",
+                limit=COST_PAGE, offset=page * COST_PAGE), None)
+            if rows is None:
+                return None
+            out += [r for r in rows if isinstance(r, dict)]
+            if len(rows) < COST_PAGE:
+                return out
+        return None                                         # still more: not a total we can show
+
+    async def llm_cost_rows(self, since: Optional[datetime],
+                            until: Optional[datetime]) -> Optional[list[dict]]:
+        """{ts, backend, cost_usd, searches} of every stored model call with
+        ``since <= ts < until`` (either end open), oldest first. None = a read failed
+        or there were more rows than we page through — never a part of the total."""
+        def z(t: datetime) -> str:
+            return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        filters: dict = {}
+        if since is not None and until is not None:
+            filters["and"] = f"(ts.gte.{z(since)},ts.lt.{z(until)})"
+        elif since is not None:
+            filters["ts"] = f"gte.{z(since)}"
+        elif until is not None:
+            filters["ts"] = f"lt.{z(until)}"
+        out: list[dict] = []
+        for page in range(COST_MAX_PAGES):
+            rows = await self._guard("llm_cost_rows", lambda: self._c.select_many(
+                LLM_CALLS, select="ts,backend,cost_usd,searches", filters=filters,
+                order="ts.asc,id.asc", limit=COST_PAGE, offset=page * COST_PAGE), None)
+            if rows is None:
+                return None
+            out += [r for r in rows if isinstance(r, dict)]
+            if len(rows) < COST_PAGE:
+                return out
+        log.error("[path_a.listen] store llm_cost_rows: more than %d rows — total not shown",
+                  COST_MAX_PAGES * COST_PAGE)
+        return None
 
     # --------------------------------------------------------------- items --
 

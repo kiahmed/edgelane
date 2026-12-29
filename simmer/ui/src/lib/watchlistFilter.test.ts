@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { cardConf, passesMinConf, rowStatus } from './watchlistFilter';
+import { cardConf, passesMinConf, rowStatus, unreadLabel } from './watchlistFilter';
 import type { WatchlistRow } from './types';
 
 // Minimal row builder — only the fields the filter reads matter.
@@ -81,5 +81,51 @@ describe('rowStatus — one status whichever engine owns the row', () => {
 	it('uses readiness for a regular row', () => {
 		expect(rowStatus(row({ readiness: { decision: 'vetoed' } as never }))).toBe('vetoed');
 		expect(rowStatus(row({}))).toBe(null);
+	});
+});
+
+describe('unreadLabel — a row with no reading says why', () => {
+	const row = (o: Partial<WatchlistRow> = {}): WatchlistRow =>
+		({ id: '1', symbol: 'COGT', expiration: null, position: 0, active: true, readiness: null, ...o }) as WatchlistRow;
+	const st = (market_open: boolean, errs: Record<string, string> = {}) => ({ market_open, last_error_by_symbol: errs });
+
+	it('market closed: reads at open — never a bare "pending"', () => {
+		expect(unreadLabel(row(), st(false))).toMatchObject({ text: 'reads at open', fault: false });
+		// a failure left over from the session does not turn a closed-market row into a fault
+		expect(unreadLabel(row(), st(false, { COGT: 'DataGap: x' })).text).toBe('reads at open');
+	});
+	it('market open: being read now', () => {
+		expect(unreadLabel(row(), st(true))).toMatchObject({ text: 'reading…', fault: false });
+	});
+	it('market open and the read failed: a fault, without the engine error text', () => {
+		const l = unreadLabel(row(), st(true, { COGT: 'RuntimeError: no chain for COGT at tradier' }));
+		expect(l).toMatchObject({ text: 'not read', fault: true });
+		expect(l.help).not.toMatch(/RuntimeError|tradier/i);
+		expect(unreadLabel(row(), st(true, { MSTR: 'x' })).text).toBe('reading…'); // another ticker's failure
+	});
+	it('the overnight engine\'s rows keep their own wording', () => {
+		expect(unreadLabel(row({ rq_owned: true }), st(true)).text).toBe('pending');
+		expect(unreadLabel(row({ overnight_pending: true }), st(false)).text).toBe('pending');
+	});
+	it('no status yet', () => {
+		expect(unreadLabel(row(), null).text).toBe('pending');
+	});
+	it('market open but nothing is being read: says when, or that it is not', () => {
+		const eng = (readiness_reads: 'closed' | 'opening' | 'setup' | 'paused' | 'now', market_open = true) => ({
+			market_open,
+			last_error_by_symbol: {},
+			readiness_reads,
+			opening_read: '09:33'
+		});
+		const o = unreadLabel(row(), eng('opening'));
+		expect(o).toMatchObject({ text: 'reads at 9:33', fault: false });
+		expect(o.help).toContain('at 9:33 AM ET');
+		expect(unreadLabel(row(), { ...eng('opening'), opening_read: undefined }).text).toBe('reads shortly');
+		expect(unreadLabel(row(), eng('paused'))).toMatchObject({ text: 'not reading', fault: true });
+		expect(unreadLabel(row(), eng('paused')).help).toContain('switched off');
+		expect(unreadLabel(row(), eng('setup'))).toMatchObject({ text: 'not reading', fault: true });
+		expect(unreadLabel(row(), eng('now')).text).toBe('reading…');
+		// the engine's answer wins over the plain open flag
+		expect(unreadLabel(row(), eng('closed', true)).text).toBe('reads at open');
 	});
 });

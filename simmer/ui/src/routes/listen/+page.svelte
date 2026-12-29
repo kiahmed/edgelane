@@ -3,6 +3,7 @@
 	// heard, today's story per ticker, and each item's path through the steps
 	// filter → verdict (one LLM read) → stock → options → decision. Stage 2: a would-trade books paper trades → paper.
 	import { errorMessage } from '$lib/api';
+	import ListenCosts from '$lib/components/ListenCosts.svelte';
 	import {
 		LISTENER_LABEL,
 		LISTENER_ORDER,
@@ -80,6 +81,7 @@
 
 	let admin = $state<boolean | null>(null);
 	let overview = $state<ListenOverview | null>(null);
+	let view = $state<'listen' | 'costs'>('listen');   // the page's two views
 	let detail = $state<TickerDetail | null>(null);
 	let report = $state<ListenReport | null>(null);
 	let selected = $state<string | null>(null);
@@ -336,6 +338,14 @@
 	<div class="space-y-4">
 		<div class="flex flex-wrap items-baseline gap-2">
 			<h2 class="text-lg font-semibold text-slate-100">Listeners</h2>
+			<span class="flex gap-1 text-xs" role="tablist">
+				{#each [['listen', 'Listening'], ['costs', 'Sources & costs']] as [key, label] (key)}
+					<button type="button" role="tab" aria-selected={view === key}
+						class="rounded px-2 py-0.5 {view === key ? 'bg-slate-700 text-slate-100' : 'text-slate-400 hover:text-slate-100'}"
+						title={key === 'costs' ? 'what each source connects to, how often it is read, and what it has cost' : 'the listeners, the tickers and what was heard'}
+						onclick={() => (view = key as 'listen' | 'costs')}>{label}</button>
+				{/each}
+			</span>
 			<span class="text-xs text-slate-400" title="news paper trades are simulated; the counts are since the engine last started">
 				{overview ? paperLine(overview.paper) : ''}
 				{#if overview?.test_paper}<span title="a volume move that the stock and the options both confirmed, with no news found, is not a signal. It is booked in a separate test ledger — no user's paper account — to show what the 'needs a reason' rule keeps out. Same contract choice and exits as a news paper trade. Totals cover the last 90 days.">{testLine(overview.test_paper)}</span>{/if}
@@ -346,6 +356,9 @@
 			</span>
 		</div>
 
+		{#if view === 'costs'}
+			<ListenCosts />
+		{:else}
 		{#if error}<p class="text-sm text-rose-300">{error}</p>{/if}
 		{#if windowBanner(overview?.window)}
 			<p class="rounded border border-slate-700 bg-slate-800/60 px-3 py-2 text-sm text-slate-300"
@@ -782,6 +795,7 @@
 				<p class="text-xs text-slate-400">{report?.error ?? 'No report yet.'}</p>
 			{/if}
 		</section>
+		{/if}
 	</div>
 {/if}
 

@@ -341,7 +341,7 @@ async def test_a_sweep_stops_reading_when_the_market_closes_under_it(cal, monkey
         monkeypatch.setattr(sw, name, nothing)
     alerts = []
 
-    async def alert(results, *a):
+    async def alert(results, *a, **k):
         alerts.append(set(results))
     monkeypatch.setattr(sw, "process_alerts", alert)
     monkeypatch.setattr(sw.supabase_admin, "rq_symbols_active", no_rq)

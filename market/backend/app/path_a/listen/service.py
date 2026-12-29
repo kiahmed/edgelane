@@ -66,6 +66,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
+from app.path_a.listen import costs as costs_mod
 from app.path_a.listen import coverage as coverage_mod
 from app.path_a.listen import settings as listen_settings
 from app.path_a.listen.models import DESK, RawItem, SourceRow, Targets
@@ -310,6 +311,7 @@ class ListenService:
         self.warnings: list[str] = []
         self._budget_mailed: Optional[tuple] = None  # (day, cap) the "budget used up" mail went for
         self._budget_tried_at: Optional[float] = None  # monotonic: the last try to send it
+        self._cost_before: Optional[tuple] = None    # (ET day, model-call totals before that day)
         self.held = False
         self.active = False                    # held AND enabled: parts running
         self.tickers: dict[str, str] = {}      # watched ticker → company
@@ -2092,6 +2094,33 @@ class ListenService:
         account is not in the stream's rules until the next refresh: not a fault.)"""
         got, _ = self._coverage_rows(row.ticker, rows=[row])
         return coverage_mod.not_read_text(got)
+
+    async def costs(self, app_settings: Any = None) -> dict:
+        """What each listening source connects to, how often, and what it has cost today
+        and since the first record (``costs.build``). Model calls before today cannot
+        change, so they are totalled once per ET day and kept; today's are read each time."""
+        day = self._today_et()
+        start = datetime.combine(day, time.min, tzinfo=ET).astimezone(timezone.utc)
+        if self._cost_before is None or self._cost_before[0] != day:
+            rows = await self.store.llm_cost_rows(None, start)
+            self._cost_before = (day, costs_mod.sum_calls(rows)) if rows is not None else None
+        before = self._cost_before[1] if self._cost_before is not None else None
+        today_rows = await self.store.llm_cost_rows(start, None)
+        today = costs_mod.sum_calls(today_rows) if today_rows is not None else None
+        listeners = self.parts.listeners or {}
+        xl = listeners.get("x")
+        x_live = None
+        if xl is not None and getattr(xl, "_units_day", None) == day:
+            x_live = {"posts": int(getattr(xl, "posts_today", 0) or 0),
+                      "lookups": int(getattr(xl, "lookups_today", 0) or 0)}
+        consts = {k: float(v) for k in ("edgar", "wires")
+                  if isinstance(v := getattr(listeners.get(k), "poll_s", None), (int, float))}
+        return costs_mod.build(
+            day=day, settings=self.settings, app_settings=app_settings,
+            health={k: self._listener_health(k, v) for k, v in listeners.items()},
+            repos_health=self._repos_health(), consts=consts,
+            x_days=await self.store.x_usage_days(), x_live=x_live,
+            calls_before=before, calls_today=today)
 
     async def report(self, days: int = 5) -> dict:
         days = max(1, min(int(days), 90))

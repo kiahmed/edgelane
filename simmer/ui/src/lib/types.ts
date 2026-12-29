@@ -171,6 +171,11 @@ export interface SimmerStatus {
 	is_running: boolean;
 	market_open: boolean;
 	market_reason: string | null;
+	/** Is a watched ticker being read right now, and if not why: closed (read at the open) ·
+	 *  opening (read at `opening_read`) · setup / paused (nothing is read) · now. */
+	readiness_reads?: 'closed' | 'opening' | 'setup' | 'paused' | 'now';
+	/** "09:33" New York time: the first reading of the day */
+	opening_read?: string;
 	last_sweep_at: string | null;
 	sweep_count: number;
 	watched_count: number;

@@ -213,6 +213,13 @@ def build_router(*, get_service: Getter = _state) -> APIRouter:
             raise HTTPException(404, f"{sym} is not watched")
         return out
 
+    @router.get(f"{PREFIX}/costs", dependencies=[Depends(require_listen_admin)])
+    async def listen_costs(request: Request):
+        """Each listening source: what it connects to, how often, and what it has cost
+        today and since the first record. A credential is reported as set or missing —
+        never its value."""
+        return await svc_or_503(request).costs(get_settings())
+
     @router.get(f"{PREFIX}/report", dependencies=[Depends(require_listen_admin)])
     async def listen_report(request: Request, days: int = Query(default=5, ge=1, le=90)):
         return await svc_or_503(request).report(days)

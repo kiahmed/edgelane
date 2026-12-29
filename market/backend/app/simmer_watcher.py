@@ -139,6 +139,10 @@ class SimmerState:
         self.watched_count: int = 0
         self.regime: dict | None = None
         self.market_open: bool = False
+        # symbol → the key ("SYM|expiry") its AUTO row last read. The prune keeps exactly
+        # this key for an auto row; "the newest key of the symbol" is not it when the
+        # same symbol is also pinned (review 2026-12-29).
+        self.auto_key: dict[str, str] = {}
         self.market_reason: str = "startup"
         self.sweep_count: int = 0
         self.watchlist_source: str = "unknown"        # supabase | config_fallback
@@ -811,11 +815,25 @@ def _dte_days(exp_iso: str) -> float:
         return 0.0
 
 
+def _expired(exp: Any, today: date | None = None) -> bool:
+    """A contract whose expiration day has passed (today's own still counts)."""
+    if not exp:
+        return False
+    try:
+        return date.fromisoformat(str(exp)[:10]) < (today or date.today())
+    except ValueError:
+        return False
+
+
 def choose_expiration(exps: Sequence[str], requested: str | None,
                       gates: dict | None = None) -> str:
-    """`requested` must be listed (ValueError otherwise). Auto-pick: the listed
-    expiration inside the DTE window closest to 30 DTE; else the nearest
-    future one (the engine's DTE gate will say why it scored badly)."""
+    """`requested` must be listed (ValueError otherwise). Auto-pick: the NEXT
+    AVAILABLE expiration — the nearest listed one that has not passed and that the
+    DTE window allows (owner, 2026-12-29: "it should automatically pick the next
+    expiry that it has by default"; it used to pick the one closest to 30 days).
+    Today's own expiration counts until the day is over, the same as a pinned one.
+    When the window allows none, the nearest one not yet passed (the engine's DTE
+    gate will say why it scored badly)."""
     listed = sorted({str(e)[:10] for e in exps or [] if e})
     if not listed:
         raise ValueError("no expirations listed")
@@ -827,10 +845,10 @@ def choose_expiration(exps: Sequence[str], requested: str | None,
         return req
     g = gates or simmer_config.gates()
     lo, hi = float(g["dte_min"]), float(g["dte_max"])
-    in_window = [e for e in listed if lo <= _dte_days(e) <= hi]
+    future = [e for e in listed if _dte_days(e) >= 0]          # sorted: nearest first
+    in_window = [e for e in future if lo <= _dte_days(e) <= hi]
     if in_window:
-        return min(in_window, key=lambda e: abs(_dte_days(e) - 30.0))
-    future = [e for e in listed if _dte_days(e) >= 0]
+        return in_window[0]
     return future[0] if future else listed[-1]
 
 
@@ -1068,7 +1086,7 @@ async def analyze_symbol(tradier, db, symbol: str, expiration: str | None = None
                          research: dict | None = None,
                          peer_vrp: Sequence[float] | None = None,
                          earnings_view: str = "consider",
-                         persist: bool = True) -> dict:
+                         persist: bool = True, keep_book: bool = False) -> dict:
     """THE single evaluation path. The sweep calls it per (symbol, expiration)
     with persist=True; `/simmer/analyze/{symbol}` calls it with persist=False.
     Same function, so on-demand and scheduled results can never diverge —
@@ -1110,9 +1128,10 @@ async def analyze_symbol(tradier, db, symbol: str, expiration: str | None = None
             raise DataGap(f"{symbol}@{chosen_exp} not quoting live yet "
                           f"({len(live)}/{len(contracts)} contracts)")
         contracts = live
-    if persist:
+    if persist or keep_book:
         # Keep this sweep's live book around so the erosion pass can reprice open
         # alerts' frozen legs (transient; cleared at the top of every sweep).
+        # `keep_book`: a contract read only because an open alert is still on it.
         state.chain_by_key[_key(symbol, chosen_exp)] = contracts
     dte = _dte_days(chosen_exp)
     walls = _compute_walls(contracts, spot, chosen_exp)
@@ -2093,7 +2112,10 @@ async def _fire_ready(key: str, env: dict, regime: dict | None, threshold: float
 
 
 async def process_alerts(results: dict[str, dict], regime: dict | None,
-                         db=None) -> None:
+                         db=None, followed: dict[str, dict] | None = None) -> None:
+    """`followed`: contracts that are no row's pick any more but still carry an open
+    alert (`_follow_open_alerts`). They get the exit check and the erosion chip — never
+    a new `ready` alert and never an event."""
     bands = simmer_config.decision_bands()
     threshold = float(bands["ready"])
     watch_threshold = float(bands.get("watch", 50.0))
@@ -2139,12 +2161,22 @@ async def process_alerts(results: dict[str, dict], regime: dict | None,
             raise
         except Exception:
             log.exception("alert processing failed for %s", key)
+    for key, env in (followed or {}).items():
+        if db_down or not drift.get("exit_enabled", True):
+            break
+        try:
+            db_down = await fanout_exit_alert(env, exit_band) is None
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("exit check failed for followed %s", key)
     if db_down:
         log.warning("alerts: database unavailable — stopped, resuming on the next sweep")
         return
     # Feature B: refresh the inline erosion chip on every open alert (not an alert).
+    # One call over both sets: it forgets the alerts it did not see in the call.
     try:
-        await update_erosion_chips(results)
+        await update_erosion_chips({**(followed or {}), **results})
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -2587,6 +2619,7 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
     TradierClient becomes a TradierDataProvider (identical data path), while
     `simmer_loop` hands in whatever `get_simmer_provider` chose from config."""
     provider = as_provider(tradier)
+    started = _utc_iso()               # readings made from here on are never pruned below
     # 0. Live EDGAR pass (2 requests max; ticker map cached 24 h) so the
     #    mandatory-invalidation check sees fresh hard-block filings.
     if edgar is not None and db is not None:
@@ -2616,12 +2649,7 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
     _today = date.today()
 
     def _still_expired(exp: str | None) -> bool:
-        if not exp:
-            return False
-        try:
-            return date.fromisoformat(str(exp)[:10]) < _today
-        except ValueError:
-            return False
+        return _expired(exp, _today)
     if live:             # closed: an expired pin keeps its card and news until the open rolls it
         pairs = [(s, e) for s, e in pairs if not _still_expired(e)]
     # Engine-level pause (DB-held `sweep.enabled`): freeze the regular sweep for
@@ -2655,6 +2683,7 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
     peer_vrp = [v for v in state.peer_iv_rv.values() if _num(v) is not None]
 
     results: dict[str, dict] = {}
+    shown: set[str] = set()      # closed market: the stored readings the cards show
     state.chain_by_key.clear()   # transient per-sweep books for the erosion pass
     gaps = 0
     cut = False                        # stopped at the close: part of the list, nothing to alert on
@@ -2671,6 +2700,9 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
                     if not _still_expired(frozen.get("expiration") or exp):   # shown, never published
                         results[fkey] = frozen
                     state.latest_by_key.setdefault(fkey, frozen)
+                    shown.add(fkey)
+                    if not exp:
+                        state.auto_key.setdefault(sym.upper(), fkey)
                 continue
             if not simmer_hours.status()[0]:       # the close came mid-sweep: read nothing more
                 log.info("sweep stopped at the close; the rest keep their last reading")
@@ -2686,6 +2718,8 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
             key = _key(sym, env.get("expiration"))
             results[key] = env
             state.latest_by_key[key] = env
+            if not exp:
+                state.auto_key[sym.upper()] = key
             state.last_error_by_symbol.pop(sym, None)
             await _writeback_flow(db, sym, research_by_sym.get(sym) or {}, env)
         except asyncio.CancelledError:
@@ -2724,7 +2758,9 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
     if cut:
         pass
     elif state.market_open:
-        await process_alerts(results, regime, db)
+        followed = await _follow_open_alerts(provider, db, pairs, results, regime,
+                                             research_by_sym, peer_vrp) if live else {}
+        await process_alerts(results, regime, db, followed=followed)
     else:
         # Off-hours exception (docs/simmer_path_a_spec.md "Events to Postiz — the off-hours catalyst exception"): the market is
         # closed, so the normal alert/event path is silent — EXCEPT a ready/watch
@@ -2734,18 +2770,44 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
         # state change, no event-band mutation — just the flagged topic event.
         await process_off_hours_catalyst_events(results, regime, db)
 
-    # Prune per-key state for pairs no longer WATCHED — without this,
-    # latest_by_key / alert_states / the error map grow forever as users add
-    # and remove tickers (slow leak flagged in security review). Keyed on the
-    # union, NOT on this sweep's results: a watched symbol that merely FAILED
-    # must keep its error record and its alert state. Alert hysteresis for a
-    # re-added pair restarts from cold — the conservative behavior anyway.
+    # Prune per-key state — without this, latest_by_key / alert_states / the error map
+    # grow forever as users add and remove tickers (slow leak flagged in security
+    # review), and a contract that is no row's pick any more stays `ready` in
+    # `/simmer/ready` (review 2026-12-29: an auto row now moves to the next expiry at
+    # every roll). What is KEPT for a watched symbol:
+    #   · every key read this pass, and every pinned pair (a pin that merely FAILED
+    #     keeps its last card, its error record and its alert state; while closed an
+    #     expired pin keeps its card until the open rolls it);
+    #   · closed market: the stored reading each card shows (`shown`);
+    #   · an AUTO row's own last key (`state.auto_key`), unless that contract has
+    #     expired in a live pass — so a pass in which its read failed (provider gap,
+    #     error, the close came mid-pass) keeps its card and its alert state, also
+    #     when the same symbol is pinned by someone else and that read succeeded. After
+    #     a restart nothing is remembered yet: then the newest unexpired key of the
+    #     symbol that is no pinned pair's;
+    #   · a reading made since this pass began (`first_reading` of a row added meanwhile).
+    # Everything else goes — the replaced contract of an auto row, an expired one, and
+    # every key of a symbol nobody watches. Alert hysteresis for a re-added pair
+    # restarts from cold — the conservative behavior anyway.
     watched_syms = set(symbols)
-    watched_keys = {_key(s, e) for s, e in pairs} | set(results.keys())
+    pinned_keys = {_key(s, e) for s, e in pairs if e}
+    keep = pinned_keys | set(results.keys()) | shown
+    auto_syms = {s.upper() for s, e in pairs if not e}
+    for sym in [s for s in state.auto_key if s not in auto_syms]:
+        state.auto_key.pop(sym, None)
+    for sym in auto_syms:
+        k = state.auto_key.get(sym)
+        if k is None or k not in state.latest_by_key:
+            mine = [(str(env.get("computed_at") or ""), key) for key, env in state.latest_by_key.items()
+                    if key.startswith(f"{sym}|") and key not in pinned_keys]
+            mine = [m for m in mine if not _expired(m[1].split("|", 1)[1], _today)]
+            k = max(mine)[1] if mine else None
+        if k is not None and not (live and _expired(k.split("|", 1)[1], _today)):
+            keep.add(k)
+    keep |= {k for k, env in state.latest_by_key.items()
+             if str(env.get("computed_at") or "") >= started}
     for m in (state.latest_by_key, state.alert_states, _unsent_ready):
-        for k in [k for k in m
-                  if "|" in k and k not in watched_keys
-                  and k.split("|", 1)[0] not in watched_syms]:
+        for k in [k for k in m if "|" in k and k not in keep]:
             m.pop(k, None)
     for s in [s for s in state.last_error_by_symbol if s not in watched_syms]:
         state.last_error_by_symbol.pop(s, None)
@@ -2753,6 +2815,168 @@ async def sweep(tradier, db, edgar=None) -> dict[str, dict]:
     state.last_sweep_at = _utc_iso()
     state.sweep_count += 1
     return results
+
+
+# ── Contracts that still carry an open alert ───────────────────────────────────
+# Review 2026-12-29: the exit check and the erosion chip only look at the contracts
+# read in the pass. When an auto row moves to another expiry while the old one is
+# still alive (the day the auto-pick rule changed; a nearer expiry newly listed; a
+# minimum-days setting above 0), a user who acted on a `ready` alert for the old one
+# would get no exit and no erosion chip. So an open alert keeps its contract read —
+# for the exit check and the erosion chip only: `persist=False`, never in
+# `latest_by_key` (so never a card, never in `/simmer/ready`), never a new `ready`
+# alert, never an event. It ends when the alert is replaced by its exit and
+# acknowledged away, or the contract expires. The overnight engine's own alerts and
+# rows are not touched: it corrects those itself.
+FOLLOW_MAX = 40                  # contracts followed per pass at most (provider load)
+
+
+async def _follow_open_alerts(provider, db, pairs, results: dict[str, dict], regime,
+                              research_by_sym: dict, peer_vrp) -> dict[str, dict]:
+    symbols = {s for s, _ in pairs}
+    if not symbols:
+        return {}
+    today = date.today()
+    rows = await supabase_admin.select_many(
+        "simmer_alerts", "symbol,expiration,path:payload->>path",
+        {"state": "in.(ready,exit)", "replaced_at": "is.null",
+         "expiration": f"gte.{today.isoformat()}"})
+    if rows is None:
+        if _db_configured():
+            log.warning("[follow] open alerts not read — retrying next sweep")
+        return {}
+    pinned = {(s, e) for s, e in pairs if e}
+    want: set[tuple[str, str]] = set()
+    for r in rows:
+        sym, exp = str(r.get("symbol") or "").upper(), _iso_date(r.get("expiration"))
+        if (sym in symbols and exp and not _expired(exp, today) and r.get("path") != "overnight"
+                and (sym, exp) not in pinned and _key(sym, exp) not in results):
+            want.add((sym, exp))
+    todo = sorted(want, key=lambda p: (p[1], p[0]))   # nearest expiry first: those end soonest,
+    if len(todo) > FOLLOW_MAX:                        # so the followed set moves on by itself
+        log.warning("[follow] %d contracts carry an open alert; following the first %d",
+                    len(todo), FOLLOW_MAX)
+    out: dict[str, dict] = {}
+    for sym, exp in todo[:FOLLOW_MAX]:
+        if not simmer_hours.status()[0]:
+            break                                     # the close came: read nothing more
+        try:
+            env = await analyze_symbol(provider, db, sym, exp, regime=regime,
+                                       research=research_by_sym.get(sym), peer_vrp=peer_vrp,
+                                       persist=False, keep_book=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                        # tried again on the next sweep
+            log.warning("[follow] %s@%s not read: %s: %s", sym, exp, type(e).__name__, e)
+            continue
+        out[_key(sym, env.get("expiration"))] = env
+    return out
+
+
+# ── First reading for a ticker just added or re-pinned ─────────────────────────
+# Owner, 2026-12-29: a ticker added in the session sat on "pending" until the next
+# sweep (up to five minutes). It now gets its reading at once.
+#
+# What keeps this from being a second sweep:
+# - it reads ONLY a pair the next sweep would read (`watchlist_union`: active, not
+#   owned by the overnight engine), only with the market open and the setup loaded,
+#   never while the sweep is switched off, and never before the opening read;
+# - it is the on-demand analysis (`persist=False`): nothing is written to the
+#   readiness or calibration tables, no alert, no event. The sweep stays the only
+#   writer and the only alerter — its next pass reads the pair again as usual;
+# - it only FILLS an empty slot (`setdefault`): a reading the sweep made meanwhile wins.
+FIRST_READING_WAIT_S = 5.0          # the add/pin request waits this long for it, no longer
+FIRST_READING_MAX_S = 45.0          # then it is dropped; the next sweep reads the pair
+_first_readings: dict[str, asyncio.Task] = {}
+
+
+def read_state() -> str:
+    """Is a watched pair being read right now, and if not, why — one answer for the
+    first reading and for the row's label (`/simmer/status` → `readiness_reads`):
+    "closed" (read at the open) · "opening" (read at the opening read, `OPENING_READ`)
+    · "setup" (the engine's setup has not loaded) · "paused" (the sweep is switched
+    off) · "now"."""
+    if state.provider is None or not state.market_open or not simmer_hours.status()[0]:
+        return "closed"
+    now_et = datetime.now(_EASTERN)
+    if (now_et.hour, now_et.minute) < OPENING_READ:
+        return "opening"
+    if not simmer_config.setup_loaded():
+        return "setup"
+    if not simmer_config.sweep_enabled():
+        return "paused"
+    return "now"
+
+
+async def first_reading(db, symbol: str, expiration: str | None) -> dict | None:
+    """Read one newly added / newly pinned pair now. Returns the envelope, or None when
+    there is nothing to do (closed, already read, not the sweep's to read)."""
+    sym = str(symbol or "").strip().upper()
+    exp = _iso_date(expiration) if expiration else None
+    if not sym or read_state() != "now":
+        return None                # closed / before the opening read / paused: the sweep reads it
+    if exp and _key(sym, exp) in state.latest_by_key:
+        return None
+    if (sym, exp) not in await watchlist_union():
+        return None                                   # not a pair the sweep reads
+    try:
+        if not exp:
+            # An auto row: which contract is its pick now? Another key of the symbol
+            # (a pin just cleared, a replaced contract) is not its reading.
+            pick = choose_expiration(await as_provider(state.provider).expirations(sym), None,
+                                     simmer_config.resolved(sym)["gates"])
+            if _key(sym, pick) in state.latest_by_key:
+                return None
+        env = await analyze_symbol(
+            state.provider, db, sym, exp, regime=await regime_now(state.provider),
+            peer_vrp=[v for v in state.peer_iv_rv.values() if _num(v) is not None],
+            persist=False)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:                            # shown on the row, as the sweep does
+        state.last_error_by_symbol[sym] = f"{type(e).__name__}: {e}"
+        raise
+    key = _key(sym, env.get("expiration"))
+    state.latest_by_key.setdefault(key, env)
+    if not exp:
+        state.auto_key.setdefault(sym, key)           # the sweep's own reading overwrites it
+    state.last_error_by_symbol.pop(sym, None)
+    return env
+
+
+def start_first_reading(db, symbol: str, expiration: str | None) -> asyncio.Task | None:
+    """Start (or join) the first reading of a pair as a background task. None when the
+    market is closed — the cheap check, so a closed-market add starts nothing."""
+    if not state.market_open or state.provider is None:
+        return None
+    sym = str(symbol or "").strip().upper()
+    name = f"{sym}|{_iso_date(expiration) if expiration else ''}"
+    task = _first_readings.get(name)
+    if task is not None and not task.done():
+        return task
+
+    async def _run() -> dict | None:
+        try:
+            return await asyncio.wait_for(first_reading(db, sym, expiration), FIRST_READING_MAX_S)
+        except asyncio.TimeoutError:                  # shown on the row, like any failed read
+            state.last_error_by_symbol[sym] = (
+                f"TimeoutError: the first reading took longer than {FIRST_READING_MAX_S:.0f}s")
+            raise
+
+    task = asyncio.create_task(_run(), name=f"edgelane.simmer_first_reading.{name}")
+    _first_readings[name] = task
+
+    def _done(t: asyncio.Task) -> None:
+        if _first_readings.get(name) is t:
+            _first_readings.pop(name, None)
+        if t.cancelled():
+            return
+        e = t.exception()
+        if e is not None:
+            log.warning("first reading of %s failed (the next sweep reads it): %s: %s",
+                        name, type(e).__name__, e)
+    task.add_done_callback(_done)
+    return task
 
 
 def _row_to_envelope(row: dict) -> dict:

@@ -285,3 +285,119 @@ async def test_second_run_call_is_ignored():
         await t
     except asyncio.CancelledError:
         pass
+
+
+# ------------------------------------------------- a refused connection (429), 2026-12-29
+CONN_LIMIT = {"title": "ConnectionException",
+              "detail": "This stream is currently at the maximum allowed connection limit.",
+              "connection_issue": "TooManyConnections",
+              "type": "https://api.twitter.com/2/problems/streaming-connection"}
+
+
+def test_problem_brief_keeps_xs_own_short_words_only():
+    assert xs.problem_brief(CONN_LIMIT) == ("ConnectionException — This stream is currently at the "
+                                            "maximum allowed connection limit. — TooManyConnections")
+    assert xs.problem_brief({"errors": [{"title": "Rate limit", "detail": "slow\n down"}]}) \
+        == "Rate limit — slow down"
+    assert xs.problem_brief({"title": "x" * 500}) == "x" * xs.MAX_PROBLEM_CHARS
+    assert xs.problem_brief({"unknown": "field", "status": 429}) == ""
+    assert xs.problem_brief(None) == "" and xs.problem_brief([1, 2]) == ""
+    assert xs.is_conn_limit(CONN_LIMIT) and not xs.is_conn_limit({"title": "Too Many Requests"})
+
+
+def test_rate_wait_follows_what_x_said():
+    now = T0.timestamp()
+    # nothing said: X's guidance, 60 s doubling to the cap
+    assert [xs.rate_wait(n, conn_limit=False, reset_at=None, remaining=None, now=now)
+            for n in (0, 1, 2, 3, 4, 5)] == [60.0, 120.0, 240.0, 480.0, 960.0, 960.0]
+    # X still holds our old connection: one try a minute, then doubling
+    flat = [xs.rate_wait(n, conn_limit=True, reset_at=None, remaining=None, now=now)
+            for n in range(xs.CONN_LIMIT_FLAT_TRIES + 3)]
+    assert flat[:xs.CONN_LIMIT_FLAT_TRIES] == [60.0] * xs.CONN_LIMIT_FLAT_TRIES
+    assert flat[xs.CONN_LIMIT_FLAT_TRIES:] == [120.0, 240.0, 480.0]
+    # a rate limit that names its reset: until then (+ slack), whatever the count
+    assert xs.rate_wait(3, conn_limit=False, reset_at=now + 100, remaining=0, now=now) == 102.0
+    assert xs.rate_wait(0, conn_limit=False, reset_at=now + 1, remaining=0, now=now) == xs.RATE_RESET_MIN_S
+    # a reset in the past, absurdly far, or with calls still left is not believed
+    assert xs.rate_wait(1, conn_limit=False, reset_at=now - 50, remaining=0, now=now) == 120.0
+    assert xs.rate_wait(1, conn_limit=False, reset_at=now + 86400, remaining=0, now=now) == 120.0
+    assert xs.rate_wait(1, conn_limit=False, reset_at=now + 100, remaining=7, now=now) == 120.0
+
+
+async def test_connection_limit_is_retried_once_a_minute_and_says_why():
+    fake = FakeX(stream=lambda req: httpx.Response(429, json=CONN_LIMIT))
+    lst, sl = make(fake, stop_after=4)
+    await run_until_cancelled(lst, Collector())
+    assert sl.calls == [60.0, 60.0, 60.0, 60.0]                 # it used to be 60 120 240 480
+    state, detail = sl.states[0]
+    assert state == "down" and "X still holds our previous connection (429)" in detail
+    assert "maximum allowed connection limit" in detail and "retry in 60s" in detail
+    assert TOKEN not in detail
+
+
+async def test_rate_limit_waits_until_the_reset_x_named():
+    reset = int(T0.timestamp()) + 300
+    fake = FakeX(stream=lambda req: httpx.Response(
+        429, json={"title": "Too Many Requests"},
+        headers={"x-rate-limit-reset": str(reset), "x-rate-limit-remaining": "0"}))
+    lst, sl = make(fake, stop_after=2)
+    await run_until_cancelled(lst, Collector())
+    assert sl.calls == [302.0, 302.0]
+    assert "X rate limit (429): Too Many Requests — retry in 302s" in sl.states[0][1]
+
+
+async def test_a_restarted_task_finishes_the_wait_and_keeps_counting():
+    """The service restarts the task when the engine lease is lost and retaken: that must
+    not start again from zero (four restarts hammered X from 60 s each on 2026-12-29)."""
+    fake = FakeX(stream=lambda req: httpx.Response(429, json={"title": "Too Many Requests"}))
+    mono = Mono()
+    lst, sl = make(fake, stop_after=2, mono=mono)
+    await run_until_cancelled(lst, Collector())
+    assert sl.calls == [60.0, 120.0]                  # stopped while waiting 120 s
+    streams = sum(1 for m, _p, _b in fake.log if m == "STREAM")
+    mono.t += 45                                      # restarted 45 s into that wait
+    sl.calls.clear(); sl.states.clear(); sl.stop_after = 2
+    await run_until_cancelled(lst, Collector())
+    assert sl.calls == [75.0, 240.0]                  # the rest of the wait, then the next step
+    assert sl.states[0] == ("down", "X rate limit (429): Too Many Requests — retry in 75s")
+    assert sum(1 for m, _p, _b in fake.log if m == "STREAM") == streams + 1   # one try, not two
+    mono.t += 5000                                    # restarted long after: no wait left
+    sl.calls.clear(); sl.stop_after = 1
+    await run_until_cancelled(lst, Collector())
+    assert sl.calls == [480.0]
+
+
+async def test_a_connection_that_is_accepted_starts_the_waits_over(caplog):
+    state = {"n": 0}
+
+    def stream(req):
+        state["n"] += 1
+        if state["n"] in (1, 2, 4):
+            return httpx.Response(429, json=CONN_LIMIT if state["n"] == 4 else {"title": "Too Many Requests"})
+        return httpx.Response(200, content=lines(post(9)))
+    import logging
+    caplog.set_level(logging.INFO, logger=xs.log.name)
+    lst, sl = make(FakeX(stream=stream), stop_after=4)
+    await run_until_cancelled(lst, Collector())
+    # 429, 429, connected (stream ends → quick reconnect), 429 counted from zero again
+    assert sl.calls == [60.0, 120.0, xs.NET_STEP_S, 60.0]
+    assert lst._hold_until is not None and lst._rate_n == 1
+    text = caplog.text
+    assert text.count("x stream: X rate limit (429)") == 1          # logged once, not per try
+    assert "x stream: connected again (was: X rate limit (429): Too Many Requests)" in text
+    assert TOKEN not in text
+
+
+def test_waits_never_overflow_after_days_of_refusals():
+    now = T0.timestamp()
+    for n in (1_000, 5_000, 10 ** 6):
+        assert xs.rate_wait(n, conn_limit=False, reset_at=None, remaining=None, now=now) == xs.RATE_MAX_S
+        assert xs.rate_wait(n, conn_limit=True, reset_at=None, remaining=None, now=now) == xs.RATE_MAX_S
+
+
+async def test_http_backoff_survives_a_huge_failure_count():
+    fake = FakeX(stream=lambda req: httpx.Response(503, json={"title": "busy"}))
+    lst, sl = make(fake, stop_after=1)
+    lst._http_n = 5_000                              # the count outlives a task restart
+    await run_until_cancelled(lst, Collector())
+    assert sl.calls == [xs.HTTP_MAX_S]

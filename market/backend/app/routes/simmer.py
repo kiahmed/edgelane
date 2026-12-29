@@ -278,6 +278,8 @@ async def simmer_ready(since: str | None = Query(default=None)):
     for env in simmer_state.latest_by_key.values():
         if str(env.get("decision")) != "ready":
             continue
+        if simmer_watcher._expired(env.get("expiration")):
+            continue                 # an expired contract is never ready (a closed-market card may still show it)
         if since_dt is not None:
             computed = _parse_iso(env.get("computed_at"))
             if computed is not None and computed <= since_dt:
@@ -389,6 +391,10 @@ async def simmer_status():
         "is_running": s.is_running,
         "market_open": s.market_open,
         "market_reason": s.market_reason,
+        # is a watched pair being read now, and if not why (the row label of a ticker
+        # with no reading yet): closed | opening | setup | paused | now
+        "readiness_reads": simmer_watcher.read_state(),
+        "opening_read": "%02d:%02d" % simmer_watcher.OPENING_READ,
         "last_sweep_at": s.last_sweep_at,
         "sweep_count": s.sweep_count,
         "watched_count": s.watched_count,
@@ -543,6 +549,21 @@ def _nudge_listeners(request: Request) -> None:
         log.debug("listeners nudge failed", exc_info=True)
 
 
+async def _first_reading(request: Request, symbol: str, expiration: str | None) -> None:
+    """A ticker added or re-pinned in the session is read at once, not at the next sweep
+    (owner, 2026-12-29). The request waits a few seconds for it so the list that comes
+    back already shows the reading; a slow one finishes in the background. Never fails
+    the request: the next sweep reads the pair in any case."""
+    try:
+        task = simmer_watcher.start_first_reading(_db(request), symbol, expiration)
+        if task is not None:
+            await asyncio.wait_for(asyncio.shield(task), simmer_watcher.FIRST_READING_WAIT_S)
+    except asyncio.CancelledError:
+        raise
+    except Exception:              # timeout, provider gap, unlisted: logged by the task
+        pass
+
+
 @router.post("/simmer/watchlist", dependencies=_SETUP_GATE)
 async def post_watchlist(body: WatchlistAdd, request: Request,
                          user: dict = Depends(require_simmer_access)):
@@ -575,6 +596,7 @@ async def post_watchlist(body: WatchlistAdd, request: Request,
     except Exception:
         log.exception("RQ overlay attach failed for %s", validated["symbol"])
     _nudge_listeners(request)
+    await _first_reading(request, validated["symbol"], row.get("expiration"))
     return {**validated, "written": True}
 
 
@@ -593,6 +615,12 @@ async def delete_watchlist(symbol: str, request: Request,
         raise HTTPException(502, "watchlist delete failed")
     _nudge_listeners(request)
     return {"symbol": sym, "deleted": True}
+
+
+async def _row_expiration(user: dict, sym: str) -> str | None:
+    rows = await supabase_admin.select_many(
+        "simmer_watchlist", "expiration", {"user_id": f"eq.{user['id']}", "symbol": f"eq.{sym}"})
+    return simmer_watcher._iso_date((rows or [{}])[0].get("expiration")) if rows else None
 
 
 class WatchlistPatch(BaseModel):
@@ -634,6 +662,10 @@ async def patch_watchlist(symbol: str, body: WatchlistPatch, request: Request,
         raise HTTPException(502, "watchlist update failed")
     if "active" in values:
         _nudge_listeners(request)              # switched on / off: listened to or not
+    if "expiration" in values or values.get("active"):
+        # the row's own pin as it now stands (an `active` switch alone leaves it as it was)
+        exp_now = values["expiration"] if "expiration" in values else await _row_expiration(user, sym)
+        await _first_reading(request, sym, exp_now)
     return {"symbol": sym, "updated": sorted(values)}
 
 

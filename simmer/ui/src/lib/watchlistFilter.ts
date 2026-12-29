@@ -1,6 +1,6 @@
 // Watchlist filter/sort helpers — pure so they're unit-testable (watchlistFilter.test.ts)
 // and the dashboard and the test can't drift apart.
-import type { WatchlistRow } from './types';
+import type { SimmerStatus, WatchlistRow } from './types';
 
 /** The confidence the card actually SHOWS, on a 0–100 scale. The overnight (reconciled)
  *  read when the name has one — that's the number the Overnight tab displays, e.g. a name
@@ -37,4 +37,56 @@ export function rowStatus(r: WatchlistRow, readyBand = 70): string | null {
 	if (r.overnight_call === 'skip') return 'avoid';
 	if (r.overnight_call === 'wait') return 'watch';
 	return (r.overnight_conf ?? 0) >= readyBand ? 'ready' : 'watch';
+}
+
+/** "09:33" → "9:33 AM" */
+function clock(hhmm: string | undefined): string {
+	const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm ?? '');
+	if (!m) return '';
+	const h = Number(m[1]);
+	return `${((h + 11) % 12) + 1}:${m[2]} ${h < 12 ? 'AM' : 'PM'}`;
+}
+
+/** The label of a row that has no reading yet, and why (owner, 2026-12-29: every newly
+ *  added ticker just said "pending"). The engine says whether a ticker is being read
+ *  right now (`readiness_reads`); `fault` = it should be read and is not. No engine
+ *  error text is shown here: this list is the customer's. */
+export function unreadLabel(
+	r: WatchlistRow,
+	status: Pick<SimmerStatus, 'market_open' | 'last_error_by_symbol' | 'readiness_reads' | 'opening_read'> | null
+): { text: string; help: string; fault: boolean } {
+	if (r.rq_owned || r.overnight_pending)
+		return { text: 'pending', help: 'The overnight engine has not made its call for this ticker yet.', fault: false };
+	if (!status) return { text: 'pending', help: 'Waiting for the engine.', fault: false };
+	const reads = status.readiness_reads ?? (status.market_open ? 'now' : 'closed');
+	if (reads === 'closed')
+		return {
+			text: 'reads at open',
+			help: 'Added while the market is closed. Its first reading is taken at the open.',
+			fault: false
+		};
+	if (reads === 'opening') {
+		const at = clock(status.opening_read);
+		return {
+			text: at ? `reads at ${at.replace(/ [AP]M$/, '')}` : 'reads shortly',
+			help: `Option quotes settle for a few minutes after the open. The first reading is taken${at ? ` at ${at} ET` : ' then'}.`,
+			fault: false
+		};
+	}
+	if (reads === 'setup' || reads === 'paused')
+		return {
+			text: 'not reading',
+			help:
+				reads === 'paused'
+					? 'The readiness sweep is switched off. No ticker is read until it is switched on.'
+					: 'The engine has not loaded its settings yet. No ticker is read until it has.',
+			fault: true
+		};
+	if (status.last_error_by_symbol?.[r.symbol])
+		return {
+			text: 'not read',
+			help: 'The last try to read this ticker failed. It is tried again every few minutes.',
+			fault: true
+		};
+	return { text: 'reading…', help: 'Its first reading is being taken now.', fault: false };
 }
