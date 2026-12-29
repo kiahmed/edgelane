@@ -286,9 +286,19 @@ def test_read_watch_marks_down_after_three_minutes_and_up_on_one_good_read():
     t[0] = READS_DOWN_AFTER_S + 5
     w.mark(h)
     assert h.state == "down" and h.detail == "no read has succeeded for 3 min (ConnectError)"
-    w.ok()
-    w.mark(h)
+    w.ok()                                             # cleared at once, not at the next mark
     assert h.state == "up" and h.detail == ""
+    # ONE failed read is never an outage, however long ago it was (a slow pace: the
+    # next mark can be ten minutes later, and every read since has worked or not run)
+    w.failed("ReadTimeout")
+    t[0] += 10 * READS_DOWN_AFTER_S
+    w.mark(h)
+    assert h.state == "up"
+    w.failed("ReadTimeout")                            # the second in a row
+    w.mark(h)
+    assert h.state == "down"
+    w.ok()
+    assert h.state == "up"
     # a rate-limit pause shows "down"; it is not "up" again until a read succeeds
     w.failed("429")
     h.set("down", "rate-limited — backing off 30s")

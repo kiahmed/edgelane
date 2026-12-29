@@ -77,28 +77,40 @@ class ReadWatch:
     def __init__(self, monotonic: Callable[[], float], after_s: float = READS_DOWN_AFTER_S):
         self._mono, self.after_s = monotonic, float(after_s)
         self._since: Optional[float] = None
+        self._fails = 0                       # failed reads in a row
+        self._health: Optional["Health"] = None   # the one ``mark`` last set
         self.last = ""
 
     def ok(self) -> None:
-        self._since, self.last = None, ""
+        """A read returned: nothing is failing, and a "down" showing is cleared AT
+        ONCE — not at the next cycle's ``mark``, which at a slow pace is minutes away
+        (review 2026-12-29: one failed read showed "down" for a whole 10-minute cycle
+        and would have mailed the admin while every read since had worked)."""
+        self._since, self._fails, self.last = None, 0, ""
+        h = self._health
+        if h is not None and h.state == "down":
+            h.set("up", "")
 
     rest = ok
 
     def failed(self, what: str) -> None:
         if self._since is None:
             self._since = self._mono()
+        self._fails += 1
         self.last = str(what)[:80]
 
     def failing_s(self) -> Optional[float]:
         return None if self._since is None else max(0.0, self._mono() - self._since)
 
     def mark(self, health: "Health") -> None:
-        """Set ``health`` for a listener that is about to poll: "down" once the reads
-        have failed for ``after_s``; "up" when none is failing; and while they have
-        only just begun to fail, a "down" already showing (a rate-limit pause) stays —
-        it is not "up" again until a read succeeds."""
+        """Set ``health`` for a listener that is about to poll: "down" once at least
+        two reads in a row have failed AND the first of them is ``after_s`` old (one
+        failed read is never an outage, however slow the pace); "up" when none is
+        failing; and while they have only just begun to fail, a "down" already showing
+        (a rate-limit pause) stays — it is not "up" again until a read succeeds."""
+        self._health = health
         age = self.failing_s()
-        if age is not None and age >= self.after_s:
+        if age is not None and age >= self.after_s and self._fails >= 2:
             health.set("down", f"no read has succeeded for {int(age // 60)} min"
                        + (f" ({self.last})" if self.last else ""))
         elif age is None or health.state != "down":
