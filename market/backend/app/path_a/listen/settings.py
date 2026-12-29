@@ -238,6 +238,9 @@ class ListenSettings:
     # books a TEST trade in the listeners' own test ledger (never a user's account,
     # never a signal) — owner, 2026-12-24.
     paper_test_unexplained: bool = True
+    # the volume watch makes one more item inside its 15-minute pause when the move
+    # keeps growing (§18.34)
+    pause_recheck: bool = True
     paper_until: str = "15:40"
     # The last 20 minutes (owner, 2026-12-22): from paper_until to paper_late_until only
     # the strongest calls (stock and options both back it) still open a trade. Read as
@@ -636,11 +639,11 @@ def parse(raw: Any) -> tuple[ListenSettings, list[str]]:
             else:
                 warn.append(f"paper: not a bool ({v!r}) — paper off")
                 vals[k] = False
-        elif k == "paper_test_unexplained":
+        elif k in ("paper_test_unexplained", "pause_recheck"):
             if isinstance(v, bool):
                 vals[k] = v
             else:
-                warn.append(f"paper_test_unexplained: not a bool ({v!r}) — off")
+                warn.append(f"{k}: not a bool ({v!r}) — off")
                 vals[k] = False
         elif k == "paper_until":
             vals[k] = _hhmm(k, v, PAPER_UNTIL_RANGE, DEFAULTS.paper_until, warn)

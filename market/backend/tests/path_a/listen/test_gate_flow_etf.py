@@ -243,6 +243,42 @@ class FlowOptions:
         self.remembered.append(s)
 
 
+async def test_an_options_outage_turns_the_flow_listener_down_and_a_budget_skip_does_not():
+    """Review 2026-12-29: it set "up" each cycle whatever its reads did."""
+    from app.path_a.listen.budget import BudgetSkipped
+    from app.path_a.listen.listeners.base import READS_DOWN_AFTER_S
+    clock, mono = Clock(HEARD), [0.0]
+    box = {"raise": TimeoutError("x")}
+
+    class Opt(FlowOptions):
+        async def snapshot_shared(self, sym, max_age_s=60.0):
+            if box["raise"] is not None:
+                raise box["raise"]
+            return None
+
+    lst = OptionsFlowListener(Opt({}), clock=clock, sleep=clock.sleep,
+                              monotonic=lambda: mono[0], is_regular=lambda t: True)
+    lst.set_targets(Targets(symbols=frozenset({"TSLA"})))
+
+    async def emit(it):
+        pass
+    await lst.check("TSLA", emit)
+    lst._reads.mark(lst._health)
+    assert lst.health()["state"] == "up"
+    mono[0] = READS_DOWN_AFTER_S + 1
+    await lst.check("TSLA", emit)
+    lst._reads.mark(lst._health)
+    assert lst.health()["state"] == "down" and "TimeoutError" in lst.health()["detail"]
+    box["raise"] = BudgetSkipped("flow")
+    await lst.check("TSLA", emit)
+    lst._reads.mark(lst._health)
+    assert lst.health()["state"] == "down"
+    box["raise"] = None                                # a read that returns (even nothing new)
+    await lst.check("TSLA", emit)
+    lst._reads.mark(lst._health)
+    assert lst.health()["state"] == "up"
+
+
 async def test_listener_emits_once_with_cooldown_and_rotates():
     clock = Clock(HEARD)
     seq = [snap("TSLA", HEARD + timedelta(minutes=3 * i), 100, call_vol=100 + 50 * i)

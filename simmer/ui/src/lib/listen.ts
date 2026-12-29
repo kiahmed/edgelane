@@ -287,7 +287,11 @@ export function tickerFromUrl(search: string, tickers: readonly string[]): strin
 	return want && tickers.includes(want) ? want : null;
 }
 
-/** An item's trial (its "trial" step): which rule looked at it, and booked @ $x or why not. */
+/**
+ * An item's trial (its "trial" step): which rule looked at it, and booked @ $x or why not.
+ * Only a trade that was taken is called a trial (owner, 2026-12-29: a spike that passed
+ * for a moment and fell back is not a play, and must not read like one).
+ */
 export function itemTrial(item: Pick<FlowItem, 'steps'>): { booked: boolean; label: string; text: string; help: string } | null {
 	const st = item.steps.find((s) => s.name === 'trial');
 	if (!st) return null;
@@ -301,7 +305,13 @@ export function itemTrial(item: Pick<FlowItem, 'steps'>): { booked: boolean; lab
 	return {
 		booked,
 		label,
-		text: booked ? `trial (${label})${entry !== null ? ` @ $${entry.toFixed(2)}` : ''}${age}${late}` : `trial (${label}): no trade`,
+		text: booked
+			? `trial (${label})${entry !== null ? ` @ $${entry.toFixed(2)}` : ''}${age}${late}`
+			: typeof d.fault === 'string' && d.fault
+				? 'test check failed'
+				: d.faded === true
+					? 'faded · no trade'
+					: 'no trade',
 		help: `${plainStep('trial', st)} Looser rule tried: ${label}. A test only, not a signal.`
 	};
 }

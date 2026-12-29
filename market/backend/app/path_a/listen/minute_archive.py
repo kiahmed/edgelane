@@ -25,7 +25,8 @@ How it runs (the service drives it):
   at the day's closeout: upserts each ticker's row. Before a ticker's first write of the day (e.g.
   after a restart) its saved row is read and merged, so a restart never shortens what
   is already stored; a failed read skips that ticker until the next flush;
-- ``roll_off(now)`` — once per ET day: rows older than ``KEEP_DAYS`` (90) are deleted.
+- ``roll_off(now)`` — once per ET day: rows older than ``KEEP_DAYS`` (90) are deleted,
+  except a ticker-day on which a test-ledger trade was opened (kept for good, 0066).
 
 Never raises. Market data only — no user or account data.
 """
@@ -43,6 +44,7 @@ log = logging.getLogger("edgelane.path_a.listen.minute_archive")
 ET = ZoneInfo("America/New_York")
 
 TABLE = "pa_minute_data"
+ROLL_OFF_RPC = "pa_minute_roll_off"     # 0066: the clean-up that keeps test-trade days
 KEEP_DAYS = 90
 FLUSH_EVERY_S = 900.0
 STRIKES_EACH_SIDE = 3
@@ -107,6 +109,7 @@ class MinuteArchive:
         self.last_error: Optional[str] = None
         self.last_flush_at: Optional[datetime] = None
         self.deleted_before: Optional[str] = None
+        self.deleted_rows: Optional[int] = None
 
     # ---- health
     def health(self) -> dict:
@@ -114,7 +117,7 @@ class MinuteArchive:
                 "last_flush": self.last_flush_at.isoformat() if self.last_flush_at else None,
                 "last_error": self.last_error, "keep_days": self.keep_days,
                 "option_snapshots_held": sum(len(v) for v in self._opts.values()),
-                "deleted_before": self.deleted_before}
+                "deleted_before": self.deleted_before, "deleted_rows": self.deleted_rows}
 
     def _err(self, what: str, e: Any) -> None:
         self.errors += 1
@@ -215,20 +218,31 @@ class MinuteArchive:
 
     # ---- retention
     async def roll_off(self, now: Optional[datetime] = None) -> Optional[bool]:
-        """Once per ET day: delete rows older than ``keep_days``. None = not due."""
+        """Once per ET day: delete rows older than ``keep_days`` — except a ticker-day
+        on which a test-ledger trade was opened, which is kept for good (owner,
+        2026-12-29: the test trades must stay re-analysable). The database function
+        ``pa_minute_roll_off`` (0066) decides which rows those are; there is no plain
+        delete to fall back on, because that would remove them: a call that fails
+        deletes nothing and is tried again at the next closeout. None = not due."""
         now = now or self._clock()
         today = now.astimezone(ET).date()
         if self._rolled == today:
             return None
         cutoff = (today - timedelta(days=max(7, self.keep_days))).isoformat()
         try:
-            ok = bool(await self._c.delete_rows(TABLE, {"day": f"lt.{cutoff}"}))
+            res = await self._c._rpc(ROLL_OFF_RPC, {"p_before": cutoff})
         except Exception as e:                                    # noqa: BLE001
             self._err("roll off", e)
             return False
+        if isinstance(res, list):
+            res = res[0] if res else None
+        if isinstance(res, dict):
+            res = next(iter(res.values()), None)
+        ok = isinstance(res, int) and not isinstance(res, bool) and res >= 0
         if ok:
             self._rolled = today
             self.deleted_before = cutoff
+            self.deleted_rows = res
         else:
             self._err("roll off", "failed")
         return ok

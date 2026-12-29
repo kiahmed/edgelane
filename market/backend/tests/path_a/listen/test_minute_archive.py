@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import date, timedelta
 from pathlib import Path
 
+import pytest
+
 from app.path_a.listen.minute_archive import (
     MinuteArchive, TABLE, merge_options, pack_bars, pack_snap)
 from app.path_a.listen.ports import OptionLeg, OptionSnap
@@ -34,6 +36,7 @@ class DB:
         self.fail_read = self.fail_write = False
         self.reads = self.writes = 0
         self.deleted: list[dict] = []
+        self.rpc_result = 3                    # rows the clean-up function says it removed
 
     async def select_many(self, table, select="*", filters=None, **kw):
         assert table == TABLE
@@ -52,9 +55,13 @@ class DB:
         self.rows[k] = {**self.rows.get(k, {}), **row}
         return True
 
-    async def delete_rows(self, table, filters):
-        self.deleted.append(filters)
-        return True
+    async def delete_rows(self, table, filters):          # the clean-up never deletes plainly
+        raise AssertionError("a plain delete would remove the kept test-trade days")
+
+    async def _rpc(self, fn, payload):
+        assert fn == "pa_minute_roll_off"
+        self.deleted.append(payload)
+        return self.rpc_result
 
 
 class Mono:
@@ -139,12 +146,24 @@ async def test_failed_read_or_write_is_retried_and_never_raises():
 async def test_roll_off_once_a_day_at_90_days():
     a, _, _, db, _ = archive()
     assert await a.roll_off(et(2026, 12, 22, 16, 25)) is True
-    assert db.deleted == [{"day": "lt.2026-09-23"}]
+    assert db.deleted == [{"p_before": "2026-09-23"}] and a.deleted_rows == 3
     assert await a.roll_off(et(2026, 12, 22, 16, 40)) is None
     assert await a.roll_off(et(2026, 12, 23, 16, 25)) is True and len(db.deleted) == 2
     short, _, _, db2, _ = archive(keep_days=1)                          # never under a week
     await short.roll_off(et(2026, 12, 22, 16, 25))
-    assert db2.deleted == [{"day": "lt.2026-12-15"}]
+    assert db2.deleted == [{"p_before": "2026-12-15"}]
+
+
+@pytest.mark.parametrize("answer", [None, [], "x", True, -1])
+async def test_a_clean_up_the_database_did_not_confirm_deletes_nothing_and_is_tried_again(answer):
+    """Owner, 2026-12-29: the test trades' minute data is kept for good. Only the database
+    function knows which days those are, so there is no plain delete to fall back on."""
+    a, _, _, db, _ = archive()
+    db.rpc_result = answer
+    assert await a.roll_off(et(2026, 12, 22, 16, 25)) is False
+    assert a.deleted_before is None and "roll off" in str(a.health())
+    db.rpc_result = [{"pa_minute_roll_off": 0}]                         # nothing old enough: fine
+    assert await a.roll_off(et(2026, 12, 22, 16, 30)) is True and a.deleted_rows == 0
 
 
 async def test_yesterdays_memory_is_dropped_after_the_day_changes():

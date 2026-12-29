@@ -6297,10 +6297,12 @@ Pricing this label (entry at `tier_pass_price` and at the booking, the same exit
 against the control) is a change to that tool, to be made before the first evaluation.
 
 **The bar, agreed before the numbers are judged (§18.29 step 2: "agreed beforehand")
-— PROPOSED 2026-12-29, the owner confirms.** Like the three earlier labels the rule
-runs on the test ledger meanwhile (owner, same day: "at least the trial needs to work
-so we could measure things"); no evaluation is made and nothing is proposed for
-promotion until the owner has confirmed a bar. Nothing is promoted on fewer than **30 moves with a closed
+— accepted by the owner 2026-12-29 (evening), who also decided that the judging is
+to be automatic (§18.35). The review then showed that this bar is passed by a rule
+with no edge 43 % of the time; a stricter one is put to the owner in §18.35, and until
+they choose, this one is only the count the replay prints.** Like the three earlier labels the
+rule runs on the test ledger meanwhile (owner, same day: "at least the trial needs to
+work so we could measure things"). Nothing is promoted on fewer than **30 moves with a closed
 test trade** across the two ledgers (this label and `unexplained`), one move counted
 once: a move can book in both (`unexplained` on its first item, `weak_reason` on a
 repeat — they do not block each other), and then its FIRST closed trade counts. The
@@ -6308,10 +6310,10 @@ average result and the share profitable are after the spread AND the fees, from 
 ledger's saved net result (`detail.net_usd` over the premium paid — not
 `realised_pct`, which leaves the fees out; a closed trade with no saved net result is
 listed and not counted); the replay's stock move from the tier pass is shown beside them, it is
-not the count. The proposal to make it a signal type of its own goes to the owner only
+not the count. It becomes a signal type of its own only
 if those trades show a positive average result after costs AND at least half of them
-were profitable; below either, the rule is dropped or changed and the count starts
-again. The replay prints that number last in its section 5 ("The bar: N of 30 moves
+were profitable; below either it stays a test and is judged again 30 moves later
+(§18.35: who judges, when, and what "live" means). The replay prints that number last in its section 5 ("The bar: N of 30 moves
 with a closed test trade"): it reads the two test ledgers, joins each trade to its
 move by item id (one spelling — the items table returns a dashed uuid, a trade carries
 the bare hex), and lists each counted trade with the stock's move beside it. Ledgers
@@ -6367,7 +6369,11 @@ check).
 ### 18.32 What is pending for a ticker: the owner's note and the morning lookup (owner, 2026-12-29)
 
 Status: DESIGN — not built. Revised after two reviews (stage 1 found sound; stage 2
-changed as marked). Building waits for the owner to see the three points at the end.
+changed as marked). **Owner's go-ahead for stage 1, 2026-12-29 (evening): build both the
+note box and the morning lookup** ("either way, if input comes in on a particular
+ticker, it will try to find the narrative and sentiment and watch for that"); a note
+lives until its event date has passed, else 5 trading days. The three points at the
+end were put to the owner the same evening and stand as written.
 
 **The gap (COGT and MSTR, 2026-12-29).** COGT was added to the watch list because an FDA
 decision was due the next day. Nothing in the system knew that: the source map answers
@@ -6534,6 +6540,223 @@ budget, under their own stage so the costs view shows them.
 date. (2) Stage 1 shows and proposes; the engine's reads only start using a pending
 story as a recorded second opinion in stage 2, on the test ledger. (3) A note's words
 go to Gemini.
+
+### 18.33 Test records are kept, a check that did not trade is not a "trial", and a silent listener mails the admin (owner, 2026-12-29)
+
+Three small things the owner decided the same evening. Built.
+
+**1. The test ledgers' record is kept for good.** Owner: "make sure these records stay
+in database … so we can come back and reanalyze what happened to those test signals."
+The 90-day clean-up removed every closed `pa_paper_trades` row, every
+`pa_listen_items` row and every `pa_minute_data` row past 90 days — the trades a rule
+is judged on, the items that explain them and the bars they are replayed on.
+Migration `0066_keep_test_records.sql`:
+
+- `pa_roll_off` (replaced): the same deletes, except (a) trades of the test ledgers —
+  `account_key` = `listen_test` or `listen_trial_<label>` (`pa_is_test_ledger`); no
+  user's paper account is one of these — and (b) items that carry a step named `test`
+  or `trial`, booked or not: "looked, no trade" is part of the record.
+- `pa_minute_roll_off(p_before)` (new): the minute archive's clean-up, except a
+  ticker-day on which a test-ledger trade was opened (about 50 KB a row, a few a week).
+  `MinuteArchive.roll_off` calls it instead of a plain delete. There is no fallback to
+  a plain delete — that would remove the kept days: a call that fails, or a database
+  without the function, deletes nothing, shows as the archive's error, and is tried
+  again at the next closeout.
+- The rule lives in the database functions, so no caller can clean these rows up by
+  passing other arguments. Model calls, grades and day reports are cleaned up as
+  before: the trial step already holds the rating, the gist and the sources (§18.31).
+- *Not kept:* the minute data of a ticker-day on which a test or trial rule looked and
+  booked nothing. Its item stays for good, its bars go after 90 days, and the replay
+  then lists such a move without prices. Keeping those too would be about ten rows a
+  day (0.5 MB a day, some 180 MB a year) for moves no rule traded; the booked ones are
+  a few rows a week. Changed by adding one clause to `pa_minute_roll_off`.
+- Checked on a throwaway Postgres by the reviewer (2026-12-29): kept and deleted rows
+  as listed above, a second run deletes nothing, `anon` / `authenticated` cannot
+  execute the functions.
+- Re-analysis is a dated open item (`docs/open_items.md`): the first one when the bar's
+  30 moves are reached or on 2027-01-29, whichever is first.
+
+**2. Only a trade that was taken is called a trial.** Owner: "if faded and no trade,
+then why it's even a trial?" A trial is a move that was solid on price and options and
+lacked only the news to back it. A spike that passed for a moment and fell back
+(COGT, 2026-12-29: "passed at 1 s, then faded") is a log entry of the `options`
+label's check, not a play. The item's tag (`listen.ts::itemTrial`) now reads
+`trial (<rule>) @ $x` only when a trade was booked; otherwise `faded · no trade`
+(step data `faded`), `test check failed` (step data `fault`) or `no trade`. The step,
+its data and the plain line beside the boxes are unchanged; no stored text changes.
+
+**3. A listener that hears nothing mails the admin.** On 2026-12-29 Alpaca refused the
+news key and it was noticed 75 minutes later, by eye. Owner: "source down, it can go
+to the admin alert." (This replaces the earlier "no email needed on that for now".)
+`ListenService._source_notice`, on the supervisor tick, inside the listening window,
+on the engine that owns the listeners:
+
+- states mailed: `key_rejected`, `no_key`, `no_credit` at once (they need a person);
+  `down` only once the listener has not been `up` for 5 minutes
+  (`SOURCE_DOWN_GRACE_S`; a reconnect is routine, and a reconnect attempt —
+  `starting` — does not restart the count). `off` and `closed` are not faults.
+- one email per listener and fault per New York day (a key refused, back, refused
+  again is one mail); a mail that did not go out is tried again after 10 minutes.
+- subject "Simmer news: the X listener is down" / "… had its key rejected" / "… has no
+  key" / "… is out of credit"; the body carries the reason shown on the pill (never a
+  key), what stops (nothing from that source is heard) and what to do. Sent like the
+  budget mail (§18.30): the operator's inbox, its own task, never holds a tick.
+- *The two polled listeners could not show a fault at all* (review 2026-12-29): the
+  volume watch and the options flow set `up` at the start of every cycle whatever
+  their reads did, so a full data outage left a green pill and no mail; and a
+  rate-limited volume watch went `down` / `up` in turn, each `up` restarting the five
+  minutes. Now (`listeners/base.py::ReadWatch`) each is `down` — "no read has succeeded
+  for N min (<error type>)" — once every read has failed for 3 minutes
+  (`READS_DOWN_AFTER_S`) with none succeeding in between, and after a rate-limit pause
+  it is not `up` again until a read succeeds. A read skipped by the shared budget
+  counts neither way; one ticker failing while others are read is not an outage.
+- A restart mails a standing fault again: the "mailed today" marks are in memory. Left
+  so on purpose — after a restart the fault is news again.
+- Not covered: the repo watch, the market desk and the AI pill (the budget has its own
+  mail); a listener that is `up` and merely quiet (the coverage line shows that).
+
+### 18.34 The volume watch looks again when a move keeps growing inside its pause (owner, 2026-12-29)
+
+Status: BUILT 2026-12-29 after review (the owner asked for it: "do 1"). Code:
+`listeners/tape.py` (`pause_recheck`, `_emit_hit`), setting `pause_recheck`.
+
+**The gap (SPCX, 2026-12-29).** The watch made an item at 10:11, the first minute the
+move stood out (stored bars; an earlier claim that a "slow climb" trigger would have
+been sooner was measured and withdrawn — every variant fired later). The stock did not
+hold its 0.4 % in the live check's window and the item ended `unconfirmed`. The real
+acceleration came at 10:14–10:19 — inside the 15 minutes during which the watch makes
+no further item for that ticker (`TAPE_COOLDOWN_MIN`), so nothing looked at it.
+
+**The rule.** Inside a ticker's pause, ONE more item is made when a finished bar
+
+- is a surge by the same two tests as any first item (`detect_surge`: volume ≥
+  `volume_surge_x` × the baseline AND the 3-bar move ≥ `move_min_pct`),
+- points the same way as the item that started the pause,
+- began at least 3 minutes after that item's bar (`PAUSE_RECHECK_GAP_MIN`), and
+- closed at least `move_min_pct` further that way than that item's bar closed.
+
+At most one per pause; the pause is not restarted — it still ends 15 minutes after
+the first item, so a ticker can make at most two items in any 15 minutes instead of
+one. Switch: `pause_recheck` (settings row `path_a_listen`; default on; anything
+but a boolean reads as off with a warning).
+
+**What the second item is.** An ordinary tape item on the ordinary path: the same
+filter, stock and options tests, reason search, trials and test trade, and the same
+"one per move" rules (`same_move_min`: a move that already booked a signal, a test
+trade or a trial trade does not book again). Its headline says what it is ("SPCX
++1.2% on 4.1× volume — still rising, +0.8% since 10:11"; "still falling" for a move
+down) and its data carries `recheck_of` (the first item's key), `grown_pct` and
+`since_first_min`. On the customer News tab it is one more volume-spike row, worded
+like the first.
+
+**"One per move" had to be made true first** (review 2026-12-29, MEDIUM). Items are
+checked in tasks of their own, and both the test trade (`analyst._test_trade`) and a
+trial trade (`Trials._book`) looked for an earlier trade of the move, awaited the
+booking, and only then recorded it. The 15-minute pause had kept two items of one
+move apart; a second item 3 minutes after the first can be in flight with it, and
+both booked (probe: 2 test trades, 2 trial trades). Both now record the claim BEFORE
+the booking is awaited and give it back if nothing booked or the task is cancelled —
+as the signal path always did (`_fires`). Tested with two in flight.
+
+**Measured before proposing it** (read-only, the stored minute bars of 2026-12-23 …
+12-29, 61 ticker-days, 09:35–15:40): the rule would have made 9 second items (0.15 per
+ticker-day). The stock 30 minutes later, in the move's direction: 6 of the 7 with a
+later price were further that way, median +0.58 % — against 35 of 75 and a median of
+−0.05 % for first items. SPCX (second item at 10:15, then +0.81 % / +1.25 % at +15 /
++30 minutes) is the case the rule was made from, so without it: 8 second items, 5 of
+the 6 with a later price, median +0.57 %. The one loser is the largest (MRNA 12-23,
+−1.74 %). Nine cases in five days is an anecdote, not a rate; the weekly replay prints
+these items like any other, so the count grows by itself.
+
+**What it costs.** At most one more reason search (the paid, web-grounded one) per
+second item that passes the price tests — under the same daily budgets as today; no
+new call type, no new market read (the bars are already held).
+
+**What does not change.** The first item, the two thresholds, the pause length, the
+opening minutes (the first ten minutes after the open have too thin a baseline to
+judge — looked at again once two weeks of bars exist), the overnight engine.
+
+### 18.35 A test rule that passes its bar becomes a signal by itself (owner, 2026-12-29)
+
+Status: DESIGN — NOT BUILT, and on hold for two owner decisions (review 2026-12-29:
+2 HIGH, 2 MEDIUM on the first draft). Nothing can be promoted before 30 moves exist
+(5 on 2026-12-29), so nothing is lost by waiting for them.
+
+**The decision so far.** Owner: "It has to be automated. Because if we do interactive,
+what's the use of the intelligence?" The judging is to be automatic and the admin is
+told the result — it is not put to the owner as a question each time.
+
+**What is judged.** One rule: *a move the stock and the options both confirmed, with
+no strong news behind it* — the two cases the bar already counts together: no reason
+found (ledger `listen_test`) and a reason found but rated too minor
+(`listen_trial_weak_reason`). The other three trial labels are not part of this and
+stay tests.
+
+**Owner decision 1 — real money (review HIGH 1).** The first draft said "no broker
+order is placed by the listeners for any signal". That was wrong. A listener signal
+books ordinary rows in the users' paper accounts, and `simmer_live._copies` copies
+those to the REAL broker for a user whose live account is set up and tested, has "RQ
+tickers only" switched off, while live orders are on (`trader.py` says so itself). The
+owner's "automated" was given while the text said otherwise. So:
+
+- the new signal type is NEVER copied to a broker by this change: `_copies` must know
+  the type and refuse it, an unknown type is refused, and a test holds that;
+- whether a *confirmed move* signal may ever place real orders is a separate, explicit
+  owner decision, made on its own numbers after it has run as a paper signal.
+
+**Owner decision 2 — the bar is easy to pass by luck (review HIGH 2).** Judging only at
+fixed counts (30, 60, 90 … — never "the first day the average is positive") is needed
+but not enough. Simulated by the reviewer, 20,000 runs each:
+
+| a rule that … | passes at 30 moves | passes at one of the looks up to 120 |
+|---|---|---|
+| has no edge (+30 % / −30 %, coin flip) | 43 % | 67 % |
+| LOSES 3 % a trade | 23 % | 34 % |
+| has no edge, wins bigger than losses (+40 / −25) | 14 % | 15 % |
+
+"Positive average and at least half winners over 30" therefore promotes a worthless
+rule almost half the time. Proposed instead, for the owner to choose:
+
+- **two separate blocks of 30 moves must each pass**, the second on moves made after
+  the first verdict (a no-edge rule then passes about 18 % of the time, not 43 %);
+- and the moves must come from at least **10 different trading days and 8 different
+  tickers** — moves of one day rise and fall together and are not 30 independent
+  trials;
+- (alternative to the first: one block whose average is above about 1.65 standard
+  errors — harder to explain, same purpose).
+
+**The rest of the design, as corrected.**
+
+- *When.* At the day's closeout, after the test trades are closed, the engine counts
+  the bar exactly as the replay does (the counting moves from `tools/path_a_relate.py`
+  into one function both use: one move counted once, its first closed trade, the
+  result after the spread and fees). A verdict is given only when a block of 30 is
+  complete. Each verdict is one row in a new table `pa_promotions` (rule, verdict,
+  count, average, share profitable, days, tickers, the day; kept for good; RLS on, no
+  policy) and one admin email with those numbers.
+- *What "live" means.* The item's outcome becomes `would_trade` with a type of its
+  own — *confirmed move* — so it is never mistaken for a news signal; paper trades in
+  the users' paper accounts and the ordinary alert. No broker copy (decision 1).
+- *News wins* (review MEDIUM 1). A confirmed-move signal does not enter `_fires`: a
+  real news signal on the same move within `same_move_min` is still a signal, not a
+  "repeat". It has limits of its own (per ticker a day, open at once) and takes no
+  slot from the news signals' limits (2 per ticker a day, 3 open).
+- *The measurement goes on — how* (review MEDIUM 2). Today the test trade and the
+  trials run only on an `unconfirmed` item, so a promoted item would book neither.
+  When the rule is live the same booking call is made from the would-trade branch,
+  marked `also_signal`, so the series the bar was judged on continues unbroken.
+- *Going back.* Every further block of 30 is judged by the same bar: failed → test-only
+  from the next day. And an earlier stop, not waiting for 30: when the running result
+  of the moves since promotion is below −X % of the premium paid (X to be set with the
+  bar), the rule goes back to test-only at that closeout. Each has its row and email.
+- *Where it shows.* First version: the admin's Listeners page only — the rule's state
+  and "n of 30" beside the test ledger's totals. The customer News tab does not carry
+  the new type until a second block has confirmed it (review).
+- *The owner's hand.* `promotion.auto` (default on) — off: verdicts are still recorded
+  and mailed, nothing goes live. `promotion.hold` — on: test-only whatever the verdict.
+
+**Not decided here.** Position size for this type; whether the other three labels get
+bars of their own.
 
 ## Future listeners
 

@@ -79,6 +79,54 @@ async def test_one_test_trade_per_move():
     assert second.step("test").ok is None and "already has one" in second.step("test").reason
 
 
+async def test_two_items_of_one_move_in_flight_book_one_test_trade():
+    """Review 2026-12-29: the check looked for an earlier trade, awaited the booking, and
+    only then recorded it — two items in flight (the volume watch's second look comes
+    3 minutes after the first, §18.34) both booked."""
+    import asyncio
+    gate = asyncio.Event()
+
+    class Slow(Calls):
+        async def __call__(self, ticker, direction, **kw):
+            self.calls.append((ticker, direction, kw))
+            await gate.wait()
+            return self.result
+
+    a, _ = make(FakeLLM(why=None), test=Calls())
+    f = await run_one(a, tape_item())                    # an item that reached the test step
+    assert f.step("test").ok is True
+    v, s = verdict(direction="up"), a.d.settings()
+    a._test_fires.clear()
+    slow = Slow()
+    a.d = replace(a.d, on_unexplained=slow)
+    f1, f2 = (replace(f, id=f"{f.id[:-1]}{i}", steps=[]) for i in (1, 2))
+    both = asyncio.gather(a._test_trade(f1, v, s), a._test_trade(f2, v, s))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    gate.set()
+    await both
+    assert len(slow.calls) == 1                          # one booking, not two
+    booked = [x for x in (f1, f2) if x.step("test").ok is True]
+    other = [x for x in (f1, f2) if x.step("test").ok is None]
+    assert len(booked) == 1 and len(other) == 1
+    assert "already has one" in other[0].step("test").reason
+    assert len(a._test_fires) == 1
+    # a booking that is refused or cancelled gives the move back
+    a._test_fires.clear()
+    gate.clear()
+    f3 = replace(f, id=f"{f.id[:-1]}3", steps=[])
+    t = asyncio.create_task(a._test_trade(f3, v, s))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert len(a._test_fires) == 1                       # claimed while the booking is awaited
+    t.cancel()
+    try:
+        await t
+    except asyncio.CancelledError:
+        pass
+    assert t.cancelled() and not a._test_fires
+
+
 async def test_a_refused_booking_is_recorded_and_may_be_tried_again():
     test = Calls({"booked": 0, "reason": "limit reached: 3 news trades open"})
     a, _ = make(FakeLLM(why=None), test=test)

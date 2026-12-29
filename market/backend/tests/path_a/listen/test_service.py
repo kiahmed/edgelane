@@ -490,6 +490,98 @@ async def test_a_budget_mail_that_did_not_go_out_waits_then_tries_again():
     assert len(sent) == 3                               # it went out: no more
 
 
+# ------------------------------- a listener that hears nothing: one email (owner) ---
+class SickListener(FakeListener):
+    def __init__(self, name, state="up", detail=""):
+        super().__init__(name)
+        self.h = {"state": state, "detail": detail}
+
+    def health(self) -> dict:
+        return dict(self.h)
+
+
+async def test_a_rejected_key_mails_the_admin_at_once_and_once_a_day():
+    """Owner, 2026-12-29: Alpaca refused the key and nobody knew for 75 minutes."""
+    notify, sent, _ = mailer()
+    bz = SickListener("benzinga")
+    s, state, _ = make(listeners={"benzinga": bz, "x": SickListener("x")}, notify_admin=notify)
+    await s.step(); await tick()
+    assert sent == [] and s.window_open                 # everything up: nothing
+    bz.h = {"state": "key_rejected", "detail": "Alpaca rejected the key (402 auth failed)"}
+    for _ in range(3):
+        await s.step(); await tick()
+    assert len(sent) == 1                               # at once, and not on every tick
+    subject, body = sent[0]
+    assert subject == "Simmer news: the Benzinga listener had its key rejected"
+    assert "Alpaca rejected the key (402 auth failed)" in body and "new key" in body
+    assert "nothing from this source is heard" in body
+    # it comes back and is refused again the same day: not mailed twice
+    bz.h = {"state": "up"}
+    await s.step(); await tick()
+    bz.h = {"state": "key_rejected", "detail": "again"}
+    state.t = 5_000.0
+    await s.step(); await tick()
+    assert len(sent) == 1
+
+
+async def test_a_listener_that_is_down_is_mailed_only_after_five_minutes_not_up():
+    notify, sent, _ = mailer()
+    x = SickListener("x", "down", "stream: 503 — retry in 8s")
+    s, state, _ = make(listeners={"x": x}, notify_admin=notify)
+    await s.step(); await tick()
+    state.t = svc_mod.SOURCE_DOWN_GRACE_S - 1
+    x.h = {"state": "starting", "detail": "connecting"}  # a reconnect try is not "up"
+    await s.step(); await tick()
+    x.h = {"state": "down", "detail": "stream: 503 — retry in 16s"}
+    await s.step(); await tick()
+    assert sent == []                                   # a reconnect is routine
+    state.t = svc_mod.SOURCE_DOWN_GRACE_S + 1
+    await s.step(); await tick()
+    assert len(sent) == 1 and sent[0][0] == "Simmer news: the X listener is down"
+    assert "not up for 5 min" in sent[0][1] and "503" in sent[0][1]
+    # up again, then down briefly: the five minutes start over, and today's mail is out
+    x.h = {"state": "up"}
+    await s.step(); await tick()
+    x.h = {"state": "down", "detail": "x"}
+    state.t += 10
+    await s.step(); await tick()
+    assert len(sent) == 1
+    # a different fault on the same listener is its own mail
+    x.h = {"state": "no_credit", "detail": "X: 402"}
+    await s.step(); await tick()
+    assert len(sent) == 2 and sent[1][0] == "Simmer news: the X listener is out of credit"
+
+
+async def test_a_source_mail_waits_and_retries_and_never_fires_for_off_or_closed():
+    notify, sent, box = mailer(answer=False)
+    x = SickListener("x", "no_key", "no X credentials")
+    s, state, _ = make(listeners={"x": x}, notify_admin=notify)
+    for _ in range(3):
+        await s.step(); await tick()
+    assert len(sent) == 1 and sent[0][0] == "Simmer news: the X listener has no key"
+    box[0] = True
+    state.t = svc_mod.SOURCE_MAIL_RETRY_S + 1
+    await s.step(); await tick()
+    state.t = 3 * svc_mod.SOURCE_MAIL_RETRY_S
+    await s.step(); await tick()
+    assert len(sent) == 2                               # it went out: no more today
+
+    # another engine owns the listeners; or listening is switched off: not a fault
+    for kw in ({"held": False}, {"settings": replace(ON, enabled=False)}):
+        notify2, sent2, _ = mailer()
+        s2, _, _ = make(listeners={"x": SickListener("x", "key_rejected")},
+                        notify_admin=notify2, **kw)
+        await s2.step(); await tick()
+        assert sent2 == []
+
+    async def boom(subject, detail):
+        raise RuntimeError("smtp")
+
+    s3, _, _ = make(listeners={"x": SickListener("x", "key_rejected")}, notify_admin=boom)
+    await s3.step(); await tick()                       # a broken mailer breaks no tick
+    assert any("source_mail" in str(e) for e in s3.errors) or s3.last_error
+
+
 async def test_the_budget_mail_never_holds_or_breaks_a_tick():
     notify, sent, _ = mailer()
     s, _, _ = make(held=False, llm=BudgetLLM(), notify_admin=notify)

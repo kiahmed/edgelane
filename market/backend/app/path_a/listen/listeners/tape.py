@@ -26,12 +26,12 @@ import logging
 import statistics
 import time as _time
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Awaitable, Callable, Optional, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from app.path_a.contracts import Bar
 from app.path_a.listen.budget import BARS_MAX_AGE_S, NOW, BudgetSkipped, fresh as data_age
-from app.path_a.listen.listeners.base import Emit, Health, utcnow
+from app.path_a.listen.listeners.base import Emit, Health, ReadWatch, utcnow
 from app.path_a.listen.models import RawItem, Targets
 from app.path_a.listen.settings import DEFAULTS as LISTEN_DEFAULTS, ListenSettings
 
@@ -47,6 +47,10 @@ BASELINE_BARS = 20                  # median volume of the bars before = the bas
 MIN_BASELINE_BARS = 5               # fewer bars before than this → no baseline
 MOVE_BARS = 3                       # tape trigger: move over the last N finished bars
 TAPE_COOLDOWN_MIN = 15
+#: Inside that pause ONE more item is made for a move that keeps growing (spec §18.34,
+#: owner 2026-12-29): a surge bar the same way that began at least this many minutes
+#: after the first item's bar and closed ``move_min_pct`` further.
+PAUSE_RECHECK_GAP_MIN = 3
 MAX_CATCH_UP_BARS = 10          # bars checked per poll at most (a long gap → newest 10)
 IDLE_SLEEP_S = 60.0
 BACKOFF_START_S = 60.0
@@ -132,6 +136,29 @@ def detect_surge(bars: Sequence[Bar], surge_x: float, move_min_pct: float) -> Op
         return None
     return {"direction": "up" if ret > 0 else "down", "ret_pct": round(ret, 3),
             "rel_volume": round(rel, 2), "bar": last, "move_from": bars[-MOVE_BARS].ts}
+
+
+def pause_recheck(first: Optional[Mapping], hit: Mapping, s: Any) -> Optional[float]:
+    """A surge bar (``hit``) inside the pause that ``first`` started: how much further
+    the close has gone the same way, in percent — or None when no second item is due:
+    the switch is off, the pause already had its look, the surge points the other way,
+    its bar began less than ``PAUSE_RECHECK_GAP_MIN`` after the first item's, or it has
+    not gone ``move_min_pct`` further. Pure; never raises."""
+    try:
+        if first is None or first.get("rechecked") or not getattr(s, "pause_recheck", False):
+            return None
+        bar, d = hit["bar"], hit["direction"]
+        if d != first["direction"] or d not in ("up", "down"):
+            return None
+        if bar.ts - first["ts"] < timedelta(minutes=PAUSE_RECHECK_GAP_MIN):
+            return None
+        ref = float(first["close"])
+        if ref <= 0:
+            return None
+        grown = (float(bar.close) / ref - 1.0) * 100.0 * (1.0 if d == "up" else -1.0)
+        return round(grown, 3) if grown >= float(s.move_min_pct) else None
+    except Exception:                                             # noqa: BLE001
+        return None
 
 
 def move_stages(bars: Sequence[Bar], since: datetime, direction: Optional[str], *,
@@ -352,6 +379,8 @@ class TapePoller:
         self._bars: dict[str, list[Bar]] = {}
         self._day: Optional[date] = None
         self._last_emit: dict[str, datetime] = {}       # ticker → bar time of last tape item
+        # ticker → the item that started its pause: {key, ts, close, direction, rechecked}
+        self._pause: dict[str, dict] = {}
         self._emitted: set[str] = set()
         self._checked_to: dict[str, datetime] = {}      # ticker → newest bar checked
         self._backoff_until = 0.0
@@ -359,6 +388,7 @@ class TapePoller:
         self._sem = asyncio.Semaphore(MAX_CONCURRENCY)
         self.calls = 0
         self._health = Health()
+        self._reads = ReadWatch(monotonic)              # are the price reads failing?
 
     # ---------------------------------------------------------------- Listener --
 
@@ -406,6 +436,7 @@ class TapePoller:
             self._day = d
             self._bars.clear()
             self._last_emit.clear()
+            self._pause.clear()
             self._emitted.clear()
             self._checked_to.clear()
         return d
@@ -416,6 +447,7 @@ class TapePoller:
             try:
                 now = self._clock()
                 if not await self._active(now):
+                    self._reads.rest()
                     self._health.set("up", "outside 04:00–20:00 ET / not a trading day")
                     await self._sleep(IDLE_SLEEP_S)
                     continue
@@ -425,10 +457,11 @@ class TapePoller:
                     await self._sleep(min(wait, IDLE_SLEEP_S))
                     continue
                 if not self._symbols:
+                    self._reads.rest()
                     self._health.set("up", "no tickers")
                     await self._sleep(IDLE_SLEEP_S)
                     continue
-                self._health.set("up", "")
+                self._reads.mark(self._health)      # "up" only while the reads work
                 start = self._mono()
                 interval = self.interval_s(now)
                 await self.poll_cycle(emit, interval)
@@ -507,6 +540,7 @@ class TapePoller:
         except BudgetSkipped:
             return                               # the shared budget said not now
         except Exception as e:                                    # noqa: BLE001
+            self._reads.failed("429" if _is_rate_limit(e) is not None else type(e).__name__)
             ra = _is_rate_limit(e)
             if ra is not None:
                 wait = max(ra, self._backoff_s)
@@ -518,6 +552,7 @@ class TapePoller:
             return
         finally:
             self._sem.release()
+        self._reads.ok()
         if bars:
             self._bars[sym] = list(bars)
         await self._check(sym, emit)
@@ -545,14 +580,32 @@ class TapePoller:
         bar: Bar = hit["bar"]
         key = f"tape-{sym}-{bar.ts.astimezone(ET).strftime('%Y%m%d%H%M')}"
         last = self._last_emit.get(sym)
-        if key in self._emitted or (last is not None
-                                    and bar.ts - last < timedelta(minutes=TAPE_COOLDOWN_MIN)):
+        if key in self._emitted:
             return
+        again: dict = {}
+        if last is not None and bar.ts - last < timedelta(minutes=TAPE_COOLDOWN_MIN):
+            # inside the pause: silent, except ONE look at a move that keeps growing
+            first = self._pause.get(sym)
+            grown = pause_recheck(first, hit, self._settings())
+            if grown is None:
+                return
+            first["rechecked"] = True               # the pause itself is not restarted
+            again = {"recheck_of": first["key"], "grown_pct": grown,
+                     "since_first_min": int((bar.ts - first["ts"]).total_seconds() // 60)}
+        else:
+            self._last_emit[sym] = bar.ts
+            self._pause[sym] = {"key": key, "ts": bar.ts, "close": float(bar.close),
+                                "direction": hit["direction"], "rechecked": False}
         self._emitted.add(key)
-        self._last_emit[sym] = bar.ts
+        headline = f"{sym} {hit['ret_pct']:+.1f}% on {hit['rel_volume']:.1f}× volume"
+        if again:
+            k = 1.0 if hit["direction"] == "up" else -1.0
+            headline += (f" — still {'rising' if k > 0 else 'falling'}, "
+                         f"{k * again['grown_pct']:+.1f}% since "
+                         f"{self._pause[sym]['ts'].astimezone(ET).strftime('%H:%M')}")
         item = RawItem(
             platform="tape", item_key=key,
-            headline=f"{sym} {hit['ret_pct']:+.1f}% on {hit['rel_volume']:.1f}× volume",
+            headline=headline,
             # "published" = where the move STARTED (the first bar of the move window):
             # the gate then measures the surge itself, not only what follows it — a
             # volume-led move is confirmed by its own bars (replay 2025-06-05: TSLA
@@ -561,7 +614,7 @@ class TapePoller:
             symbols=(sym,),
             meta={"direction": hit["direction"], "ret_pct": hit["ret_pct"],
                   "rel_volume": hit["rel_volume"], "bar_ts": bar.ts.isoformat(),
-                  "surge_end": bar_end(bar).astimezone(timezone.utc).isoformat()})
+                  "surge_end": bar_end(bar).astimezone(timezone.utc).isoformat(), **again})
         self._health.item(now)
         try:
             await emit(item)

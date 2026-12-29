@@ -677,6 +677,48 @@ async def test_weak_reason_says_so_when_it_holds_on_a_newer_price_and_books_one_
         assert g.step("trial").data.get("same_move_of") == f.id and len(trial.calls) == 1
 
 
+async def test_two_items_of_one_move_in_flight_book_one_trial_trade():
+    """Review 2026-12-29: "looked, awaited the booking, then recorded" let two items in
+    flight both book (§18.34 puts a second volume item 3 minutes after the first)."""
+    import asyncio
+    from app.path_a.listen.models import FlowItem
+    gate = asyncio.Event()
+
+    class Slow(Calls):
+        async def __call__(self, *a, **kw):
+            self.calls.append((*a, kw))
+            await gate.wait()
+            return self.result
+
+    slow = Slow()
+    a, _, _ = make(FakeLLM(why=None), day(30), trial=slow)
+    tr = a._trials
+    f1, f2 = (FlowItem(id=f"{i}" * 32, ticker="TSLA", day=HEARD.date(), item=move(HEARD, key=f"tape-{i}"))
+              for i in (1, 2))
+    both = asyncio.gather(tr._book(f1, "options", "up", "gist", {}),
+                          tr._book(f2, "options", "up", "gist", {}))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    gate.set()
+    await both
+    assert len(slow.calls) == 1 and len(tr.fires["options"]) == 1
+    steps = sorted((x.step("trial").data.get("booked") or 0) for x in (f1, f2))
+    assert steps == [0, 1]
+    assert any("already has one" in x.step("trial").reason for x in (f1, f2))
+    # another label is its own ledger: not blocked by this claim
+    gate.set()
+    f3 = FlowItem(id="3" * 32, ticker="TSLA", day=HEARD.date(), item=move(HEARD, key="tape-3"))
+    await tr._book(f3, "weak_reason", "up", "gist", {})
+    assert f3.step("trial").data["booked"] == 1
+    # a booking that fails gives the move back
+    tr.fires["options"].clear()
+    a.d = replace(a.d, on_trial=Calls(error=RuntimeError("x")))
+    tr.a = a
+    f4 = FlowItem(id="4" * 32, ticker="TSLA", day=HEARD.date(), item=move(HEARD, key="tape-4"))
+    await tr._book(f4, "options", "up", "gist", {})
+    assert not tr.fires["options"] and "booking failed" in f4.step("trial").reason
+
+
 def test_weak_reason_is_a_label_with_its_own_ledger_and_switch():
     assert "weak_reason" in TRIAL_LABELS and trial_account_key("weak_reason") == "listen_trial_weak_reason"
     assert TrialSettings().weak_reason is True

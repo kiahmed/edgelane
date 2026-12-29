@@ -51,9 +51,9 @@ from datetime import date, datetime, timedelta
 from typing import Any, Awaitable, Callable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
-from app.path_a.listen.budget import priority
+from app.path_a.listen.budget import BudgetSkipped, priority
 from app.path_a.listen.hours import options_gate
-from app.path_a.listen.listeners.base import Emit, Health, utcnow
+from app.path_a.listen.listeners.base import Emit, Health, ReadWatch, utcnow
 from app.path_a.listen.models import RawItem, Targets
 from app.path_a.listen.ports import OptionLeg, OptionSnap
 from app.path_a.listen.settings import DEFAULTS as LISTEN_DEFAULTS, ListenSettings
@@ -152,6 +152,7 @@ class OptionsFlowListener:
         self._clock = clock
         self._sleep = sleep
         self._mono = monotonic
+        self._reads = ReadWatch(monotonic)              # are the option reads failing?
         self._is_regular = is_regular
         self._symbols: tuple[str, ...] = ()
         self._cursor = 0
@@ -184,12 +185,13 @@ class OptionsFlowListener:
             try:
                 now = self._clock()
                 if not self._live(now) or not self._symbols:
+                    self._reads.rest()
                     self._health.set("up", f"outside {self._settings().options_open}–16:00 ET"
                                      if self._symbols
                                      else "no tickers")
                     await self._sleep(IDLE_SLEEP_S)
                     continue
-                self._health.set("up", "")
+                self._reads.mark(self._health)      # "up" only while the reads work
                 interval = float(self._settings().flow_poll_s)
                 start = self._mono()
                 await self.cycle(emit, interval)
@@ -251,9 +253,13 @@ class OptionsFlowListener:
                 snap = await self._options.snapshot_shared(sym, SHARE_MAX_AGE_S)
         except asyncio.CancelledError:
             raise
+        except BudgetSkipped:
+            return False                         # skipped under load: not a failed read
         except Exception as e:                                    # noqa: BLE001
+            self._reads.failed(type(e).__name__)
             self._health.error(f"{sym}: {type(e).__name__}")
             return False
+        self._reads.ok()
         self.reads += 1
         if snap is None:
             return False

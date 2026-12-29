@@ -96,14 +96,110 @@ async def test_poll_cycle_emits_once_with_cooldown():
     assert got[0].meta["direction"] == "up"
     await p.poll_cycle(emit, 60)                       # same bar → no repeat
     assert len(got) == 1
-    # a new surge 5 min later is inside the cooldown
-    series["TSLA"] = surge_series() + bars_flat(T0 + timedelta(minutes=26), 4, px=101.0) + \
-        [bar(T0 + timedelta(minutes=30), 103.0, 9000)]
-    clock.t = T0 + timedelta(minutes=31, seconds=5)
+    # a new surge 2 min later is inside the pause, and too soon for a second look
+    series["TSLA"] = surge_series() + bars_flat(T0 + timedelta(minutes=26), 1, px=101.0) + \
+        [bar(T0 + timedelta(minutes=27), 103.0, 9000)]
+    clock.t = T0 + timedelta(minutes=28, seconds=5)
     await p.poll_cycle(emit, 60)
     assert len(got) == 1
     assert p.bars("TSLA") and p.last_price("TSLA") == 103.0
     assert clock.slept and max(clock.slept) < 60       # requests spread, not burst
+
+
+# ------------------------- the pause re-check (spec §18.34, owner 2026-12-29) ---
+def growing(first_close=101.0, later_close=101.6, later_vol=9000, gap=4, mid_px=None):
+    """A first surge at minute 25, quiet bars, then a second surge ``gap`` minutes later."""
+    mid = bars_flat(T0 + timedelta(minutes=26), gap - 1, px=first_close if mid_px is None else mid_px)
+    return surge_series(last_close=first_close) + mid + \
+        [bar(T0 + timedelta(minutes=25 + gap), later_close, later_vol)]
+
+
+async def run_two(series, *, settings=None, at=None):
+    clock = Clock(T0 + timedelta(minutes=26, seconds=5))
+    calls = []
+
+    async def fetch(sym, day):
+        return series[0]
+    kw = {"settings": settings} if settings is not None else {}
+    p = TapePoller(fetch, clock=clock, sleep=clock.sleep,
+                   monotonic=lambda: clock().timestamp(), **kw)
+    p.set_targets(Targets(symbols=frozenset({"SPCX"})))
+    got = []
+
+    async def emit(item):
+        got.append(item)
+    series[0] = series[1][:26]
+    await p.poll_cycle(emit, 60)                       # the first item, minute 25
+    series[0] = series[1]
+    clock.t = at or (series[1][-1].ts + timedelta(minutes=1, seconds=5))
+    await p.poll_cycle(emit, 60)
+    return p, got, clock, series
+
+
+async def test_a_move_that_keeps_growing_gets_one_second_look_inside_the_pause():
+    full = growing()                                   # +0.59 % further, 4 min later
+    p, got, clock, series = await run_two([None, full])
+    assert len(got) == 2
+    second = got[1]
+    assert second.meta["recheck_of"] == got[0].item_key and second.meta["since_first_min"] == 4
+    assert second.meta["grown_pct"] == pytest.approx(0.594, abs=0.001)
+    assert second.headline.endswith("— still rising, +0.6% since 10:25")
+    assert second.meta["direction"] == "up" and second.item_key != got[0].item_key
+    # one per pause: a third surge still inside it is silent, and the pause was not restarted
+    more = full + bars_flat(T0 + timedelta(minutes=30), 3, px=101.6) + \
+        [bar(T0 + timedelta(minutes=33), 102.6, 9000)]
+    series[0] = more
+    clock.t = T0 + timedelta(minutes=34, seconds=5)
+    await p.poll_cycle(lambda it: _collect(got, it), 60)
+    assert len(got) == 2
+    # … and 15 minutes after the FIRST item a new one is an ordinary first item again
+    late = more + bars_flat(T0 + timedelta(minutes=34), 6, px=102.6) + \
+        [bar(T0 + timedelta(minutes=40), 103.8, 9000)]
+    series[0] = late
+    clock.t = T0 + timedelta(minutes=41, seconds=5)
+    await p.poll_cycle(lambda it: _collect(got, it), 60)
+    assert len(got) == 3 and "recheck_of" not in got[2].meta and "still" not in got[2].headline
+
+
+async def _collect(got, it):
+    got.append(it)
+
+
+@pytest.mark.parametrize("kw, why", [
+    ({"later_close": 101.3, "mid_px": 100.8}, "a surge, but not move_min_pct beyond the first item's close"),
+    ({"gap": 2}, "its bar began under 3 minutes after the first item's"),
+    ({"later_close": 100.4, "mid_px": 101.0}, "the surge points the other way"),
+    ({"later_vol": 1500}, "not a surge by the volume test"),
+])
+async def test_no_second_look_when(kw, why):
+    _, got, _, _ = await run_two([None, growing(**kw)])
+    assert len(got) == 1, why
+
+
+async def test_a_falling_move_is_measured_the_way_it_falls_and_the_switch_turns_it_off():
+    down = growing(first_close=99.0, later_close=98.4)
+    _, got, _, _ = await run_two([None, down])
+    assert len(got) == 2 and got[1].meta["grown_pct"] == pytest.approx(0.606, abs=0.001)
+    assert got[1].headline.endswith("— still falling, -0.6% since 10:25")
+    from dataclasses import replace
+    off = replace(DEFAULTS, pause_recheck=False)
+    _, got, _, _ = await run_two([None, growing()], settings=lambda: off)
+    assert len(got) == 1
+
+
+def test_the_pause_recheck_switch_is_on_by_default_and_off_on_anything_but_a_bool():
+    from app.path_a.listen.settings import parse
+    assert DEFAULTS.pause_recheck is True
+    s, warn = parse({"enabled": True, "pause_recheck": False})
+    assert s.pause_recheck is False and not warn
+    s, warn = parse({"enabled": True, "pause_recheck": "yes"})
+    assert s.pause_recheck is False and any("pause_recheck: not a bool" in w for w in warn)
+
+
+def test_pause_recheck_is_pure_and_never_raises():
+    from app.path_a.listen.listeners.tape import pause_recheck
+    assert pause_recheck(None, {}, DEFAULTS) is None
+    assert pause_recheck({"rechecked": False}, {"bar": None}, DEFAULTS) is None     # broken input
 
 
 async def test_quiet_window_interval_and_hours():
@@ -173,6 +269,67 @@ async def test_fetch_error_is_counted_not_raised():
         pass
     await p.poll_cycle(emit, 60)
     assert p.health()["errors"] == 1
+
+
+# -------- reads that keep failing are "down" (review 2026-12-29: was always "up") ---
+def test_read_watch_marks_down_after_three_minutes_and_up_on_one_good_read():
+    from app.path_a.listen.listeners.base import READS_DOWN_AFTER_S, Health, ReadWatch
+    t = [0.0]
+    w, h = ReadWatch(lambda: t[0]), Health()
+    w.mark(h)
+    assert h.state == "up" and w.failing_s() is None
+    w.failed("ReadTimeout")
+    t[0] = READS_DOWN_AFTER_S - 1
+    w.failed("ConnectError")                           # later failures do not restart the count
+    w.mark(h)
+    assert h.state == "up"                             # one bad read is not an outage
+    t[0] = READS_DOWN_AFTER_S + 5
+    w.mark(h)
+    assert h.state == "down" and h.detail == "no read has succeeded for 3 min (ConnectError)"
+    w.ok()
+    w.mark(h)
+    assert h.state == "up" and h.detail == ""
+    # a rate-limit pause shows "down"; it is not "up" again until a read succeeds
+    w.failed("429")
+    h.set("down", "rate-limited — backing off 30s")
+    w.mark(h)
+    assert h.state == "down" and "rate-limited" in h.detail
+    w.rest()                                           # it stopped polling: nothing is failing
+    w.mark(h)
+    assert h.state == "up"
+
+
+async def test_a_price_outage_turns_the_volume_watch_down_and_a_budget_skip_does_not():
+    from app.path_a.listen.budget import BudgetSkipped
+    from app.path_a.listen.listeners.base import READS_DOWN_AFTER_S
+    clock = Clock(T0)
+    mono = [0.0]
+    box = {"raise": ConnectionError("down")}
+
+    async def fetch(sym, day):
+        if box["raise"] is not None:
+            raise box["raise"]
+        return bars_flat(T0 - timedelta(minutes=30), 30)
+    p = TapePoller(fetch, clock=clock, sleep=clock.sleep, monotonic=lambda: mono[0])
+    p.set_targets(Targets(symbols=frozenset({"TSLA"})))
+
+    async def emit(item):
+        pass
+    await p.poll_cycle(emit, 60)
+    p._reads.mark(p._health)
+    assert p.health()["state"] == "up"                 # the first failure: not yet
+    mono[0] = READS_DOWN_AFTER_S + 1
+    await p.poll_cycle(emit, 60)
+    p._reads.mark(p._health)
+    assert p.health()["state"] == "down" and "ConnectionError" in p.health()["detail"]
+    box["raise"] = BudgetSkipped("tape")               # skipped under load: neither way
+    await p.poll_cycle(emit, 60)
+    p._reads.mark(p._health)
+    assert p.health()["state"] == "down"
+    box["raise"] = None
+    await p.poll_cycle(emit, 60)
+    p._reads.mark(p._health)
+    assert p.health()["state"] == "up"
 
 
 @pytest.mark.parametrize("hour,state", [(3, "up"), (12, "up")])

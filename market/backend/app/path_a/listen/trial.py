@@ -176,18 +176,31 @@ class Trials:
             await self._note(f, label, None, "no trial trade: this move already has one",
                              {**extra, "booked": 0, "same_move_of": prior})
             return
+        # The move is claimed BEFORE the booking is awaited and given back if nothing
+        # booked: two items of one move can be in flight at once (the volume watch's
+        # second look comes 3 minutes after the first, §18.34), and "looked, awaited,
+        # then recorded" let both book (review 2026-12-29).
+        claim = (now, direction, f.id)
+        self.fires[label].append(claim)
+        booked = False
         try:
-            res = await a.d.on_trial(label, a.ticker, direction, gist=gist, confidence=None,
-                                     tier=trial_tier(label), heard_at=f.item.heard_at,
-                                     item_id=f.id)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:                                    # noqa: BLE001
-            res = {"booked": 0, "reason": f"booking failed ({type(e).__name__})"}
-        res = dict(res or {})
-        booked = int(res.get("booked") or 0) > 0
+            try:
+                res = await a.d.on_trial(label, a.ticker, direction, gist=gist,
+                                         confidence=None, tier=trial_tier(label),
+                                         heard_at=f.item.heard_at, item_id=f.id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:                                # noqa: BLE001
+                res = {"booked": 0, "reason": f"booking failed ({type(e).__name__})"}
+            res = dict(res or {})
+            booked = int(res.get("booked") or 0) > 0
+        finally:
+            if not booked:
+                try:
+                    self.fires[label].remove(claim)
+                except ValueError:
+                    pass
         if booked:
-            self.fires[label].append((now, direction, f.id))
             entry = res.get("entry")
             at = f" @ ${float(entry):.2f}" if isinstance(entry, (int, float)) else ""
             why = f"trial trade booked{at} (test ledger only, not a signal)"

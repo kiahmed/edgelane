@@ -243,7 +243,15 @@ describe('trial rules (test ledger only)', () => {
 			steps: [{ name: 'trial', ok: null, reason: 'no trial trade: the stock did not confirm in 30 min either', data: { label: 'window', booked: 0 } }]
 		});
 		expect(none?.booked).toBe(false);
-		expect(none?.text).toBe('trial (longer window): no trade');
+		expect(none?.text).toBe('no trade');
+		// a spike that passed for a moment and fell back is not a trial (owner, 2026-12-29)
+		const faded = itemTrial({
+			steps: [{ name: 'trial', ok: null, reason: 'no trial trade: the stock passed at 1 s, then the stock faded before the live check ended', data: { label: 'options', booked: 0, faded: true } }]
+		});
+		expect(faded?.text).toBe('faded · no trade');
+		expect(faded?.text).not.toMatch(/trial/);
+		const broke = itemTrial({ steps: [{ name: 'trial', ok: null, reason: 'KeyError: the trial check failed', data: { label: 'window', booked: 0, fault: 'KeyError' } }] });
+		expect(broke?.text).toBe('test check failed');
 		expect(none?.help).toBe('Still no price follow-through after 30 minutes. Looser rule tried: longer window. A test only, not a signal.');
 	});
 

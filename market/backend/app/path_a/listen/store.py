@@ -223,7 +223,12 @@ class ListenStore:
         older than ``keep_days`` leave pa_listen_items, pa_llm_calls, pa_runs,
         pa_signals, pa_events, pa_grades and the *closed* pa_paper_trades. Settings and
         sources are never touched. Never under 7 days. Returns how many rows went
-        (None = the call failed)."""
+        (None = the call failed).
+
+        Kept for good since 0066 (owner, 2026-12-29: the test trades must stay
+        re-analysable): the test ledgers' trades (``listen_test``, ``listen_trial_*``)
+        and every item that carries a "test" or "trial" step. The rule lives in the
+        database function, so no caller can clean them up by passing other arguments."""
         res = await self._guard("roll_off", lambda: self._c._rpc(
             "pa_roll_off", {"keep_days": max(7, int(keep_days))}), None)
         if isinstance(res, list):

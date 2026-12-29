@@ -93,6 +93,27 @@ NUDGE_MIN_GAP_S = 3.0             # watchlist-changed refreshes started right aw
 HOURS_PREFETCH_MAX_S = 10.0       # the calendar read inside a supervisor step
 ROLL_OFF_MAX_S = 60.0             # the 90-day clean-up call
 BUDGET_MAIL_RETRY_S = 600.0       # a "budget used up" mail that did not go out: next try
+#: A listener in one of these states hears nothing and the admin is mailed (owner,
+#: 2026-12-29: a refused key went unnoticed for 75 minutes). "down" reconnects by
+#: itself, so it is mailed only once it has not been up for SOURCE_DOWN_GRACE_S; the
+#: others need a person and are mailed at once.
+SOURCE_FAULT_STATES = frozenset({"down", "no_key", "key_rejected", "no_credit"})
+SOURCE_DOWN_GRACE_S = 300.0
+SOURCE_MAIL_RETRY_S = 600.0       # a source mail that did not go out: next try
+#: Listener key → the name on its pill.
+SOURCE_NAMES = {"benzinga": "Benzinga", "x": "X", "edgar": "EDGAR", "wires": "Wires",
+                "tape": "Volume watch", "options_flow": "Options flow"}
+#: Fault state → (what the subject says, what to do about it).
+SOURCE_FAULT_TEXT = {
+    "down": ("is down", "It keeps trying to reconnect by itself. Nothing to do unless it "
+             "stays down: the reason is below and on the pill."),
+    "no_key": ("has no key", "It is switched on but no key is configured for it. Add the "
+               "key to the config and restart the engine, or switch the listener off."),
+    "key_rejected": ("had its key rejected", "The provider refuses the configured key or "
+                     "app. It needs a new key in the config, then an engine restart."),
+    "no_credit": ("is out of credit", "The provider's account has no credit left. Top it "
+                  "up; the listener then starts again by itself."),
+}
 ARCHIVE_CLOSE_MAX_S = 300.0       # the closeout's last minute-data write, in all
 STATE_CLOSE_MAX_S = 60.0          # the closeout's last ticker-state write, all tries
 STATE_CLOSE_TRIES = 3             # a failed last write is tried again this often …
@@ -311,6 +332,9 @@ class ListenService:
         self.warnings: list[str] = []
         self._budget_mailed: Optional[tuple] = None  # (day, cap) the "budget used up" mail went for
         self._budget_tried_at: Optional[float] = None  # monotonic: the last try to send it
+        self._source_not_up: dict[str, float] = {}   # listener → monotonic: not up since
+        self._source_mailed: set[tuple] = set()      # (ET day, listener, state) mailed
+        self._source_tried: dict[tuple, float] = {}  # the same key → monotonic: last try
         self._cost_before: Optional[tuple] = None    # (ET day, model-call totals before that day)
         self.pace_row: dict[str, float] = {}         # the path_a_listen_pace row (last good)
         self._settings_base: Optional[ListenSettings] = None   # the settings row, pace not laid over
@@ -1587,6 +1611,64 @@ class ListenService:
         except Exception as e:                                    # noqa: BLE001
             self._err("budget_mail", e)
 
+    def _source_notice(self) -> None:
+        """A listener that hears nothing → one email to the admin (owner, 2026-12-29).
+        Per listener and fault, once per New York day; "down" only after it has not
+        been up for ``SOURCE_DOWN_GRACE_S`` (a reconnect is routine). Inside the
+        listening window only: a closed or switched-off listener is not a fault. Sent
+        in its own task; a mail that did not go out is tried again after
+        ``SOURCE_MAIL_RETRY_S``. Never raises."""
+        send = self.parts.notify_admin
+        if send is None:
+            return
+        try:
+            t, day = self._mono(), self._today_et()
+            if len(self._source_mailed) > 200:           # other days' marks
+                self._source_mailed = {k for k in self._source_mailed if k[0] == day}
+            for key, lst in (self.parts.listeners or {}).items():
+                h = self._listener_health(key, lst)
+                st = str(h.get("state") or "")
+                if st in ("up", "off", "closed"):
+                    self._source_not_up.pop(key, None)
+                    continue
+                since = self._source_not_up.setdefault(key, t)
+                if st not in SOURCE_FAULT_STATES:        # starting, unknown: not judged yet
+                    continue
+                if st == "down" and t - since < SOURCE_DOWN_GRACE_S:
+                    continue
+                mark = (day, key, st)
+                tried = self._source_tried.get(mark)
+                if mark in self._source_mailed or (tried is not None
+                                                   and t - tried < SOURCE_MAIL_RETRY_S):
+                    continue
+                detail = str(h.get("detail") or "")
+                if self._spawn_once(f"once:source_mail:{key}", lambda m=mark, d=detail,
+                                    s=t - since: self._source_mail(m, d, s)):
+                    self._source_tried[mark] = t
+        except Exception as e:                                    # noqa: BLE001
+            self._err("source_notice", e)
+
+    async def _source_mail(self, mark: tuple, detail: str, not_up_s: float) -> None:
+        _, key, st = mark
+        name = SOURCE_NAMES.get(key, key)
+        what, todo = SOURCE_FAULT_TEXT[st]
+        mins = int(not_up_s // 60)
+        try:
+            sent = await self.parts.notify_admin(
+                f"Simmer news: the {name} listener {what}",
+                f"The {name} listener {what}"
+                + (f" (not up for {mins} min)" if mins else "") + ".\n"
+                + (f"Reason shown on its pill: {detail[:300]}\n" if detail else "")
+                + "\nUntil it is back, nothing from this source is heard: no item, no "
+                "signal.\n" + todo + "\n"
+                "One email per listener and fault a day; the Listeners page shows the "
+                "current state.")
+            if sent:
+                self._source_mailed.add(mark)
+                self._source_tried.pop(mark, None)
+        except Exception as e:                                    # noqa: BLE001
+            self._err("source_mail", e)
+
     async def _desk_call(self, name: str) -> None:
         fn = getattr(self.parts.desk, name, None) if self.parts.desk is not None else None
         if fn is None:
@@ -1625,6 +1707,7 @@ class ListenService:
             await self._apply()
             if self.held:
                 self._budget_notice()
+                self._source_notice()
             day = self._closeout_due(self.clock())
             if day is not None:
                 self._spawn_once("once:closeout", lambda d=day: self.closeout(d))

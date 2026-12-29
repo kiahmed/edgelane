@@ -1157,17 +1157,29 @@ class TickerAnalyst:
             self._step(f, "test", None, "no test trade: this move already has one",
                        {"booked": 0, "reason": "the same move already has a test trade"})
             return
+        # claimed BEFORE the booking is awaited, given back if nothing booked: two items
+        # of one move can be in flight at once (§18.34; review 2026-12-29)
+        claim = (now, v.direction, f.id)
+        self._test_fires.append(claim)
+        booked = False
         try:
-            res = await fn(self.ticker, v.direction, gist=f.item.headline, confidence=None,
-                           tier=TEST_TIER, heard_at=f.item.heard_at, item_id=f.id)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:                                    # noqa: BLE001
-            res = {"booked": 0, "reason": f"booking failed ({type(e).__name__})"}
-        res = dict(res or {})
-        booked = int(res.get("booked") or 0) > 0
+            try:
+                res = await fn(self.ticker, v.direction, gist=f.item.headline,
+                               confidence=None, tier=TEST_TIER, heard_at=f.item.heard_at,
+                               item_id=f.id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:                                # noqa: BLE001
+                res = {"booked": 0, "reason": f"booking failed ({type(e).__name__})"}
+            res = dict(res or {})
+            booked = int(res.get("booked") or 0) > 0
+        finally:
+            if not booked:
+                try:
+                    self._test_fires.remove(claim)
+                except ValueError:
+                    pass
         if booked:
-            self._test_fires.append((now, v.direction, f.id))
             entry = res.get("entry")
             at = f" @ ${float(entry):.2f}" if isinstance(entry, (int, float)) else ""
             why = f"test trade booked{at} — a volume move with no news (not a signal)"
