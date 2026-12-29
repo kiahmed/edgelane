@@ -561,6 +561,8 @@ describe('one short plain sentence per step', () => {
 		expect(plainStep('trial', st('trial', null, 'no trial trade: the reason found came without a rating'))).toBe('The news found came without a rating.');
 		expect(plainStep('trial', st('trial', null, 'no trial trade: recorded only — the options did not back this move (this rule books stock and options confirmed)'))).toBe('Recorded only: options did not back the move.');
 		expect(plainStep('trial', st('trial', null, 'no trial trade: no trade can open now'))).toBe('Too late in the day to trade.');
+		// a trial that broke is a fault with its type, never a market result
+		expect(plainStep('trial', st('trial', null, 'RuntimeError: the trial check failed'))).toBe('This check failed: RuntimeError.');
 		expect(plainStep('options', undefined)).toBe('Not reached.');
 		expect(stepTitle('stock', st('stock', false, 'move -0.31% not ≥ 0.4% down (window 300 s)'), 'fail')).toBe('Stock: Price fell 0.31%; needed 0.4% within 5 minutes.');
 		// with no matching reason there is no sentence of ours: a pass or a failure is never invented

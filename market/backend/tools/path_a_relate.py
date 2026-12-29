@@ -24,6 +24,11 @@ relate to earlier news, and news to later surges in the direction of its sentime
    an earlier passing headline in its direction, against one that had none.
 4. **What the stored items say**: surges ended "repeat" under an unconfirmed headline,
    and "no public reason" moves against the same day's stored headlines.
+5. **The trial rules and the test trades** (§18.29, §18.31): what each rule recorded,
+   and — for the question "should a move the stock and the options confirmed be a signal
+   without news?" — the price after such a move, measured from the pass that REACHED
+   THE TIER (before any reason search), for moves with a weak reason and with none.
+   An option trade's own result is in its ledger; this is the stock, one clock for all.
 
 How it is kept honest: it calls the app's own ``stock_confirms`` / ``big_confirm`` /
 ``detect_surge`` / ``options_confirms`` with the settings in force (printed), so it cannot
@@ -331,6 +336,163 @@ def one_per_story(rows: list[dict]) -> list[dict]:
         last[key] = t
         out.append(r)
     return out
+
+
+def tier_pass_at(r: dict) -> Optional[datetime]:
+    """When the live check reached its tier on this item — before any reason search:
+    the heard time plus the LAST entry of the saved passes (the trial step keeps the
+    same number as ``tier_pass_s``). None when the item saved no pass."""
+    t0 = ts(r.get("heard_at"))
+    if t0 is None:
+        return None
+    sec = (step(r, "trial").get("data") or {}).get("tier_pass_s")
+    if not isinstance(sec, (int, float)) or isinstance(sec, bool):
+        ps = (step(r, "stock").get("data") or {}).get("passes") or []
+        sec = ps[-1].get("s") if ps and isinstance(ps[-1], dict) else None
+    if not isinstance(sec, (int, float)) or isinstance(sec, bool):
+        return None
+    return t0 + timedelta(seconds=float(sec))
+
+
+def no_news_kind(r: dict) -> Optional[str]:
+    """Which "confirmed, no passing reason" case a volume move is, from what the item
+    saved — never from whether a ledger was switched on:
+
+    - "weak reason" / "weak reason, stock only": the search found a reason in the move's
+      direction below the bar (the ``weak_reason`` trial step; the tier from the options
+      step when a step that broke saved none). A reason that came back without a rating
+      is not a weak one and is left out.
+    - "no reason" / "no reason, stock only": the search ran and found nothing (the
+      verdict step's ``found_nothing``). The first is the "unexplained" test trade's
+      case whether or not that ledger was on; its ``test`` step only says if it booked.
+    - a weak reason stored with no trial step (before the rule, or with it off) is a
+      case of its own, and says when the rating was not saved.
+
+    None = none of these (a headline, a reason that passed, one pointing another way,
+    a search that was not made)."""
+    if is_news(r):
+        return None
+    tr = step(r, "trial").get("data") or {}
+    v = step(r, "verdict").get("data") or {}
+    strong = step(r, "options").get("ok") is True
+    only = "" if strong else ", stock only"
+    if tr.get("label") == "weak_reason":
+        if tr.get("unrated"):
+            return None
+        tier = tr.get("tier") or ("strong" if strong else "stock_only")
+        return "weak reason" if tier == "strong" else "weak reason, stock only"
+    if v.get("found_nothing") is True:
+        return f"no reason{only}"
+    if v.get("fail") == "weak":
+        if "rating" in v and v.get("unrated"):
+            return None
+        return (f"weak reason{only} (no trial step"
+                + ("" if "rating" in v else "; rating not saved") + ")")
+    return None
+
+
+def move_booked(r: dict) -> bool:
+    """A test-ledger trade was booked on this item (by the weak_reason trial, or as an
+    "unexplained" test trade). Booked is not closed: results are in the ledgers."""
+    tr = step(r, "trial").get("data") or {}
+    return (tr.get("label") == "weak_reason" and int(tr.get("booked") or 0) > 0) \
+        or step(r, "test").get("ok") is True
+
+
+def trial_section(items: list[dict], day_of: Any, same_move_min: float = 25.0) -> list[str]:
+    """Section 5: the trial steps as recorded, and the stock after a confirmed move that
+    had no passing reason — from the tier pass and from when the trial ran. One MOVE is
+    counted once: the volume watch looks again after its pause, so a second item of the
+    same ticker and direction inside ``same_move_min`` of the first is a repeat of that
+    move (live refuses its second trade the same way), printed beside it, not counted."""
+    L: list[str] = []
+    w = L.append
+    w("\n## 5. The trial rules and the test trades")
+    by: dict[str, Counter] = defaultdict(Counter)
+    for r in items:
+        d = step(r, "trial").get("data") or {}
+        if not d.get("label"):
+            continue
+        c = by[str(d["label"])]
+        c["steps"] += 1
+        c["booked"] += 1 if int(d.get("booked") or 0) > 0 else 0
+        c["repeat"] += 1 if d.get("same_move_of") else 0
+        c["fault"] += 1 if d.get("fault") else 0
+        c["faded"] += 1 if d.get("faded") else 0
+    w("")
+    if not by:
+        w("No trial step is stored in this range.")
+    else:
+        w("| rule | items it looked at | trade booked | same move again | move faded | check failed |")
+        w("|---|---|---|---|---|---|")
+        for label in sorted(by):
+            c = by[label]
+            w(f"| {label} | {c['steps']} | {c['booked']} | {c['repeat']} | {c['faded']} | "
+              f"{c['fault']} |")
+    moves: list[dict] = []                 # one per move: its first item, and the repeats
+    skipped = 0
+    for r in sorted(items, key=lambda x: str(x.get("heard_at"))):
+        kind = no_news_kind(r)
+        di = r.get("direction")
+        if kind is None or di not in ("up", "down"):
+            continue
+        d, t = day_of(r), tier_pass_at(r)
+        if d is None or t is None:
+            skipped += 1
+            continue
+        first = next((m for m in reversed(moves) if m["ticker"] == r["ticker"]
+                      and m["dir"] == di and m["t"].date() == t.date()
+                      and t - m["t"] < timedelta(minutes=same_move_min)), None)
+        if first is not None:
+            first["repeats"].append((t, kind, move_booked(r)))
+            continue
+        tr = step(r, "trial")
+        late = ts(tr.get("at")) if (tr.get("data") or {}).get("label") == "weak_reason" else None
+        moves.append({"ticker": r["ticker"], "dir": di, "t": t, "kind": kind,
+                      "booked": move_booked(r), "got": d.after(t, di), "late": late,
+                      "got_late": d.after(late, di) if late else {}, "repeats": []})
+    w("")
+    w("**Confirmed moves with no passing reason — the stock afterwards, in the move's "
+      "direction, from the pass that reached the tier.** This is where a rule that needs "
+      "no news would enter. One row per move; a handful of rows is an anecdote, not a "
+      "rate. \"Booked\" is a test-ledger trade opened on the move (by its first item or a "
+      "repeat) — not a closed trade: a bar counted in closed trades is read from the "
+      "ledgers' own totals, not from this table.")
+    if skipped:
+        w("")
+        w(f"Left out: {skipped} such item(s) with no saved bars or no saved pass.")
+    w("")
+    if not moves:
+        w("None stored in this range.")
+        return L
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for m in moves:
+        groups[m["kind"]].append(m)
+    any_booked = lambda m: m["booked"] or any(b for _, _, b in m["repeats"])    # noqa: E731
+    w("| case | moves | of them booked | repeat items (not counted) | median +15 | median +30 | "
+      "in the move's direction at +30 | no +30 price (session ended) |")
+    w("|---|---|---|---|---|---|---|---|")
+    known = ("weak reason", "no reason", "weak reason, stock only", "no reason, stock only")
+    for kind in (*known, *sorted(k for k in groups if k not in known)):
+        xs = groups.get(kind, [])
+        r30 = [m["got"].get(30) for m in xs if m["got"].get(30) is not None]
+        w(f"| {kind} | {len(xs)} | {sum(1 for m in xs if any_booked(m))} | "
+          f"{sum(len(m['repeats']) for m in xs)} | {sp(med([m['got'].get(15) for m in xs]))} | "
+          f"{sp(med(r30))} | {rate(sum(1 for x in r30 if x > 0), len(r30))} | "
+          f"{len(xs) - len(r30)} |")
+    w("")
+    w("| day | tier pass | ticker | dir | case | booked | same move again | "
+      "from the tier pass: +15 / +30 | from the trial (after the search): +15 / +30 |")
+    w("|---|---|---|---|---|---|---|---|---|")
+    for m in moves[:200]:
+        t, late = m["t"], m["late"]
+        again = ", ".join(f"{hm(x)} {k}{' (booked)' if b else ''}" for x, k, b in m["repeats"]) or "–"
+        w(f"| {t.date()} | {hm(t)} | {m['ticker']} | {m['dir']} | {m['kind']} | "
+          f"{'yes' if any_booked(m) else 'no'} | {again} | "
+          f"{' / '.join(sp(m['got'].get(x)) for x in AFTER)} | "
+          + (f"{round((late - t).total_seconds())} s later: "
+             f"{' / '.join(sp(m['got_late'].get(x)) for x in AFTER)}" if late else "–") + " |")
+    return L
 
 
 def other(d: str) -> str:
@@ -839,6 +1001,8 @@ async def main() -> int:
     w("")
     w(f"Moves confirmed by stock and options that ended \"no public reason found\": {len(nor)}")
     L.extend(nor[:40])
+
+    L.extend(trial_section(items, day_of, float(s.same_move_min)))
 
     n_pass, n_all = len(posts["passed"]), len({post_of(r) for r in heads})
     lead = (f"**{n_pass} passing post(s) and {n_all} relevant posts in regular hours, over "

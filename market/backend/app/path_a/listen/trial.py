@@ -128,10 +128,10 @@ class Trials:
                 return fid
         return None
 
-    def _spawn(self, coro: Any, label: str) -> None:
-        self.a._spawn(self._guard(coro, label), f"pa.trial.{label}.{self.a.ticker}")
+    def _spawn(self, coro: Any, label: str, f: Optional[FlowItem] = None) -> None:
+        self.a._spawn(self._guard(coro, label, f), f"pa.trial.{label}.{self.a.ticker}")
 
-    async def _guard(self, coro: Any, label: str) -> None:
+    async def _guard(self, coro: Any, label: str, f: Optional[FlowItem] = None) -> None:
         self.running += 1
         try:
             with priority(READ_PRIORITY), data_age(CONFIRM_MAX_AGE_S):
@@ -141,6 +141,18 @@ class Trials:
         except Exception as e:                                    # noqa: BLE001
             log.warning("path_a.listen trial %s %s: %s", label, self.a.ticker,
                         type(e).__name__)
+            # A trial that broke is said on the item — never left looking like a move
+            # no rule looked at (review 2026-12-29; owner: what is not working shows as
+            # a fault). The error's type leads the reason: the page reads that as a
+            # check that failed, not as a market result. Nothing else on the item moves.
+            if f is not None:
+                try:
+                    await self._note(f, label, None, f"{type(e).__name__}: the trial check "
+                                     "failed", {"booked": 0, "fault": type(e).__name__})
+                except asyncio.CancelledError:
+                    raise
+                except Exception:                                 # noqa: BLE001
+                    pass
         finally:
             self.running -= 1
 
@@ -347,7 +359,7 @@ class Trials:
         direction = (f.item.meta or {}).get("direction")
         if direction not in ("up", "down"):
             return
-        self._spawn(self._own_story_repeat(f, direction, line_item_id), "own_story")
+        self._spawn(self._own_story_repeat(f, direction, line_item_id), "own_story", f)
 
     async def _own_story_repeat(self, f: FlowItem, direction: str, line_item_id: str) -> None:
         a = self.a
@@ -399,23 +411,23 @@ class Trials:
             if f.item.platform in MARKET_ITEMS:
                 return        # an options-flow item's found reason never took the read
             if not ok_s and self._on("window"):
-                self._spawn(self._window(f, v, pre, first), "window")
+                self._spawn(self._window(f, v, pre, first), "window", f)
             elif not clean:
                 if first and self._on("options"):
-                    self._spawn(self._faded(f, first, "headline", ok_s), "options")
+                    self._spawn(self._faded(f, first, "headline", ok_s), "options", f)
             elif tier0 is None and self._on("options"):
-                self._spawn(self._options_news(f, v, pre, snap, first), "options")
+                self._spawn(self._options_news(f, v, pre, snap, first), "options", f)
             return
         if tier0 is not None:
             if searched in ("none", "not_searched") and self._on("own_story"):
-                self._spawn(self._own_story_unexplained(f, v, tier0, searched), "own_story")
+                self._spawn(self._own_story_unexplained(f, v, tier0, searched), "own_story", f)
             elif searched == "weak" and self._on("weak_reason"):
-                self._spawn(self._weak_reason(f, v, tier0, pre, passes), "weak_reason")
+                self._spawn(self._weak_reason(f, v, tier0, pre, passes), "weak_reason", f)
         elif searched == "unqualified" and self._on("options"):
             if clean:
-                self._spawn(self._options_move(f, v, pre, snap, first), "options")
+                self._spawn(self._options_move(f, v, pre, snap, first), "options", f)
             elif first:
-                self._spawn(self._faded(f, first, "move", ok_s), "options")
+                self._spawn(self._faded(f, first, "move", ok_s), "options", f)
 
     async def _faded(self, f: FlowItem, first: dict[str, Any], case: str,
                      ok_s: bool) -> None:

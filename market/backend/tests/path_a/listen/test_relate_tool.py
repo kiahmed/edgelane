@@ -150,3 +150,119 @@ def test_one_post_on_several_tickers_is_one_post():
     c = {"id": 3, "item_key": None, "ticker": "TSLA"}
     assert relate.post_of(a) == relate.post_of(b) != relate.post_of(c)
     assert not relate.is_news({"platform": "options"}) and relate.is_news({"platform": "x"})
+
+
+# ---- section 5: the trial rules and the test trades (spec §18.31) ----------------
+
+def move_item(ticker, heard, *, direction="up", passes=None, trial=None, verdict=None,
+              test=None):
+    st = [{"name": "stock", "ok": True, "reason": "", "at": heard.isoformat(),
+           "data": {"passes": passes or []}}]
+    if verdict is not None:
+        st.append({"name": "verdict", "ok": False, "reason": "", "at": heard.isoformat(),
+                   "data": verdict})
+    if test is not None:
+        st.append({"name": "test", "ok": test, "reason": "", "at": heard.isoformat(), "data": {}})
+    if trial is not None:
+        st.append({"name": "trial", "ok": None, "reason": "",
+                   "at": (heard + timedelta(minutes=4)).isoformat(), "data": trial})
+    return {"ticker": ticker, "platform": "tape", "heard_at": heard.isoformat(),
+            "direction": direction, "steps": st}
+
+
+def test_the_tier_pass_is_the_last_saved_pass_and_the_trials_own_record_wins():
+    it = move_item("TSLA", at(10, 10), passes=[{"s": 30}, {"s": 90}])
+    assert relate.tier_pass_at(it) == at(10, 11, 30)
+    it = move_item("TSLA", at(10, 10), passes=[{"s": 30}], trial={"label": "weak_reason", "tier_pass_s": 60})
+    assert relate.tier_pass_at(it) == at(10, 11)
+    assert relate.tier_pass_at(move_item("TSLA", at(10, 10))) is None      # no pass saved
+    assert relate.tier_pass_at(move_item("TSLA", at(10, 10), passes=[{"s": True}])) is None
+
+
+def opt(it, ok=True):
+    it["steps"].append({"name": "options", "ok": ok, "reason": "", "at": "", "data": {}})
+    return it
+
+
+def test_which_moves_count_as_confirmed_without_a_passing_reason():
+    weak = move_item("TSLA", at(10, 10), trial={"label": "weak_reason", "tier": "strong"})
+    assert relate.no_news_kind(weak) == "weak reason"
+    so = move_item("TSLA", at(10, 10), trial={"label": "weak_reason", "tier": "stock_only"})
+    assert relate.no_news_kind(so) == "weak reason, stock only"
+    unrated = move_item("TSLA", at(10, 10), trial={"label": "weak_reason", "tier": "strong", "unrated": True})
+    assert relate.no_news_kind(unrated) is None                    # not a reason judged weak
+    # a weak_reason step that broke saved no tier: the options step says which (review)
+    broke = {"label": "weak_reason", "booked": 0, "fault": "RuntimeError"}
+    assert relate.no_news_kind(opt(move_item("TSLA", at(10, 10), trial=broke))) == "weak reason"
+    assert relate.no_news_kind(opt(move_item("TSLA", at(10, 10), trial=broke), None)) == "weak reason, stock only"
+    # "no reason" is what the SEARCH said — also with the test ledger off (no test step)
+    none = opt(move_item("TSLA", at(10, 10), verdict={"fail": "none", "found_nothing": True}))
+    assert relate.no_news_kind(none) == "no reason" and not relate.move_booked(none)
+    booked = opt(move_item("TSLA", at(10, 10), verdict={"fail": "none", "found_nothing": True}, test=True))
+    assert relate.no_news_kind(booked) == "no reason" and relate.move_booked(booked)
+    assert relate.no_news_kind(move_item("TSLA", at(10, 10), verdict={"fail": "none", "found_nothing": True})) == "no reason, stock only"
+    # a search that was not made, or a reason pointing another way, is neither
+    assert relate.no_news_kind(opt(move_item("TSLA", at(10, 10), verdict={"fail": "not_searched", "found_nothing": False}, test=None))) is None
+    assert relate.no_news_kind(opt(move_item("TSLA", at(10, 10), verdict={"fail": "direction"}, test=True))) is None
+    # a weak reason stored before the rule existed: counted, and said to be unchecked
+    old = opt(move_item("TSLA", at(10, 10), verdict={"fail": "weak"}))
+    assert relate.no_news_kind(old) == "weak reason (no trial step; rating not saved)"
+    off = move_item("TSLA", at(10, 10), verdict={"fail": "weak", "rating": {}, "unrated": False})
+    assert relate.no_news_kind(off) == "weak reason, stock only (no trial step)"
+    assert relate.no_news_kind(move_item("TSLA", at(10, 10), verdict={"fail": "weak", "rating": {}, "unrated": True})) is None
+    news_row = {**weak, "platform": "x"}
+    assert relate.no_news_kind(news_row) is None                   # a headline is not a move
+
+
+def test_the_trial_section_prices_a_move_from_the_tier_pass_not_from_the_search():
+    # +1 % between the tier pass (10:11) and the trial (10:14); flat afterwards
+    d = relate.Day("TSLA", DAY, rows(at(9, 30), 120, bumps={42: (101.0, 5000)}), [])
+    weak = move_item("TSLA", at(10, 10), passes=[{"s": 60}],
+                     trial={"label": "weak_reason", "tier": "strong", "tier_pass_s": 60, "booked": 1})
+    none = opt(move_item("TSLA", at(10, 10), direction="down", passes=[{"s": 60}],
+                         verdict={"fail": "none", "found_nothing": True}, test=True))
+    gone = opt(move_item("RKLB", at(10, 10), passes=[{"s": 60}],
+                         verdict={"fail": "none", "found_nothing": True}, test=True))
+    other = move_item("TSLA", at(11, 0), trial={"label": "window", "booked": 0, "fault": "RuntimeError"})
+    other["platform"] = "x"
+    out = relate.trial_section([weak, none, gone, other],
+                               lambda r: d if r["ticker"] == "TSLA" else None)
+    text = "\n".join(out)
+    assert "| weak_reason | 1 | 1 | 0 | 0 | 0 |" in text and "| window | 1 | 0 | 0 | 0 | 1 |" in text
+    assert "| weak reason | 1 | 1 | 0 | +1.00% | +1.00% | 1/1 (100%) | 0 |" in text
+    assert "| no reason | 1 | 1 | 0 | -1.00% | -1.00% | 0/1 (0%) | 0 |" in text
+    row = next(x for x in out if x.startswith(f"| {DAY} | 10:11 | TSLA | up | weak reason |"))
+    assert "| yes |" in row and "180 s later" in row
+    first, late = row.split("|")[8], row.split("|")[9]
+    assert "+1.00" in first and "+0.00" in late                    # the search cost the move
+    assert "Left out: 1 such item(s)" in text
+    assert relate.trial_section([], lambda r: None)[-1] == "None stored in this range."
+
+
+def test_one_move_is_counted_once_and_its_repeats_are_printed_beside_it():
+    """Review 2026-12-29 (MEDIUM): the watch looks again after its 15-minute pause and
+    live refuses the second trade of a move within 25 — both items carried a step, and
+    the move was counted twice toward the bar."""
+    d = relate.Day("TSLA", DAY, rows(at(9, 30), 200), [])
+    none = lambda h, m, test: opt(move_item(                         # noqa: E731
+        "TSLA", at(h, m), passes=[{"s": 60}], verdict={"fail": "none", "found_nothing": True}, test=test))
+    weak = lambda h, m, tr: move_item("TSLA", at(h, m), passes=[{"s": 60}],  # noqa: E731
+                                      trial={"label": "weak_reason", "tier": "strong", **tr})
+    items = [none(10, 10, True), none(10, 26, None),                 # the same move, refused
+             weak(11, 0, {"booked": 0}), weak(11, 16, {"booked": 1}),  # first refused, repeat booked
+             none(11, 40, None),                                     # 39 min after 11:01: a new move
+             opt(move_item("TSLA", at(10, 20), direction="down", passes=[{"s": 60}],
+                           verdict={"fail": "none", "found_nothing": True}))]  # the other direction
+    out = relate.trial_section(list(reversed(items)), lambda r: d, 25.0)     # order must not matter
+    text = "\n".join(out)
+    assert "| no reason | 3 | 1 | 1 |" in text
+    assert "| weak reason | 1 | 1 | 1 |" in text                     # booked by its repeat
+    row = next(x for x in out if "| 11:01 | TSLA | up | weak reason |" in x)
+    assert "| yes | 11:17 weak reason (booked) |" in row
+    row = next(x for x in out if "| 10:11 | TSLA | up | no reason |" in x)
+    assert "| yes | 10:27 no reason |" in row
+    assert sum(1 for x in out if x.startswith(f"| {DAY} |")) == 4
+    # a move that changes case on its second item still counts once, under its first
+    out = relate.trial_section([none(10, 10, None), weak(10, 26, {"booked": 1})], lambda r: d, 25.0)
+    text = "\n".join(out)
+    assert "| no reason | 1 | 1 | 1 |" in text and "| weak reason | 0 | 0 | 0 |" in text

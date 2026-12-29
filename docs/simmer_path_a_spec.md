@@ -6298,11 +6298,18 @@ against the control) is a change to that tool, to be made before the first evalu
 — PROPOSED 2026-12-29, the owner confirms.** Like the three earlier labels the rule
 runs on the test ledger meanwhile (owner, same day: "at least the trial needs to work
 so we could measure things"); no evaluation is made and nothing is proposed for
-promotion until the owner has confirmed a bar. Nothing is promoted on fewer than **30 closed trades** across this label
-and `unexplained` together, counted by the replay from the tier pass. The proposal to
-make it a signal type of its own goes to the owner only if those trades show a
-positive average result after costs AND at least half of them were profitable; below
-either, the rule is dropped or changed and the count starts again.
+promotion until the owner has confirmed a bar. Nothing is promoted on fewer than **30 moves with a closed
+test trade** across the two ledgers (this label and `unexplained`), one move counted
+once: a move can book in both (`unexplained` on its first item, `weak_reason` on a
+repeat — they do not block each other), and then its FIRST closed trade counts. The
+average result after costs and the share profitable are taken from those trades' own
+ledger results; the replay's stock move from the tier pass is shown beside them, it is
+not the count. The proposal to make it a signal type of its own goes to the owner only
+if those trades show a positive average result after costs AND at least half of them
+were profitable; below either, the rule is dropped or changed and the count starts
+again. Nothing prints that number yet: the replay prints moves and bookings, the
+ledgers print totals per label. A line that joins the two (moves with a closed trade,
+once each) is to be added before the first evaluation.
 
 **Not in this change — open owner decisions, each a separate rule:**
 
@@ -6323,6 +6330,199 @@ either, the rule is dropped or changed and the count starts again.
 `_confirm_run` hands the trials `searched = "weak"`; `trial.Trials._weak_reason`;
 `listen.ts` label "weak reason". No migration (`pa_paper_trades.account_key` has no
 check).
+
+**Added the same day (commit after `f4fec67`).**
+
+- *The replay tool* now has the section this rule needs (`tools/path_a_relate.py`,
+  section 5, `trial_section` / `tier_pass_at` / `no_news_kind` / `move_booked`): what
+  each trial rule recorded (items looked at, booked, same move again, faded, failed),
+  and for every confirmed move with no passing reason the stock's move in its
+  direction at +15 / +30 minutes from the tier pass — and, for a weak reason, from when
+  the trial ran, so the cost of the search is one column beside the other. One MOVE is
+  one row: a later item of the same ticker and direction within `same_move_min` is
+  printed beside it as a repeat, not counted. The case comes from what the search said
+  (`found_nothing`, or the weak_reason step), never from whether a ledger was on;
+  "booked" is counted apart and is not "closed" — the bar's closed trades are read
+  from the ledgers. A weak-reason move stored before the rule existed is a case of its
+  own ("no trial step; rating not saved"). Selects only, as before. First reading,
+  2026-12-23 … 29: one weak-reason move (SPCX, +1.10 % / +1.76 % from the tier pass)
+  against a handful of "no reason" moves around zero — an anecdote, not a rate.
+- *A trial that breaks says so on the item* (`Trials._guard`): the step reads
+  "<ErrorType>: the trial check failed" with `fault`, `booked: 0` — all labels. Before,
+  only a log line remained and the item looked as if no rule had looked at the move.
+  The error's type only, never its text. Nothing else on the item moves; if even the
+  step cannot be written the item stays as live left it.
+
+### 18.32 What is pending for a ticker: the owner's note and the morning lookup (owner, 2026-12-29)
+
+Status: DESIGN — not built. Revised after two reviews (stage 1 found sound; stage 2
+changed as marked). Building waits for the owner to see the three points at the end.
+
+**The gap (COGT and MSTR, 2026-12-29).** COGT was added to the watch list because an FDA
+decision was due the next day. Nothing in the system knew that: the source map answers
+*where* a company's news is published (accounts, wires — found when a ticker is added,
+refreshed every `source_map_days`), never *what is coming up*. The listeners hear only
+what is published while they listen; the reason search looks 30 minutes back
+(`TAPE_WHY_LOOKBACK_MIN`), keeps only sources published inside that window, and is
+told "do not cite older background articles". So a stock that moves because of a known
+date, or of news from yesterday evening, is judged with no context — and ends "no
+reason found" or "reason too weak".
+
+Owner: "if I heard something going to happen for a company … then I can type that in a
+text box and feed the narrative for the day for the ticker … pointing to a source doesn't
+have to be mandatory because I might just know the topic and the event … if I have, I
+will drop a URL, but if I don't, still it should be able to find that out." And, agreed
+the same day: build both ways in — the note, and a lookup the engine makes by itself.
+
+**One thing, two ways in.** A *pending story* is a short, dated fact about a ticker
+that is expected to matter and has not played out: "FDA decision on X due Dec 30",
+"Q4 results Jan 14 after the close", "share sale announced Dec 28, closes this week".
+
+1. *The note* (admin, Listeners page, the ticker's panel — "What I know"): free text,
+   ≤ 500 characters, an optional date, an optional URL. Saved at once, shown at once as
+   "your note — not checked yet".
+2. *The morning lookup*: for a watched ticker, one web search asking what is scheduled
+   or still pending — earnings date, regulatory decision, vote, court date, lock-up or
+   offering, a deal's closing. Run when a ticker is first listened to, then once every
+   `pending.lookup_days` (default 7), and DAILY for a ticker that has a pending story
+   dated within the next `pending.near_days` (default 5) — so the cost follows the
+   calendar, not the size of the watch list.
+
+**The check.** Both end in the same search-and-extract (`llm.grounded_json`, priority
+"low", stage `listen_pending`): for a note, "is this true, when, what exactly is
+expected, where will the outcome be published"; for the lookup, "what is scheduled or
+pending". Stored as one row of `pa_pending`:
+
+| field | what |
+|---|---|
+| `ticker`, `origin` | `note` / `lookup` |
+| `text` | the note exactly as typed (note); empty for a lookup |
+| `written_by` | the admin who wrote the note |
+| `summary` | ≤ 30 words, what the check found |
+| `owner_date` | the date the owner typed, if any — it WINS |
+| `found_date`, `found_time` | what the search found; shown beside the owner's when they differ, never instead of it |
+| `kind` | earnings / regulatory / legal / corporate action / product / other |
+| `status` | `unchecked` · `confirmed` · `not found` (the search found nothing to support the note — it is KEPT and shown as such; the owner knows things the web does not yet) · `nothing` (a lookup that found nothing scheduled: the record that it ran) · `failed` (with its reason) · `passed` |
+| `sources` | URLs with publisher and publish time, as stored at check time; the owner's URL first if given, marked "read" or "could not be read: <reason>" |
+| `expires` | see below |
+
+- *Lifetime (owner: "until its event date passes", else 5 trading days).* A dated
+  story expires at the close of the first trading day AFTER its date — one day longer
+  than the owner's words, because a result published after the close is traded the
+  next morning; **to be told to the owner**. With no date: 5 trading days after it was
+  added. The date used is `owner_date` when there is one; a found date never shortens
+  a note.
+- A note is never rewritten by the check: `text` stays as typed; the check adds beside
+  it. An edited note is a new check (it counts against the day's note checks).
+- *Not paid twice.* The row itself is the record of the last lookup per ticker —
+  including `nothing` and `failed` — so a restart reads it and does not search again.
+  A failed or refused check is a fault on the ticker's panel with its reason (owner:
+  what is not working shows as a fault), retried at most twice that day.
+- *Spread.* Lookups run one ticker a minute from 7:00 AM ET, not all at once.
+- Outside the listening window nothing is searched (the standing rule: no model call
+  outside the window). A note typed in the evening is saved and shown as "not checked
+  yet — checks at 7:00 AM ET".
+
+**The owner's URL — a new guarded reader.** The reader the source checks use returns a
+page's publish time only, never its text. Reading a note's URL needs a text reader
+(`research.fetch_text`, new) behind the SAME guard, with no way round it:
+`check_url_shape` → `resolve_public` → the pinned address, re-checked on every
+redirect hop (at most 3), http(s) only, ≤ 200 KB read, 10 s in all. User agent, in the
+form already used and never a browser's: `Mozilla/5.0 (compatible; PathA-NoteCheck/1.0)`.
+The text is stripped to plain text, cut to 4,000 characters and passed to the check
+fenced as DATA (`prompts.fence`, with `DATA_NOTE`). A page that cannot be read (refused,
+too large, not public, a login wall) is recorded and shown as "could not be read:
+<reason>"; the check then runs on the note's words alone.
+
+**Where the note's words go.** The note and the web summary leave the building only in
+calls made with the Gemini key (the paid provider the reads already use — **to be
+verified before the page says so**: that the key is on Google's paid tier, whose terms
+on the use of submitted text differ from the unpaid one's). They are
+never put in a prompt sent through OpenRouter — its free providers run with
+`data_collection: "allow"` (still an open owner question). Under the box the page
+says so in one line: "Your note is sent to Google's Gemini to be checked." In every
+prompt the note and the summary are fenced as data.
+
+**Stage 1 — know it and show it. No read anywhere changes.**
+
+1. *The page* (admin Listeners page only): the ticker's story block shows its live
+   pending stories above today's lines — "pending: FDA decision due Dec 30 (your note,
+   confirmed, 2 sources)" — and the ticker row gains a hollow clock mark when
+   something is due today or tomorrow. A lookup that found nothing shows "checked
+   Dec 29: nothing scheduled".
+2. *Sources*: where the check names an account or wire that is not on the ticker's
+   source list, it is PROPOSED on the panel ("add") — never added by itself: an X
+   account costs per post, and the account check still applies.
+
+Stage 1 makes no signal, changes no prompt of the live path, and writes nothing a
+customer route returns: `pa_pending` has RLS on and no policy (service role only),
+every route checks the admin token, and no field of it is joined into an item.
+
+**Stage 2 — measure it: a recorded second read, never the live one** (review, HIGH).
+The first draft gave the pending stories to the live reason search and the live
+headline read. That is not "context only": an older article accepted as the cause, or
+a materiality nudged over the bar, is a new way to a live signal. So the live prompts
+stay byte-for-byte as they are, and:
+
+- For an item of a ticker with a live pending story, when the live path has finished
+  and did NOT pass — a headline the read found weak, or a tier-reaching volume move
+  whose search ended `none` or `weak` — the item is read again, recorded only (LLM
+  priority "low", as `why_trial`; "trial" is the market-data read priority, not this).
+  Comparing tickers with and without a pending event would measure nothing, because
+  those tickers differ; and comparing the live read with one later read would not
+  isolate the context either — the live read may have come from another model
+  (OpenRouter is the fallback when Gemini fails), and any second call varies by
+  itself. So:
+  - *headline*: TWO recorded reads on the same Gemini model, one without and one with
+    the pending context; those two are compared, not the live read.
+  - *reason search*: one recorded search with the context. It runs later than live's
+    and can find an article that was not out yet, so the record says what a pass rests
+    on — a source inside the window (`rests_on: "fresh"`, not an effect of the pending
+    story) or the older pending one (`rests_on: "pending"`). Code decides it from the
+    URL; only the second is counted as the pending story's effect.
+  - *caps of their own*: `pending.reads_daily` (default 30) for the second headline
+    reads and `pending.searches_daily` (default 3) for the second reason searches.
+    They do not draw on `trial.search_daily`: that would take searches from the
+    `own_story` trial and change what it measures.
+- The second read's whole answer — direction, ratings, gist, sources, which pending
+  rows it was given (`pending_ids`), and whether any was `not found` (then
+  `pending_unconfirmed: true`, logged apart) — is stored ONLY in the item's `trial`
+  step data. It never touches the item's `verdict`, `outcome`, story lines or
+  `_fires`. This matters twice: the live result cannot move, and the customer News
+  tab returns `verdict.gist` — a gist written with the owner's note in the prompt
+  must never be there. **Test required:** a note holding a marker word; after the
+  second read no customer route's body contains the word.
+- If the second read passes the SAME bar (`analyst.passes`) and the stock and options
+  tests hold, it is booked under a trial label of its own, `pending`
+  (`listen_trial_pending`), with the same alert as the other trials.
+- *An older article as the cause — decided by code, not by the model.* In the second
+  reason search only, a source published before the window is kept when its URL is
+  one already stored on a live pending row of that ticker (set at check time; same
+  host, path AND query, with known tracking parameters such as `utm_*`, `fbclid`,
+  `gclid` removed — two articles that differ only by a query id are two articles) and
+  it is at most `pending.max_age_days` (default 7) old. Nothing else
+  older than the window is kept; the model saying an article is about the pending
+  story is not enough.
+- *"Moving ahead of the event" with no article at all*: recorded with a `fail` value
+  of its own, `pending` — never a pass, and never `weak` (that would mix two
+  populations in the `weak_reason` ledger).
+
+Going live with any of it is a later owner decision on the `pending` ledger's numbers,
+and would need a rule of its own for the gist customers see.
+
+**Cost and limits.** One grounded search is about 3–9 cents. `pending.daily` caps the
+day's lookups (default 12 → at most about $1.08 of the $5 default daily cap);
+`pending.note_checks_daily` caps note checks (default 10); live notes per ticker are
+capped (`pending.notes_per_ticker`, default 5). All inside the listeners' daily model
+budget, under their own stage so the costs view shows them.
+
+**Storage.** New table `pa_pending` (migration): RLS on, no policy. Removed by the
+90-day clean-up after it has expired.
+
+**To tell the owner before building.** (1) The extra day of lifetime after an event
+date. (2) Stage 1 shows and proposes; the engine's reads only start using a pending
+story as a recorded second opinion in stage 2, on the test ledger. (3) A note's words
+go to Gemini.
 
 ## Future listeners
 

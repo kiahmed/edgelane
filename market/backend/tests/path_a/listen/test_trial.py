@@ -725,6 +725,36 @@ async def test_a_trial_that_crashes_never_reaches_the_item(monkeypatch):
     assert all(s.name != "trial" for s in f.steps) and store.saved[-1]["outcome"] == "unconfirmed"
 
 
+async def test_a_trial_that_breaks_inside_says_so_on_the_item(monkeypatch):
+    """Review 2026-12-29: a trial task that raised left only a log line — the item looked
+    as if no rule had looked at the move (the very gap weak_reason was built to close)."""
+    from app.path_a.listen import trial as TR
+
+    async def broken(self, *a, **k):
+        raise RuntimeError("bug inside a trial")
+    monkeypatch.setattr(TR.Trials, "_check", broken)
+    trial = Calls()
+    a, _, store = make(FakeLLM(why=verdict(**WEAK)), day(30), trial=trial, settings=NO_WINDOW)
+    f = await run(a, move(HEARD))
+    await a.stop()
+    st = f.step("trial")
+    assert st is not None and st.ok is None and st.reason.startswith("RuntimeError")
+    assert st.data == {"label": "weak_reason", "trial": True, "booked": 0, "fault": "RuntimeError"}
+    assert "bug inside" not in st.reason                            # the type, never the text
+    assert not trial.calls and a._trials.running == 0
+    untouched(a, f, "unconfirmed", {"unconfirmed": 1})
+    assert store.saved[-1]["outcome"] == "unconfirmed"
+    # and when even writing the step fails, the item is still exactly as live left it
+    async def no_note(self, *a, **k):
+        raise OSError("store down")
+    monkeypatch.setattr(TR.Trials, "_note", no_note)
+    a, _, _ = make(FakeLLM(why=verdict(**WEAK)), day(30), trial=Calls(), settings=NO_WINDOW)
+    f = await run(a, move(HEARD))
+    await a.stop()
+    assert f.step("trial") is None and a._trials.running == 0
+    untouched(a, f, "unconfirmed", {"unconfirmed": 1})
+
+
 async def test_a_real_signal_is_never_a_trial_and_a_trial_never_blocks_one():
     trial, real = Calls(), Calls()
     a, clock, _ = make(FakeLLM(verdict()), day(30), trial=trial, real=real)
