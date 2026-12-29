@@ -250,15 +250,16 @@ def test_one_move_is_counted_once_and_its_repeats_are_printed_beside_it():
                                       trial={"label": "weak_reason", "tier": "strong", **tr})
     items = [none(10, 10, True), none(10, 26, None),                 # the same move, refused
              weak(11, 0, {"booked": 0}), weak(11, 16, {"booked": 1}),  # first refused, repeat booked
-             none(11, 40, None),                                     # 39 min after 11:01: a new move
+             none(11, 40, None),                 # 23 min after the booking at 11:17: still that move
+             none(12, 30, None),                                     # a new move
              opt(move_item("TSLA", at(10, 20), direction="down", passes=[{"s": 60}],
                            verdict={"fail": "none", "found_nothing": True}))]  # the other direction
     out = relate.trial_section(list(reversed(items)), lambda r: d, 25.0)     # order must not matter
     text = "\n".join(out)
     assert "| no reason | 3 | 1 | 1 |" in text
-    assert "| weak reason | 1 | 1 | 1 |" in text                     # booked by its repeat
+    assert "| weak reason | 1 | 1 | 2 |" in text                     # booked by its repeat
     row = next(x for x in out if "| 11:01 | TSLA | up | weak reason |" in x)
-    assert "| yes | 11:17 weak reason (booked) |" in row
+    assert "| yes | 11:17 weak reason (booked), 11:41 no reason |" in row
     row = next(x for x in out if "| 10:11 | TSLA | up | no reason |" in x)
     assert "| yes | 10:27 no reason |" in row
     assert sum(1 for x in out if x.startswith(f"| {DAY} |")) == 4
@@ -266,3 +267,126 @@ def test_one_move_is_counted_once_and_its_repeats_are_printed_beside_it():
     out = relate.trial_section([none(10, 10, None), weak(10, 26, {"booked": 1})], lambda r: d, 25.0)
     text = "\n".join(out)
     assert "| no reason | 1 | 1 | 1 |" in text and "| weak reason | 0 | 0 | 0 |" in text
+
+
+def test_the_repeat_window_runs_from_the_moves_latest_booked_item_as_lives_does():
+    """Review (LOW): 10:10 refused by a limit, 10:26 books, 10:42 — live refuses it as
+    the same move (16 min after the BOOKED one); it must not be a second move here."""
+    d = relate.Day("TSLA", DAY, rows(at(9, 30), 200), [])
+    none = lambda h, m, test: opt(move_item(                         # noqa: E731
+        "TSLA", at(h, m), passes=[{"s": 60}], verdict={"fail": "none", "found_nothing": True}, test=test))
+    out = relate.trial_section([none(10, 10, False), none(10, 26, True), none(10, 42, None)],
+                               lambda r: d, 25.0)
+    assert "| no reason | 1 | 1 | 2 |" in "\n".join(out)
+    # nothing booked: the window stays at the first item — 10:42 is 31 min later, a new move
+    out = relate.trial_section([none(10, 10, False), none(10, 26, False), none(10, 42, None)],
+                               lambda r: d, 25.0)
+    assert "| no reason | 2 | 0 | 1 |" in "\n".join(out)
+
+
+def test_the_bar_counts_a_move_with_a_closed_trade_once_with_its_first_closed_trade():
+    d = relate.Day("TSLA", DAY, rows(at(9, 30), 300), [])
+
+    # the items table returns the id as a dashed uuid; a trade carries the bare hex
+    # (found on production 2026-12-29: without this the bar read 0 of 30)
+    uid = lambda i: f"9f53e8d5-1bd2-51a5-8063-b515da25ae{ord(i):02x}"   # noqa: E731
+
+    def mv(i, h, m, **kw):
+        it = opt(move_item("TSLA", at(h, m), passes=[{"s": 60}], **kw))
+        it["id"] = uid(i)
+        return it
+    none = dict(verdict={"fail": "none", "found_nothing": True}, test=True)
+    weak = dict(trial={"label": "weak_reason", "tier": "strong", "booked": 1})
+    items = [mv("a", 10, 10, **none), mv("b", 10, 26, **weak),      # one move, booked in BOTH ledgers
+             mv("c", 12, 0, **weak),                                # closed, a loss
+             mv("d", 13, 0, **none),                                # still open
+             mv("e", 14, 0, **none)]                                # no trade row at all
+    so = move_item("TSLA", at(15, 0), passes=[{"s": 60}], verdict={"fail": "none", "found_nothing": True})
+    so["id"] = uid("f")                                             # stock only: not the bar's case
+
+    def tr(item, ledger, opened, net, status="closed", entry=1.0):
+        # one contract at $1.00 = $100 paid: a net of $20 is +20 %
+        return {"account_key": ledger, "status": status, "opened_at": opened, "ticker": "TSLA",
+                "entry_premium": entry, "contracts": 1, "realised_pct": 9.99,   # gross: never used
+                "detail": {} if net is None else {"net_usd": net, "fees_usd": 1.3},
+                "tca": {"item_id": uid(item).replace("-", "")}}
+    trades = [tr("b", "listen_trial_weak_reason", "2026-12-23T15:27:00+00:00", -50.0),
+              tr("a", "listen_test", "2026-12-23T15:11:00+00:00", 20.0),
+              tr("c", "listen_trial_weak_reason", "2026-12-23T17:01:00+00:00", -10.0),
+              tr("d", "listen_test", "2026-12-23T18:01:00+00:00", -0.65, "open"),
+              tr("f", "listen_test", "2026-12-23T20:01:00+00:00", 90.0),
+              tr("a", "listen_trial_window", "2026-12-23T15:00:00+00:00", 90.0)]   # another ledger
+    text = "\n".join(relate.trial_section(items + [so], lambda r: d, 25.0, trades))
+    assert "**The bar (§18.31): 2 of 30 moves with a closed test trade**" in text
+    assert "Average result +5.0% of the premium paid, after the spread and fees" in text
+    assert "profitable 1/2 (50%)" in text
+    assert "1 more with a trade still open" in text and "nothing is judged yet" in text
+    assert "(no reason): +20.0% in listen_test" in text             # the FIRST closed, not −50 %
+    assert "-50.0%" not in text and "+90.0%" not in text and "999" not in text
+    # ledgers not read: said, never a zero
+    text = "\n".join(relate.trial_section(items, lambda r: d, 25.0, None))
+    assert "The test ledgers were not read" in text and "of 30 moves" not in text
+
+
+def test_the_result_is_after_fees_and_a_trade_without_a_saved_net_is_not_counted():
+    """Review (MEDIUM): realised_pct leaves the fees out — $1.30 a round trip turns a
+    small winner on a cheap option into a loser."""
+    t = {"entry_premium": 0.2, "contracts": 1, "realised_pct": 0.05, "status": "closed",
+         "detail": {"net_usd": -0.3, "fees_usd": 1.3}}               # +$1.00 gross, −$0.30 net
+    assert round(relate.net_pct(t), 1) == -1.5
+    assert relate.net_pct({**t, "detail": json_str({"net_usd": 4.0})}) == 20.0   # detail as text
+    for bad in ({**t, "detail": {}}, {**t, "detail": None}, {**t, "entry_premium": None},
+                {**t, "contracts": 0}, {**t, "detail": {"net_usd": True}}):
+        assert relate.net_pct(bad) is None
+    assert relate.first_closed([{**t, "detail": {}}]) is None        # never the gross figure
+    d = relate.Day("TSLA", DAY, rows(at(9, 30), 300), [])
+    it = opt(move_item("TSLA", at(10, 10), passes=[{"s": 60}],
+                       verdict={"fail": "none", "found_nothing": True}, test=True))
+    it["id"] = "9f53e8d5-1bd2-51a5-8063-b515da25aef7"
+    row = {**t, "account_key": "listen_test", "ticker": "TSLA", "opened_at": "2026-12-23T15:11:00+00:00",
+           "tca": {"item_id": "9f53e8d51bd251a58063b515da25aef7"}}
+    text = "\n".join(relate.trial_section([it], lambda r: d, 25.0, [{**row, "detail": {}}]))
+    assert "0 of 30 moves" in text and "1 more closed with no saved net result — not counted" in text
+    text = "\n".join(relate.trial_section([it], lambda r: d, 25.0, [row]))
+    assert "1 of 30 moves" in text and "profitable 0/1 (0%)" in text and "-1.5%" in text
+
+
+def test_a_closed_trade_that_matches_no_move_is_said():
+    """Review (LOW): this is how the dashed-uuid bug looked — 0 of 30 and not a word."""
+    d = relate.Day("TSLA", DAY, rows(at(9, 30), 300), [])
+    row = {"account_key": "listen_test", "ticker": "RKLB", "status": "closed", "entry_premium": 1.0,
+           "contracts": 1, "detail": {"net_usd": 5.0}, "opened_at": "2026-12-23T15:11:00+00:00",
+           "tca": {"item_id": "nobody"}}
+    it = opt(move_item("TSLA", at(10, 10), passes=[{"s": 60}],
+                       verdict={"fail": "none", "found_nothing": True}))
+    it["id"] = "x"
+    text = "\n".join(relate.trial_section([it], lambda r: d, 25.0, [row, {**row, "status": "open"}]))
+    assert "0 of 30 moves" in text
+    assert "**1 closed trade(s) in these ledgers matched no counted move**" in text
+    assert "RKLB opened 2026-12-23T15:11" in text
+
+
+async def test_a_ledger_read_that_fails_is_said_and_the_report_goes_on(monkeypatch, capsys):
+    """Review (MEDIUM): read_all raises SystemExit when the read fails — the whole report
+    ended there. Tested THROUGH the read."""
+    async def gone(*a, **k):
+        return None
+    monkeypatch.setattr(relate.sb, "select_many", gone)
+    assert await relate.read_ledgers(DAY) is None
+    assert "test ledgers not read: SystemExit" in capsys.readouterr().err
+    seen = {}
+
+    async def ok(table, select, filters, order, limit, offset=0):
+        seen.update(table=table, select=select, filters=filters, order=order)
+        return []
+    monkeypatch.setattr(relate.sb, "select_many", ok)
+    assert await relate.read_ledgers(DAY) == []
+    assert seen["order"] == "opened_at.asc,trade_id.asc"            # ends in a unique key
+    assert "detail" in seen["select"] and "realised_pct" not in seen["select"]
+    assert seen["filters"] == {"account_key": "in.(listen_test,listen_trial_weak_reason)",
+                               "opened_at": f"gte.{DAY}"}
+
+
+def json_str(x):
+    import json
+    return json.dumps(x)

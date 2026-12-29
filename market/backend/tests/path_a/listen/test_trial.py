@@ -838,7 +838,8 @@ async def test_each_trial_has_its_own_ledger_limits_and_totals():
             if "realised_usd" in select:
                 key = (filters or {}).get("account_key", "")
                 n = 50.0 if key.endswith("window") else -20.0
-                return [{"status": "closed", "realised_usd": n, "realised_pct": n / 250.0}]
+                return [{"status": "closed", "realised_usd": n + 1.3, "realised_pct": 9.99,
+                         "entry_premium": 2.5, "contracts": 1, "detail": {"net_usd": n}}]
             return []
 
         async def upsert(self, *a, **k):

@@ -51,6 +51,7 @@ their live broker by ``simmer_live._enter`` / ``_copies`` while live orders are 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -254,25 +255,44 @@ class LocalBook:
         return True
 
 
+def net_result(r: dict) -> Optional[tuple[float, Optional[float]]]:
+    """A closed trade's result AFTER the spread and the fees: (net $, net as a fraction
+    of the premium paid). The ledger saves ``net_usd`` (realised − fees) under
+    ``detail``; ``realised_usd`` / ``realised_pct`` leave the fees out ($1.30 a round
+    trip — points on a cheap option, and enough to turn a small winner into a loser).
+    None = no saved net result; the gross figure is never used in its place."""
+    d = r.get("detail")
+    if isinstance(d, str):
+        try:
+            d = json.loads(d)
+        except ValueError:
+            d = None
+    net = (d or {}).get("net_usd") if isinstance(d, dict) else None
+    if isinstance(net, bool) or not isinstance(net, (int, float)) or net != net:
+        return None
+    try:
+        paid = float(r.get("entry_premium")) * 100.0 * int(r.get("contracts"))
+    except (TypeError, ValueError):
+        paid = 0.0
+    return float(net), (float(net) / paid if paid > 0 else None)
+
+
 def summarize_trades(rows: Optional[Sequence[dict]]) -> Optional[dict]:
-    """A ledger partition's rows → {trades, open, closed, wins, net_usd, avg_pct}
-    (None when the read failed). One contract each, so net_usd adds up as booked."""
+    """A ledger partition's rows → {trades, open, closed, wins, net_usd, avg_pct,
+    unsaved} (None when the read failed). ``net_usd`` / ``wins`` / ``avg_pct`` are after
+    the spread AND the fees (review 2026-12-29: they were the gross figures and the
+    page called them "net"). ``unsaved``: closed trades with no saved net result — in
+    ``closed``, in none of the three."""
     if rows is None:
         return None
     closed = [r for r in rows if isinstance(r, dict) and str(r.get("status") or "") != "open"]
-    usd, pct = [], []
-    for r in closed:
-        try:
-            usd.append(float(r.get("realised_usd")))
-        except (TypeError, ValueError):
-            continue
-        try:
-            pct.append(float(r.get("realised_pct")))
-        except (TypeError, ValueError):
-            pass
+    got = [x for x in (net_result(r) for r in closed) if x is not None]
+    usd = [u for u, _ in got]
+    pct = [p for _, p in got if p is not None]
     return {"trades": len(rows), "open": len(rows) - len(closed), "closed": len(closed),
             "wins": sum(1 for v in usd if v > 0), "net_usd": round(sum(usd), 2),
-            "avg_pct": round(sum(pct) / len(pct) * 100.0, 1) if pct else None}
+            "avg_pct": round(sum(pct) / len(pct) * 100.0, 1) if pct else None,
+            "unsaved": len(closed) - len(got)}
 
 
 # ----------------------------------------------------------------- trader ----

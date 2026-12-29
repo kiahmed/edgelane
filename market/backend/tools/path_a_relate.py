@@ -29,6 +29,8 @@ relate to earlier news, and news to later surges in the direction of its sentime
    without news?" — the price after such a move, measured from the pass that REACHED
    THE TIER (before any reason search), for moves with a weak reason and with none.
    An option trade's own result is in its ledger; this is the stock, one clock for all.
+   The §18.31 bar is printed last: moves with a CLOSED test trade, once each, with
+   those trades' own ledger results (the two test ledgers are read for it).
 
 How it is kept honest: it calls the app's own ``stock_confirms`` / ``big_confirm`` /
 ``detect_surge`` / ``options_confirms`` with the settings in force (printed), so it cannot
@@ -399,12 +401,68 @@ def move_booked(r: dict) -> bool:
         or step(r, "test").get("ok") is True
 
 
-def trial_section(items: list[dict], day_of: Any, same_move_min: float = 25.0) -> list[str]:
+BAR_KINDS = ("weak reason", "no reason")    # the cases the §18.31 bar is counted on
+BAR_LEDGERS = ("listen_test", "listen_trial_weak_reason")
+BAR_MOVES = 30
+
+
+def iid(x: Any) -> str:
+    """An item id as one spelling: the engine writes the bare hex (on a trade, in
+    ``same_move_of``), the items table returns the same id as a dashed uuid."""
+    return str(x or "").replace("-", "").lower()
+
+
+def net_pct(t: dict) -> Optional[float]:
+    """A closed test trade's result AFTER the spread and the fees, in percent of the
+    premium paid: the ledger's saved ``net_usd`` (realised − fees; it fills at the ask
+    and marks at the bid) over entry premium × 100 × contracts. ``realised_pct`` is not
+    used — it leaves the fees out, and $1.30 a round trip is points on a cheap option.
+    None = no saved net result (never a fall-back to the gross figure)."""
+    net = (js(t.get("detail"), {}) or {}).get("net_usd")
+    try:
+        paid = float(t.get("entry_premium")) * 100.0 * int(t.get("contracts"))
+        if isinstance(net, bool) or paid <= 0:
+            return None
+        return float(net) / paid * 100.0
+    except (TypeError, ValueError):
+        return None
+
+
+def is_closed(t: dict) -> bool:
+    return str(t.get("status") or "") != "open"
+
+
+def first_closed(trades: Sequence[dict]) -> Optional[dict]:
+    """Of a move's test-ledger trades, the closed one that opened first and has a saved
+    net result — a move can book in both ledgers, and then counts once (§18.31)."""
+    done = [t for t in trades if is_closed(t) and net_pct(t) is not None]
+    return min(done, key=lambda t: str(t.get("opened_at") or "")) if done else None
+
+
+async def read_ledgers(d0: date) -> Optional[list[dict]]:
+    """The two test ledgers' trades opened since ``d0`` (select only). None when the
+    read failed: the report then says so — it neither stops nor prints a zero."""
+    try:
+        return await read_all(
+            "pa_paper_trades",
+            "trade_id,account_key,ticker,status,opened_at,closed_at,entry_premium,"
+            "contracts,detail,tca",
+            {"account_key": f"in.({','.join(BAR_LEDGERS)})", "opened_at": f"gte.{d0}"},
+            "opened_at.asc,trade_id.asc")
+    except (Exception, SystemExit) as e:                          # noqa: BLE001
+        print(f"test ledgers not read: {type(e).__name__}", file=sys.stderr)
+        return None
+
+
+def trial_section(items: list[dict], day_of: Any, same_move_min: float = 25.0,
+                  trades: Optional[Sequence[dict]] = None) -> list[str]:
     """Section 5: the trial steps as recorded, and the stock after a confirmed move that
     had no passing reason — from the tier pass and from when the trial ran. One MOVE is
-    counted once: the volume watch looks again after its pause, so a second item of the
-    same ticker and direction inside ``same_move_min`` of the first is a repeat of that
-    move (live refuses its second trade the same way), printed beside it, not counted."""
+    counted once: the volume watch looks again after its pause, so a later item of the
+    same ticker and direction inside ``same_move_min`` is a repeat of that move, printed
+    beside it, not counted. The window runs from the move's latest BOOKED item, as
+    live's does, or from its first item while none has booked. ``trades``: the two test
+    ledgers' rows (None = not read) — joined to the moves by item id for the bar."""
     L: list[str] = []
     w = L.append
     w("\n## 5. The trial rules and the test trades")
@@ -442,14 +500,17 @@ def trial_section(items: list[dict], day_of: Any, same_move_min: float = 25.0) -
             continue
         first = next((m for m in reversed(moves) if m["ticker"] == r["ticker"]
                       and m["dir"] == di and m["t"].date() == t.date()
-                      and t - m["t"] < timedelta(minutes=same_move_min)), None)
+                      and t - m["from"] < timedelta(minutes=same_move_min)), None)
         if first is not None:
             first["repeats"].append((t, kind, move_booked(r)))
+            first["ids"].append(iid(r.get("id")))
+            if move_booked(r):
+                first["from"] = t
             continue
         tr = step(r, "trial")
         late = ts(tr.get("at")) if (tr.get("data") or {}).get("label") == "weak_reason" else None
-        moves.append({"ticker": r["ticker"], "dir": di, "t": t, "kind": kind,
-                      "booked": move_booked(r), "got": d.after(t, di), "late": late,
+        moves.append({"ticker": r["ticker"], "dir": di, "t": t, "from": t, "kind": kind,
+                      "ids": [iid(r.get("id"))], "booked": move_booked(r), "got": d.after(t, di), "late": late,
                       "got_late": d.after(late, di) if late else {}, "repeats": []})
     w("")
     w("**Confirmed moves with no passing reason — the stock afterwards, in the move's "
@@ -492,6 +553,50 @@ def trial_section(items: list[dict], day_of: Any, same_move_min: float = 25.0) -
           f"{' / '.join(sp(m['got'].get(x)) for x in AFTER)} | "
           + (f"{round((late - t).total_seconds())} s later: "
              f"{' / '.join(sp(m['got_late'].get(x)) for x in AFTER)}" if late else "–") + " |")
+    # ---- the bar (§18.31): moves with a closed test trade, once each ----
+    w("")
+    if trades is None:
+        w("**The bar.** The test ledgers were not read: no count of moves with a closed "
+          "trade here.")
+        return L
+    by_item: dict[str, list[dict]] = defaultdict(list)
+    mine_all = [t for t in trades if t.get("account_key") in BAR_LEDGERS]
+    for t in mine_all:
+        by_item[iid((js(t.get("tca"), {}) or {}).get("item_id"))].append(t)
+    counted, still_open, unsaved, used = [], 0, 0, set()
+    for m in moves:
+        mine = [t for i in m["ids"] for t in by_item.get(i, [])]
+        used.update(id(t) for t in mine)
+        if m["kind"] not in BAR_KINDS:
+            continue
+        got = first_closed(mine)
+        if got is not None:
+            counted.append((m, got))
+        elif any(is_closed(t) for t in mine):
+            unsaved += 1
+        elif mine:
+            still_open += 1
+    res = [net_pct(t) for _, t in counted]
+    w(f"**The bar (§18.31): {len(counted)} of {BAR_MOVES} moves with a closed test trade**, "
+      "one move counted once (its first closed trade when it booked in both ledgers). "
+      + (f"Average result {statistics.fmean(res):+.1f}% of the premium paid, after the "
+         "spread and fees (the ledger's saved net result); profitable "
+         f"{rate(sum(1 for x in res if x > 0), len(res))}. " if res else "")
+      + (f"{still_open} more with a trade still open. " if still_open else "")
+      + (f"{unsaved} more closed with no saved net result — not counted. " if unsaved else "")
+      + ("Below the count: nothing is judged yet." if len(counted) < BAR_MOVES else
+         "The count is reached: the two numbers go to the owner."))
+    for m, t in counted[:60]:
+        w(f"- {m['t'].date()} {hm(m['t'])} {m['ticker']} {m['dir']} ({m['kind']}): "
+          f"{net_pct(t):+.1f}% in {t.get('account_key')}; stock from "
+          f"the tier pass {' / '.join(sp(m['got'].get(x)) for x in AFTER)}")
+    lost = [t for t in mine_all if is_closed(t) and id(t) not in used]
+    if lost:
+        w("")
+        w(f"**{len(lost)} closed trade(s) in these ledgers matched no counted move** (its "
+          "item is outside the range, or has no saved bars or pass) — not in the count: "
+          + ", ".join(f"{t.get('ticker')} opened {str(t.get('opened_at'))[:16]}" for t in lost[:30])
+          + ".")
     return L
 
 
@@ -1002,7 +1107,7 @@ async def main() -> int:
     w(f"Moves confirmed by stock and options that ended \"no public reason found\": {len(nor)}")
     L.extend(nor[:40])
 
-    L.extend(trial_section(items, day_of, float(s.same_move_min)))
+    L.extend(trial_section(items, day_of, float(s.same_move_min), await read_ledgers(d0)))
 
     n_pass, n_all = len(posts["passed"]), len({post_of(r) for r in heads})
     lead = (f"**{n_pass} passing post(s) and {n_all} relevant posts in regular hours, over "

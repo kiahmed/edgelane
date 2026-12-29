@@ -208,6 +208,13 @@ describe('the test ledger (volume moves with no news)', () => {
 		).toBe(
 			'Test trades (volume moves with no news): 4 booked, 3 closed, 1 won, net −$44.50, average -7.5%; 1 open now.'
 		);
+		// a closed trade whose result after fees was not saved is said, never quietly left out
+		expect(
+			testLine({
+				state: 'on',
+				totals: { trades: 4, open: 1, closed: 3, wins: 1, net_usd: -44.5, avg_pct: -7.5, unsaved: 1 }
+			})
+		).toContain('average -7.5% (1 closed without a saved result, not in the totals); 1 open now.');
 	});
 });
 
@@ -252,6 +259,9 @@ describe('trial rules (test ledger only)', () => {
 		const totals = { trades: 3, open: 1, closed: 2, wins: 1, net_usd: -12.5, avg_pct: -4.1 };
 		expect(trialPart('window', { state: 'on', rule: '30 min (live 5)', totals })).toBe(
 			'longer window 30 min (live 5): 3 booked, 2 closed, 1 won, net −$12.50'
+		);
+		expect(trialPart('window', { state: 'on', rule: '30 min (live 5)', totals: { ...totals, unsaved: 2 } })).toBe(
+			'longer window 30 min (live 5): 3 booked, 2 closed, 1 won, net −$12.50 (2 closed without a saved result, not in the totals)'
 		);
 		expect(trialPart('options', { state: 'off' })).toBe('options not required off');
 		const line = trialLine({

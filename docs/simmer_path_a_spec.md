@@ -6302,14 +6302,22 @@ promotion until the owner has confirmed a bar. Nothing is promoted on fewer than
 test trade** across the two ledgers (this label and `unexplained`), one move counted
 once: a move can book in both (`unexplained` on its first item, `weak_reason` on a
 repeat — they do not block each other), and then its FIRST closed trade counts. The
-average result after costs and the share profitable are taken from those trades' own
-ledger results; the replay's stock move from the tier pass is shown beside them, it is
+average result and the share profitable are after the spread AND the fees, from the
+ledger's saved net result (`detail.net_usd` over the premium paid — not
+`realised_pct`, which leaves the fees out; a closed trade with no saved net result is
+listed and not counted); the replay's stock move from the tier pass is shown beside them, it is
 not the count. The proposal to make it a signal type of its own goes to the owner only
 if those trades show a positive average result after costs AND at least half of them
 were profitable; below either, the rule is dropped or changed and the count starts
-again. Nothing prints that number yet: the replay prints moves and bookings, the
-ledgers print totals per label. A line that joins the two (moves with a closed trade,
-once each) is to be added before the first evaluation.
+again. The replay prints that number last in its section 5 ("The bar: N of 30 moves
+with a closed test trade"): it reads the two test ledgers, joins each trade to its
+move by item id (one spelling — the items table returns a dashed uuid, a trade carries
+the bare hex), and lists each counted trade with the stock's move beside it. Ledgers
+not read: said, never a zero, and the rest of the report still prints. A closed trade
+in these ledgers that matches no counted move is named. First reading 2026-12-29:
+3 of 30. The page's ledger totals ("net", "won", "average") use the same net result
+since the same change (`trader.summarize_trades` / `net_result`); before it they were
+the figures before fees.
 
 **Not in this change — open owner decisions, each a separate rule:**
 
@@ -6340,7 +6348,8 @@ check).
   direction at +15 / +30 minutes from the tier pass — and, for a weak reason, from when
   the trial ran, so the cost of the search is one column beside the other. One MOVE is
   one row: a later item of the same ticker and direction within `same_move_min` is
-  printed beside it as a repeat, not counted. The case comes from what the search said
+  printed beside it as a repeat, not counted (the window runs from the move's latest
+  booked item, as live's does, else from its first). The case comes from what the search said
   (`found_nothing`, or the weak_reason step), never from whether a ledger was on;
   "booked" is counted apart and is not "closed" — the bar's closed trades are read
   from the ledgers. A weak-reason move stored before the rule existed is a case of its

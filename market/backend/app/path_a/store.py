@@ -265,7 +265,9 @@ class PathAStore:
         """Every trade of one account (the newest ``MAX_LIST``), results only — for a
         partition's totals. None when the read failed."""
         rows = await self._guard("paper_trades_of", lambda: self._c.select_many(
-            "pa_paper_trades", "trade_id,ticker,status,realised_usd,realised_pct,trading_day",
+            "pa_paper_trades",
+            "trade_id,ticker,status,realised_usd,realised_pct,trading_day,"
+            "entry_premium,contracts,detail",
             filters={"account_key": _eq(account_key)},
             order="opened_at.desc", limit=MAX_LIST), None)
         return None if rows is None else list(rows)

@@ -186,6 +186,7 @@ export interface ListenOverview {
 			wins: number;
 			net_usd: number;
 			avg_pct: number | null;
+			unsaved?: number | null;
 		} | null;
 	} | null;
 	/** Trial rules: looser rules tried on the test ledger only (null = not built) */
@@ -203,7 +204,7 @@ export interface TrialLabel {
 	state: 'on' | 'off';
 	rule?: string;
 	open?: number | null;
-	totals?: { trades: number; open: number; closed: number; wins: number; net_usd: number; avg_pct: number | null } | null;
+	totals?: { trades: number; open: number; closed: number; wins: number; net_usd: number; avg_pct: number | null; unsaved?: number | null } | null;
 }
 
 /** The trial rules, in the order shown, with what each one tries. */
@@ -229,7 +230,7 @@ export function trialPart(name: string, l: TrialLabel | undefined): string {
 	const t = l.totals;
 	if (!t || !t.trades) return `${label}${rule}: none yet`;
 	const net = `${t.net_usd < 0 ? '−' : '+'}$${Math.abs(t.net_usd).toFixed(2)}`;
-	return `${label}${rule}: ${t.trades} booked, ${t.closed} closed, ${t.wins} won, net ${net}`;
+	return `${label}${rule}: ${t.trades} booked, ${t.closed} closed, ${t.wins} won, net ${net}${unsavedNote(t)}`;
 }
 
 /** The header line about the trial rules ('' = not built). */
@@ -315,8 +316,14 @@ export function testLine(p: ListenOverview['test_paper']): string {
 	const net = `${t.net_usd < 0 ? '−' : '+'}$${Math.abs(t.net_usd).toFixed(2)}`;
 	return (
 		`Test trades (volume moves with no news): ${t.trades} booked, ${t.closed} closed, ` +
-		`${t.wins} won, net ${net}${avg}; ${t.open} open now.`
+		`${t.wins} won, net ${net}${avg}${unsavedNote(t)}; ${t.open} open now.`
 	);
+}
+
+/** Closed test trades whose result after fees was not saved: in "closed", in no total. */
+function unsavedNote(t: { unsaved?: number | null }): string {
+	const n = typeof t.unsaved === 'number' ? t.unsaved : 0;
+	return n > 0 ? ` (${n} closed without a saved result, not in the totals)` : '';
 }
 
 /** An item's test trade (its "test" step): booked @ $x, or why not. */

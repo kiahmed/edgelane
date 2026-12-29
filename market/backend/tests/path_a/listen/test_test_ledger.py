@@ -333,13 +333,28 @@ async def test_the_window_is_checked_again_after_the_option_read():
 def test_summarize_trades():
     assert summarize_trades(None) is None
     assert summarize_trades([]) == {"trades": 0, "open": 0, "closed": 0, "wins": 0,
-                                    "net_usd": 0.0, "avg_pct": None}
-    rows = [{"status": "open"},
-            {"status": "closed", "realised_usd": 120.0, "realised_pct": 0.4},
-            {"status": "closed", "realised_usd": -75.5, "realised_pct": -0.25},
-            {"status": "closed", "realised_usd": None, "realised_pct": None}]
-    assert summarize_trades(rows) == {"trades": 4, "open": 1, "closed": 3, "wins": 1,
-                                      "net_usd": 44.5, "avg_pct": 7.5}
+                                    "net_usd": 0.0, "avg_pct": None, "unsaved": 0}
+
+    def row(net, entry=3.0, **kw):
+        # the gross columns say something else on purpose: they must not be read
+        return {"status": "closed", "realised_usd": 999.0, "realised_pct": 9.99,
+                "entry_premium": entry, "contracts": 1,
+                "detail": {"net_usd": net, "fees_usd": 1.3}, **kw}
+    rows = [{"status": "open", "detail": {"net_usd": -0.65}},
+            row(118.7),                                             # +$120 gross
+            row(-76.8),                                             # −$75.5 gross
+            # a small winner before fees is a loser after them (review 2026-12-29)
+            row(-0.3, entry=0.2),                                   # +$1.00 gross
+            {"status": "closed", "realised_usd": 50.0, "realised_pct": 0.5},   # no saved net
+            row(0.0, detail=json.dumps({"net_usd": 6.0}))]          # detail stored as text
+    got = summarize_trades(rows)
+    assert got == {"trades": 6, "open": 1, "closed": 5, "wins": 2, "unsaved": 1,
+                   "net_usd": 47.6,
+                   "avg_pct": round((118.7 / 300 - 76.8 / 300 - 0.3 / 20 + 6.0 / 300) / 4 * 100, 1)}
+    from app.path_a.listen.trader import net_result
+    assert net_result({"detail": {"net_usd": True}}) is None
+    assert net_result({"detail": "not json"}) is None
+    assert net_result({"detail": {"net_usd": 5.0}}) == (5.0, None)   # no premium: $ only
 
 
 # ------------------------------------------------------------ the service ----
@@ -355,7 +370,10 @@ async def test_build_test_trader_and_the_service_runs_its_exits_and_totals():
         async def select_many(self, table, select="*", filters=None, **kw):
             self.asked.append((table, dict(filters or {})))
             if "realised_usd" in select:
-                return [{"status": "closed", "realised_usd": 50.0, "realised_pct": 0.2}]
+                assert "detail" in select and "entry_premium" in select     # the net result
+                return [{"status": "closed", "realised_usd": 51.3, "realised_pct": 0.2052,
+                         "entry_premium": 2.5, "contracts": 1,
+                         "detail": {"net_usd": 50.0, "fees_usd": 1.3}}]
             return []
 
         async def upsert(self, *a, **k):
@@ -382,7 +400,8 @@ async def test_build_test_trader_and_the_service_runs_its_exits_and_totals():
     await tick(5)
     h = svc.snapshot()["test_paper"]
     assert h["state"] == "on" and h["totals"] == {"trades": 1, "open": 0, "closed": 1,
-                                                  "wins": 1, "net_usd": 50.0, "avg_pct": 20.0}
+                                                  "wins": 1, "net_usd": 50.0, "avg_pct": 20.0,
+                                                  "unsaved": 0}
     assert any(f.get("account_key") == f"eq.{TEST_ACCOUNT_KEY}" for _, f in sb.asked)
     # switched off: shown as off; listening stopped: the exits loop stays
     state.settings = replace(ON, paper_test_unexplained=False, enabled=False)
