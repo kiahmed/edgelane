@@ -237,6 +237,31 @@ async def test_a_minted_token_that_gets_a_401_is_renewed_once_before_any_verdict
     assert TOKEN not in json.dumps(sl.states)
 
 
+def test_a_401_about_a_token_already_replaced_teaches_nothing_about_the_new_one():
+    """Review 2026-12-29 (LOW): two calls in flight on the same old token — the second
+    401 counted as "again", gave key_rejected and dropped the fresh token."""
+    lst, _ = make(FakeX())
+
+    def resp(token):
+        return httpx.Response(401, request=httpx.Request(
+            "GET", "https://api.x.com/2/x", headers={"Authorization": f"Bearer {token}"}))
+    lst._bearer, lst._bearer_minted = "OLD", True
+    first = lst._unauthorized("lookup", xs._bearer_of(resp("OLD")))
+    assert isinstance(first, xs.TokenStale) and lst._bearer is None
+    stamp = lst._unauth_at
+    # the other call on OLD answers before a new token exists …
+    late = lst._unauthorized("stream", xs._bearer_of(resp("OLD")))
+    assert isinstance(late, xs.TokenStale) and not isinstance(late, xs.KeyRejected)
+    # … or after one was minted: it is kept, and the clock is not moved
+    lst._bearer, lst._bearer_minted = "NEW", True
+    late = lst._unauthorized("stream", xs._bearer_of(resp("OLD")))
+    assert isinstance(late, xs.TokenStale) and lst._bearer == "NEW" and lst._unauth_at == stamp
+    assert "OLD" not in str(late) and "NEW" not in str(late)
+    # the NEW token refused, seconds after the first 401: that is the credentials
+    assert isinstance(lst._unauthorized("stream", xs._bearer_of(resp("NEW"))), xs.KeyRejected)
+    assert xs._bearer_of(httpx.Response(401)) is None                # no request: not told
+
+
 async def test_a_configured_bearer_that_gets_a_401_is_refused_at_once():
     fake = FakeX(stream=lambda req: httpx.Response(401, json={"title": "Unauthorized"}))
     lst, sl = make(fake, creds={"x_bearer_token": TOKEN})

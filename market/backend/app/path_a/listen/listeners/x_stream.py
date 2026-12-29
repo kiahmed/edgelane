@@ -312,6 +312,16 @@ def parse_post(obj: dict, heard_at: datetime) -> Optional[RawItem]:
 
 # ------------------------------------------------------------------ errors --
 
+def _bearer_of(r: httpx.Response) -> Optional[str]:
+    """The bearer token the request behind ``r`` carried (None when it cannot be told).
+    Compared in memory only — never logged, never put in a message."""
+    try:
+        v = r.request.headers.get("authorization") or ""
+    except RuntimeError:                       # a response with no request attached
+        return None
+    return v[7:] if v[:7].lower() == "bearer " else None
+
+
 class NoKey(Exception):
     pass
 
@@ -683,13 +693,20 @@ class XStreamListener:
         self._bearer, self._bearer_minted = str(tok), True
         return self._bearer
 
-    def _unauthorized(self, what: str) -> NoKey:
+    def _unauthorized(self, what: str, used: Optional[str] = None) -> NoKey:
         """A 401 on a call or on the stream; the token is dropped either way. A
         configured bearer: refused. A token we minted may only have expired (review
         2026-12-29) — a first 401 asks for a new one; another within
         ``STALE_TOKEN_WINDOW_S``, so on the fresh token, is a refusal. By the clock, not
         a counter a later success would have to clear: a rules call that works must not
-        let a stream that keeps answering 401 retry every few seconds for ever."""
+        let a stream that keeps answering 401 retry every few seconds for ever.
+
+        ``used``: the token the refused request carried. When it is no longer the
+        current one, this 401 is about a token already dropped (two calls were in
+        flight on it): nothing is learned about the new token, so nothing is touched —
+        not the new token, not the clock (review 2026-12-29)."""
+        if used is not None and used != self._bearer:
+            return TokenStale(f"{what}: X refused an access token already replaced")
         minted = self._bearer_minted
         self._bearer = None
         now = self._mono()
@@ -707,7 +724,7 @@ class XStreamListener:
         if is_credit_problem(body):
             raise NoCredit(f"{what}: credits depleted / spend cap")
         if r.status_code == 401:
-            raise self._unauthorized(what)
+            raise self._unauthorized(what, _bearer_of(r))
         if r.status_code >= 400:
             raise HTTPFail(r.status_code, what)
         return body
@@ -867,7 +884,7 @@ class XStreamListener:
                 if is_credit_problem(body):
                     raise NoCredit("stream: credits depleted / spend cap")
                 if r.status_code == 401:
-                    raise self._unauthorized("stream")
+                    raise self._unauthorized("stream", _bearer_of(r))
                 raise HTTPFail(r.status_code, "stream", problem=problem_brief(body),
                                conn_limit=r.status_code == 429 and is_conn_limit(body),
                                reset_at=_header_num(r.headers, "x-rate-limit-reset"),

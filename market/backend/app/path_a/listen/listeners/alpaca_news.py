@@ -202,6 +202,8 @@ class AlpacaNewsListener:
                 wait = NO_KEY_RECHECK_S
             except AuthNotDone as e:
                 self._health.error(f"sign-in: {e}")
+                if self._was_up:            # the session got up: start the backoff over
+                    attempt = 0
                 wait = min(BACKOFF_MAX_S, 2.0 ** attempt)
                 attempt += 1
                 self._health.set("down", f"sign-in did not complete ({e}) — retry in {wait:.0f}s")
