@@ -123,7 +123,7 @@
 		{@render children()}
 	</div>
 
-	<footer class="pt-4 text-center text-[0.68rem] text-slate-600">
+	<footer class="pt-4 text-center text-[0.68rem] text-slate-400">
 		<div class="mb-1 flex items-center justify-center gap-2 text-xs">
 			<img
 				src={asset('/assets/simmer-logo.png')}
@@ -131,8 +131,8 @@
 				aria-hidden="true"
 				class="h-4 w-4 opacity-90"
 			/>
-			{#if version}<span class="text-slate-500">version: {version}</span>
-				<span class="text-slate-700">·</span>{/if}
+			{#if version}<span class="text-slate-400">version: {version}</span>
+				<span class="text-slate-400">·</span>{/if}
 			<span>&copy; Facades Simmer {year}. All rights reserved.</span>
 		</div>
 		<!-- "paper outcomes" refers to how the engine grades its OWN past calls
@@ -140,17 +140,17 @@
 		     production feed. The old wording read as though the data were fake. -->
 		Research tool, not investment advice. Live market data; the engine&rsquo;s track record is
 		self-graded on simulated outcomes, not real fills.
-		<span class="mx-1.5 text-slate-700">·</span>
+		<span class="mx-1.5 text-slate-400">·</span>
 		<button
-			class="cursor-pointer border-none bg-transparent p-0 text-[0.68rem] text-slate-500 underline underline-offset-2 hover:text-emerald-400"
+			class="cursor-pointer border-none bg-transparent p-0 text-[0.68rem] text-slate-400 underline underline-offset-2 hover:text-emerald-400"
 			type="button"
 			onclick={() => (aboutOpen = true)}
 		>
 			About
 		</button>
-		<span class="mx-1.5 text-slate-700">·</span>
+		<span class="mx-1.5 text-slate-400">·</span>
 		<button
-			class="cursor-pointer border-none bg-transparent p-0 text-[0.68rem] text-slate-500 underline underline-offset-2 hover:text-emerald-400"
+			class="cursor-pointer border-none bg-transparent p-0 text-[0.68rem] text-slate-400 underline underline-offset-2 hover:text-emerald-400"
 			type="button"
 			onclick={() => (contactOpen = true)}
 		>

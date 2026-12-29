@@ -252,7 +252,7 @@
 	{#if error}
 		<p class="mb-2 text-sm text-rose-300">{error}</p>
 	{:else if !alerts.length}
-		<p class="text-sm text-slate-500">
+		<p class="text-sm text-slate-400">
 			Nothing yet. Alerts fire when a call appears or changes — silence is the normal state.
 		</p>
 	{/if}
@@ -273,16 +273,16 @@
 					{#if isTrialAlert(a)}
 						<span class="text-[0.7rem] text-slate-300">
 							{trialAlertText(a)}{#if a.replaces}
-								<span class="text-slate-500" title="A newer trial trade on this ticker took the place of its last alert">(overwrote last alert)</span>
+								<span class="text-slate-400" title="A newer trial trade on this ticker took the place of its last alert">(overwrote last alert)</span>
 							{/if}
 						</span>
-						<span class="ml-auto text-[0.7rem] text-slate-500">test ledger</span>
+						<span class="ml-auto text-[0.7rem] text-slate-400">test ledger</span>
 						<span class="text-[0.7rem] text-slate-300">{ago(a.created_at)}</span>
 					{/if}
 					{#if a.structure}
 						<span class="text-[0.7rem] text-slate-300">
 							{callLabel(a)}{#if a.replaces}
-								<span class="text-slate-500" title="A newer call on this ticker took the place of its last alert">(overwrote last alert)</span>
+								<span class="text-slate-400" title="A newer call on this ticker took the place of its last alert">(overwrote last alert)</span>
 							{/if}
 						</span>
 					{/if}

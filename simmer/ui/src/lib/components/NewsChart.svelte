@@ -15,7 +15,7 @@
 {#if g}
 	<div class="flex flex-col gap-1.5">
 		<div class="text-xs text-[#94a3b8]">
-			Price around the news{#if chart.source === 'follow_ups'}<span class="text-[#64748b]"> · from the follow-up checks</span>{/if}
+			Price around the news{#if chart.source === 'follow_ups'}<span class="text-[#94a3b8]"> · from the follow-up checks</span>{/if}
 		</div>
 		<svg class="h-auto w-full" viewBox="0 0 {W} {H}" role="img" aria-label={g.aria}>
 			<line x1="0" y1={g.zeroY} x2={W} y2={g.zeroY} stroke="#1f2937" stroke-width="1" />

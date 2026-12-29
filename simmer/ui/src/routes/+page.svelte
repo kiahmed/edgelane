@@ -147,7 +147,7 @@
 				pinnedExpiration={snapRow.expiration}
 			/>
 		{:else}
-			<div class="card p-6 text-center text-sm text-slate-500">
+			<div class="card p-6 text-center text-sm text-slate-400">
 				{sym}: no analysis yet.
 			</div>
 		{/if}
@@ -166,15 +166,15 @@
 		{#if watchlist.rows.length}
 			<div class="flex items-baseline gap-2 px-1 text-sm">
 				{#if evaluated.length === 0}
-					<span class="text-slate-500">Waiting for the first read…</span>
+					<span class="text-slate-400">Waiting for the first read…</span>
 				{:else if readyCount === 0}
 					<span class="font-bold text-slate-300">
 						{evaluated.length} of {evaluated.length} vetoed or below band
 					</span>
-					<span class="text-slate-500">— the engine's default answer is no. Each card says why.</span>
+					<span class="text-slate-400">— the engine's default answer is no. Each card says why.</span>
 				{:else}
 					<span class="font-bold text-emerald-300">{readyCount} ready</span>
-					<span class="text-slate-500">· {evaluated.length - readyCount} held back</span>
+					<span class="text-slate-400">· {evaluated.length - readyCount} held back</span>
 				{/if}
 				{#if endNote}
 					<span class="pl-2 text-xs text-amber-300/90">{endNote}</span>
@@ -232,7 +232,7 @@
 					<label class="flex items-center gap-1 whitespace-nowrap text-violet-300">
 						<input type="checkbox" bind:checked={rqOnly} /> RQ
 					</label>
-					<span class="ml-auto whitespace-nowrap text-slate-500">{shown.length} shown</span>
+					<span class="ml-auto whitespace-nowrap text-slate-400">{shown.length} shown</span>
 				</div>
 			{/if}
 		{/if}
@@ -253,7 +253,7 @@
 					isRQ={!!row.overrides?.overnight}
 				/>
 			{:else}
-				<div class="card p-4 text-sm text-slate-500">
+				<div class="card p-4 text-sm text-slate-400">
 					{row.symbol}: <span class="text-amber-300/90">no analysis yet</span> — first sweep is
 					still running (a freshly-added ticker is analyzed within a few minutes; one added
 					while the market is closed, at the next open).
@@ -262,7 +262,7 @@
 		{/each}
 
 		{#if !watchlist.rows.length && watchlist.backendUp}
-			<div class="card p-6 text-center text-sm text-slate-500">
+			<div class="card p-6 text-center text-sm text-slate-400">
 				Add tickers on the left. Simmer evaluates each one continuously and refuses loudly — a
 				quiet dashboard is the system working.
 			</div>

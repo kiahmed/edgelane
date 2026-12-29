@@ -12,19 +12,19 @@
 	const year = new Date().getFullYear();
 </script>
 
-<div class="mt-5 border-t border-slate-800 pt-4 text-center text-[0.68rem] text-slate-600">
+<div class="mt-5 border-t border-slate-800 pt-4 text-center text-[0.68rem] text-slate-400">
 	<span>&copy; Facades Simmer {year}</span>
-	<span class="mx-1.5 text-slate-700">·</span>
+	<span class="mx-1.5 text-slate-400">·</span>
 	<button
-		class="cursor-pointer border-none bg-transparent p-0 text-[0.68rem] text-slate-500 underline underline-offset-2 hover:text-emerald-400"
+		class="cursor-pointer border-none bg-transparent p-0 text-[0.68rem] text-slate-400 underline underline-offset-2 hover:text-emerald-400"
 		type="button"
 		onclick={() => (aboutOpen = true)}
 	>
 		About
 	</button>
-	<span class="mx-1.5 text-slate-700">·</span>
+	<span class="mx-1.5 text-slate-400">·</span>
 	<button
-		class="cursor-pointer border-none bg-transparent p-0 text-[0.68rem] text-slate-500 underline underline-offset-2 hover:text-emerald-400"
+		class="cursor-pointer border-none bg-transparent p-0 text-[0.68rem] text-slate-400 underline underline-offset-2 hover:text-emerald-400"
 		type="button"
 		onclick={() => (contactOpen = true)}
 	>

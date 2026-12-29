@@ -125,7 +125,7 @@
 			</li>
 		</ul>
 
-		<p class="text-[11px] text-slate-500">
+		<p class="text-[11px] text-slate-400">
 			Options trading carries substantial risk. Simmer is a research and decision-support tool, not
 			investment advice, and no signal is a guaranteed outcome.
 		</p>

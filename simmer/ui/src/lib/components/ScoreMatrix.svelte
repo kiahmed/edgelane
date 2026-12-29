@@ -65,8 +65,8 @@
 
 <div>
 	<div class="mb-1 flex items-baseline justify-between">
-		<span class="text-[0.65rem] font-bold tracking-wider text-slate-500 uppercase">Score matrix</span>
-		<span class="text-[0.7rem] text-slate-500">of {unscored ? '—' : money(env.score, 1)}</span>
+		<span class="text-[0.65rem] font-bold tracking-wider text-slate-400 uppercase">Score matrix</span>
+		<span class="text-[0.7rem] text-slate-400">of {unscored ? '—' : money(env.score, 1)}</span>
 	</div>
 	<div class="space-y-1">
 		{#each rows as r (r.key)}
@@ -87,7 +87,7 @@
 					></span>
 				</span>
 				<span class="matrix-pts">
-					<span class="font-mono">{fmt(r.pts)}</span><span class="text-slate-600">/{fmt(r.max)}</span>
+					<span class="font-mono">{fmt(r.pts)}</span><span class="text-slate-400">/{fmt(r.max)}</span>
 				</span>
 			</div>
 		{/each}
@@ -159,7 +159,7 @@
 		font-size: 0.58rem;
 		text-transform: uppercase;
 		letter-spacing: 0.06em;
-		color: #64748b;
+		color: #94a3b8;
 	}
 	.matrix-pts {
 		text-align: right;

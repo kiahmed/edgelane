@@ -58,7 +58,7 @@
 </div>
 
 {#if loading && !account}
-	<p class="text-sm text-slate-500">Loading your account…</p>
+	<p class="text-sm text-slate-400">Loading your account…</p>
 {:else if error && !account}
 	<p class="text-sm text-rose-300">{error}</p>
 {:else if account}

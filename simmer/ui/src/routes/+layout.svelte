@@ -40,14 +40,14 @@
 </script>
 
 {#if !auth.ready}
-	<div class="flex min-h-screen items-center justify-center text-slate-500">Loading…</div>
+	<div class="flex min-h-screen items-center justify-center text-slate-400">Loading…</div>
 {:else if auth.productDenied}
 	<!-- Login/refresh 403: no session issued, so ProductGate off the flag. -->
 	<ProductGate />
 {:else if !auth.isFull}
 	<AuthGate />
 {:else if !auth.toolsKnown}
-	<div class="flex min-h-screen items-center justify-center text-slate-500">Checking access…</div>
+	<div class="flex min-h-screen items-center justify-center text-slate-400">Checking access…</div>
 {:else if !auth.hasSimmer}
 	<ProductGate />
 {:else if isSnap}

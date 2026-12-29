@@ -8,7 +8,7 @@
 </script>
 
 {#if settingsStore.loading && !settingsStore.config}
-	<p class="text-sm text-slate-500">Loading settings…</p>
+	<p class="text-sm text-slate-400">Loading settings…</p>
 {:else if settingsStore.error && !settingsStore.config}
 	<p class="text-sm text-rose-300">{settingsStore.error}</p>
 {:else}

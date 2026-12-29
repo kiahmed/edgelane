@@ -230,14 +230,14 @@
 		{/if}
 
 		{#if rows.length === 0}
-			<p class="py-6 text-center text-sm text-slate-500">
+			<p class="py-6 text-center text-sm text-slate-400">
 				No {source === 'watchlist' ? 'news ' : source === 'rq' ? 'overnight ' : ''}paper trades this week{ticker ? ` on ${ticker}` : ''}.
 			</p>
 		{:else}
 			<div class="overflow-x-auto">
 				<table class="w-full text-[0.74rem]">
 					<thead>
-						<tr class="text-left text-[0.65rem] tracking-wider text-slate-500 uppercase">
+						<tr class="text-left text-[0.65rem] tracking-wider text-slate-400 uppercase">
 							<th class="py-1.5 pr-2" aria-sort={ariaSort('opened')}>
 								<button class="sort" type="button" onclick={() => sortBy('opened')}>Day{arrow('opened')}</button>
 							</th>
@@ -274,18 +274,18 @@
 								<td class="pr-2 whitespace-nowrap text-slate-300">
 									{STRUCTURE_LABEL[t.structure] ?? t.structure}
 									<span class="font-mono">{strikes(t)}</span>
-									<span class="text-slate-500">· exp {exp(t.expiration)} · max loss {usd(maxLoss(t))}</span>
+									<span class="text-slate-400">· exp {exp(t.expiration)} · max loss {usd(maxLoss(t))}</span>
 								</td>
 								<td class="pr-2 text-right whitespace-nowrap">
 									<span class="font-mono text-slate-200">{usd(t.entry_credit * 100 * (t.qty || 1))}</span>
-									<span class="block text-[0.65rem] text-slate-500">{etTime(t.entry_at)}</span>
+									<span class="block text-[0.65rem] text-slate-400">{etTime(t.entry_at)}</span>
 								</td>
 								<td class="pr-2 text-right whitespace-nowrap">
 									{#if t.status === 'open'}
 										<span class="text-sky-300">open</span>
 									{:else}
 										<span class="font-mono text-slate-200">{usd(Number(t.exit_debit) * 100 * (t.qty || 1))}</span>
-										<span class="block text-[0.65rem] text-slate-500">{etTime(t.exit_at)}</span>
+										<span class="block text-[0.65rem] text-slate-400">{etTime(t.exit_at)}</span>
 									{/if}
 								</td>
 								<td class="pr-2 text-right font-mono whitespace-nowrap text-slate-400">{fmtHold(holdMin(t))}</td>
@@ -297,13 +297,13 @@
 								</td>
 								<td class="pr-2 whitespace-nowrap text-slate-400" title={biasTip(t)}>
 									{marketChange(t)}
-									{#if marketSource(t)}<span class="block text-[0.65rem] text-slate-500">{marketSource(t)}</span>{/if}
+									{#if marketSource(t)}<span class="block text-[0.65rem] text-slate-400">{marketSource(t)}</span>{/if}
 								</td>
 								<td class="pr-2 text-slate-400">{t.exit_reason ? EXIT_LABEL[t.exit_reason] : '—'}</td>
 								<td class="pr-2 text-right font-mono font-semibold {pnlClass(t.pnl)}">
 									{t.status === 'open' ? '—' : usd(t.pnl, true)}
 									{#if cautiousPnl(t) != null}
-										<span class="block text-[0.65rem] font-normal text-slate-500" title="with worse fills, halfway to the bid / ask">
+										<span class="block text-[0.65rem] font-normal text-slate-400" title="with worse fills, halfway to the bid / ask">
 											cautious {usd(cautiousPnl(t), true)}
 										</span>
 									{/if}
@@ -332,7 +332,7 @@
 		{/if}
 	</div>
 
-	<details class="px-1 text-[0.68rem] leading-relaxed text-slate-500">
+	<details class="px-1 text-[0.68rem] leading-relaxed text-slate-400">
 		<summary class="cursor-pointer text-[0.72rem] font-semibold text-slate-400">How this page works</summary>
 	<p class="mt-2">
 		<strong>With market bias:</strong> the engine makes its call on its own. The bias is a second check on
@@ -388,7 +388,7 @@
 	}
 	.stat-sub {
 		font-size: 0.65rem;
-		color: #64748b;
+		color: #94a3b8;
 	}
 	.tag {
 		margin-left: 0.3rem;

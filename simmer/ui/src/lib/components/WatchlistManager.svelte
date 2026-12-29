@@ -70,7 +70,7 @@
 <div class="card p-4">
 	<div class="mb-2 flex items-baseline justify-between">
 		<h2 class="text-[0.7rem] font-bold tracking-wider text-slate-400 uppercase">Watchlist</h2>
-		<span class="text-[0.65rem] text-slate-600">{watchlist.rows.length} tickers</span>
+		<span class="text-[0.65rem] text-slate-400">{watchlist.rows.length} tickers</span>
 	</div>
 
 	<form class="mb-3 flex gap-2" onsubmit={add}>
@@ -90,7 +90,7 @@
 	{#if watchlist.error && !watchlist.rows.length}
 		<p class="text-sm text-rose-300">{watchlist.error}</p>
 	{:else if !watchlist.rows.length}
-		<p class="text-sm text-slate-500">
+		<p class="text-sm text-slate-400">
 			No tickers yet. Add one above — the engine validates the chain before it lands.
 		</p>
 	{/if}

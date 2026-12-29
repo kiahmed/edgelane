@@ -21,7 +21,7 @@
 </script>
 
 <div class="flex items-center gap-3">
-	<span class="w-12 shrink-0 text-[0.65rem] tracking-wider text-slate-500 uppercase">{label}</span>
+	<span class="w-12 shrink-0 text-[0.65rem] tracking-wider text-slate-400 uppercase">{label}</span>
 	<div class="scorebar-track flex-1" title="Composite 0–100 · ready ≥ {ready}, watch ≥ {watch}">
 		<div class="scorebar-fill {scoreBarClass(score, ready, watch)}" style="width: {width}%"></div>
 	</div>

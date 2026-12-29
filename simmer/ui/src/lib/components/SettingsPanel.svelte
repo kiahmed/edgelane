@@ -55,7 +55,7 @@
 	<!-- Risk preset — the only engine-adjacent control, and it only sets the alert bar -->
 	<div class="card p-4">
 		<h2 class="mb-1 text-[0.7rem] font-bold tracking-wider text-slate-400 uppercase">Risk preset</h2>
-		<p class="mb-3 text-[0.72rem] text-slate-500">
+		<p class="mb-3 text-[0.72rem] text-slate-400">
 			How strict your alert bar is on the engine's shared analysis. It filters results — it does
 			not change what the engine finds or how it validates.
 		</p>
@@ -72,7 +72,7 @@
 				>
 					<div class="mb-1 font-bold text-slate-100">{presetLabel[preset]}</div>
 					<div class="text-[0.72rem] leading-snug text-slate-400">{presetBlurb[preset]}</div>
-					<div class="mt-2 font-mono text-[0.65rem] text-slate-500">
+					<div class="mt-2 font-mono text-[0.65rem] text-slate-400">
 						score ≥ {PRESETS[preset].min_score} · IV% ≥ {PRESETS[preset].min_iv_percentile}
 					</div>
 				</button>
@@ -85,7 +85,7 @@
 		<h2 class="mb-1 text-[0.7rem] font-bold tracking-wider text-slate-400 uppercase">
 			Overnight movers
 		</h2>
-		<p class="mb-3 text-[0.72rem] text-slate-500">
+		<p class="mb-3 text-[0.72rem] text-slate-400">
 			<span class="relative inline-block">
 				<button
 					type="button"
@@ -152,7 +152,7 @@
 		</label>
 	</div>
 
-	<p class="px-1 text-[0.68rem] leading-relaxed text-slate-500">
+	<p class="px-1 text-[0.68rem] leading-relaxed text-slate-400">
 		Engine behavior — DTE window, strike delta, structures, regime, and the safety gates — is set
 		globally by the operator. It's the same validated engine for everyone; your settings only
 		filter what you're alerted on.

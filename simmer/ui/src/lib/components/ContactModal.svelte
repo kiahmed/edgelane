@@ -121,7 +121,7 @@
 		></textarea>
 
 		<label for="contact-file" class="mt-3 block">
-			Attachment <span class="text-slate-500 normal-case">(optional, max 5 MB)</span>
+			Attachment <span class="text-slate-400 normal-case">(optional, max 5 MB)</span>
 		</label>
 		<input
 			id="contact-file"

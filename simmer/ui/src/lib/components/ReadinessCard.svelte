@@ -165,7 +165,7 @@
 			<span class="premarket-badge" title="US pre-market — updates at the open">pre-market</span>
 		{/if}
 		{#if env.computed_at}
-			<span class="text-[0.65rem] text-slate-500" title="when the engine last evaluated this">{etTime(env.computed_at)}</span>
+			<span class="text-[0.65rem] text-slate-400" title="when the engine last evaluated this">{etTime(env.computed_at)}</span>
 		{/if}
 		<span class="pill {decisionBadgeClass(env.decision)}">{DECISION_LABEL[env.decision] ?? env.decision}</span>
 		<span class="text-xs text-slate-400">
@@ -191,7 +191,7 @@
 		<!-- Right group: timestamp (expanded only) + collapse toggle -->
 		<div class="ml-auto flex items-center gap-2">
 			{#if expanded}
-				<span class="text-[0.68rem] text-slate-500" title={env.computed_at ?? ''}>
+				<span class="text-[0.68rem] text-slate-400" title={env.computed_at ?? ''}>
 					underlying {strike(env.spot)} ·
 					{#if env.rehydrated}
 						<span
@@ -285,7 +285,7 @@
 				ready={readyBand}
 				watch={watchBand}
 			/>
-		<div class="mt-1 flex justify-between text-[0.65rem] text-slate-500">
+		<div class="mt-1 flex justify-between text-[0.65rem] text-slate-400">
 			<span>confidence {money((env.confidence ?? 0) * 100, 0)}%</span>
 			{#if env.regime?.state}
 				<span class="uppercase">regime: {String(env.regime.state).replace(/_/g, ' ')}</span>
@@ -308,36 +308,36 @@
 			</div>
 			<div class="grid grid-cols-2 gap-x-4 gap-y-1 text-[0.78rem] sm:grid-cols-3">
 				<div>
-					<span class="text-slate-500">credit</span>
+					<span class="text-slate-400">credit</span>
 					<div class="font-mono">
 						<span class="text-emerald-200" title="Achievable — mid less realistic fill slippage, rounded down to the tick">
 							{money(env.credit_fill)}</span>
-						<span class="text-slate-500"> achievable</span>
+						<span class="text-slate-400"> achievable</span>
 					</div>
 					<div class="font-mono text-slate-400" title="Advertised — the package mid; you will rarely be filled here">
-						{money(env.credit_mid)} <span class="text-slate-600">advertised</span>
+						{money(env.credit_mid)} <span class="text-slate-400">advertised</span>
 					</div>
 				</div>
 				<div>
-					<span class="text-slate-500">max loss</span>
+					<span class="text-slate-400">max loss</span>
 					<div class="font-mono">{money(env.max_loss)}</div>
 				</div>
 				<div>
-					<span class="text-slate-500" title="Probability the spread expires at/above breakeven (market IV)">POP</span>
+					<span class="text-slate-400" title="Probability the spread expires at/above breakeven (market IV)">POP</span>
 					<div class="font-mono">
 						{prob(env.pop_breakeven)}
 						{#if popForecast != null}
-							<span class="text-slate-500" title="Forecast-vol POP — the gap vs market POP is the edge">
+							<span class="text-slate-400" title="Forecast-vol POP — the gap vs market POP is the edge">
 								/ {prob(popForecast)} fc</span>
 						{/if}
 					</div>
 				</div>
 				<div>
-					<span class="text-slate-500" title="EV per share at forecast vol">EV</span>
+					<span class="text-slate-400" title="EV per share at forecast vol">EV</span>
 					<div class="font-mono">{money(env.expected_value, 3)}</div>
 				</div>
 				<div>
-					<span class="text-slate-500" title="EV / max loss — edge per unit of risk">alpha</span>
+					<span class="text-slate-400" title="EV / max loss — edge per unit of risk">alpha</span>
 					<div class="font-mono">{env.alpha == null ? '—' : (100 * env.alpha).toFixed(2) + '%'}</div>
 				</div>
 			</div>
@@ -372,15 +372,15 @@
 			{/if}
 			<div class="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-[0.75rem] sm:grid-cols-3">
 				<div>
-					<span class="text-slate-500">credit</span>
+					<span class="text-slate-400">credit</span>
 					<div class="font-mono text-slate-300">{money(env.credit_fill)}</div>
 				</div>
 				<div>
-					<span class="text-slate-500">max loss</span>
+					<span class="text-slate-400">max loss</span>
 					<div class="font-mono text-slate-300">{money(env.max_loss)}</div>
 				</div>
 				<div>
-					<span class="text-slate-500">chance of profit</span>
+					<span class="text-slate-400">chance of profit</span>
 					<div class="font-mono text-slate-300">{prob(env.pop_breakeven)}</div>
 				</div>
 			</div>
@@ -509,7 +509,7 @@
 	.summary-chip--veto {
 		background: rgba(226, 232, 240, 0.92); /* slate-200 — a light box */
 		border-color: rgba(100, 116, 139, 0.5);
-		color: #334155; /* slate-700 */
+		color: #334155; /* slate-700: dark text on this LIGHT box (not dim text on dark) */
 	}
 
 	/* Collapse / expand chip (top-right). */

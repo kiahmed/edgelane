@@ -161,7 +161,7 @@
 				{/each}
 			</ul>
 
-			<p class="text-[11px] text-slate-500">
+			<p class="text-[11px] text-slate-400">
 				Research tool, not investment advice. The engine's record is self-graded on simulated
 				outcomes, not real fills.
 			</p>

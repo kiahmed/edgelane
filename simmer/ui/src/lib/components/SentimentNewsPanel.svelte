@@ -66,11 +66,11 @@
 	</div>
 
 	{#if loading && !news}
-		<p class="text-sm text-slate-500">Loading news…</p>
+		<p class="text-sm text-slate-400">Loading news…</p>
 	{:else if error}
 		<p class="text-sm text-rose-300">{error}</p>
 	{:else if news && !news.items.length}
-		<p class="text-sm text-slate-500">{emptyLine(news) ?? 'Nothing material heard yet today.'}</p>
+		<p class="text-sm text-slate-400">{emptyLine(news) ?? 'Nothing material heard yet today.'}</p>
 	{:else if news}
 		<div class="space-y-1.5">
 			{#each news.items as it, i (`${it.heard_at}-${i}`)}
@@ -85,9 +85,9 @@
 							rel="noopener noreferrer">{it.source} →</a
 						>
 					{:else}
-						<span class="shrink-0 text-[0.65rem] text-slate-500">{it.source}</span>
+						<span class="shrink-0 text-[0.65rem] text-slate-400">{it.source}</span>
 					{/if}
-					<span class="shrink-0 text-[0.65rem] text-slate-600">{hhmmET(it.heard_at)}</span>
+					<span class="shrink-0 text-[0.65rem] text-slate-400">{hhmmET(it.heard_at)}</span>
 				</div>
 			{/each}
 		</div>

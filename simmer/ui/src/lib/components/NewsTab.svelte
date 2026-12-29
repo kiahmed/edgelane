@@ -172,9 +172,9 @@
 			<button type="button" class="underline hover:text-[#e5e7eb]" onclick={() => load(symbol)}>Retry</button>
 		</p>
 	{:else if !data}
-		<p class="text-[#64748b]">{loading ? 'Loading news…' : ''}</p>
+		<p class="text-[#94a3b8]">{loading ? 'Loading news…' : ''}</p>
 	{:else if blank}
-		<p class="text-[#64748b]">{empty}</p>
+		<p class="text-[#94a3b8]">{empty}</p>
 	{:else}
 		<!-- status pills -->
 		<div class="flex flex-wrap gap-2">
@@ -217,7 +217,7 @@
 		</div>
 
 		{#if empty}
-			<p class="text-[#64748b]">{empty}</p>
+			<p class="text-[#94a3b8]">{empty}</p>
 		{/if}
 
 		{#if data.latest}
@@ -258,7 +258,7 @@
 							{#if it.path?.length}<NewsPath path={it.path} compact />{/if}
 							<span class="order-last min-w-0 basis-full text-[13px] break-words sm:order-none sm:flex-1 sm:basis-auto">
 								<span class={dirClass(it.direction)}>{dirArrow(it.direction)}</span>
-								{it.gist ?? 'News item'}{#if !(it.gist ?? '').startsWith(it.source)}<span class="text-[#64748b]"
+								{it.gist ?? 'News item'}{#if !(it.gist ?? '').startsWith(it.source)}<span class="text-[#94a3b8]"
 										>{` · ${it.source}`}</span
 									>{/if}
 							</span>

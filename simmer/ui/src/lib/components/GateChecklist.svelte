@@ -30,7 +30,7 @@
 
 <div>
 	<div class="mb-1 flex items-baseline justify-between">
-		<span class="text-[0.65rem] font-bold tracking-wider text-slate-500 uppercase">Gates</span>
+		<span class="text-[0.65rem] font-bold tracking-wider text-slate-400 uppercase">Gates</span>
 		{#if failed > 0}
 			<span class="text-[0.7rem] text-rose-300">{failed} of {checks.length} vetoed</span>
 		{:else}
@@ -43,7 +43,7 @@
 				<span class="w-4 shrink-0 text-center font-mono {cls(c.state)}">{icon(c.state)}</span>
 				<span class="shrink-0 {cls(c.state)}">{c.label}</span>
 				{#if c.locked}
-					<span class="text-[0.6rem] text-slate-600" title="Safety gate — never user-adjustable">🔒</span>
+					<span class="text-[0.6rem] text-slate-400" title="Safety gate — never user-adjustable">🔒</span>
 				{/if}
 				{#if c.reasons.length}
 					<!-- Reasons arrive as structure:gate:detail, one per permutation — six

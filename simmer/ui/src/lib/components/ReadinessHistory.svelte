@@ -221,7 +221,7 @@
 <div class="hist">
 	<div class="mb-1 flex items-baseline justify-between">
 		<span class="hist-h">READINESS HISTORY</span>
-		<span class="text-[0.62rem] text-slate-500">last {days}d</span>
+		<span class="text-[0.62rem] text-slate-400">last {days}d</span>
 	</div>
 
 	{#if loading}
@@ -289,10 +289,10 @@
 		{#if signalsResolved.length}
 			<div class="hist-rate">
 				<strong class="text-slate-200">{signalsHeld} of {signalsResolved.length}</strong>
-				ready calls stayed safe to expiry <span class="text-slate-500">({hitPct}%)</span>
+				ready calls stayed safe to expiry <span class="text-slate-400">({hitPct}%)</span>
 			</div>
 		{:else}
-			<div class="hist-rate text-slate-500">
+			<div class="hist-rate text-slate-400">
 				No ready calls have reached expiry yet — nothing graded so far.
 			</div>
 		{/if}
@@ -321,7 +321,7 @@
 	.hist-empty {
 		font-size: 0.7rem;
 		line-height: 1.5;
-		color: #64748b;
+		color: #94a3b8;
 		padding: 0.75rem 0;
 	}
 	.hist-plot {
@@ -351,7 +351,7 @@
 		white-space: nowrap;
 		font-size: 0.55rem;
 		letter-spacing: 0.06em;
-		color: #64748b;
+		color: #94a3b8;
 	}
 	/* The hit target is the whole slot — bigger than the mark, per interaction spec. */
 	.hist-slot {
@@ -403,7 +403,7 @@
 		min-height: 1rem;
 	}
 	.hist-tip-idle {
-		color: #475569;
+		color: #94a3b8;
 	}
 	.hist-legend {
 		margin-top: 0.3rem;

@@ -44,7 +44,7 @@
 	{:else if error}
 		<p class="text-sm text-rose-300">{error}</p>
 	{:else if resp}
-		<p class="mb-2 text-[0.72rem] text-slate-500">
+		<p class="mb-2 text-[0.72rem] text-slate-400">
 			Engine DTE window: {resp.dte_window[0]}–{resp.dte_window[1]} days. Pinning outside it will
 			veto on the DTE gate.
 		</p>

@@ -64,8 +64,8 @@
 		<span class="font-bold text-slate-200">{symbol}</span>
 		<span class="badge-thin">RQ</span>
 		{#if preMarket}<span class="badge-premarket" title="US pre-market — updates at the open">pre-market</span>{/if}
-		{#if shownExp}<span class="text-xs text-slate-500">{shownExp}</span>{/if}
-		<span class="ml-auto text-[0.68rem] text-slate-500">overnight mover · re-checked through the day</span>
+		{#if shownExp}<span class="text-xs text-slate-400">{shownExp}</span>{/if}
+		<span class="ml-auto text-[0.68rem] text-slate-400">overnight mover · re-checked through the day</span>
 	</div>
 
 	<div class="ovn-tabs mb-3">
@@ -86,13 +86,13 @@
 				</span>
 				overnight{data.crowd ? ` · ${data.crowd.replace(/_/g, ' ')}` : ''}.
 			{/if}
-			<span class="text-slate-500">Evaluates at the open once quotes go live.</span>
+			<span class="text-slate-400">Evaluates at the open once quotes go live.</span>
 		</div>
-		{#if data.thesis}<div class="mt-1 text-xs text-slate-500">{data.thesis}</div>{/if}
+		{#if data.thesis}<div class="mt-1 text-xs text-slate-400">{data.thesis}</div>{/if}
 	{:else if data?.active}
 		<OvernightPanel {data} />
 	{:else}
-		<div class="text-sm text-slate-500">
+		<div class="text-sm text-slate-400">
 			Overnight baseline captured — waiting for the open to evaluate.
 		</div>
 	{/if}

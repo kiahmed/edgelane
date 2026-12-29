@@ -189,7 +189,7 @@
 <div class="space-y-4">
 	<div class="card p-4">
 		<h2 class="mb-1 text-[0.7rem] font-bold tracking-wider text-slate-400 uppercase">Paper account</h2>
-		<p class="mb-3 text-[0.72rem] text-slate-500">
+		<p class="mb-3 text-[0.72rem] text-slate-400">
 			Trades every overnight-mover signal, and confirmed news moves on your watchlist, with $10,000 of play money. It keeps running next to a live
 			account. Live trades copy the paper account's trades, so turning paper off also stops new live
 			entries.
@@ -238,7 +238,7 @@
 				</label>
 			</div>
 		{/key}
-		<p class="mt-1.5 text-[0.68rem] text-slate-500">
+		<p class="mt-1.5 text-[0.68rem] text-slate-400">
 			News trades buy one call or put when breaking news on a watchlist ticker is confirmed, and sell at
 			these % of the premium paid (blank = {NEWS_EXITS.sl.default}% / {NEWS_EXITS.tp.default}%), or at
 			3:55 PM ET at the latest. Overnight-mover trades are not affected.
@@ -247,7 +247,7 @@
 
 	<div class="card p-4">
 		<h2 class="mb-1 text-[0.7rem] font-bold tracking-wider text-slate-400 uppercase">Live account</h2>
-		<p class="mb-3 text-[0.72rem] text-slate-500">
+		<p class="mb-3 text-[0.72rem] text-slate-400">
 			Pick one account, or none. After its connection test turns green, your paper account's trades are
 			also placed there for real — 1 contract, following your settings (with your market bias when it's
 			on) — and closed when the paper trade closes, by 3:55 PM at the latest.
@@ -256,7 +256,7 @@
 		{#if liveError && !live}
 			<p class="text-sm text-rose-300">{liveError}</p>
 		{:else if !live}
-			<p class="text-sm text-slate-500">Loading brokers…</p>
+			<p class="text-sm text-slate-400">Loading brokers…</p>
 		{:else}
 			{#if !live.live_orders_on}
 				<p class="mb-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2 text-[0.72rem] text-amber-200">
@@ -279,7 +279,7 @@
 					<p
 						class="w-full text-[0.7rem] {trading(live, account.paper_enabled)
 							? 'text-emerald-300'
-							: 'text-slate-500'}"
+							: 'text-slate-400'}"
 					>
 						{trading(live, account.paper_enabled)
 							? live.rq_only
@@ -302,14 +302,14 @@
 				</label>
 				{#each grouped(live.options) as [group, list] (group)}
 					<div>
-						<div class="mb-1 text-[0.62rem] font-bold tracking-wider text-slate-500 uppercase">
+						<div class="mb-1 text-[0.62rem] font-bold tracking-wider text-slate-400 uppercase">
 							{GROUP_LABEL[group]}
 						</div>
 						{#each list as o (o.key)}
 							<label
 								class="flex items-center gap-2 py-1 text-[0.8rem] {o.can_trade
 									? 'cursor-pointer text-slate-200'
-									: 'text-slate-500'}"
+									: 'text-slate-400'}"
 							>
 								<input
 									type="radio"
@@ -319,7 +319,7 @@
 									onchange={() => pick(o.key)}
 								/>
 								<span class="font-semibold">{o.label}</span>
-								<span class="text-[0.7rem] text-slate-500">{o.detail}</span>
+								<span class="text-[0.7rem] text-slate-400">{o.detail}</span>
 								{#if o.reconnect}
 									<button
 										type="button"
@@ -347,7 +347,7 @@
 				/>
 				<span>
 					<span class="font-semibold text-slate-200">RQ tickers only</span>
-					<span class="block text-[0.7rem] text-slate-500">
+					<span class="block text-[0.7rem] text-slate-400">
 						On: live copies only the overnight-mover (RQ) credit spreads. Off: live also copies the watchlist
 						trades, credit or debit (long calls/puts, debit spreads). Paper takes them all
 						either way.
@@ -365,7 +365,7 @@
 				{/if}
 			</div>
 			{#if live.snaptrade.configured}
-				<p class="mt-2 text-[0.68rem] text-slate-500">
+				<p class="mt-2 text-[0.68rem] text-slate-400">
 					"Connect another broker" opens SnapTrade's secure sign-in (E*TRADE, Schwab, Webull and more). Your
 					broker password never reaches Simmer.
 				</p>
@@ -377,7 +377,7 @@
 		<div class="card overflow-x-auto p-4">
 			<h2 class="mb-2 text-[0.7rem] font-bold tracking-wider text-slate-400 uppercase">Live orders</h2>
 			<table class="w-full text-left text-[0.74rem]">
-				<thead class="text-slate-500">
+				<thead class="text-slate-400">
 					<tr>
 						<th class="py-1 pr-3">Day</th>
 						<th class="pr-3">Spread</th>

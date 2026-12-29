@@ -92,7 +92,7 @@
 
 <div class="card p-4">
 	<h2 class="mb-1 text-[0.7rem] font-bold tracking-wider text-slate-400 uppercase">Market bias today</h2>
-	<p class="mb-3 text-[0.72rem] text-slate-500">
+	<p class="mb-3 text-[0.72rem] text-slate-400">
 		From 10:00 AM ET, no new overnight-mover trade is opened against the market's direction; it goes
 		in later if the direction turns neutral or its way. A change here is for today only: every day
 		starts on, on Auto. Your paper account shows P&amp;L with and without it.
@@ -157,7 +157,7 @@
 					</select>
 				{/if}
 			</div>
-			<p class="mt-2 text-[0.68rem] leading-relaxed text-slate-500">
+			<p class="mt-2 text-[0.68rem] leading-relaxed text-slate-400">
 				{#if st.mode === 'auto'}
 					{SOURCE_LABEL[st.source]}: {readingText(st.source)}. A new reading counts once it has held 15
 					minutes.

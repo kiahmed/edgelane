@@ -150,11 +150,9 @@
 		margin-right: 0.45rem;
 		font-size: 0.72rem;
 		font-weight: 600;
-		opacity: 0.7;
 	}
 	.call-conf {
 		font-size: 0.72rem;
-		opacity: 0.8;
 	}
 	.grade {
 		margin-right: 0.4rem;
@@ -289,6 +287,6 @@
 	.asof {
 		margin-top: 0.5rem;
 		font-size: 0.65rem;
-		color: #64748b;
+		color: #94a3b8;
 	}
 </style>

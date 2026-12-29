@@ -217,7 +217,7 @@ describe("a ticker's story mark", () => {
 		expect(storyMark([{ gist: 'Guidance raised', direction: 'up' }])).toMatchObject({ glyph: '▲', lines: 1 });
 		expect(storyMark([{ gist: 'CEO interview', direction: 'none' }])?.help).toBe('■ story today: 1 line, latest no direction');
 	});
-	it('a spent line does not set the direction while a live one exists, and all-spent is faded', async () => {
+	it('a spent line does not set the direction while a live one exists, and all-spent is a hollow mark', async () => {
 		const { storyMark } = await import('./listen');
 		const mixed = storyMark([
 			{ gist: 'Guidance raised', direction: 'up', live: true },
@@ -225,7 +225,7 @@ describe("a ticker's story mark", () => {
 		]);
 		expect(mixed).toMatchObject({ glyph: '▲', spent: false, lines: 2 });
 		const spent = storyMark([{ gist: 'Old rumour', direction: 'down', live: false }]);
-		expect(spent).toMatchObject({ glyph: '▼', spent: true });
-		expect(spent?.help).toBe('▼ story today: 1 line, latest down (all spent)');
+		expect(spent).toMatchObject({ glyph: '▽', spent: true });
+		expect(spent?.help).toBe('▽ story today: 1 line, latest down (all spent)');
 	});
 });
