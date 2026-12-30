@@ -327,6 +327,9 @@ class TraderDeps:
     # trader's are "trade" (never held back); the test ledger's are "confirm" — held
     # at once during a Tradier back-off, so a test never spends calls real exits need.
     read_priority: str = "trade"
+    # What this book's trades are called in a refusal ("limit reached: 3 news trades
+    # open") — the confirmed-move book's are not news trades.
+    noun: str = "news trades"
 
 
 class ListenTrader:
@@ -435,8 +438,8 @@ class ListenTrader:
         if out:
             return out, None
         if all(per_ticker.get(u, 0) >= cap_t for u in who):
-            return {}, f"limit reached: {cap_t} news trades on {sym} today"
-        return {}, f"limit reached: {cap_o} news trades open"
+            return {}, f"limit reached: {cap_t} {self.d.noun} on {sym} today"
+        return {}, f"limit reached: {cap_o} {self.d.noun} open"
 
     def _flatten_at(self, now: datetime, open_trades: Sequence[Any]) -> datetime:
         """When open positions are closed for the day: 5 min before the close — the

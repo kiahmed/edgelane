@@ -1257,8 +1257,9 @@ class ListenService:
 
     def _promotion_health(self) -> Optional[dict]:
         """Where the "confirmed move" test rule stands against its bar (§18.35 a): its
-        blocks, the last verdicts, and any reason it could not act on a verdict. A
-        record only — nothing books or alerts from it."""
+        blocks, the last verdicts, and any reason it could not act on a verdict. Its
+        ``effective`` value is what ``move_live`` answers with (§18.35 c): the
+        ``move_signal`` step books a paper trade only while it says live."""
         p = self.parts.promotion
         if p is None:
             return None
@@ -2711,7 +2712,7 @@ def build_move_trader(client: Any, get_settings: Callable[[], ListenSettings], o
         settings=get_settings, paper=paper, options=options, client=client,
         users_for=watchlist_users(sm), accounts=paper_flags_reader(sm),
         is_regular=hours.is_regular, session_close=hours.session_close, excluded=excluded,
-        day_known=hours.day_known,
+        day_known=hours.day_known, noun="confirmed-move trades",
         day_trades=lambda day: paper.store.paper_trades_of_day(MOVE_ACCOUNT_KEY, day)))
 
 

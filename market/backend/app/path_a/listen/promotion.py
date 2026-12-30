@@ -393,6 +393,20 @@ def mail_of(row: Mapping) -> tuple[str, str]:
     ]
     if row.get("reason"):
         lines.append(f"Why: {row.get('reason')}")
+    try:
+        one_left = ev == "passed" and int(row.get("required")) - int(row.get("streak")) == 1
+    except (TypeError, ValueError):
+        one_left = False
+    if one_left:
+        # the rule has no switch of its own: what must be done before it can first
+        # book is said here, where it cannot be forgotten (review of part c)
+        lines += [
+            "",
+            "TO DO BEFORE THE NEXT BLOCK CAN PASS — one more passing block and paper "
+            "trades are booked for every watching user: (1) every backend container, "
+            "the Matrix one included, must run a current image; (2) the engine image "
+            "tags older than 2026-12-29 must be removed. See docs/open_items.md.",
+        ]
     lines += [
         "",
         f"Now: {'passed its bar' if row.get('state') == 'live' else 'test-only'}; "

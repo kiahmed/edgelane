@@ -162,8 +162,11 @@ async def test_one_signal_per_move_claimed_before_the_booking_is_awaited():
 
     slow = Slow(dict(BOOKED))
     a, _ = make(FakeLLM(why=None), mv=slow, test=Calls())
-    a2, _ = make(FakeLLM(why=None), live=False, mv=slow, test=Calls())
+    # (its own plain booking, never the gated one: a broken live check must fail here,
+    # not wait on the gate for ever)
+    a2, _ = make(FakeLLM(why=None), live=False, mv=Calls(dict(BOOKED)), test=Calls())
     base = await run(a2, move(HEARD))                      # an item with no move_signal step
+    assert base.step("move_signal") is None
     f1, f2 = (replace(base, id=f"{base.id[:-1]}{i}", steps=list(base.steps)) for i in (1, 2))
     # the two halves of the rule on one move: a test trade's item and a weak-reason one
     both = asyncio.gather(a._move_signal(f1, "up", "g"), a._move_signal(f2, "up", "g"))
@@ -171,7 +174,7 @@ async def test_one_signal_per_move_claimed_before_the_booking_is_awaited():
         await asyncio.sleep(0)
     assert len(a._move_fires) == 1                         # claimed while it is awaited
     gate.set()
-    await both
+    await asyncio.wait_for(both, 5)          # (a guard that lets both in must fail, not hang)
     assert len(slow.calls) == 1
     booked = [x for x in (f1, f2) if x.step("move_signal").ok is True]
     other = [x for x in (f1, f2) if x.step("move_signal").ok is None]
@@ -317,7 +320,9 @@ async def test_its_limits_are_its_own_and_per_user():
     tr, book = move_trader(sb, clock)
     # three open at once per user (one position a ticker), then the limit — its own count
     got = [await tr.book(sym, "up", tier=MOVE_TIER) for sym in ("AAA", "BBB", "CCC", "DDD")]
-    assert [g["booked"] for g in got] == [3, 3, 3, 0] and "limit reached: 3" in got[3]["reason"]
+    assert [g["booked"] for g in got] == [3, 3, 3, 0]
+    assert got[3]["reason"] == "limit reached: 3 confirmed-move trades open"   # not "news trades"
+    assert P.paper_reason_words(got[3]["reason"]) == "the trade limit was reached"
     assert {t.account_key for t in tr.d.paper.open_trades()} == {"listen_move"}
     assert sb.saved and all(r["account_key"] == "listen_move" for r in sb.saved)
     # the limits are counted on its own partition of the ledger, never the news trades'

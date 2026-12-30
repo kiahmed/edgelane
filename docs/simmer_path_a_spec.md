@@ -7244,7 +7244,14 @@ beyond one contract; whether the other three labels get bars of their own.
   same move — on a line of their own; the items they sit on are counted as the
   `unconfirmed` items they are.
 - *The verdict email* now says what a passed rule does (and how to stop it by hand:
-  `promotion.hold`).
+  `promotion.hold`). The email of a passed block that leaves **one** more block to
+  pass also names what must be done before that block can pass — every backend
+  container on a current image, the older engine image tags removed — because the
+  rule has no switch of its own and that to-do would otherwise rest on memory
+  (review of part c).
+- *A refusal of this book says "confirmed-move trades"*, not "news trades"
+  ("limit reached: 3 confirmed-move trades open") — `TraderDeps.noun`; the other
+  books' wording is unchanged.
 - *No switch of its own.* Deploying this part books nothing: the rule is test-only
   until two blocks pass (at least 60 moves from at least 20 trading days). Before
   that day the rollback rule of part (b) must be met — every container that can run

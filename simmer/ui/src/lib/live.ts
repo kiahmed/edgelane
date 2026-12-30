@@ -1,6 +1,7 @@
 // Live trading (app/simmer_live.py, spec §10): one live account per user, tested
-// before it trades; it copies the paper account's RQ credit spreads, or (RQ tickers only off)
-// every trade the paper account takes, credit or debit (spec §10.6).
+// before it trades; it copies the paper account's RQ credit spreads and, with "RQ tickers
+// only" off, its watchlist news trades too, credit or debit (spec §10.6). Nothing else:
+// a confirmed-move trade (origin "move") is paper only and is never copied.
 
 export interface LiveOption {
 	key: string; // bc:<broker config id> | st:<SnapTrade account id> (house: older picks only)
@@ -50,7 +51,7 @@ export interface LiveState {
 	options: LiveOption[];
 	selected: LiveSelected | null;
 	orders: LiveOrder[];
-	/** "RQ tickers only": live copies only RQ trades (default on), or every trade of any origin */
+	/** "RQ tickers only": live copies only RQ trades (default on); off: the watchlist news trades too — never a confirmed-move trade */
 	rq_only: boolean;
 }
 

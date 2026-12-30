@@ -254,7 +254,11 @@ async def test_a_run_records_each_verdict_once_and_mails_it_once():
     assert [r["event"] for r in e.db.rows] == ["passed", "promoted"]
     assert [s for s, _ in e.sent] == ["Simmer news: the confirmed-move rule block 1 passed",
                                       "Simmer news: the confirmed-move rule has passed its bar"]
+    # one passing block away from booking: the email names what must be done first …
+    assert "TO DO BEFORE THE NEXT BLOCK CAN PASS" in e.sent[0][1]
+    assert "the Matrix one included" in e.sent[0][1] and "older than 2026-12-29" in e.sent[0][1]
     body = e.sent[1][1]
+    assert "TO DO BEFORE" not in body                       # … and only then
     assert "Average result after the spread and fees: +10.0% of the premium paid" in body
     assert "Profitable: 67%" in body and "From 10 trading day(s) and 10 ticker(s)" in body
     assert "it holds more than 30 when moves come fast" in body
