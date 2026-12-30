@@ -1118,6 +1118,11 @@ class PageText:
     error: Optional[str] = None           # why not, in plain words (never the page's)
 
 
+#: A–Z → a–z and nothing else: ``str.lower()`` can change a string's length ("İ"
+#: becomes two characters), and the scan below indexes both strings alike.
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
 def html_to_text(html: str, limit: int = NOTE_TEXT_CHARS) -> str:
     """Plain text of an HTML page: scripts and styles dropped, tags removed, entities
     decoded, white space collapsed, cut to ``limit`` characters.
@@ -1126,12 +1131,32 @@ def html_to_text(html: str, limit: int = NOTE_TEXT_CHARS) -> str:
     it. (Two regexes did this before; on a page of unclosed ``<script `` or bare ``<``
     they took tens of seconds, on the event loop, where no timeout can stop them —
     review, 2026-12-29.) A tag or dropped element that is never closed ends the text:
-    what follows it is not shown text."""
+    what follows it is not shown text. ``<head>`` also ends at ``<body`` — HTML lets a
+    page leave ``</head>`` out."""
     from html import unescape
     s = html or ""
-    low = s.lower()
+    low = s.translate(_ASCII_LOWER)                           # same length as ``s``
     n, i = len(s), 0
     out: list[str] = []
+    memo: dict[str, tuple[int, int]] = {}                    # needle → (searched from, found)
+
+    def named(at: int, name: str) -> bool:
+        """Is ``name`` at ``at`` a whole tag name (``head``, not ``header``)?"""
+        return low.startswith(name, at) and not low[at + len(name):at + len(name) + 1].isalnum()
+
+    def find_tag(open_: str, name: str, start: int) -> int:
+        """First ``<name`` / ``</name`` (a whole name) at or after ``start``; -1 if none.
+        Remembered per needle, so repeated searches stay linear in all."""
+        needle = open_ + name
+        frm, got = memo.get(needle, (-1, -2))
+        if got != -2 and frm <= start and (got == -1 or got >= start):
+            return got
+        at = low.find(needle, start)
+        while at >= 0 and not named(at + len(open_), name):
+            at = low.find(needle, at + 1)
+        memo[needle] = (start, at)
+        return at
+
     while i < n:
         lt = s.find("<", i)
         if lt < 0:
@@ -1146,10 +1171,14 @@ def html_to_text(html: str, limit: int = NOTE_TEXT_CHARS) -> str:
                 break
             i = end + 3
             continue
-        name = next((t for t in _DROP_ELEMENTS if low.startswith(t, lt + 1)
-                     and not low[lt + 1 + len(t):lt + 2 + len(t)].isalnum()), None)
+        name = next((t for t in _DROP_ELEMENTS if named(lt + 1, t)), None)
         if name is not None:                                  # skip to after its end tag
-            close = low.find("</" + name, lt + 1 + len(name))
+            close = find_tag("</", name, lt + 1 + len(name))
+            if name == "head":
+                body = find_tag("<", "body", lt + 5)
+                if body >= 0 and (close < 0 or body < close):
+                    i = body                                  # no </head>: the body starts
+                    continue
             if close < 0:
                 break
             gt = s.find(">", close)

@@ -447,6 +447,48 @@ async def test_removing_a_found_story_keeps_the_record_and_never_buys_another_se
     assert await e.tick(5) is None and len(e.llm.calls) == 2
 
 
+async def test_removing_one_of_two_events_on_the_same_day_hides_only_that_one():
+    """Review 2026-12-29: both were "corporate action, Jan 10"; removing the first hid
+    the second too after the next lookup."""
+    two = ({"events": [
+        {"summary": "Merger vote by shareholders", "date": "2027-01-10", "kind": "corporate action"},
+        {"summary": "Share offering closes", "date": "2027-01-10", "kind": "corporate action"}]}, None)
+    e = Env(LLM(two))
+    assert await e.tick() == "lookup COGT"
+    vote = next(s for s in e.w.view("COGT")["stories"] if s["summary"].startswith("Merger"))
+    assert await e.w.remove(vote["id"]) is True
+
+    async def again(answer):
+        for r in list(e.w.rows.values()) + list(e.db.rows.values()):
+            r["checked_at"] = (e.now - timedelta(days=8)).isoformat()    # a week later
+        e.llm.answers = [answer]
+        assert await e.tick(2) == "lookup COGT"
+        return [s["summary"] for s in e.w.view("COGT")["stories"]]
+
+    assert await again(two) == ["Share offering closes"]
+    # found again in other words: still removed. Found with no word in common: shown —
+    # better one too many than one hidden that was never removed.
+    reworded = ({"events": [
+        {"summary": "Shareholders vote on the merger", "date": "2027-01-10", "kind": "corporate action"},
+        {"summary": "Share offering closes", "date": "2027-01-10", "kind": "corporate action"}]}, None)
+    assert await again(reworded) == ["Share offering closes"]
+    # a search that does not find the removed story keeps its row: next time, still removed
+    only = ({"events": [{"summary": "Share offering closes", "date": "2027-01-10",
+                         "kind": "corporate action"}]}, None)
+    assert await again(only) == ["Share offering closes"]
+    assert sorted(r["status"] for r in e.db.rows.values()) == ["confirmed", "dismissed"]
+    assert await again(two) == ["Share offering closes"]
+    assert sorted(r["status"] for r in e.db.rows.values()) == ["confirmed", "dismissed"]
+    # pure function: one removed row hides at most one event, and none it shares no word with
+    gone = [{"id": "g", "summary": "Merger vote", "found_date": "2027-01-10", "kind": "corporate action"}]
+    ev = [{"summary": "Share offering closes", "found_date": "2027-01-10", "kind": "corporate action"}]
+    assert P.dismissed_again(ev, gone) == {}
+    assert P.dismissed_again(ev + [{"summary": "The merger vote", "found_date": "2027-01-10",
+                                    "kind": "corporate action"}] * 2, gone) == {1: "g"}
+    assert P.dismissed_again([{"summary": "Investor  DAY", "found_date": None, "kind": "other"}],
+                             [{"id": "u", "summary": "investor day", "kind": "other"}]) == {0: "u"}
+
+
 async def test_a_table_that_cannot_be_read_is_a_fault_with_its_reason_not_an_empty_list():
     e = Env(LLM(NOTHING))
     e.db.fail.add("select")

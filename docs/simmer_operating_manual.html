@@ -496,6 +496,15 @@
     being checked; if the headline then makes a signal itself, the trade stays in this ledger's totals and is
     left out when the results are compared. Making any of these the real rule is a separate decision — a trial
     result changes nothing by itself.</p>
+    <p><strong>When the test trades are looked at again.</strong> Test and trial trades are kept for good (they
+    are left out of the 90-day clean-up, with the minute data of their days), so they can be judged later. The
+    weekly replay (<code>tools/path_a_relate.py</code>, section 5) prints how many moves have a closed test trade
+    — "N of 30" — and the results after fees. A full re-analysis is due when 30 moves have closed, or on
+    2027-01-29, whichever comes first (open item in <code>docs/open_items.md</code>). Nothing is promoted to a
+    real signal by itself: turning a rule into a live signal automatically is designed (spec §18.35) but on hold
+    for two owner decisions — whether a promoted signal stays paper-only until real money is separately
+    approved, and a stricter bar than one block of 30 moves, which a rule with no edge passes too often by luck.
+    They do not appear in the Performance tab.</p>
     <p><strong>On the dashboard.</strong> When a trial rule books a trade, the admin — and nobody else — gets a
     <strong>trial</strong> alert in the dashboard's Alerts list: the ticker, the rule, the contract and the entry
     price, with a sound of its own (three soft rising notes). <strong>ack</strong> works as for any alert, and it

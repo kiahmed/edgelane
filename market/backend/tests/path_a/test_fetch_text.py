@@ -32,6 +32,13 @@ def test_html_to_text_drops_scripts_styles_tags_and_cuts():
     # never closed: nothing after it is shown text
     assert html_to_text("before<script>steal()") == "before"
     assert html_to_text("before<!-- open") == "before" and html_to_text("before<p open") == "before"
+    # a page may leave </head> out: the body still reads; </header> is not </head>
+    assert html_to_text("<html><head><title>T</title><body><p>Decision on Dec 30</p>") == "Decision on Dec 30"
+    assert html_to_text("<head><title>T</title></head><header>Top</header><p>x</p>") == "Top x"
+    assert html_to_text("<head><title>T</title><BODY class=a><header>Top</header>x") == "Top x"
+    assert html_to_text("<head><title>T</title>") == ""
+    # a character whose lower case is longer must not shift the scan (the script stays out)
+    assert html_to_text("İ" * 10 + "<SCRIPT>steal()</SCRIPT>after") == "İ" * 10 + " after"
 
 
 def test_html_to_text_is_linear_on_a_hostile_page():
@@ -41,7 +48,10 @@ def test_html_to_text_is_linear_on_a_hostile_page():
     size = R.NOTE_MAX_BYTES
     shapes = ["<script " * (size // 8), "<" * size, "<!--" * (size // 4),
               "<script>" * (size // 8), "<p " * (size // 3), "&" * size,
-              ("<script>x</script>" * (size // 18)), "</script" * (size // 8)]
+              ("<script>x</script>" * (size // 18)), "</script" * (size // 8),
+              "<head></head>" * (size // 13), "<head></header>" * (size // 15),
+              "<head>" * (size // 6), "<head><bodyx>" * (size // 13),
+              "<head></head><body>" * (size // 19)]
     for shape in shapes:
         t0 = time.perf_counter()
         html_to_text(shape)

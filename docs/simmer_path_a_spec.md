@@ -6392,13 +6392,20 @@ ticker panel. Points where the build is more exact than the text below:
   `dismissed` (hidden). Its row is also the record that the lookup ran — deleting it
   made the ticker "never looked up", one paid search per removal — and a later lookup
   that finds the same event (same kind and date; undated: same kind and words) writes
-  it as `dismissed` again.
+  it as `dismissed` again. One removed row hides AT MOST ONE found event: of those
+  with its kind and date, the one whose words are most like it, and none when no word
+  is shared — two different events on one date are two stories (review: removing
+  "Merger vote" hid "Share offering closes" as well). A removed story the search does
+  not find again keeps its row until it expires, so it is still removed next time.
 - *A table that cannot be read is a fault* (review, MEDIUM): health `down` with the
   reason, the panel says "Not working: …" in red and hides the note box; tried again
   every minute. Never shown as "not looked up yet".
 - *The page text is stripped in one linear pass* (review, MEDIUM): the two regexes
   first used took 17–30 s on a 200 KB page of unclosed tags, on the event loop, where
   the 10 s limit cannot stop them. A timed test holds each hostile shape under 1 s.
+  `<head>` also ends at `<body` (a page may leave `</head>` out), an end tag is
+  matched on a whole name (`</header>` is not `</head>`), and letters are lowered
+  A–Z only, so the scan never shifts on a character whose lower case is longer.
 - *Whose turn*: the due ticker that waited longest (never looked up, then the oldest
   lookup) — by name, late tickers starved once 12 early ones had something near.
 - A note whose check failed still counts as due (the clock mark, and the daily lookup).

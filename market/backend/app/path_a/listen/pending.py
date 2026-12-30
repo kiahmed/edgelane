@@ -754,14 +754,19 @@ class PendingWatch:
         srcs = await self._sources(grounding) if events else []
         have = self._sources_of(t)
         # a story the owner removed stays removed when the search finds it again
-        gone = {_event_key(r) for r in self._of(t) if r.get("status") == "dismissed"}
-        new = [row("dismissed" if _event_key(e) in gone else "confirmed",
+        gone = [r for r in self._of(t) if r.get("status") == "dismissed" and is_live(r, now)]
+        again = dismissed_again(events, gone)        # event index → the removed row's id
+        new = [row("dismissed" if n in again else "confirmed",
                    summary=e["summary"], found_date=e["found_date"],
                    found_time=e["found_time"], kind=e["kind"], sources=srcs,
                    proposed=proposed_sources(e["publishers"], have),
                    expires=expiry(_d(e["found_date"]), now, self._hours).isoformat())
-               for e in events] or [row("nothing")]
-        await self._replace(t, {}, [r for r in self._of(t) if r.get("origin") == "lookup"], new)
+               for n, e in enumerate(events)] or [row("nothing")]
+        # a removed story this search did not find again keeps its row: found next
+        # week, it is still removed
+        keep = {str(g["id"]) for g in gone} - set(again.values())
+        await self._replace(t, {}, [r for r in self._of(t) if r.get("origin") == "lookup"
+                                    and str(r.get("id")) not in keep], new)
 
     async def _replace(self, ticker: str, extra: dict, old: Sequence[dict],
                        new: Sequence[dict]) -> None:
@@ -802,6 +807,36 @@ def _event_key(r: Mapping) -> tuple:
     if d:
         return (r.get("kind") or "other", str(d)[:10])
     return (r.get("kind") or "other", " ".join(str(r.get("summary") or "").lower().split()))
+
+
+def _summary_words(r: Mapping) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+", str(r.get("summary") or "").lower())
+            if len(w) >= 3}
+
+
+def dismissed_again(events: Sequence[Mapping], gone: Sequence[Mapping]) -> dict[int, str]:
+    """Which newly found events are stories the owner already removed → {index of the
+    event: id of the removed row}. Each removed row hides AT MOST ONE event: the one of
+    the same kind and date whose words are most like it — and none when no word is
+    shared. Two different events on one date ("Merger vote", "Share offering closes")
+    shared a key, and removing one hid both (review, 2026-12-29): better one story too
+    many than one hidden that was never removed."""
+    out: dict[int, str] = {}
+    for g in gone:
+        key, gw = _event_key(g), _summary_words(g)
+        best, score = None, 0.0
+        for n, e in enumerate(events):
+            if n in out or _event_key(e) != key:
+                continue
+            ew = _summary_words(e)
+            same = len(gw & ew) / max(1, len(gw | ew))
+            if key[1] == " ".join(str(e.get("summary") or "").lower().split()):
+                same = 1.0                           # undated: the key IS the words
+            if same > score:
+                best, score = n, same
+        if best is not None:
+            out[best] = str(g.get("id"))
+    return out
 
 
 def _fail_words(err: Optional[str]) -> str:
