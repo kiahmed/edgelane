@@ -155,7 +155,8 @@ class PendingSettings:
     and the morning lookup. Stage 1 knows and shows — no signal, no read of the live
     path changes."""
     enabled: bool = True
-    # a ticker's own lookup, at least this many days apart
+    # a ticker's own lookup: at the start of every week (it asks about this week only),
+    # and again once this many days have passed since the last (7 = the weekly one only)
     lookup_days: int = 7
     # … and daily while one of its pending stories is dated within this many days
     near_days: int = 5

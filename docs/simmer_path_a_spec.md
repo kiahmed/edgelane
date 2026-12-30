@@ -6563,11 +6563,37 @@ that is expected to matter and has not played out: "FDA decision on X due Dec 30
    ≤ 500 characters, an optional date, an optional URL. Saved at once, shown at once as
    "your note — not checked yet".
 2. *The morning lookup*: for a watched ticker, one web search asking what is scheduled
-   or still pending — earnings date, regulatory decision, vote, court date, lock-up or
-   offering, a deal's closing. Run when a ticker is first listened to, then once every
-   `pending.lookup_days` (default 7), and DAILY for a ticker that has a pending story
-   dated within the next `pending.near_days` (default 5) — so the cost follows the
-   calendar, not the size of the watch list.
+   **this week** — earnings date, regulatory decision, vote, court date, lock-up or
+   offering, a deal's closing. Run when a ticker is first listened to, then once at the
+   start of every week (and again after `pending.lookup_days`, default 7 = the weekly
+   one only), and DAILY for a ticker that has a pending story dated within the next
+   `pending.near_days` (default 5) — so the cost follows the calendar, not the size of
+   the watch list.
+
+   **This week only (owner, 2026-12-30).** The first version asked for "the next 60
+   days" and stored whatever came back: on 2026-12-30 the table held 29 lookup stories,
+   2 dated in the week, 16 after it (mid-January, February) and 11 with no date. Owner:
+   "That list is annoyingly long … I see all this mid-January, late January, February,
+   mid-February … has no value. We don't want to spend money and energy on those. And
+   if the LLM search itself doesn't return that, you can filter out from the result
+   set … Let's always focus on current week, no matter what date or day of the week we
+   are in." So:
+   - *The week* is today to its Sunday in New York (`pending.week_end`); the prompt
+     names both days and says to leave out anything later and anything with no date.
+   - *The filter does not trust the prompt*: of what the search returns, an event is
+     stored only when it has a date and that date is no later than Sunday. Nothing left
+     → the lookup's record is `nothing` ("nothing scheduled this week").
+   - *A new week is a new lookup*: last week's answer says nothing about this one, so a
+     ticker is due again on the first listening day of a week whatever
+     `pending.lookup_days` says. On a Friday the lookup covers Friday to Sunday; Monday's
+     7:00 AM lookup covers the new week.
+   - *What was already stored* is not deleted (a ticker's lookup rows are also the
+     record that the lookup ran — deleting them would buy 12 searches at once): a
+     stored lookup story dated after the week or undated is out of scope
+     (`pending.in_scope`) — not shown, not counted as near, no clock mark — and is
+     replaced by the next lookup. The panel then says "nothing scheduled this week".
+   - *A note is the owner's own*: it is kept and shown whatever its date, with or
+     without one, by the lifetime rule below.
 
 **The check.** Both end in the same search-and-extract (`llm.grounded_json`, priority
 "low", stage `listen_pending`): for a note, "is this true, when, what exactly is
@@ -6630,7 +6656,8 @@ prompt the note and the summary are fenced as data.
    pending stories above today's lines — "pending: FDA decision due Dec 30 (your note,
    confirmed, 2 sources)" — and the ticker row gains a hollow clock mark when
    something is due today or tomorrow. A lookup that found nothing shows "checked
-   Dec 29: nothing scheduled".
+   Dec 29: nothing scheduled this week"; one that found something, "looked up Dec 29,
+   this week only".
 2. *Sources*: where the check names an account or wire that is not on the ticker's
    source list, it is PROPOSED on the panel ("add") — never added by itself: an X
    account costs per post, and the account check still applies.

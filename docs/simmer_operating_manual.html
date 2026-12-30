@@ -640,10 +640,14 @@
       <li><strong>Your note.</strong> Listeners page → a ticker's panel → <strong>What's pending</strong> → the box
       "What I know". Up to 500 characters, a date if you know it, a link if you have one — neither is needed.
       It is saved and shown at once as "your note — not checked yet".</li>
-      <li><strong>The lookup.</strong> For every watched ticker the engine asks one web search what is scheduled or
-      still pending: an earnings date, a regulatory decision, a vote, a court date, an offering or lock-up, a deal's
-      closing. It runs when a ticker is first listened to, then once every 7 days, and <strong>daily</strong> for a
-      ticker that has something dated within the next 5 days.</li>
+      <li><strong>The lookup — this week only.</strong> For every watched ticker the engine asks one web search
+      what is scheduled <strong>between today and Sunday</strong>: an earnings date, a regulatory decision, a vote,
+      a court date, an offering or lock-up, a deal's closing. Anything dated later, and anything with no date, is
+      neither stored nor listed — whatever the search returns (since 2026-12-30; before, it asked for the next 60
+      days and the list filled with January and February dates). It runs when a ticker is first listened to, then
+      on the first listening day of every week, and <strong>daily</strong> for a ticker that has something dated
+      in the days left. Under the list: "Looked up Dec 30, this week only" or "Checked Dec 30: nothing scheduled
+      this week". Your own notes are not touched by this: a note stays whatever its date.</li>
       <li><strong>The check.</strong> A note is checked by one web search: is it true, when, what exactly is
       expected, and who will publish the outcome. The result is written <em>beside</em> your note — your words are
       never rewritten, and <strong>your date wins</strong>; when the search finds another date it is shown next to

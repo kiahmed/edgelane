@@ -7,9 +7,12 @@ Two ways in, one check, one table (``pa_pending``):
 
 - the NOTE the admin types on the ticker's panel (≤ 500 characters, an optional date,
   an optional URL): saved at once as ``unchecked``, checked inside the listening window;
-- the LOOKUP the engine makes by itself: when a ticker is first listened to, then every
-  ``pending.lookup_days``, and daily while a pending story is dated within
-  ``pending.near_days``.
+- the LOOKUP the engine makes by itself: when a ticker is first listened to, then once
+  at the start of every week (and again after ``pending.lookup_days``), and daily while
+  a pending story is dated within ``pending.near_days``. It asks about THIS WEEK only
+  (today to Sunday — owner, 2026-12-30: "always focus on current week, no matter what
+  date or day of the week we are in"): an event dated later, or with no date, is not
+  stored and not shown. A note is the owner's own and is kept whatever its date.
 
 Both end in ``llm.grounded_json`` (one web-grounded search + a strict extract, priority
 "low", stage ``listen_pending``). That call refuses outside the listening window, when
@@ -174,6 +177,22 @@ def expiry(event: Optional[date], added: datetime, hours: Any = None) -> datetim
     return close.astimezone(timezone.utc)
 
 
+def week_end(today: date) -> date:
+    """The Sunday that ends today's week — as far ahead as the lookup looks."""
+    return today + timedelta(days=6 - today.weekday())
+
+
+def in_scope(row: Mapping, today: date) -> bool:
+    """Is this row something the panel should still count? A story the LOOKUP found only
+    when it is dated no later than this Sunday: a later one, or one with no date, was
+    stored by the 60-day lookup of before 2026-12-30 and stays out of sight until the
+    next lookup replaces it. Everything else — a note, a lookup's own record — always."""
+    if row.get("origin") != "lookup" or row.get("status") != "confirmed":
+        return True
+    d = _d(row.get("found_date"))
+    return d is not None and d <= week_end(today)
+
+
 def event_date(row: Mapping) -> Optional[date]:
     """The date a row lives by: the owner's when there is one — it WINS; a found date
     never replaces it."""
@@ -222,12 +241,14 @@ def note_prompt(ticker: str, company: str, note: str, owner_date: Optional[date]
 
 
 def lookup_prompt(ticker: str, company: str, today: date) -> str:
-    return (f"Today is {today.isoformat()}. For {ticker} ({company}): what is scheduled "
-            "or still pending in the next 60 days that could move the stock — the next "
-            "earnings date, a regulatory decision, a shareholder vote, a court date, a "
-            "lock-up expiry or share offering, the closing of a deal, a product launch "
-            f"with a date. At most {MAX_EVENTS}, the nearest first. If nothing is "
-            f"scheduled, say so. {_RULES}")
+    end = week_end(today)
+    return (f"Today is {today:%A} {today.isoformat()}. For {ticker} ({company}): what is "
+            f"scheduled between today and {end:%A} {end.isoformat()} — this week only — "
+            "that could move the stock: an earnings date, a regulatory decision, a "
+            "shareholder vote, a court date, a lock-up expiry or share offering, the "
+            "closing of a deal, a product launch with a date. Leave out anything dated "
+            f"after {end.isoformat()} and anything that has no date. At most {MAX_EVENTS}, "
+            f"the nearest first. If nothing is scheduled this week, say so. {_RULES}")
 
 
 def _links(grounding: Sequence[tuple[str, str]]) -> str:
@@ -243,9 +264,10 @@ def note_extract_prompt(note: str, grounding: Sequence[tuple[str, str]]) -> str:
 
 
 def lookup_extract_prompt(note: str, grounding: Sequence[tuple[str, str]]) -> str:
-    return (f"Turn this research note into JSON: events, at most {MAX_EVENTS}, each a "
-            "dated or clearly pending event still ahead. An empty list when the research "
-            f"found nothing scheduled. For each event — {_FIELDS}\n\n{prompts.DATA_NOTE}"
+    return (f"Turn this research note into JSON: events, at most {MAX_EVENTS}, each an "
+            "event still ahead that the note gives a date for; leave out an event with "
+            "no date. An empty list when the research found nothing scheduled. For each "
+            f"event — {_FIELDS}\n\n{prompts.DATA_NOTE}"
             f"\n\nNote:\n{prompts.fence(prompts._clip(note, 4000))}\n\nLinks:\n"
             f"{prompts.fence(_links(grounding))}")
 
@@ -428,7 +450,7 @@ class PendingWatch:
         and the last lookup. The note's text is in it — never give this to a customer
         route."""
         now, today = self._clock(), self._today()
-        rows = [r for r in self._of(ticker) if is_live(r, now)]
+        rows = [r for r in self._of(ticker) if is_live(r, now) and in_scope(r, today)]
         stories = [r for r in rows if r.get("status") in OPEN
                    and not (r.get("origin") == "lookup" and r.get("status") == "failed")]
         far = date.max
@@ -450,10 +472,17 @@ class PendingWatch:
                 "proposed": r.get("proposed") or [], "url": r.get("url"),
                 "checked_at": r.get("checked_at"), "created_at": r.get("created_at"),
                 "expires": r.get("expires")})
+        # the last lookup found something if it stored a story for the week (one the
+        # owner removed counts, and so does one whose day has passed and is no longer
+        # listed: it WAS found); a story dated after the week, or undated, does not
+        found = any(r.get("origin") == "lookup" and r.get("status") in ("confirmed", "dismissed")
+                    and in_scope({**r, "status": "confirmed"}, today) for r in self._of(ticker))
         return {"stories": out,
+                # as far ahead as the lookup looks: the Sunday of this week
+                "through": week_end(today).isoformat(),
                 "lookup": None if last is None else {
-                    "status": ("confirmed" if last.get("status") == "dismissed"
-                               else last.get("status")),
+                    "status": (last.get("status") if last.get("status") in ("failed", "nothing")
+                               else "confirmed" if found else "nothing"),
                     "checked_at": last.get("checked_at"),
                     "fail_reason": last.get("fail_reason")},
                 "enabled": bool(self._s().enabled), "loaded": self.loaded,
@@ -468,6 +497,7 @@ class PendingWatch:
         for r in self.rows.values():
             ev = event_date(r)
             if (ev is not None and 0 <= (ev - today).days <= 1 and is_live(r, now)
+                    and in_scope(r, today)
                     and r.get("status") in OPEN):    # a check that failed is still due
                 out.add(str(r.get("ticker")))
         return sorted(out)
@@ -567,12 +597,14 @@ class PendingWatch:
         if not ok_at:
             return True                              # never looked up: first listened to
         last = max(ok_at).astimezone(ET).date()
+        if last < today - timedelta(days=today.weekday()):
+            return True                              # a new week: last week's answer is spent
         if (today - last).days >= int(s.lookup_days):
             return True
         if last >= today:
             return False
         near = any((ev := event_date(r)) is not None and 0 <= (ev - today).days <= int(s.near_days)
-                   and is_live(r, now) and r.get("status") in OPEN
+                   and is_live(r, now) and in_scope(r, today) and r.get("status") in OPEN
                    for r in self._of(ticker))
         return near                                  # something close: look daily
 
@@ -748,9 +780,13 @@ class PendingWatch:
             await self._replace(t, {"status": "eq.failed"}, old_failed,
                                 [row("failed", fail_reason=_fail_words(err))])
             return
+        # this week only: what the search returned beyond Sunday, or with no date, is
+        # dropped here whatever the prompt asked for
+        end = week_end(today)
         events = [e for e in (clean_event(x, today) for x in
                               (data.get("events") if isinstance(data.get("events"), list)
-                               else [])[:MAX_EVENTS]) if e]
+                               else [])[:MAX_EVENTS])
+                  if e and (d := _d(e["found_date"])) is not None and d <= end]
         srcs = await self._sources(grounding) if events else []
         have = self._sources_of(t)
         # a story the owner removed stays removed when the search finds it again

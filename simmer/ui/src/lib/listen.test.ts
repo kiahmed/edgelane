@@ -663,7 +663,8 @@ describe("what is pending for a ticker (the note box and the lookup)", () => {
 	it("the lookup's own line: ran and found nothing, failed, not yet, switched off", () => {
 		const v = { stories: [], enabled: true, loaded: true };
 		expect(pendingLookupLine(null)).toBeNull();
-		expect(pendingLookupLine({ ...v, lookup: { status: 'nothing', checked_at: '2026-12-29T15:01:00+00:00' } })).toEqual({ text: 'Checked Dec 29: nothing scheduled.', tone: 'plain' });
+		expect(pendingLookupLine({ ...v, lookup: { status: 'nothing', checked_at: '2026-12-29T15:01:00+00:00' } })).toEqual({ text: 'Checked Dec 29: nothing scheduled this week.', tone: 'plain' });
+		expect(pendingLookupLine({ ...v, through: '2027-01-03', lookup: { status: 'confirmed', checked_at: '2026-12-29T15:01:00+00:00' } })?.text).toBe('Looked up Dec 29, this week only.');
 		expect(pendingLookupLine({ ...v, lookup: { status: 'failed', checked_at: '2026-12-29T15:01:00+00:00', fail_reason: 'the AI search failed (timeout)' } })).toEqual({
 			text: 'Lookup failed Dec 29: the AI search failed (timeout).',
 			tone: 'bad'

@@ -545,7 +545,7 @@
 					</h3>
 					{#if d?.pending}
 						{@const pv = d.pending}
-						<h4 class="text-xs tracking-wide text-slate-400 uppercase" title="what is expected for this ticker and has not happened yet: your own notes, and what the engine's lookup found scheduled. Shown here only — it changes no signal.">What's pending</h4>
+						<h4 class="text-xs tracking-wide text-slate-400 uppercase" title="what is expected for this ticker and has not happened yet: your own notes, and what the engine's lookup found scheduled for this week (today to Sunday — nothing later is looked up or listed). Shown here only — it changes no signal.">What's pending</h4>
 						{#each pv.stories as s (s.id)}
 							{@const pl = pendingLine(s, pv.checks_from)}
 							<div class="space-y-0.5 text-xs">

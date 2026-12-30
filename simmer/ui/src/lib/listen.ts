@@ -571,6 +571,8 @@ export interface PendingStory {
 export interface PendingView {
 	stories: PendingStory[];
 	lookup: { status: string; checked_at?: string | null; fail_reason?: string | null } | null;
+	/** as far ahead as the lookup looks: the Sunday of this week (YYYY-MM-DD) */
+	through?: string | null;
 	enabled: boolean;
 	loaded: boolean;
 	/** the table could not be read: why (a fault, never "nothing pending") */
@@ -650,8 +652,9 @@ export function pendingLookupLine(v: PendingView | null | undefined): { text: st
 	if (!l) return { text: v.checks_from ? `Not looked up yet — the lookup runs from ${v.checks_from}.` : 'Not looked up yet.', tone: 'plain' };
 	const day = shortDate((l.checked_at ?? '').slice(0, 10));
 	if (l.status === 'failed') return { text: `Lookup failed${day ? ` ${day}` : ''}: ${l.fail_reason || 'the check failed'}.`, tone: 'bad' };
-	if (l.status === 'nothing') return { text: `Checked${day ? ` ${day}` : ''}: nothing scheduled.`, tone: 'plain' };
-	return { text: `Looked up${day ? ` ${day}` : ''}.`, tone: 'plain' };
+	// the lookup asks about this week only (today to Sunday); your own notes stay whatever their date
+	if (l.status === 'nothing') return { text: `Checked${day ? ` ${day}` : ''}: nothing scheduled this week.`, tone: 'plain' };
+	return { text: `Looked up${day ? ` ${day}` : ''}, this week only.`, tone: 'plain' };
 }
 
 /** Is something due today or tomorrow for this ticker? (the hollow clock on its chip) */
