@@ -182,14 +182,6 @@ export function tierLabel(tier: string | null | undefined): string {
 	return TIER_LABEL[tier] ?? tier.replace(/_/g, ' ');
 }
 
-export function dirArrow(d: Dir | undefined): string {
-	return d === 'up' ? '▲' : d === 'down' ? '▼' : '•';
-}
-
-export function dirWord(d: Dir | undefined): string {
-	return d === 'up' ? 'up' : d === 'down' ? 'down' : 'no clear direction';
-}
-
 /** "HH:MM ET" for an ISO time (empty for missing / bad input). */
 export function hhmmET(iso: string | null | undefined): string {
 	if (!iso) return '';
@@ -240,31 +232,64 @@ export function emptyLine(d: NewsToday): string | null {
 	return null;
 }
 
-/** Plain-words label for the readiness day signal. */
-export function signalLabel(sig: DaySignal | null | undefined): string {
-	if (!sig) return 'No news read';
-	switch (sig.state) {
-		case 'none':
-			return 'Quiet — nothing material today';
-		case 'material_up':
-			return sig.confirmed ? 'Bullish news, stock confirmed' : 'Bullish news';
-		case 'material_down':
-			return sig.confirmed ? 'Bearish news, stock confirmed' : 'Bearish news';
-		case 'mixed':
-			return sig.confirmed ? 'Mixed news, a move confirmed' : 'Mixed news';
-		case 'unconfirmed':
-			return 'News, but the stock did not follow';
-		case 'not_listening':
-			return 'Not listening yet today';
-		default:
-			return 'News read unavailable';
-	}
+/**
+ * The one thing a ticker's news says to a user: is there a call, or not (owner,
+ * 2026-12-30: "I asked for a summarized directional verdict … we are not chart gazing").
+ * A direction appears ONLY here and only when the system made a call — a headline the
+ * stock confirmed. A headline that merely reads "down" is not a call and carries no
+ * arrow or colour anywhere on these pages.
+ */
+export interface NewsVerdict {
+	tone: 'up' | 'down' | 'checking' | 'none';
+	title: string;
+	lines: string[];
 }
 
-/** Signed sentiment, e.g. "+0.42" / "−0.52" / "—". */
-export function fmtSentiment(s: number | null | undefined): string {
-	if (s == null || !Number.isFinite(s)) return '—';
-	return (s >= 0 ? '+' : '−') + Math.abs(s).toFixed(2);
+/** An item counts as "being checked" only this long after it was heard: the confirm
+ *  window plus a margin. A row left "checking" by a restart is not a check in progress. */
+export const CHECKING_FOR_MS = 15 * 60_000;
+
+const CALL_WORD = { up: 'bullish (calls)', down: 'bearish (puts)' } as const;
+
+export function newsVerdict(d: NewsToday | null | undefined, now: number = Date.now()): NewsVerdict | null {
+	if (!d) return null;
+	const w = d.watch_result;
+	if (w && (w.direction === 'up' || w.direction === 'down')) {
+		// the time is in the title: a call confirmed at 8:05 AM must not read as a call for now
+		const fired = (d.items ?? []).filter((it) => it.outcome === 'would_trade' && (it.direction === 'up' || it.direction === 'down'));
+		const same = fired.filter((it) => it.direction === w.direction).length;
+		const other = fired.find((it) => it.direction !== w.direction);
+		const how = [tierLabel(w.tier), w.confirm_s != null ? `confirmed in ${fmtSeconds(w.confirm_s)}` : ''].filter(Boolean);
+		const after = d.grading ? moveAfter(d.grading.fav_pct_20, d.grading.adv_pct_20) : '';
+		return {
+			tone: w.direction,
+			title: `${w.at ? `Signal at ${hhmmET(w.at)}` : 'Signal'}: ${CALL_WORD[w.direction]}`,
+			lines: [
+				w.gist ?? '',
+				how.join(' · '),
+				paperLine(w.paper) ?? '',
+				after ? `+20 min: ${after}` : '',
+				same > 1 ? `${same} ${w.direction === 'up' ? 'bullish' : 'bearish'} signals today.` : '',
+				other ? `Earlier today${other.heard_at ? ` (${hhmmET(other.heard_at)})` : ''}: a ${CALL_WORD[other.direction as 'up' | 'down']} signal.` : ''
+			].filter(Boolean)
+		};
+	}
+	// not listened to at all, with nothing heard: the plain line says so (emptyLine)
+	if (!d.has_news && (d.state === 'excluded' || d.state === 'off' || d.state === 'not_watched')) return null;
+	const checking = [d.latest, ...(d.earlier ?? [])].some((it) => {
+		if (it?.summary?.tone !== 'checking' || !it.heard_at) return false;
+		const age = now - Date.parse(it.heard_at);
+		return Number.isFinite(age) && age <= CHECKING_FOR_MS;
+	});
+	if (checking) return { tone: 'checking', title: 'Checking a headline now', lines: ['No signal yet.'] };
+	// a confirmed move (no news behind it) that booked a paper trade is not a news signal,
+	// but "nothing happened" above "Paper · 1 booked" would contradict itself
+	if ((d.pills?.paper_booked_n ?? 0) > 0)
+		return { tone: 'none', title: 'No news signal today', lines: ['A confirmed move booked a paper trade — see below.'] };
+	// true whichever check it stopped at: the stock, the options, the close, an error
+	const why = d.has_news ? 'News was heard, but it was not confirmed.' : 'Nothing that matters was heard.';
+	const closed = d.state === 'closed' ? `Listening is closed${d.opens_at ? ` until ${hhmmET(d.opens_at)}` : ''}.` : '';
+	return { tone: 'none', title: 'No signal today', lines: [[why, closed].filter(Boolean).join(' ')] };
 }
 
 // ------------------------------------------------------------- the path --
@@ -334,16 +359,6 @@ export function sourcesPill(labels: string[] | null | undefined): string | null 
 export function heardPill(p: NewsPills | null | undefined): string | null {
 	if (!p) return null;
 	return `Heard today · ${p.material_n} material / ${p.heard_n}`;
-}
-
-export function sentimentPill(sig: DaySignal | null | undefined): { text: string; tone: 'up' | 'down' | 'flat' } | null {
-	if (!sig || sig.sentiment == null || !Number.isFinite(sig.sentiment) || sig.state === 'not_listening')
-		return null;
-	const s = sig.sentiment;
-	const tone = s > 0.05 ? 'up' : s < -0.05 ? 'down' : 'flat';
-	const arrow = tone === 'up' ? ' ▲' : tone === 'down' ? ' ▼' : '';
-	const num = (s >= 0 ? '+' : '−') + Math.abs(s).toFixed(1);
-	return { text: `Sentiment ${num}${arrow}`, tone };
 }
 
 export function paperPill(p: NewsPills | null | undefined): string | null {

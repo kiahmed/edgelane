@@ -100,7 +100,7 @@
 	<div class="mt-3 text-right">
 		<a
 			class="text-xs text-blue-400 hover:underline"
-			href={resolve(`/news/${symbol}`)}>news &amp; sentiment for {symbol} →</a
+			href={resolve(`/news/${symbol}`)}>news for {symbol} →</a
 		>
 	</div>
 </div>

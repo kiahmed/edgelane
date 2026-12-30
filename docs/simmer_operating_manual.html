@@ -191,7 +191,7 @@
     </li>
     <li><a href="#score">The tradeability score</a></li>
     <li><a href="#catalysts">Catalysts: earnings &amp; macro</a></li>
-    <li><a href="#news-page">Reading the news &amp; sentiment page</a></li>
+    <li><a href="#news-page">Reading the news page</a></li>
     <li><a href="#config">Configuration</a></li>
     <li><a href="#overnight-llm">Overnight analyzer settings</a></li>
     <li><a href="#deploy">Deploy &amp; update</a></li>
@@ -715,8 +715,9 @@
     headlines and post text are not reprinted. Hover any circle or pill for a one-line explanation.</p>
     <table>
       <tr><th>Part</th><th>What it shows</th></tr>
-      <tr><td>Pills</td><td><strong>Listening</strong> (or closed until 07:00 / off) · <strong>Sources</strong> (Benzinga, X accounts, market desk, wires, SEC, volume, options flow — counts only) · <strong>Heard today</strong> material / all · <strong>Sentiment</strong> −1…+1 with ▲/▼ · <strong>Paper</strong> none / N booked.</td></tr>
-      <tr><td>Latest item</td><td>Time · source · how fast we heard it, the gist with ▲/▼, and <strong>Read at …</strong>.</td></tr>
+      <tr><td><strong>Verdict</strong> (first line, since 2026-12-30)</td><td>The one thing to read: <strong>Signal at 10:05 AM ET: bullish (calls)</strong> / <strong>… bearish (puts)</strong> with what confirmed it and the paper trade (the time is in the title: it is the call made then, not a call for now) — or <strong>No signal today</strong> — or <strong>Checking a headline now</strong> (only for a headline heard in the last 15 minutes). This is the only place a direction is shown, and only when the stock confirmed the news. A headline that merely reads "down" is not a call: it has no arrow and no colour.</td></tr>
+      <tr><td>Pills</td><td><strong>Listening</strong> (or closed until 07:00 / off) · <strong>Sources</strong> (Benzinga, X accounts, market desk, wires, SEC, volume, options flow — counts only) · <strong>Heard today</strong> material / all · <strong>Paper</strong> none / N booked. (The Sentiment pill was removed: a coloured number read as a call.)</td></tr>
+      <tr><td>Latest item</td><td>Time · source · how fast we heard it, the gist, and <strong>Read at …</strong>. Everything from here down is the "why" behind the verdict.</td></tr>
       <tr><td>Decision path</td><td>Seven circles: <strong>Heard → Fresh → Relevant → Material → Stock → Options → Trade</strong>, each with its figure (4&nbsp;s · 0.2&nbsp;min · new · 0.6&nbsp;·&nbsp;down · +0.31% · puts +30% · 134P Dec 24).</td></tr>
       <tr><td>Why box</td><td>Where it stopped and why ("Stopped at <strong>Stock</strong>: the move came at 12:03 PM, before the news reached us…"), or how it was confirmed ("Confirmed in 45&nbsp;s — stock and options agree. Paper trade booked…").</td></tr>
       <tr><td>Price around the news</td><td>% move from 10&nbsp;min before to 20&nbsp;min after it was heard. Dashed blue = heard, dotted grey = when the move began, green = confirmed. From the listeners' own price cache (after a restart: the +1…+20&nbsp;min follow-ups).</td></tr>
@@ -1170,17 +1171,14 @@
       bear call). Simmer is not a direction forecaster — see <code>docs/simmer_path_a_spec.md</code> → Earnings analyzer for the phased plan.</p>
     </div>
 
-    <h3 id="news-page">News &amp; Sentiment page — how to read it</h3>
-    <p>Reached from the <em>“news &amp; sentiment for {SYM}”</em> link on any card. A <strong>read-only view</strong> of
+    <h3 id="news-page">News page — how to read it</h3>
+    <p>Reached from the <em>“news for {SYM}”</em> link on any card. A <strong>read-only view</strong> of
     the listeners' day for that ticker — the same read readiness scores with. Opening it makes no model call.</p>
     <table>
       <tr><th>Element</th><th>What it is</th></tr>
-      <tr><td><strong>Signal pill</strong></td>
-        <td>Today's read in words (e.g. bullish, confirmed). Before 07:00 it reads <strong>no data</strong>, not neutral.</td></tr>
-      <tr><td><strong>sentiment</strong> (<code>−1 … +1</code>)</td>
-        <td>Net sentiment of today's <em>material</em> items; confirmed moves weigh most, unconfirmed ones half.</td></tr>
-      <tr><td><strong>Tier pill</strong></td><td>How the stock confirmed it (stock + options · stock only · options led), when it did.</td></tr>
-      <tr><td><strong>Items</strong></td><td>Arrow (direction), our own one-line gist, the source with a link out, and the time heard. Third-party headlines and post text are not shown.</td></tr>
+      <tr><td><strong>Verdict pill</strong></td>
+        <td>The same verdict as the card's News tab: <strong>Signal at 10:05 AM ET: bullish (calls)</strong> / <strong>bearish (puts)</strong>, <strong>No signal today</strong>, or <strong>Checking a headline now</strong>, with one or two lines under the heading (what confirmed it, how, the paper trade). Since 2026-12-30 it replaces the signal, sentiment and tier pills: a direction is shown only when the stock confirmed the news.</td></tr>
+      <tr><td><strong>Items</strong></td><td>Our own one-line gist, the source with a link out, and the time heard — no arrow. Third-party headlines and post text are not shown.</td></tr>
     </table>
     <p class="small muted">Readiness also gets a one-shot velocity <code>alert</code> right after a confirmed news move
     (unpriced risk, which suppresses the sentiment component either way); it does not repeat for the same move.</p>

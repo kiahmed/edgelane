@@ -419,7 +419,7 @@
 	     collapsed too, so it lives inside the chip rather than in the gap below). -->
 	<div class="mt-2 text-right">
 		<a class="card-news-link" href={resolve(`/news/${env.symbol}`)}
-			>news &amp; sentiment for {env.symbol} →</a>
+			>news for {env.symbol} →</a>
 	</div>
 </div>
 

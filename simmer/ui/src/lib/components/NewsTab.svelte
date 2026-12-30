@@ -6,23 +6,18 @@
 	// is visible; the timer is cleared on unmount. Plain text only (no third-party
 	// text: our gist, the source name and a link).
 	import {
-		dirArrow,
-		dirWord,
 		emptyLine,
-		fmtSeconds,
 		getNewsToday,
 		heardMeta,
 		heardPill,
 		hhmmET,
 		LEGEND,
 		listeningPill,
-		moveAfter,
+		newsVerdict,
 		paperLine,
 		paperPill,
-		sentimentPill,
 		sourcesPill,
 		STATE_WORD,
-		tierLabel,
 		type NewsToday,
 		type NodeState,
 		type RichItem,
@@ -101,9 +96,20 @@
 	const earlier = $derived((data?.earlier ?? []).slice(0, 8));
 	const spikes = $derived(spikesLine(data?.volume_spikes));
 	const live = $derived(data ? listeningPill(data) : null);
-	const sent = $derived(sentimentPill(data?.signal));
-	const dirClass = (d: string | null | undefined) =>
-		d === 'up' ? 'text-[#86efac]' : d === 'down' ? 'text-[#fca5a5]' : 'text-[#94a3b8]';
+	// the one verdict: a direction is shown here only, and only when it is a call
+	const verdict = $derived(newsVerdict(data));
+	const VERDICT_BOX: Record<string, string> = {
+		up: 'bg-[#052e1a] border-[#14532d]',
+		down: 'bg-[#3b1111] border-[#7f1d1d]',
+		checking: 'bg-[#0c1a33] border-[#1e3a8a]',
+		none: 'bg-[#0f172a] border-[#1f2937]'
+	};
+	const VERDICT_TITLE: Record<string, string> = {
+		up: 'text-[#86efac]',
+		down: 'text-[#fca5a5]',
+		checking: 'text-[#93c5fd]',
+		none: 'text-[#e5e7eb]'
+	};
 	const DOT: Record<NodeState, string> = {
 		passed: 'bg-[#22c55e]',
 		stopped: 'bg-[#ef4444]',
@@ -138,10 +144,7 @@
 		{/if}
 	</div>
 	{#if big}
-		<p class="flex gap-2 text-[15px] leading-snug font-semibold break-words">
-			<span class="shrink-0 {dirClass(it.direction)}" title={dirWord(it.direction)}>{dirArrow(it.direction)}</span>
-			<span class="min-w-0 text-[#e5e7eb]">{it.gist ?? 'News item'}</span>
-		</p>
+		<p class="text-[15px] leading-snug font-semibold break-words text-[#e5e7eb]">{it.gist ?? 'News item'}</p>
 	{/if}
 	{#if it.path?.length}
 		<NewsPath path={it.path} />
@@ -176,6 +179,15 @@
 	{:else if blank}
 		<p class="text-[#94a3b8]">{empty}</p>
 	{:else}
+		{#if verdict}
+			<div class="rounded-xl border px-4 py-3 {VERDICT_BOX[verdict.tone]}">
+				<p class="text-base font-semibold {VERDICT_TITLE[verdict.tone]}">{verdict.title}</p>
+				{#each verdict.lines as line (line)}
+					<p class="text-[13px] leading-snug text-[#cbd5e1]">{line}</p>
+				{/each}
+			</div>
+		{/if}
+
 		<!-- status pills -->
 		<div class="flex flex-wrap gap-2">
 			{#if live}
@@ -199,16 +211,6 @@
 					>{heardPill(data.pills)}</span
 				>
 			{/if}
-			{#if sent}
-				<span
-					class="{pill} {sent.tone === 'down'
-						? 'bg-[#3b1111] text-[#fca5a5]'
-						: sent.tone === 'up'
-							? 'bg-[#052e1a] text-[#86efac]'
-							: 'bg-[#1e293b] text-[#cbd5e1]'}"
-					title="Today's net news sentiment, −1 to +1">{sent.text}</span
-				>
-			{/if}
 			{#if paperPill(data.pills)}
 				<span class="{pill} bg-[#1e293b] text-[#cbd5e1]" title="Paper trades booked on this ticker today, from news or from a confirmed move"
 					>{paperPill(data.pills)}</span
@@ -216,29 +218,13 @@
 			{/if}
 		</div>
 
-		{#if empty}
+		{#if empty && !verdict}
 			<p class="text-[#94a3b8]">{empty}</p>
 		{/if}
 
 		{#if data.latest}
 			<div class="flex flex-col gap-3 rounded-xl border border-[#1f2937] bg-[#0f172a] px-4 py-3.5">
 				{@render detail(data.latest, true)}
-			</div>
-		{/if}
-
-		{#if data.watch_result && data.watch_result.gist !== data.latest?.gist}
-			{@const w = data.watch_result}
-			<div class="rounded-lg border border-[#1f2937] px-3 py-2 text-xs text-[#cbd5e1]">
-				<span class="font-semibold text-[#e5e7eb]">Confirmed today:</span>
-				<span class={dirClass(w.direction)}>{dirArrow(w.direction)} {dirWord(w.direction)}</span>
-				{#if w.tier}· {tierLabel(w.tier)}{/if}
-				{#if w.at}· {hhmmET(w.at)}{/if}
-				{#if w.count > 1}· {w.count} today{/if}
-				{#if w.confirm_s != null}· in {fmtSeconds(w.confirm_s)}{/if}
-				{#if paperLine(w.paper)}<br /><span class="text-[#94a3b8]">{paperLine(w.paper)}</span>{/if}
-				{#if data.grading && moveAfter(data.grading.fav_pct_20, data.grading.adv_pct_20)}
-					<br /><span class="text-[#94a3b8]">+20 min: {moveAfter(data.grading.fav_pct_20, data.grading.adv_pct_20)}</span>
-				{/if}
 			</div>
 		{/if}
 
@@ -257,7 +243,6 @@
 							<span class="shrink-0 text-xs text-[#94a3b8] sm:w-[62px]">{hhmmET(it.heard_at).replace(' ET', '')}</span>
 							{#if it.path?.length}<NewsPath path={it.path} compact />{/if}
 							<span class="order-last min-w-0 basis-full text-[13px] break-words sm:order-none sm:flex-1 sm:basis-auto">
-								<span class={dirClass(it.direction)}>{dirArrow(it.direction)}</span>
 								{it.gist ?? 'News item'}{#if !(it.gist ?? '').startsWith(it.source)}<span class="text-[#94a3b8]"
 										>{` · ${it.source}`}</span
 									>{/if}

@@ -8,12 +8,9 @@ import {
 	nodeGlyph,
 	nodeTitle,
 	paperPill,
-	sentimentPill,
 	sourcesPill,
-	dirArrow,
 	emptyLine,
-	fmtSentiment,
-	signalLabel,
+	newsVerdict,
 	fmtSeconds,
 	hhmmET,
 	materialityWord,
@@ -45,10 +42,7 @@ describe('news tab helpers', () => {
 		expect(tierLabel('other_kind')).toBe('other kind');
 	});
 
-	it('formats arrows, seconds, materiality and the move after', () => {
-		expect(dirArrow('up')).toBe('▲');
-		expect(dirArrow('down')).toBe('▼');
-		expect(dirArrow(null)).toBe('•');
+	it('formats seconds, materiality and the move after', () => {
 		expect(fmtSeconds(45)).toBe('45 s');
 		expect(fmtSeconds(300)).toBe('5 min');
 		expect(fmtSeconds(null)).toBe('');
@@ -111,21 +105,105 @@ describe('getNewsToday', () => {
 	});
 });
 
-describe('readiness day signal', () => {
-	it('labels each state in plain words', () => {
-		const base = { sentiment: 0, materiality: 0, confirmed: false, tier: null, items_n: 0 };
-		expect(signalLabel(null)).toBe('No news read');
-		expect(signalLabel({ ...base, state: 'none' })).toMatch(/Quiet/);
-		expect(signalLabel({ ...base, state: 'material_down', confirmed: true })).toBe('Bearish news, stock confirmed');
-		expect(signalLabel({ ...base, state: 'material_up' })).toBe('Bullish news');
-		expect(signalLabel({ ...base, state: 'unconfirmed' })).toMatch(/did not follow/);
-		expect(signalLabel({ ...base, state: 'unknown' })).toMatch(/unavailable/);
-		expect(signalLabel({ ...base, state: 'not_listening', sentiment: null })).toBe('Not listening yet today');
+describe("the one verdict: a direction only when the system made a call", () => {
+	const day = {
+		symbol: 'ANT',
+		day: '2026-12-30',
+		state: 'listening' as const,
+		opens_at: null,
+		has_news: true,
+		theme: [],
+		latest: null,
+		items: [],
+		earlier: [],
+		watch_result: null,
+		grading: null,
+		signal: null
+	} as unknown as Parameters<typeof newsVerdict>[0] & object;
+
+	const NOW = Date.parse('2026-12-30T19:30:00Z'); // 2:30 PM ET
+
+	it('a headline that only reads "down" is not a call: no signal, no direction', () => {
+		// owner, 2026-12-30: "Anthropic revokes Claude access…" carried a red arrow down
+		// though the stock had not followed
+		const latest = { heard_at: '2026-12-30T19:03:00Z', source: 'Benzinga', gist: 'Access revoked', direction: 'down', summary: { tone: 'stopped', at: 'stock', text: 'the stock did not follow' } };
+		const v = newsVerdict({ ...day, latest } as typeof day, NOW);
+		expect(v).toEqual({ tone: 'none', title: 'No signal today', lines: ['News was heard, but it was not confirmed.'] });
 	});
-	it('formats signed sentiment', () => {
-		expect(fmtSentiment(0.42)).toBe('+0.42');
-		expect(fmtSentiment(-0.52)).toBe('−0.52');
-		expect(fmtSentiment(null)).toBe('—');
+
+	it('the "no signal" line is true whichever check stopped it', () => {
+		// review 2026-12-30: "the stock did not confirm it" stood above rows that said the
+		// options bet the other way, the close cut it off, the market was shut, the check failed
+		for (const text of [
+			'The options bet the other way, so no trade.',
+			'Heard too close to the close to finish checking, so no trade.',
+			'The market was shut, so it was not checked.',
+			'The check failed — no call, so no trade.'
+		]) {
+			const latest = { heard_at: '2026-12-30T19:03:00Z', source: 'X', gist: 'g', direction: 'up', outcome: 'unconfirmed', summary: { tone: 'stopped', at: 'options', text } };
+			const v = newsVerdict({ ...day, latest } as unknown as typeof day, NOW);
+			expect(v?.lines, text).toEqual(['News was heard, but it was not confirmed.']);
+			expect(v?.lines.join(' ')).not.toMatch(/stock/);
+		}
+	});
+
+	it('a confirmed headline is the call, with its time in the title', () => {
+		const w = { count: 1, direction: 'down', tier: 'strong', confirm_s: 45, gist: 'Guidance cut', source: 'Benzinga', at: '2026-12-30T15:05:00Z', listening_only: true, paper: { booked: true, contract: '134P Dec 31', entry: 3.4 } };
+		const v = newsVerdict({ ...day, watch_result: w, grading: { fav_pct_10: null, adv_pct_10: null, fav_pct_20: 1.2, adv_pct_20: -0.3 } } as unknown as typeof day, NOW);
+		expect(v?.tone).toBe('down');
+		// a call confirmed in the morning must not read as a call for now
+		expect(v?.title).toBe('Signal at 10:05 AM ET: bearish (puts)');
+		expect(v?.lines[0]).toBe('Guidance cut');
+		expect(v?.lines[1]).toMatch(/stock and options agree.* · confirmed in 45 s$/);
+		expect(v?.lines[2]).toBe('Paper trade: 134P Dec 31 @ $3.40');
+		expect(v?.lines[3]).toMatch(/^\+20 min: /);
+		expect(v?.lines).toHaveLength(4);
+		expect(newsVerdict({ ...day, watch_result: { ...w, direction: 'up' } } as unknown as typeof day, NOW)?.title).toBe('Signal at 10:05 AM ET: bullish (calls)');
+	});
+
+	it('two signals the same way are counted; an opposite one earlier is named, not counted', () => {
+		const fire = (direction: string, heard_at: string) => ({ heard_at, source: 'X', gist: 'g', direction, outcome: 'would_trade' });
+		const w = { count: 2, direction: 'up', tier: 'strong', confirm_s: 30, gist: 'Deal', source: 'X', at: '2026-12-30T16:06:00Z', listening_only: true, paper: null };
+		// review 2026-12-30: put at 10:06, call at 11:06 read "bullish … 2 today"
+		const mixed = newsVerdict({ ...day, watch_result: w, items: [fire('up', '2026-12-30T16:06:00Z'), fire('down', '2026-12-30T15:06:00Z')] } as unknown as typeof day, NOW);
+		expect(mixed?.title).toBe('Signal at 11:06 AM ET: bullish (calls)');
+		expect(mixed?.lines.at(-1)).toBe('Earlier today (10:06 AM ET): a bearish (puts) signal.');
+		expect(mixed?.lines.join(' ')).not.toMatch(/2 /);
+		const twice = newsVerdict({ ...day, watch_result: w, items: [fire('up', '2026-12-30T16:06:00Z'), fire('up', '2026-12-30T15:06:00Z')] } as unknown as typeof day, NOW);
+		expect(twice?.lines.at(-1)).toBe('2 bullish signals today.');
+	});
+
+	it('"checking" is a check in progress, not a row a restart left behind', () => {
+		const item = (heard_at: string) => ({ heard_at, source: 'X', gist: 'g', direction: 'up', summary: { tone: 'checking', at: 'stock', text: '…' } });
+		expect(newsVerdict({ ...day, earlier: [item('2026-12-30T19:22:00Z')] } as unknown as typeof day, NOW)).toEqual({
+			tone: 'checking',
+			title: 'Checking a headline now',
+			lines: ['No signal yet.']
+		});
+		// review 2026-12-30: a row from 10:30 AM, left "pending" by a restart, still said
+		// "Checking a headline now" at 2:30 PM
+		expect(newsVerdict({ ...day, earlier: [item('2026-12-30T15:30:00Z')] } as unknown as typeof day, NOW)?.title).toBe('No signal today');
+		expect(newsVerdict({ ...day, latest: item('not a time') } as unknown as typeof day, NOW)?.title).toBe('No signal today');
+	});
+
+	it('says when nothing was heard, and when listening is closed', () => {
+		expect(newsVerdict({ ...day, has_news: false } as typeof day, NOW)?.lines).toEqual(['Nothing that matters was heard.']);
+		expect(newsVerdict({ ...day, has_news: false, state: 'closed', opens_at: '2026-12-31T12:00:00Z' } as unknown as typeof day, NOW)?.lines).toEqual([
+			'Nothing that matters was heard. Listening is closed until 7:00 AM ET.'
+		]);
+	});
+
+	it('a confirmed move that booked a paper trade is not "nothing happened"', () => {
+		const v = newsVerdict({ ...day, has_news: false, pills: { sources: [], heard_n: 3, material_n: 0, paper_booked_n: 1 } } as unknown as typeof day, NOW);
+		expect(v).toEqual({ tone: 'none', title: 'No news signal today', lines: ['A confirmed move booked a paper trade — see below.'] });
+	});
+
+	it('gives no verdict where the ticker is not listened to at all', () => {
+		for (const state of ['excluded', 'off', 'not_watched'])
+			expect(newsVerdict({ ...day, has_news: false, state } as unknown as typeof day, NOW)).toBeNull();
+		expect(newsVerdict(null)).toBeNull();
+		// news heard on a day listening was later switched off still gets its verdict
+		expect(newsVerdict({ ...day, state: 'off' } as unknown as typeof day, NOW)?.title).toBe('No signal today');
 	});
 });
 
@@ -158,13 +236,6 @@ describe('news tab: pills, path and chart', () => {
 		expect(listeningPill({ state: 'listening', opens_at: null }).tone).toBe('on');
 		expect(listeningPill({ state: 'closed', opens_at: '2026-12-23T12:00:00Z' }).text).toBe('Closed until 7:00 AM ET');
 		expect(listeningPill({ state: 'off', opens_at: null }).text).toBe('Listening off');
-	});
-	it('shows the net sentiment with an arrow, none before listening', () => {
-		const sig = { state: 'material_down' as const, sentiment: -0.6, materiality: 0.6, confirmed: false, tier: null, items_n: 1 };
-		expect(sentimentPill(sig)).toEqual({ text: 'Sentiment −0.6 ▼', tone: 'down' });
-		expect(sentimentPill({ ...sig, sentiment: 0.42 })?.text).toBe('Sentiment +0.4 ▲');
-		expect(sentimentPill({ ...sig, state: 'not_listening' })).toBeNull();
-		expect(sentimentPill(null)).toBeNull();
 	});
 	it('builds the meta line and node tooltips', () => {
 		const it0 = { heard_at: '2026-12-22T17:05:35Z', source: 'X · @deitaone', gist: 'g', direction: 'down' as const,

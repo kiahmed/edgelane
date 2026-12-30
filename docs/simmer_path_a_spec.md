@@ -7533,6 +7533,59 @@ unknown, the analyst's line unchanged; the desk's ticker result, copies only),
 `listen_help.test.ts` (the table above; only a would-trade is an arrow; a move is not
 news; the story line and the ticker's mark follow the same rule).
 
+### 18.38 The customer's news leads with one verdict, and a headline carries no direction (owner, 2026-12-30)
+
+**The owner.** "The main goal is to make a call … what are we doing with all these tiny
+little pieces everywhere … I asked for a summarized directional verdict or decision …
+I'm looking at Anthropic on the customer's dashboard on the news tab. It has a red arrow
+pointing down saying 'Anthropic revokes Claude access…' Why is it a red arrow down? If
+no arrow would help, then let's do that. … showing the diagnostics doesn't help unless
+it's meant to be used for the user to take a decision."
+
+**The rule.** On what a customer sees, a direction is shown in ONE place — the verdict —
+and only when the system made a call (an item that would trade). A headline that reads
+"down" is an input to the engine, not a call: it gets no arrow and no colour.
+
+**Built (page only; the response of `/simmer/news/{symbol}/today` is unchanged).**
+- `newsVerdict(d)` in `news.ts`, shown as the first block of the card's News tab
+  (`NewsTab.svelte`) and as the pill + lines of the news page (`SentimentNewsPanel`):
+  - `watch_result` present → **Signal at 10:05 AM ET: bullish (calls)** / **… bearish
+    (puts)**, green / red — the time is in the title, so a call confirmed in the morning
+    does not read as a call for now — with the gist, "how · confirmed in 45 s", the paper
+    trade line and the +20 min move. Two signals the same way add "2 bullish signals
+    today."; an opposite one earlier is named ("Earlier today (10:06 AM ET): a bearish
+    (puts) signal."), never counted in. (This takes in the old "Confirmed today" box,
+    which showed only when the confirmed item was not the latest one.)
+  - an item being checked, heard no more than 15 minutes ago (`CHECKING_FOR_MS`: the
+    confirm window plus a margin) → **Checking a headline now** — "No signal yet." A row
+    a restart left "pending" stays so until the closeout; it is not a check in progress.
+  - a confirmed move that booked a paper trade, with no news signal → **No news signal
+    today** — "A confirmed move booked a paper trade — see below."
+  - otherwise → **No signal today** — "News was heard, but it was not confirmed." (true
+    whichever check stopped it: the stock, the options, the close, an error) / "Nothing
+    that matters was heard." (+ "Listening is closed until …").
+  (All five wordings beyond the first draft were found in review, with real rows run
+  through `build_payload`.)
+  - not listened to at all and nothing heard → no verdict; the plain line says why.
+- Removed: the ▲/▼ beside every gist (latest item, Earlier today rows, the news page's
+  items), the coloured Sentiment pill of the News tab, and the news page's signal /
+  sentiment / tier pills. The helpers that drew them (`dirArrow`, `dirWord`,
+  `sentimentPill`, `signalLabel`, `fmtSentiment`) are deleted.
+- Kept, as the "why" behind the verdict: the status pills, the latest item with its
+  seven-circle path and why box, the chart, Earlier today, the volume-spike line.
+- The card links read "news for SYM →" (were "news & sentiment for …").
+
+**Not changed.** The admin Listeners page (§18.37) — it is the engine room. Alerts:
+a confirmed signal books its paper trades and shows here; it raises no dashboard alert
+of its own (only trial trades do, for the admin). The owner was told and said to leave
+the alerts as they are for now. The readiness board still scores with the day signal's
+sentiment (`signal` in the response); only its display on these two views is gone.
+
+Tests: `news.test.ts` — a headline that only reads "down" gives "No signal today" with
+no direction; the "no signal" line under each kind of stop; a confirmed one with its
+time in the title; same-way and opposite signals; a check in progress against a row left
+behind; a confirmed move's paper trade; nothing heard; closed; not listened to.
+
 ## Future listeners
 
 Designs for listeners beyond the news path. Each one says what it would hear, what it
