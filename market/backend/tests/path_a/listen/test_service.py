@@ -698,8 +698,10 @@ async def test_the_promotion_count_is_ticked_while_held_and_told_which_series_ar
     assert p.ticks == 1
     assert s.snapshot()["promotion"] == {"state": "test", "faults": []}
     # neither ledger the bar counts is built in this fixture: both are said, with the reason
-    assert p.seen[-1]["warnings"] == [] and len(p.seen[-1]["series"]) == 2
-    assert all("its moves are not counted" in x for x in p.seen[-1]["series"])
+    # … and so is the book a rule that passed would write to (§18.35 c)
+    assert p.seen[-1]["warnings"] == [] and len(p.seen[-1]["series"]) == 3
+    assert all("its moves are not counted" in x for x in p.seen[-1]["series"][:2])
+    assert p.seen[-1]["series"][2] == "the confirmed-move book is not running: no signal can be booked"
     health = SimpleNamespace(health=lambda: {"open": 0})
     assert s._bar_series("test ledger", health, True) is None
     assert s._bar_series("test ledger", health, False) == \

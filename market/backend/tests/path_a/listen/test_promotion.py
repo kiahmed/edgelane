@@ -258,7 +258,9 @@ async def test_a_run_records_each_verdict_once_and_mails_it_once():
     assert "Average result after the spread and fees: +10.0% of the premium paid" in body
     assert "Profitable: 67%" in body and "From 10 trading day(s) and 10 ticker(s)" in body
     assert "it holds more than 30 when moves come fast" in body
-    assert "not built yet: nothing is booked or alerted" in body and "nothing is ever sent to a broker" in body
+    assert "each new confirmed move is also booked as a paper trade for every user" in body
+    assert "paper only, never sent to a broker" in body and "promotion.hold" in body
+    assert "not built" not in body
     assert all(r["mailed_at"] for r in e.db.rows)
     # again, and after a restart: nothing new, no second mail
     assert await e.w.run() == 0
@@ -267,7 +269,9 @@ async def test_a_run_records_each_verdict_once_and_mails_it_once():
     assert await again.run() == 0 and len(e.db.rows) == 2 and len(e.sent) == 2
     st = again.status()
     assert (st["state"], st["effective"], st["signals"], st["streak"], st["required"]) == (
-        "live", "live", "not built", 2, 2)
+        "live", "live", "paper", 2, 2)
+    assert P.PromotionWatch(client=e.db, settings=lambda: e.settings, notify=e.w._notify,
+                            clock=lambda: e.now).status()["signals"] == "off"   # nothing read yet
     assert st["block_no"] == 3 and st["block_fill"] == 0 and st["since"] == {"n": 0, "avg_pct": None}
     assert (st["block_days"], st["block_tickers"], st["min_days"], st["min_tickers"], st["unsaved"]) == (0, 0, 10, 8, 0)
     assert [x["event"] for x in st["last"]] == ["promoted", "passed"] and st["faults"] == []

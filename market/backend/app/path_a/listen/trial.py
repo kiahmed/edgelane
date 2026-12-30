@@ -207,6 +207,10 @@ class Trials:
         else:
             why = f"no trial trade: {res.get('reason') or 'not booked'}"
         await self._note(f, label, booked, why, {**extra, **res})
+        if booked and label == "weak_reason":
+            # the other half of the "confirmed move" rule (§18.35): its trade is booked,
+            # so the move is being measured — and may be signalled while the rule is live
+            await a._move_signal(f, direction, gist)
 
     # -------------------------------------------------------------- the check --
 

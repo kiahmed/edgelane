@@ -84,6 +84,7 @@ NOT_WATCHED = INDEX_SYMBOLS | BROAD_ETFS
 MAX_TICKERS = 60
 RESTART_BACKOFF_S = (5.0, 15.0, 30.0, 60.0, 120.0)
 TEST_EXITS_KEY = "exits:test"       # the test ledger's exits loop (same rule)
+MOVE_EXITS_KEY = "exits:move"       # the confirmed-move book's exits loop (§18.35 c)
 TRIAL_EXITS_KEY = "exits:trial:"    # + label: each trial rule's own exits loop (§18.29)
 TEST_STATS_EVERY_S = 300.0          # the test ledger's totals are re-read this often
 REPOS_KEY = "repos"                 # the repo watch: round the clock while the lease is held
@@ -285,6 +286,10 @@ class Parts:
                                       # ``run()`` runs whenever the lease is held (EXITS_KEY)
     test_trader: Any = None           # the test ledger's ListenTrader (volume moves with
                                       # no public reason) — its own exits loop
+    # the confirmed-move book (§18.35 c): the paper trades a rule that passed its bar
+    # books for every watching user (origin "move", paper only). Its exits loop runs
+    # whenever the lease is held — whether or not the rule is live just now
+    move_trader: Any = None
     # label → that trial rule's own ListenTrader (§18.29): its own ledger partition,
     # limits and totals; no user account
     trial_traders: dict = field(default_factory=dict)
@@ -358,6 +363,7 @@ class ListenService:
         self.last_roll_off: Optional[dict] = None
         self._test_totals: Optional[dict] = None       # the test ledger's totals
         self._trial_totals: dict[str, dict] = {}       # label → its partition's totals
+        self._move_totals: Optional[dict] = None       # the confirmed-move book's totals
         self._test_totals_at = float("-inf")
         self.analysts: dict[str, Any] = {}
         self.dropped_unrouted = 0
@@ -1218,6 +1224,10 @@ class ListenService:
         the new holder's loop re-reads the open positions from the ledger."""
         for key, tr in ((EXITS_KEY, self.parts.trader),
                         (TEST_EXITS_KEY, self.parts.test_trader),
+                        # open confirmed-move trades run to their exits whatever the
+                        # rule's state is now (a pull-back, a hold or a fault stops
+                        # NEW ones only)
+                        (MOVE_EXITS_KEY, self.parts.move_trader),
                         *((TRIAL_EXITS_KEY + label, t)
                           for label, t in self.parts.trial_traders.items())):
             run = getattr(tr, "run", None) if tr is not None else None
@@ -1261,11 +1271,49 @@ class ListenService:
                 self._bar_series("weak-reason trial",
                                  (self.parts.trial_traders or {}).get("weak_reason"),
                                  on and s.trial.enabled and s.trial.weak_reason)]
+            series.append(self._move_book_fault())
             return p.status(series=[x for x in series if x],
                             warnings=list(self.warnings or []))
         except Exception as e:                                    # noqa: BLE001
             self._err("promotion", e)
             return {"state": "unknown", "faults": ["the promotion state could not be read"]}
+
+    def _move_book_fault(self) -> Optional[str]:
+        """What stops the confirmed-move book from booking — None when it can. A rule
+        whose signals cannot be booked is not live (it fails to test-only)."""
+        t = self.parts.move_trader
+        if t is None:
+            return "the confirmed-move book is not running: no signal can be booked"
+        try:
+            h = t.health()
+        except Exception:                                         # noqa: BLE001
+            return "the confirmed-move book's state could not be read"
+        if h.get("ledger") == "failed" or h.get("open") is None:
+            return "the confirmed-move book's stored trades could not be read"
+        return None
+
+    def move_live(self) -> bool:
+        """May a confirmed move be signalled NOW (§18.35 c)? Asked at each item, never
+        remembered: the rule's recorded state is live, ``promotion.auto`` is on,
+        ``promotion.hold`` is off and nothing is in a fault state — the same answer the
+        Listeners page shows as ``effective``. Anything unreadable is "no"."""
+        try:
+            h = self._promotion_health()
+            return bool(h and h.get("effective") == "live")
+        except Exception:                                         # noqa: BLE001
+            return False
+
+    def _move_paper_health(self) -> Optional[dict]:
+        """The confirmed-move book: its trader's health and its own totals."""
+        t = self.parts.move_trader
+        if t is None:
+            return None
+        try:
+            h = dict(t.health())
+        except Exception:                                         # noqa: BLE001
+            return None
+        h["totals"] = self._move_totals
+        return h
 
     @staticmethod
     def _bar_series(name: str, trader: Any, on: bool) -> Optional[str]:
@@ -1377,7 +1425,7 @@ class ListenService:
         elif not should and self.active:
             self.active = False
             for key in [k for k in self._tasks
-                        if k not in (EXITS_KEY, TEST_EXITS_KEY)       # exits outlive listening
+                        if k not in (EXITS_KEY, TEST_EXITS_KEY, MOVE_EXITS_KEY)  # exits outlive listening
                         and k != REPOS_KEY                            # so does the repo watch
                         and not k.startswith(TRIAL_EXITS_KEY)]:
                 await self._cancel(key)
@@ -2097,6 +2145,7 @@ class ListenService:
                 "desk": self.desk_snapshot(),
                 "paper": self._paper_health(),
                 "test_paper": self._test_paper_health(),
+                "move_paper": self._move_paper_health(),
                 "trial": self._trial_health(),
                 "repos": self._repos_health(),
                 "pending": self._pending_health(),
@@ -2162,7 +2211,8 @@ class ListenService:
 
     def _refresh_test_totals(self) -> None:
         """Re-read the test ledger's totals now and then (from the supervisor step)."""
-        if self.parts.test_trader is None and not self.parts.trial_traders:
+        if self.parts.test_trader is None and not self.parts.trial_traders \
+                and self.parts.move_trader is None:
             return
         now = self._mono()
         if now - self._test_totals_at >= TEST_STATS_EVERY_S:
@@ -2170,11 +2220,21 @@ class ListenService:
             self._spawn_once("once:test_totals", self._read_test_totals)
 
     async def _read_test_totals(self) -> None:
-        from app.path_a.listen.trader import (TEST_ACCOUNT_KEY, summarize_trades,
-                                              trial_account_key)
-        for label, t, key in ((None, self.parts.test_trader, TEST_ACCOUNT_KEY),
-                              *((label, t, trial_account_key(label))
-                                for label, t in self.parts.trial_traders.items())):
+        from app.path_a.listen.trader import (MOVE_ACCOUNT_KEY, TEST_ACCOUNT_KEY,
+                                              summarize_trades, trial_account_key)
+        def keep_test(got: dict) -> None:
+            self._test_totals = got
+
+        def keep_move(got: dict) -> None:
+            self._move_totals = got
+
+        def keep_trial(label: str) -> Callable[[dict], None]:
+            return lambda got: self._trial_totals.__setitem__(label, got)
+
+        for keep, t, key in ((keep_test, self.parts.test_trader, TEST_ACCOUNT_KEY),
+                             (keep_move, self.parts.move_trader, MOVE_ACCOUNT_KEY),
+                             *((keep_trial(label), t, trial_account_key(label))
+                               for label, t in self.parts.trial_traders.items())):
             store = getattr(getattr(t, "d", None), "paper", None)
             store = getattr(store, "store", None)
             fn = getattr(store, "paper_trades_of", None)
@@ -2185,12 +2245,8 @@ class ListenService:
             except Exception as e:                                # noqa: BLE001
                 self._err("test_totals", e)
                 continue
-            if got is None:
-                continue
-            if label is None:
-                self._test_totals = got
-            else:
-                self._trial_totals[label] = got
+            if got is not None:
+                keep(got)
 
     def _budget_health(self) -> Optional[dict]:
         b = self.parts.budget
@@ -2632,6 +2688,33 @@ def build_trader(client: Any, get_settings: Callable[[], ListenSettings], option
         day_trades=lambda day: paper.store.paper_trades_of_day(ACCOUNT_KEY, day)))
 
 
+def build_move_trader(client: Any, get_settings: Callable[[], ListenSettings], options: Any,
+                      hours: Any, supabase: Any, excluded: Callable[[str], bool]) -> Any:
+    """The confirmed-move book (§18.35 c): the news paper trader's entry, window and
+    limits over its own ledger partition (so it takes no slot from the news trades and
+    is never counted in the bar), booked for the same users a news trade on the ticker
+    is booked for — with two differences. The rows in the users' paper accounts carry
+    origin "move" (paper only: the live copy never takes them), and every user gets the
+    DEFAULT stop and take-profit, not their own news-trade exits: those are the exits
+    the bar was measured with."""
+    from app.path_a.listen.trader import (MOVE_ACCOUNT_KEY, MOVE_ORIGIN, ListenTrader,
+                                          TraderDeps, paper_flags_reader)
+    from app.path_a.paper import PaperAccount
+    from app.path_a.store import PathAStore
+    from app.path_a.wiring import watchlist_users
+    sm = getattr(supabase, "select_many", None)
+    paper = PaperAccount(PathAStore(supabase), account_key=MOVE_ACCOUNT_KEY,
+                         settings={"account_key": MOVE_ACCOUNT_KEY,
+                                   "validate_within_min": None, "max_slippage_pct": 0.25},
+                         users_for=watchlist_users(sm), origin=MOVE_ORIGIN)
+    return ListenTrader(TraderDeps(
+        settings=get_settings, paper=paper, options=options, client=client,
+        users_for=watchlist_users(sm), accounts=paper_flags_reader(sm),
+        is_regular=hours.is_regular, session_close=hours.session_close, excluded=excluded,
+        day_known=hours.day_known,
+        day_trades=lambda day: paper.store.paper_trades_of_day(MOVE_ACCOUNT_KEY, day)))
+
+
 def build_test_trader(client: Any, get_settings: Callable[[], ListenSettings], options: Any,
                       hours: Any, supabase: Any, excluded: Callable[[str], bool], *,
                       account_key: Optional[str] = None, holder_id: Optional[str] = None,
@@ -2747,6 +2830,14 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
             client, get_settings, options, hours, supabase,
             lambda t: (t.upper() in holder["svc"].excluded if holder.get("svc") else False)))
 
+    # The confirmed-move book (§18.35 c). Built always, books only while the rule that
+    # passed its bar is live (asked at each item).
+    move_trader = None
+    if options is not None:
+        move_trader = _try("confirmed-move paper", lambda: build_move_trader(
+            client, get_settings, options, hours, supabase,
+            lambda t: (t.upper() in holder["svc"].excluded if holder.get("svc") else False)))
+
     # Trial rules (§18.29): one trader per label over its own partition; their reads
     # are "core" — behind every live confirm and trade.
     trial_traders: dict[str, Any] = {}
@@ -2808,6 +2899,9 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
                            # a booked trial trade also starts its dashboard alert
                            on_trial=alerting(on_trial, trial_alerts) if trial_traders else None,
                            trial_room=trial_room if trial_traders else None,
+                           on_move=move_trader.book if move_trader is not None else None,
+                           move_live=lambda: (holder["svc"].move_live()
+                                              if holder.get("svc") else False),
                            trial_whys=DailyBudget(lambda: get_settings().trial.search_daily))
 
         def make_analyst(ticker: str, company: str) -> Any:
@@ -2926,6 +3020,7 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
                   source_map_tick=source_map_tick, summarize=summarize, stoppers=stoppers,
                   desk=desk, publisher=publisher, x_verify=x_verify, budget=budget,
                   hours=hours, grader=grader, trader=trader, test_trader=test_trader,
+                  move_trader=move_trader,
                   trial_traders=trial_traders, trial_alerts=trial_alerts,
                   x_parent=x_parent,
                   archive=archive, state=state, notify_admin=_admin_notice(app_settings))

@@ -63,6 +63,8 @@
 		paperLine,
 		testLine,
 		promotionLine,
+		moveLine,
+		itemMove,
 		itemTest,
 		trialLine,
 		itemLine,
@@ -440,6 +442,7 @@
 					{@const pr = promotionLine(overview?.promotion)}
 					<span class:text-rose-300={pr?.tone === 'bad'} title={pr?.title}>{pr?.text}</span>
 				{/if}
+				{#if overview && moveLine(overview.move_paper)}<span title="paper trades booked for users while the confirmed-move rule had passed its bar, after the spread and fees. Paper only — never sent to a broker">{moveLine(overview.move_paper)}</span>{/if}
 				{#if overview && trialAlertFault(overview.trial)}<span class="text-amber-300" title="A trial trade is still booked and shown on this page; only its dashboard alert is affected">{trialAlertFault(overview.trial)}</span>{/if}
 				{#if overview && !overview.enabled}<span class="text-amber-300" title="the listening switch is off (settings row path_a_listen)">Listening is off.</span>{/if}
 				{#if overview && overview.enabled && overview.lease_held === false}<span class="text-amber-300" title="only the engine holding the run lock listens; another copy holds it or it is starting">Waiting for the engine lease.</span>{/if}
@@ -703,6 +706,10 @@
 								{#if itemTrial(it)}
 									{@const tl = itemTrial(it)}
 									{#if tl}<span class="paper" class:paper-booked={tl.booked} title={tl.help}>{tl.text}</span>{/if}
+								{/if}
+								{#if itemMove(it)}
+									{@const mv = itemMove(it)}
+									{#if mv}<span class="paper" class:paper-booked={mv.booked} title="the confirmed-move rule has passed its bar: a paper trade for every user who watches the ticker, at the default stop and take profit. Paper only — never sent to a broker. The item's own result does not change">{mv.text}</span>{/if}
 								{/if}
 								{#if it.direction && it.direction !== 'none'}<span class:text-emerald-300={it.direction === 'up'} class:text-rose-300={it.direction === 'down'}>{arrow(it.direction)}</span>{/if}
 							</div>

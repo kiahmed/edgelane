@@ -108,7 +108,7 @@ from app.path_a.listen.models import (FlowItem, RawItem, Step, StoryLine, Verdic
                                       item_row)
 from app.path_a.listen.ports import JudgeLLM, OptionSnap, OptionsSource, TapeSource
 from app.path_a.listen.settings import ListenSettings, big_thresholds
-from app.path_a.listen.trader import TEST_TIER
+from app.path_a.listen.trader import MOVE_TIER, TEST_TIER
 from app.path_a.listen.trial import Trials
 
 NO_REASON_FOUND = "no reason found (could be a fund)"   # the search ran and found nothing
@@ -300,6 +300,12 @@ class AnalystDeps:
     # call as on_would_trade) books into that label's own test-ledger partition. None =
     # no trial runs. ``trial_whys``: the trials' own daily reason-search count.
     on_trial: Optional[Callable[..., Awaitable[dict]]] = None
+    # The confirmed-move signal (§18.35 c): on_move(ticker, direction, …the same call as
+    # on_would_trade) books a paper trade for every watching user under origin "move";
+    # move_live() says whether the rule has passed its bar and may act on it NOW (no
+    # fault, not held). Either None, or move_live() false → no step, nothing at all.
+    on_move: Optional[Callable[..., Awaitable[dict]]] = None
+    move_live: Optional[Callable[[], bool]] = None
     # trial_room(label, ticker, direction) → why that label could not book now, or None
     trial_room: Optional[Callable[..., Awaitable[Optional[str]]]] = None
     trial_whys: Optional["DailyBudget"] = None
@@ -344,6 +350,10 @@ class TickerAnalyst:
         self._fires: deque[tuple[datetime, str, str, str]] = deque(maxlen=50)
         # test trades booked: (at, direction, item id)
         self._test_fires: deque[tuple[datetime, str, str]] = deque(maxlen=50)
+        # confirmed-move signals booked today: (at, direction, item id) — a guard of its
+        # own, because this signal never enters ``_fires`` (a news signal on the same
+        # move is still a signal, not a "repeat")
+        self._move_fires: deque[tuple[datetime, str, str]] = deque(maxlen=50)
         self._trials = Trials(self)                 # after-the-fact only (§18.29)
 
     # ------------------------------------------------------------ lifecycle --
@@ -427,6 +437,7 @@ class TickerAnalyst:
         self.counters = {}
         self._fires.clear()
         self._test_fires.clear()
+        self._move_fires.clear()
         self._trials.reset()
         self.dropped_full = 0
         return n
@@ -1186,6 +1197,64 @@ class TickerAnalyst:
         else:
             why = f"no test trade: {res.get('reason') or 'not booked'}"
         self._step(f, "test", booked, why, {**res, "test": True})
+        if booked:                       # only a move that is being measured is signalled
+            await self._move_signal(f, v.direction, f.item.headline)
+
+    async def _move_signal(self, f: FlowItem, direction: str, gist: str) -> None:
+        """The confirmed-move signal (§18.35 c). Called only after this item's test or
+        weak-reason trade was really booked, and after the item's own outcome is final —
+        which it never changes. While the rule has not passed its bar (or is held, or
+        has a fault) this does NOTHING: no step, no write. When it is live: one paper
+        trade per move (ticker + direction within ``same_move_min``, claimed before the
+        booking is awaited), booked for every watching user under origin "move" —
+        paper only. The result is the item's ``move_signal`` step. Never raises."""
+        fn, live = self.d.on_move, self.d.move_live
+        if fn is None or live is None:
+            return
+        try:
+            if not live() or any(st.name == "move_signal" for st in f.steps):
+                return
+            s = self.d.settings()
+            now = self.d.clock()
+            win = timedelta(minutes=float(s.same_move_min))
+            for at, d, fid in reversed(self._move_fires):
+                if d == direction and now - at < win:
+                    self._step(f, "move_signal", None, "no signal: this move already has one",
+                               {"booked": 0, "same_move_of": fid, "move_signal": True})
+                    await self._save(f)
+                    return
+            claim = (now, direction, f.id)
+            self._move_fires.append(claim)
+            booked = 0
+            try:
+                try:
+                    res = await fn(self.ticker, direction, gist=gist, confidence=None,
+                                   tier=MOVE_TIER, heard_at=f.item.heard_at, item_id=f.id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:                            # noqa: BLE001
+                    res = {"booked": 0, "reason": f"booking failed ({type(e).__name__})"}
+                res = dict(res or {})
+                booked = int(res.get("booked") or 0)
+            finally:
+                if booked <= 0:
+                    try:
+                        self._move_fires.remove(claim)
+                    except ValueError:
+                        pass
+            if booked > 0:
+                entry = res.get("entry")
+                at_ = f" @ ${float(entry):.2f}" if isinstance(entry, (int, float)) else ""
+                why = (f"confirmed-move paper trade booked for {booked} user"
+                       f"{'s' if booked != 1 else ''}{at_} — paper only, never sent to a broker")
+            else:
+                why = f"no confirmed-move trade: {res.get('reason') or 'not booked'}"
+            self._step(f, "move_signal", booked > 0, why, {**res, "move_signal": True})
+            await self._save(f)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                                    # noqa: BLE001
+            log.warning("path_a.listen move signal %s: %s", self.ticker, type(e).__name__)
 
     async def _paper(self, f: FlowItem, v: Verdict, tier: str) -> None:
         """Stage 2: book the would_trade's paper trades; the result is the item's

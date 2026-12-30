@@ -360,6 +360,13 @@
 		about the same. The balance and win rate still use the normal P&amp;L.
 	</p>
 	<p class="mt-2">
+		Confirmed-move trades (shown as "Confirmed move · paper only"): when a watchlist ticker makes a sharp
+		move that the stock and its options both confirm, but no news strong enough to explain it is found,
+		one call or put may be bought the same way as a news trade. These are not breaking-news trades. They
+		always sell at a 25% stop loss or a 40% take profit — your own news-trade settings do not apply —
+		or 5 minutes before the close at the latest. Paper only — not sent to your broker.
+	</p>
+	<p class="mt-2">
 		News trades (from Dec 22, 2026): when breaking news on a watchlist ticker is confirmed by the stock
 		(and usually its options), one contract of a call (up) or put (down) is bought at the ask, at the
 		nearest expiration that isn't same-day and the near-the-money strike with the tightest spread

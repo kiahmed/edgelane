@@ -83,6 +83,16 @@ TRIAL_LABELS: tuple[str, ...] = ("own_story", "window", "options", "weak_reason"
 TRIAL_HOLDER = "trial"
 
 
+#: The confirmed-move signal's book (§18.35): once the test rule has passed its bar, a
+#: move it would have test-traded is also booked as a paper trade for every user who
+#: watches the ticker. Its own partition — it takes no slot from the news trades'
+#: limits, and it is NOT one of the ledgers the bar is counted on. In the users' paper
+#: accounts the rows carry origin "move": paper only, never copied to a broker.
+MOVE_ACCOUNT_KEY = "listen_move"
+MOVE_ORIGIN = "move"
+MOVE_TIER = "confirmed_move"
+
+
 def trial_account_key(label: str) -> str:
     return f"listen_trial_{label}"
 
@@ -716,6 +726,20 @@ class ListenTrader:
 
 
 # ----------------------------------------------------------------- wiring ----
+
+def paper_flags_reader(select_many: Optional[Callable[..., Awaitable[Optional[list]]]]
+                       ) -> Callable[[Sequence[str]], Awaitable[Optional[list]]]:
+    """users → their paper on/off flag ONLY, for the confirmed-move book: every user
+    gets the default stop and take-profit there — the exits the bar was measured with —
+    not their own news-trade exits (so ``exits_for`` finds none and uses the defaults)."""
+    async def read(users: Sequence[str]) -> Optional[list]:
+        if select_many is None or not users:
+            return [] if select_many is not None else None
+        ids = ",".join(sorted({str(u) for u in users}))
+        return await select_many("simmer_paper_accounts", "user_id,paper_enabled",
+                                 {"user_id": f"in.({ids})"})
+    return read
+
 
 def accounts_reader(select_many: Optional[Callable[..., Awaitable[Optional[list]]]]
                     ) -> Callable[[Sequence[str]], Awaitable[Optional[list]]]:

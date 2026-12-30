@@ -6744,18 +6744,17 @@ judge — looked at again once two weeks of bars exist), the overnight engine.
 
 ### 18.35 A test rule that passes its bar becomes a signal by itself (owner, 2026-12-29)
 
-Status: PARTS (a) AND (b) BUILT (2026-12-29) — (a) counts, records and shows; (b)
-makes the origin `move` exist and keeps it away from every broker. Nothing books a
-`move` trade and nothing alerts: part (c) is NOT built ("As built, part (a)" and "As
-built, part (b)" at the end of this section say what the code does and where it
-differs from the text). Third revision of the design (2026-12-29, late): the review's 6 MEDIUM
-and 4 LOW on the first revision and 1 MEDIUM and 5 LOW on the second are each
-answered below and marked. Parts (b) and (c) wait as section 8 says. Owner
-decisions in force (2026-12-29, "yes to all"): a promoted signal stays paper-only
-until real money is separately approved; the bar is two blocks of 30 moves in a row.
-**One owner question is open** — who receives a promoted signal first (section 5).
-Nothing is built until this text comes back clean. Nothing can be promoted before 60
-counted moves exist (5 on 2026-12-29).
+Status: ALL THREE PARTS BUILT (2026-12-29/30) — (a) counts, records and shows; (b)
+makes the origin `move` exist and keeps it away from every broker; (c) is the
+`move_signal` step that books the paper trade while the rule is live. What the code
+does, and where it differs from the design text, is in "As built, part (a)", "(b)" and
+"(c)" at the end of this section — where they differ, the "as built" notes are right.
+Owner decisions in force (2026-12-29): a promoted signal stays paper-only until real
+money is separately approved ("yes to all"); the bar is two blocks of 30 moves in a
+row; a promoted signal goes to **everyone, from the first signal** (section 5) — no
+admin-only phase. Nothing can be promoted before 60 counted moves from at least 20
+trading days exist (5 moves on 2026-12-29), so the step books nothing for weeks: until
+then it adds no step, no row and no change to any page.
 
 **The decision.** Owner: "It has to be automated. Because if we do interactive, what's
 the use of the intelligence?" The judging is automatic and the admin is told the result
@@ -6777,7 +6776,8 @@ Instead, exactly as the trials already work:
 - the item ends as it does today — outcome `unconfirmed`, the same verdict, the same
   steps. Nothing that reads an item sees a difference;
 - a promoted rule adds one step, `move_signal`, after the item's result is final, and
-  that step books the paper trade and sends the alert (section 4).
+  that step books the paper trade (section 4). It sends no alert — see "As built,
+  part (c)".
 
 What each reader of `would_trade` does with a promoted move — nothing, by
 construction, because the outcome is not `would_trade`:
@@ -6785,9 +6785,9 @@ construction, because the outcome is not `would_trade`:
 | reader | with a promoted move |
 |---|---|
 | `readiness_feed` (score, burst alert) | does not count it. A confirmed move never moves a readiness score. |
-| `grading` (the day report) | graded as the `unconfirmed` item it is; promoted moves get a line of their own from `pa_promotions`' counting |
-| `public_api` (customer News tab) | nothing in the admin-only phase — the payload is the same with and without the step. Once open to everyone: section 5 |
-| `public_path` (customer decision path) | the same: nothing in the admin-only phase; section 5 after |
+| `grading` (the day report) | graded as the `unconfirmed` item it is; booked signals are counted on a line of their own (`move_signals`) |
+| `public_api` (customer News tab) | nothing while the rule is not promoted — the payload is the same with and without the step. While it is promoted: section 5 |
+| `public_path` (customer decision path) | the same: nothing while the rule is not promoted; section 5 while it is |
 | `trader.book` (news paper trades) | not called. A method of its own books with origin `move` (section 2) |
 | `trial` / the test ledger | as today — which also keeps the measured series going (section 4) |
 | closeout summary | counted as `unconfirmed`, and on a line of its own |
@@ -6827,7 +6827,8 @@ Changes outside the listeners, all additive:
   source filter — a `move` row is today filtered as an RQ trade and missing under the
   news filter — and `ORIGIN_LABEL`), `live.ts`. A `move` row is listed with the news
   trades, labelled "confirmed move · paper only".
-- `simmer_live_orders` is not touched: no `move` row ever reaches it.
+- `simmer_live_orders`: no `move` row ever reaches it — and since the review of part
+  (b) the table itself refuses one (a check on its `origin`, migration 0069).
 
 *Rollback* (review MEDIUM 6). An engine image older than this part copies every
 non-RQ origin. So: the part that can book a `move` trade (section 8, c) is switched
@@ -6852,8 +6853,8 @@ old `before-*` tags are removed at that point.
   80 % of the time: promoted 100 % of the time at 2.5 moves a day, 25 % at 3.5, 0 % at
   5 — and each such "failure" raised the required number for good. Too concentrated
   now means "not complete yet", never "failed". So a block may hold more than 30
-  moves when they come fast; **to be told to the owner**, who said "two blocks of
-  30". The simulated figures below were run with blocks of exactly 30. A longer block
+  moves when they come fast (told to the owner, who said "two blocks of
+  30"). The simulated figures below were run with blocks of exactly 30. A longer block
   is judged on more moves, which helps tell a losing rule from a good one — but not a
   rule with **no edge**: its block stays near a coin flip at any length (review). Measured on the
   built rule (2026-12-29; trades of +30 % / −30 %, 12 tickers, 130 trading days, 100
@@ -6897,8 +6898,11 @@ old `before-*` tags are removed at that point.
 
 - *The signal.* After a qualifying item's result is final, the `move_signal` step
   books one debit paper trade (origin `move`, one contract, the same contract choice
-  and exits as a test trade) in the accounts of section 5 and sends the ordinary
-  alert, typed *confirmed move* — never "unconfirmed". (`move_signal` is added to
+  and exits as a test trade — the default stop and take profit, for every user) in
+  every account of section 5. **No alert is sent** (review of the design, MEDIUM 1:
+  the listeners' news trades send customers no alert either; a customer alert for
+  listeners' trades would be a new feature of its own). The trade and its row on the
+  News tab say *confirmed move* — never "unconfirmed". (`move_signal` is added to
   `StepName` and to the step order in `models.py`.)
 - *Only a move that is being measured is signalled* (review LOW 1). The step runs
   only when the item's test or `weak_reason` trade was actually booked. If the test
@@ -6923,8 +6927,8 @@ old `before-*` tags are removed at that point.
   filled where it stands — it is recorded as failed with the moves it has — and the
   next counted move starts a new block. The number of blocks required never comes
   down again (review LOW 5): a rule that needed three keeps needing three.
-- *A rule promoted again starts with the admin only again* (review LOW 5), whatever
-  it had reached before.
+- *A rule promoted again goes to everyone again* (owner's decision, section 5 — the
+  earlier "admin only again" is gone with the admin-only phase).
 - *Open trades run to their exits* (review LOW 2). On a pull-back, a hold or a fault
   no NEW `move` trade is booked; the ones open are managed to their normal exits
   (stop, target, time, the flatten before the close) by the same pass that manages
@@ -6938,9 +6942,10 @@ old `before-*` tags are removed at that point.
   8 % of rules that make 6 % (16 % of those that make 3 %); at −15 % it wrongly stops
   2 % but catches only 29 % of the −6 % rules. The level is this design's choice, not
   a number the owner was asked for: `promotion.stop_avg_pct` (−10) and
-  `promotion.stop_min_moves` (10) — **to be told to the owner as changeable**.
+  `promotion.stop_min_moves` (10) — told to the owner as changeable.
 - *It fails to test-only* (review MEDIUM 4). The rule is live only while ALL of these
-  hold, checked when the listening day starts and again at each item:
+  hold, asked again at each item that could be signalled (never remembered from an
+  earlier answer; the count itself runs at every start and every 30 minutes):
   `pa_promotions` was read and its last row for the rule says live; the settings
   section parsed (a malformed `promotion.*` is "hold", with a warning); the count of
   the LAST trading day's closeout ran (review LOW 4 — it is checked in the morning,
@@ -6965,39 +6970,52 @@ old `before-*` tags are removed at that point.
   (review nit; an earlier draft gave it a key of (rule, the day)). And one admin
   email with those numbers — the "tell me"; nothing waits for an answer.
 
-**5. Who receives a promoted signal — OWNER QUESTION, open** (review MEDIUM 5 and its
-answer to question 5; second review, MEDIUM). A promoted signal puts paper trades in
-accounts and so in their results. The owner's "automated" and "yes to all" did not ask
-whether customers get them. Proposed, put to the owner on 2026-12-29:
+**5. Who receives a promoted signal — DECIDED: everyone, from the first signal**
+(owner, 2026-12-29, late: "Yeah, it should go for everybody then, not just me.").
+The proposal was an admin-only first phase until the next block passed; the owner
+chose against it. So:
 
-- *first, the admin's own paper account only* — from promotion until the first block
-  after promotion has passed;
-- *then every account that takes the listeners' paper trades.*
+- *Who.* From the first signal after promotion, a `move` paper trade is booked for
+  **every account that takes the listeners' paper trades for that ticker** — the same
+  users a news paper trade on that ticker is booked for (the ticker on their
+  watchlist, their paper account on). There is no admin-only phase and no per-user
+  switch in this design.
+- *What that means, said to the owner in one line:* a rule that passed its bar by
+  luck (section 3: about one in three to one in two over half a year for a rule with
+  no edge) puts paper trades into every such user's paper results at once. What
+  stands against it is unchanged — it is paper only, the early stop pulls it back at
+  10 or more moves averaging −10 % or worse, every later block is judged, and
+  `promotion.hold` stops it by hand.
+- *A rule promoted again* (after a pull-back or a failed block) goes to everyone
+  again — there is no "admin first" to return to. (This replaces review LOW 5 of the
+  second revision.)
 
 *The News tab is one payload for everyone.* `public_api` returns the same rows to
 every user, cached 15 s per symbol — never per-user rows. And most of these moves
 have no row there today: a volume move with no reason found has no gist, so it is
-counted, not listed. Therefore:
+counted, not listed. Therefore, from the first promoted signal:
 
-- **Admin-only phase: nothing on the customer side changes.** No row, no mark, no
-  closing line: the News payload and the customer decision path are byte-identical
-  with and without the `move_signal` step — a test holds that. The admin sees the
-  signal on the Listeners page, in the alert, and as the trade in their own paper
-  account.
-- **Open to everyone:** the shared payload may then list the move, the same for all
-  users, in words true for both halves of the rule (the first revision's "no headline
-  found" is false for a move with minor news): "Confirmed move — the stock and the
-  options both confirmed a sharp move; no news strong enough to explain it was
-  found." No thresholds, no test numbers, no model names, nothing of the test ledger
-  or the bar. "In your paper account" is said only where it is true for that user: on
-  the account's own trade and its alert.
-- On the alert and the trade, always: **"Paper only — not sent to your broker."** A
+- the shared payload lists the move, the same for all users, in words true for both
+  halves of the rule (the first revision's "no headline found" is false for a move
+  with minor news): "Confirmed move — the stock and the options both confirmed a
+  sharp move; no news strong enough to explain it was found." No thresholds, no test
+  numbers, no model names, nothing of the test ledger or the bar. The row says a
+  paper trade was booked, with its contract and entry (the same for everyone); whose
+  account holds one is shown only in that user's own paper account;
+- **while the rule is NOT promoted (today, and after any pull-back), nothing on the
+  customer side changes**: the News payload and the customer decision path are
+  byte-identical with and without the `move_signal` step in the code — a test holds
+  that. **A row follows its own booked `move_signal` step, never the rule's state
+  now** (review LOW 1): a move that was listed while the rule was live stays listed
+  for that day, and a day with no booked `move_signal` reads as it did before;
+- on the trade and its News row, always: **"Paper only — not sent to your broker."** A
   customer with live orders on and "RQ tickers only" off would otherwise expect a
-  broker copy.
+  broker copy. The brokerage settings no longer say "Live copies every paper trade":
+  they say which trades are copied, and that confirmed-move trades are paper only.
 
-Admin, Listeners page: the rule's state (test-only · n blocks of m passed · live for
-the admin · live for everyone · pulled back, each with the day and reason), "n of 30"
-for the block being filled, the last verdicts, and any fault of section 4.
+Admin, Listeners page: the rule's state (test-only · n blocks of m passed · live ·
+pulled back, each with the day and reason), the counts of the block being filled,
+the last verdicts, and any fault of section 4.
 
 **6. The owner's hand.** `promotion.auto` (default on) — off: verdicts are recorded
 and mailed, nothing goes live. `promotion.hold` — on: test-only whatever the verdict.
@@ -7006,9 +7024,13 @@ row; a value that cannot be read is "hold".
 
 **7. Told to the owner / to tell.** Told: paper only; two blocks; the early stop at
 10 moves and −10 %; that keeping it paper-only needs one change in the live-copy
-code. To tell: the step-up after a failed block and the figures of section 3; that
-the early-stop level is changeable; the question of section 5; one line when the
-`_copies` part ships.
+code; the step-up after a failed block and the luck figures of section 3; that the
+early-stop level is changeable; that a block may hold more than 30 moves; that the
+live-copy code changed (part b shipped 2026-12-29); what "everyone from the first
+signal" means for a rule promoted by luck (section 5). To tell with part (c): a
+confirmed-move trade sends no alert to anyone (as the news trades send customers
+none), and every user gets the default stop and take profit on it (25 % / 40 %), not
+their own news-trade exits — both changeable.
 
 **8. Order of work, each part reviewed by itself.**
 
@@ -7018,7 +7040,7 @@ the early-stop level is changeable; the question of section 5; one line when the
 - (b) origin `move`: the `_copies` list with its tests (real-money code),
   `simmer_paper.ORIGINS`, the origin check in 0056 and the new migration with the
   re-run test, the page's origin handling, the rollback rule. Nothing books yet.
-- (c) the `move_signal` step: its guard, limits, booking, alert and wording — and
+- (c) the `move_signal` step: its guard, limits, booking and wording — and
   switched on only as the rollback rule allows.
 
 **Not decided here.** Whether a `move` signal may ever use real money; position size
@@ -7092,12 +7114,13 @@ beyond one contract; whether the other three labels get bars of their own.
   test ledger or the weak-reason trial switched off, not running or unreadable; a day
   waiting on an open test trade; a day not counted; the count not having run for an
   hour. `effective` is "live" only with no fault, `promotion.auto` on and
-  `promotion.hold` off — and nothing reads it yet: `signals` says "not built".
+  `promotion.hold` off. Since part (c) the `move_signal` step asks for exactly this
+  value at each item; `signals` says "paper" when it is live and "off" otherwise.
 - *It cannot book or alert:* the module imports nothing of the application; it is
   given a database client, the settings, the admin's inbox and the market calendar.
   A test holds that.
-- *Not in part (a):* "live for the admin / live for everyone" (part c, and the open
-  owner question); the day report's and the closeout summary's own lines for promoted
+- *Not in part (a):* the signal itself (part c; the owner's answer — everyone, from
+  the first signal — came after part (a) was built); the day report's and the closeout summary's own lines for promoted
   moves (part c — there are none before it).
 
 **As built, part (b)** (2026-12-29). Reviewed as real-money code. Nothing in it books.
@@ -7115,7 +7138,7 @@ beyond one contract; whether the other three labels get bars of their own.
   come from the table. The test helper that builds paper rows now sets `origin: "rq"`
   as the table does.
 - *`simmer_paper.ORIGINS`* = `rq`, `watchlist`, `move`; `open_trade` accepts `move`
-  (and still refuses `rq` and anything else). No code calls it with `move` yet. A
+  (and still refuses `rq` and anything else). Part (c)'s book is its one caller. A
   `move` row has its own one-open-position slot per name, as every origin has; the
   pass that closes non-overnight trades at 15:55 and settles expired ones
   (`wind_down_others`, `origin neq.rq`) covers it without a change — so a `move`
@@ -7143,10 +7166,9 @@ beyond one contract; whether the other three labels get bars of their own.
   filter (before, it would have been filtered as an overnight trade and missing under
   "News"), tagged "Confirmed move · paper only". `live.ts` is unchanged: no `move`
   row ever reaches a live order.
-- *For part (c), found here:* the brokerage settings say "Live copies every paper
-  trade" when "RQ tickers only" is off. That is true today and stops being true with
-  the first `move` trade — the wording changes in (c), with "Paper only — not sent to
-  your broker" on the trade and its alert.
+- *For part (c), found here:* the brokerage settings said "Live copies every paper
+  trade" when "RQ tickers only" is off — true then, false with the first `move`
+  trade. Reworded in (c).
 - **The rollback rule, in force from the day part (c) is switched on** — now the
   second line of defence behind the database check above, and kept: an engine
   image older than this part copies every non-RQ origin, so without that check it
@@ -7154,8 +7176,81 @@ beyond one contract; whether the other three labels get bars of their own.
   container that can run `simmer_live` runs an image that has this list; (2) at that
   moment every older `edgelane-backend:before-*` / `a2-*` tag is removed, and none
   older is ever used for a rollback; (3) `promotion.hold` is switched on BEFORE any
-  rollback. Until (c) exists no `move` row can be written, so today's rollback tags
-  stay usable.
+  rollback. Until the rule is live no `move` row can be written.
+
+**As built, part (c)** (2026-12-30). The step, its book, and how it is told.
+
+- *The step* (`TickerAnalyst._move_signal`). Called from two places only: after a test
+  trade was booked (`_test_trade`, the "no reason found" half) and after a
+  `weak_reason` trial trade was booked (`Trials._book`, the "reason too minor" half)
+  — so only a move that is being measured can be signalled; a refused test or trial
+  trade means the rule is not even asked. No other trial label reaches it. It asks
+  `move_live()` and, when that says no, does NOTHING: no step, no write. The item's
+  outcome, counters and the signals' own memory (`_fires`) are never touched.
+- *`move_live()`* (the service) is the `effective` value of part (a), read fresh at
+  each call: the last recorded row says live, `promotion.auto` on, `promotion.hold`
+  off, and no fault — including a new one: the confirmed-move book not running or
+  its stored trades unreadable ("no signal can be booked"). Anything that cannot be
+  read is "no".
+- *One per move.* Its own memory (`_move_fires`): one signal per ticker and direction
+  per `same_move_min`, claimed before the booking is awaited and given back when
+  nothing was booked or the booking was cancelled. This is what keeps the two halves
+  of the rule (a test trade's item and a weak-reason item of the same move) from
+  booking twice. Cleared at the day's start with the other memories.
+- *The book* (`build_move_trader`): the news paper trader's own code — the same entry
+  (one contract at the ask, the same contract choice), booking window and exits loop —
+  over its own partition of `pa_paper_trades`, `listen_move`. So its limits (2 per
+  ticker a day, 3 open at once, per user) are its own and take nothing from the news
+  trades'; and it is NOT one of the two ledgers the bar counts — the bar goes on
+  counting the test trade and the trial trade, which are booked exactly as before.
+  It books for the users a news trade on the ticker is booked for (ticker on the
+  watchlist, paper on), writing `origin = move` into their paper accounts —
+  `PaperAccount` takes the origin as a parameter of the book (review LOW 3; the news
+  book still writes `watchlist`, a test holds it). A user can hold a `move` trade and
+  a news trade on the same ticker: the paper account's one-open-position rule is per
+  origin.
+- *Exits: the measured ones, for everyone* (review of the design, MEDIUM 3). The bar
+  was measured with the default stop and take profit (25 % / 40 % of the premium), so
+  every user's confirmed-move trade uses those — the book reads the users' paper
+  on/off flag only, never their news-trade exits. Told on the brokerage settings
+  ("always use 25% / 40%, whatever is set here, and are paper only") and in the
+  Performance tab's notes ("These are not breaking-news trades…").
+- *Its exits loop runs whenever the lease is held*, like the other books' — whether
+  the rule is live, held, pulled back or in a fault state: open trades run to their
+  stop, target or the flatten before the close. Listening switched off stops new
+  entries only.
+- *No alert* (review of the design, MEDIUM 1): nothing is written to `simmer_alerts`
+  for a confirmed-move trade — not for customers (the news trades send them none
+  either) and no new one for the admin (the admin's existing trial alert for a
+  weak-reason trade is unchanged). The verdict emails of part (a) stay.
+- *The News tab* (review of the design, MEDIUM 2). A row with a BOOKED `move_signal`
+  step (`public_api.move_paper`) is listed under "Earlier today" with its own words
+  ("Confirmed move — the stock and the options both confirmed a sharp move; no news
+  strong enough to explain it was found."), its paper trade (contract and entry), the
+  outcome word "Paper trade", and a decision path whose trade node is passed and says
+  "Paper only — not sent to your broker." — nothing in it reads "not confirmed" or
+  "no trade", for either half of the rule, and the minor news a weak-reason search
+  found is not shown. It leaves the count of plain volume spikes. It is not news: it
+  is never `latest`, never in `items`, never makes `has_news` true (so it lights no
+  News dot) and never changes the day's news signal; it does count in
+  `paper_booked_n`. A step that booked nothing (refused, or the move already had
+  one) changes nothing: such a day's payload is byte for byte what it was (tests).
+- *The Listeners page:* the item shows the step ("confirmed move: paper ×n @ $x", or
+  why not); the bar's line says what follows from the state ("each new confirmed
+  move is a paper trade for every watching user (paper only)" / "no new paper trade
+  is booked"); a line with the book's own results appears once it holds a trade; the
+  overview has `move_paper`.
+- *The day report and the closeout summary:* `move_signals` — booked, not booked,
+  same move — on a line of their own; the items they sit on are counted as the
+  `unconfirmed` items they are.
+- *The verdict email* now says what a passed rule does (and how to stop it by hand:
+  `promotion.hold`).
+- *No switch of its own.* Deploying this part books nothing: the rule is test-only
+  until two blocks pass (at least 60 moves from at least 20 trading days). Before
+  that day the rollback rule of part (b) must be met — every container that can run
+  `simmer_live` on an image that has the `_copies` list, older image tags removed —
+  and the database's own check (0069) holds in any case: no image can write a `move`
+  live order.
 
 ## Future listeners
 

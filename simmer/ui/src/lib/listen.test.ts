@@ -687,10 +687,10 @@ describe("what is pending for a ticker (the note box and the lookup)", () => {
 	});
 });
 
-import { promotionLine, type PromotionState } from './listen';
+import { itemMove, moveLine, promotionLine, itemLine, plainStep, STEP_ORDER, type PromotionState } from './listen';
 
 describe("the test rule's bar (a record: nothing is booked from it)", () => {
-	const base: PromotionState = { state: 'test', effective: 'test', signals: 'not built', required: 2, streak: 0, block_no: 1, block_fill: 5, block_days: 2, block_tickers: 4, block_size: 30, min_days: 10, min_tickers: 8, started: true, faults: [], last: [] };
+	const base: PromotionState = { state: 'test', effective: 'test', signals: 'off', required: 2, streak: 0, block_no: 1, block_fill: 5, block_days: 2, block_tickers: 4, block_size: 30, min_days: 10, min_tickers: 8, started: true, faults: [], last: [] };
 
 	it('not built, and not counted yet', () => {
 		expect(promotionLine(null)).toBeNull();
@@ -711,13 +711,43 @@ describe("the test rule's bar (a record: nothing is booked from it)", () => {
 		expect(after?.text).toBe("Test rule's bar: block 3: 0 of 30 moves, 0 of 10 trading days, 0 of 8 tickers; 0 of 3 passing blocks in a row. Last: block 2 failed (Jan 23, average -4.2%).");
 	});
 
-	it('a rule that passed its bar says that nothing is booked yet', () => {
-		const l = promotionLine({ ...base, state: 'live', effective: 'live', streak: 2, block_no: 3, block_fill: 4, promoted_day: '2027-01-23', since: { n: 4, avg_pct: 6.5 }, last: [{ block_no: 2, day: '2027-01-23', event: 'promoted', n: 30, avg_pct: 10 }] });
+	it('a rule that passed its bar says what follows from it', () => {
+		const l = promotionLine({ ...base, state: 'live', effective: 'live', signals: 'paper', streak: 2, block_no: 3, block_fill: 4, promoted_day: '2027-01-23', since: { n: 4, avg_pct: 6.5 }, last: [{ block_no: 2, day: '2027-01-23', event: 'promoted', n: 30, avg_pct: 10 }] });
 		expect(l?.text).toBe(
-			"Test rule's bar: passed on Jan 23 — paper signals for it are not built yet, nothing is booked. Now block 3: 4 of 30 moves, 2 of 10 trading days, 4 of 8 tickers; since then 4 moves, average +6.5%. Last: block 2 passed — the rule passed its bar (Jan 23, average +10%)."
+			"Test rule's bar: passed on Jan 23 — each new confirmed move is a paper trade for every watching user (paper only). Now block 3: 4 of 30 moves, 2 of 10 trading days, 4 of 8 tickers; since then 4 moves, average +6.5%. Last: block 2 passed — the rule passed its bar (Jan 23, average +10%)."
 		);
-		expect(promotionLine({ ...base, state: 'live', promoted_day: '2027-01-23', hold: true })?.text).toContain('Held by the hold switch.');
-		expect(promotionLine({ ...base, state: 'live', promoted_day: '2027-01-23', auto: false })?.text).toContain('Automatic promotion is switched off.');
+		expect(l?.title).toContain('Paper only: nothing is ever sent to a broker.');
+		expect(l?.title).not.toContain('not built');
+		expect(promotionLine({ ...base, state: 'live', promoted_day: '2027-01-23', hold: true })?.text).toContain('— held by the hold switch, no new paper trade is booked.');
+		expect(promotionLine({ ...base, state: 'live', promoted_day: '2027-01-23', auto: false })?.text).toContain('— automatic promotion is switched off, no new paper trade is booked.');
+		expect(promotionLine({ ...base, state: 'live', promoted_day: '2027-01-23' })?.text).toContain('— no new paper trade is booked.');
+	});
+
+	it("an item's confirmed-move paper trade is shown beside it, and is never where the item stopped", () => {
+		expect(STEP_ORDER[STEP_ORDER.length - 1]).toBe('move_signal');
+		expect(itemMove({ steps: [] })).toBeNull();
+		const booked = { name: 'move_signal', ok: true, reason: 'confirmed-move paper trade booked for 3 users @ $2.50', data: { booked: 3, entry: 2.5 } };
+		expect(itemMove({ steps: [booked] })).toEqual({ booked: true, text: 'confirmed move: paper ×3 @ $2.50' });
+		expect(plainStep('move_signal', booked)).toBe('Confirmed-move paper trade opened — paper only.');
+		const refused = { name: 'move_signal', ok: false, reason: 'no confirmed-move trade: limit reached', data: { booked: 0, reason: 'limit reached: 3 news trades open' } };
+		expect(itemMove({ steps: [refused] })).toEqual({ booked: false, text: 'confirmed move: no paper trade — limit reached: 3 news trades open' });
+		const same = { name: 'move_signal', ok: null, reason: 'no signal: this move already has one', data: { booked: 0, same_move_of: 'x' } };
+		expect(itemMove({ steps: [same] })?.text).toBe('confirmed move: this move already has its paper trade');
+		expect(plainStep('move_signal', same)).toBe('This move already has its paper trade.');
+		// a refused confirmed-move trade is not the item's own stop
+		const stop = { name: 'decision', ok: false, reason: 'not confirmed: no public reason found' };
+		const withStep = itemLine({ steps: [stop, refused], outcome: 'unconfirmed', heard_at: '2026-12-22T15:30:00Z', direction: 'up' });
+		const without = itemLine({ steps: [stop], outcome: 'unconfirmed', heard_at: '2026-12-22T15:30:00Z', direction: 'up' });
+		expect(withStep).toBe(without);
+	});
+
+	it("the confirmed-move book's results are said only once it holds a trade", () => {
+		expect(moveLine(null)).toBe('');
+		expect(moveLine({ open: 0, totals: null })).toBe('');
+		expect(moveLine({ open: 0, totals: { trades: 0, open: 0, closed: 0, wins: 0, net_usd: 0, avg_pct: null } })).toBe('');
+		expect(moveLine({ open: 1, totals: { trades: 4, open: 1, closed: 3, wins: 2, net_usd: -12.4, avg_pct: -3.1 } })).toBe(
+			'Confirmed-move paper trades: 4 booked, 3 closed, 2 won, net −$12.40, average -3.1%; 1 open now.'
+		);
 	});
 
 	it('what is not working is said first, in red, with its reason', () => {

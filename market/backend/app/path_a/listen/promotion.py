@@ -4,9 +4,11 @@ One rule is judged: *a move the stock and the options both confirmed, with no st
 news behind it* — the trades of the two test ledgers ``listen_test`` (no reason found)
 and ``listen_trial_weak_reason`` (a reason found but rated too minor).
 
-This part **records and shows. It can book nothing and alert nobody**: there is no
-trader and no alert sender in it, only a database client and the admin's inbox. Whether
-a promoted rule sends paper signals is parts (b) and (c) of the spec, not built.
+This module **records and shows. It can book nothing and alert nobody**: there is no
+trader and no alert sender in it, only a database client and the admin's inbox. What a
+rule that passed does with its state is part (c): the analyst's ``move_signal`` step
+asks the service (``move_live``) at each item whether the state shown here is live, and
+only then books a paper trade for every watching user (origin "move" — paper only).
 
 How it is counted (the weekly replay, ``tools/path_a_relate.py``, uses these same
 functions):
@@ -398,9 +400,11 @@ def mail_of(row: Mapping) -> tuple[str, str]:
         "(each failed block or pull-back asks for one more, up to "
         f"{MAX_REQUIRED}, and it never comes down).",
         "",
-        "This is a record only. Paper signals for a rule that passed its bar are not "
-        "built yet: nothing is booked or alerted because of this verdict, and nothing "
-        "is ever sent to a broker.",
+        "While the rule has passed its bar (and is not held, and nothing is in a fault "
+        "state), each new confirmed move is also booked as a paper trade for every user "
+        "who watches the ticker — paper only, never sent to a broker. While it is "
+        "test-only, nothing is booked for anyone. Open paper trades run to their exits "
+        "either way. To stop it by hand: promotion.hold in the listeners' settings.",
     ]
     return f"Simmer news: the confirmed-move rule {head}", "\n".join(lines)
 
@@ -644,7 +648,9 @@ class PromotionWatch:
     def status(self, *, series: Sequence[str] = (), warnings: Sequence[str] = ()) -> dict:
         """The admin view. ``effective`` is what the rule may act on: live only when
         the recorded state is live, ``promotion.auto`` is on, ``promotion.hold`` is off
-        and there is no fault. Nothing acts on it yet (``signals``: not built)."""
+        and there is no fault. ``signals`` says what follows from it: "paper" — each
+        new confirmed move is also booked as a paper trade for every watching user
+        (part c; paper only, never a broker) — or "off"."""
         s = self._s()
         p = getattr(s, "promotion", None)
         auto, hold = bool(getattr(p, "auto", True)), bool(getattr(p, "hold", False))
@@ -654,7 +660,7 @@ class PromotionWatch:
         last = sorted(self.rows, key=lambda r: int(r.get("block_no") or 0))[-LAST_SHOWN:]
         return {
             "rule": RULE, "state": st.state, "effective": "live" if live else "test",
-            "signals": "not built",
+            "signals": "paper" if live else "off",
             "required": st.required, "streak": st.streak,
             "block_no": st.block_no + 1, "block_fill": self.block_fill,
             "block_days": self.block_days, "block_tickers": self.block_tickers,

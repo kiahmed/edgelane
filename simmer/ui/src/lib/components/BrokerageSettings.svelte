@@ -113,7 +113,7 @@
 		try {
 			const res = await postJSON<{ rq_only: boolean }>('/simmer/live/rq-only', { on });
 			live = { ...live, rq_only: res.rq_only };
-			toast(res.rq_only ? 'Live copies RQ trades only' : 'Live copies every paper trade');
+			toast(res.rq_only ? 'Live copies RQ trades only' : 'Live also copies the watchlist news trades');
 		} catch (e) {
 			rev++; // rebuild the box from the saved setting
 			toast(errorMessage(e));
@@ -241,7 +241,9 @@
 		<p class="mt-1.5 text-[0.68rem] text-slate-400">
 			News trades buy one call or put when breaking news on a watchlist ticker is confirmed, and sell at
 			these % of the premium paid (blank = {NEWS_EXITS.sl.default}% / {NEWS_EXITS.tp.default}%), or at
-			3:55 PM ET at the latest. Overnight-mover trades are not affected.
+			3:55 PM ET at the latest. Overnight-mover trades are not affected. Confirmed-move trades (a sharp
+			move the stock and its options both confirmed, with no strong news behind it) always use
+			{NEWS_EXITS.sl.default}% / {NEWS_EXITS.tp.default}%, whatever is set here, and are paper only.
 		</p>
 	</div>
 
@@ -284,7 +286,7 @@
 						{trading(live, account.paper_enabled)
 							? live.rq_only
 								? 'Trading live: new RQ credit spreads are placed on this account.'
-								: 'Trading live: every new paper trade is placed on this account.'
+								: 'Trading live: new overnight-mover and watchlist news trades are placed on this account. Confirmed-move trades stay paper only.'
 							: !account.paper_enabled
 								? 'Paused: live copies the paper account, and paper is off. Turn paper on to trade live.'
 								: !live.live_orders_on
@@ -349,8 +351,8 @@
 					<span class="font-semibold text-slate-200">RQ tickers only</span>
 					<span class="block text-[0.7rem] text-slate-400">
 						On: live copies only the overnight-mover (RQ) credit spreads. Off: live also copies the watchlist
-						trades, credit or debit (long calls/puts, debit spreads). Paper takes them all
-						either way.
+						news trades, credit or debit (long calls/puts, debit spreads). Paper takes them all
+						either way. Confirmed-move trades are paper only — never sent to your broker.
 					</span>
 				</span>
 			</label>

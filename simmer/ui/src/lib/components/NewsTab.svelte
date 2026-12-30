@@ -210,7 +210,7 @@
 				>
 			{/if}
 			{#if paperPill(data.pills)}
-				<span class="{pill} bg-[#1e293b] text-[#cbd5e1]" title="News items a paper trade was booked for today"
+				<span class="{pill} bg-[#1e293b] text-[#cbd5e1]" title="Paper trades booked on this ticker today, from news or from a confirmed move"
 					>{paperPill(data.pills)}</span
 				>
 			{/if}

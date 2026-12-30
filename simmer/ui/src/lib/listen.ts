@@ -3,9 +3,9 @@
 // (2026-12-22) a would-trade books paper trades (simulated) — its "paper" step.
 import { getJSON, postJSON } from './api';
 
-export const STEP_ORDER = ['filter', 'judge', 'verdict', 'stock', 'options', 'decision', 'paper', 'test', 'trial'] as const;
+export const STEP_ORDER = ['filter', 'judge', 'verdict', 'stock', 'options', 'decision', 'paper', 'test', 'trial', 'move_signal'] as const;
 /** Steps that exist only on some items: no gap box when they are absent. */
-const OPTIONAL_STEPS: readonly string[] = ['judge', 'paper', 'test', 'trial'];
+const OPTIONAL_STEPS: readonly string[] = ['judge', 'paper', 'test', 'trial', 'move_signal'];
 export type StepName = (typeof STEP_ORDER)[number];
 
 export const LISTENER_ORDER = ['benzinga', 'x', 'edgar', 'wires', 'tape', 'options_flow'] as const;
@@ -179,6 +179,12 @@ export interface ListenOverview {
 	} | null;
 	/** Where the "confirmed move" test rule stands against its bar (null = not built) */
 	promotion?: PromotionState | null;
+	/** The confirmed-move book: users' paper trades of a rule that passed its bar (null = not built) */
+	move_paper?: {
+		open?: number | null;
+		booked?: number | null;
+		totals?: { trades: number; open: number; closed: number; wins: number; net_usd: number; avg_pct: number | null } | null;
+	} | null;
 	/** The test ledger: confirmed volume moves with no news found (null = not built) */
 	test_paper?: {
 		state: 'on' | 'off';
@@ -339,7 +345,7 @@ export interface PromotionState {
 	state: string;
 	/** what it may act on: live only with no fault, auto on and hold off */
 	effective?: string;
-	/** "not built": nothing books or alerts because of a verdict */
+	/** "paper": each new confirmed move is also a paper trade for every watching user; "off": none */
 	signals?: string;
 	required?: number;
 	streak?: number;
@@ -381,7 +387,8 @@ export function promotionLine(p: PromotionState | null | undefined): { text: str
 		'A block is complete with at least 30 moves from at least 10 trading days and 8 tickers — it holds more than 30 when moves come fast. ' +
 		'A complete block passes with a positive average and at least half winners. ' +
 		'Enough passing blocks in a row and it has passed its bar; every failed block or pull-back asks for one more, up to four. ' +
-		'This is a record: paper signals for a rule that passed are not built — nothing is booked or alerted, and nothing is ever sent to a broker.';
+		'While it has passed (and is not held, and nothing is in a fault state), each new such move is also booked as a paper trade for every user who watches the ticker, at the default stop and take profit. ' +
+		'Paper only: nothing is ever sent to a broker. While it is test-only nothing is booked for anyone; open paper trades run to their exits either way.';
 	const faults = p.faults ?? [];
 	if (p.state === 'unknown' || faults.length)
 		return { text: `Test rule's bar — not working: ${faults.join('; ') || 'its state could not be read'}.`, tone: 'bad', title };
@@ -397,9 +404,17 @@ export function promotionLine(p: PromotionState | null | undefined): { text: str
 	if (p.state === 'live') {
 		const s = p.since;
 		const since = s && s.n ? `; since then ${s.n} move${s.n === 1 ? '' : 's'}${typeof s.avg_pct === 'number' ? `, average ${s.avg_pct > 0 ? '+' : ''}${s.avg_pct}%` : ''}` : '';
-		const hand = p.hold ? ' Held by the hold switch.' : p.auto === false ? ' Automatic promotion is switched off.' : '';
+		// what follows from the state, said with its reason when nothing is booked
+		const acts =
+			p.signals === 'paper'
+				? 'each new confirmed move is a paper trade for every watching user (paper only)'
+				: p.hold
+					? 'held by the hold switch, no new paper trade is booked'
+					: p.auto === false
+						? 'automatic promotion is switched off, no new paper trade is booked'
+						: 'no new paper trade is booked';
 		return {
-			text: `Test rule's bar: passed on ${shortDate(p.promoted_day)} — paper signals for it are not built yet, nothing is booked. Now ${block}${since}.${hand}${last}`,
+			text: `Test rule's bar: passed on ${shortDate(p.promoted_day)} — ${acts}. Now ${block}${since}.${last}`,
 			tone: 'plain',
 			title
 		};
@@ -409,6 +424,15 @@ export function promotionLine(p: PromotionState | null | undefined): { text: str
 		tone: 'plain',
 		title
 	};
+}
+
+/** The confirmed-move book's results — said only once it holds a trade (none before the rule passes). */
+export function moveLine(p: ListenOverview['move_paper']): string {
+	const t = p?.totals;
+	if (!t || !t.trades) return '';
+	const avg = typeof t.avg_pct === 'number' ? `, average ${t.avg_pct > 0 ? '+' : ''}${t.avg_pct}%` : '';
+	const net = `${t.net_usd < 0 ? '−' : '+'}$${Math.abs(t.net_usd).toFixed(2)}`;
+	return `Confirmed-move paper trades: ${t.trades} booked, ${t.closed} closed, ${t.wins} won, net ${net}${avg}; ${t.open} open now.`;
 }
 
 /** The header line about the test ledger (confirmed volume moves with no news found). */
@@ -443,6 +467,24 @@ export function itemTest(item: Pick<FlowItem, 'steps'>): { booked: boolean; text
 		text: booked
 			? `test trade${entry !== null ? ` @ $${entry.toFixed(2)}` : ''}`
 			: `no test trade: ${typeof d.reason === 'string' && d.reason ? d.reason : 'not booked'}`
+	};
+}
+
+/** An item's confirmed-move paper trade (its "move_signal" step): booked @ $x, or why not. */
+export function itemMove(item: Pick<FlowItem, 'steps'>): { booked: boolean; text: string } | null {
+	const st = item.steps.find((s) => s.name === 'move_signal');
+	if (!st) return null;
+	const d = (st.data ?? {}) as Record<string, unknown>;
+	const n = typeof d.booked === 'number' ? d.booked : 0;
+	const entry = typeof d.entry === 'number' ? d.entry : null;
+	return {
+		booked: n > 0,
+		text:
+			n > 0
+				? `confirmed move: paper ×${n}${entry !== null ? ` @ $${entry.toFixed(2)}` : ''}`
+				: d.same_move_of
+					? 'confirmed move: this move already has its paper trade'
+					: `confirmed move: no paper trade — ${typeof d.reason === 'string' && d.reason ? d.reason : 'not booked'}`
 	};
 }
 
@@ -774,7 +816,9 @@ export const STEP_HELP: Record<StepName, string> = {
 	decision: 'would trade (and which tier) or not, from the steps before',
 	paper: 'was a paper trade (simulated) booked for the users watching this ticker?',
 	test: 'a volume move the stock and the options confirmed, with no news found: a test trade in the test ledger (no user account, not a signal)',
-	trial: 'a looser rule tried on this item after its own result was final: a trial trade in the test ledger, or why not (no user account, not a signal, never changes the result)'
+	trial: 'a looser rule tried on this item after its own result was final: a trial trade in the test ledger, or why not (no user account, not a signal, never changes the result)',
+	move_signal:
+		'only while the confirmed-move rule has passed its bar: a paper trade booked for every user who watches the ticker, beside the item (its result does not change). Paper only — never sent to a broker'
 };
 
 const TONE_WORDS: Record<StepTone, string> = {
@@ -890,6 +934,9 @@ export function plainStep(name: string, step: FlowStep | undefined): string {
 		if (Number(d.booked) > 0) out = 'A paper trade was opened.';
 	} else if (name === 'test') {
 		if (step.ok === true && low.startsWith('test trade booked')) out = 'Test trade taken — not a real signal.';
+	} else if (name === 'move_signal') {
+		if (Number(d.booked) > 0) out = 'Confirmed-move paper trade opened — paper only.';
+		else if (low.includes('already has one')) out = 'This move already has its paper trade.';
 	} else if (name === 'trial') {
 		const at = num(/passed at (\d+) s/, low);
 		const mins = num(/in (\d+) min either/, low);
@@ -1464,7 +1511,7 @@ function etMinutes(iso: string | null | undefined): number | null {
 export function itemLine(it: Pick<FlowItem, 'steps' | 'outcome' | 'heard_at' | 'direction'>): string {
 	if (it.outcome === 'pending' || it.outcome === 'would_trade') return '';
 	const steps = it.steps ?? [];
-	const stop = STEP_ORDER.filter((n) => n !== 'paper' && n !== 'test' && n !== 'trial')
+	const stop = STEP_ORDER.filter((n) => n !== 'paper' && n !== 'test' && n !== 'trial' && n !== 'move_signal')
 		.map((n) => steps.find((s) => s.name === n))
 		.find((s) => s && s.ok === false);
 	if (!stop) return '';

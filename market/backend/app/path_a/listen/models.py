@@ -28,11 +28,14 @@ PLATFORMS: tuple[str, ...] = ("x", "benzinga", "edgar", "wire", "ir", "rss", "st
 
 #: The steps of §18.5, in order.
 StepName = Literal["filter", "judge", "verdict", "stock", "options", "decision", "paper",
-                   "test", "trial"]
+                   "test", "trial", "move_signal"]
 #: "paper" exists only on a would-trade, "test" only on a test trade (§18.20), "trial"
-#: only on an item a trial rule looked at (§18.29) — after its outcome, never part of it
+#: only on an item a trial rule looked at (§18.29) — after its outcome, never part of it.
+#: "move_signal" (§18.35): only while the "confirmed move" rule has passed its bar, on an
+#: item whose test or weak-reason trade was booked — a paper trade beside the item, whose
+#: outcome stays what it was
 STEPS: tuple[str, ...] = ("filter", "judge", "verdict", "stock", "options", "decision",
-                          "paper", "test", "trial")
+                          "paper", "test", "trial", "move_signal")
 
 #: The pseudo-ticker the market desk's items are filed under (pa_sources / pa_listen_items).
 DESK = "*"

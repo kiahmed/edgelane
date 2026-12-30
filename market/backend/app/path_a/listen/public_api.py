@@ -286,6 +286,34 @@ def public_paper(row: dict) -> Optional[dict]:
     return out
 
 
+def move_paper(row: dict) -> Optional[dict]:
+    """A confirmed-move paper trade booked beside this item (§18.35 c) → the same
+    shape as ``public_paper``, or None. Only a BOOKED one counts: a row follows its own
+    booked step, never the rule's state now — so a day with no booked signal reads
+    exactly as it did before this existed, and a move listed while the rule was live
+    stays listed for that day."""
+    st = _step(row, "move_signal")
+    if not st or st.get("ok") is not True:
+        return None
+    data = st.get("data") if isinstance(st.get("data"), dict) else {}
+    try:
+        if int(data.get("booked") or 0) <= 0:
+            return None
+    except (TypeError, ValueError):
+        return None
+    entry = data.get("entry")
+    entry = round(float(entry), 2) if isinstance(entry, (int, float)) and \
+        not isinstance(entry, bool) else None
+    return {"booked": True, "contract": contract_label(data.get("contract")),
+            "entry": entry, "reason": None, "kind": "move"}
+
+
+#: Our words for a confirmed move — true for both halves of the rule (no news found,
+#: or only minor news). No threshold, no test number, nothing of the bar.
+MOVE_GIST = ("Confirmed move — the stock and the options both confirmed a sharp move; "
+             "no news strong enough to explain it was found.")
+
+
 def paper_reason_words(reason: Any) -> str:
     """The trader's refusal → our own short words, never a threshold or setting value
     (review batch 11 LOW 3)."""
@@ -344,6 +372,8 @@ def plain_spike(row: dict) -> bool:
     if row.get("platform") != "tape" or is_material(row):
         return False
     v = row.get("verdict") if isinstance(row.get("verdict"), dict) else {}
+    if move_paper(row) is not None:              # a paper trade was booked on it: listed
+        return False
     return not plain(v.get("gist"), 200) and public_paper(row) is None
 
 
@@ -375,6 +405,18 @@ def rich_item(row: dict, symbol: str, gist_of: dict, bars: Any = None,
     the price chart (all our own words and numbers)."""
     from app.path_a.listen import public_path as pp
     it = public_item(row)
+    mp = move_paper(row)
+    if mp is not None:
+        # a confirmed move that booked a paper trade: its own words, trade and outcome
+        # — never "not confirmed", never "no trade" (the item's own outcome and steps
+        # are untouched; this is how the row is told)
+        path = pp.build_path(row, symbol, None, gist_of, paper_on=paper_on,
+                             now=now or datetime.now(timezone.utc))
+        path = pp.move_path(path, mp)
+        it.update({"gist": MOVE_GIST, "outcome": "confirmed_move", "paper": mp, "path": path, "summary": pp.move_summary(mp),
+                   "outcome_word": pp.MOVE_WORD,
+                   "chart": pp.build_chart(row, bars, now)})
+        return it
     if not it["gist"]:
         it["gist"] = own_gist(row)
         if not it["gist"]:
@@ -405,9 +447,12 @@ def build_payload(symbol: str, day: date, state: str, opens_at: Optional[str],
     material = [r for r in rows if is_material(r)]
     items = [public_item(r) for r in material[:MAX_ITEMS]]
     latest = rich_item(material[0], symbol, gist_of, bars, now, paper_on) if material else None
+    # (a booked confirmed move is listed here, with the earlier rows — it is not news,
+    # so it is never ``latest``, never in ``items`` and never makes ``has_news`` true)
     earlier = [rich_item(r, symbol, gist_of, bars, now, paper_on) for r in
                [r for r in rows if r is not (material[0] if material else None)
-                and _notable(r, gist_of) and not plain_spike(r)][:MAX_EARLIER]]
+                and (_notable(r, gist_of) or move_paper(r) is not None)
+                and not plain_spike(r)][:MAX_EARLIER]]
     fires = [r for r in material if r.get("outcome") == "would_trade"]
     watch = None
     grading = None
@@ -425,7 +470,8 @@ def build_payload(symbol: str, day: date, state: str, opens_at: Optional[str],
     if not theme:                     # no live story: the material items' own gists
         theme = _theme_from_story([{"at": i["heard_at"], "gist": i["gist"],
                                     "direction": i["direction"]} for i in items if i["gist"]])
-    booked = sum(1 for r in rows if (public_paper(r) or {}).get("booked"))
+    booked = sum(1 for r in rows if (public_paper(r) or {}).get("booked")
+                 or move_paper(r) is not None)
     return {"symbol": symbol, "day": day.isoformat(), "state": state,
             "opens_at": opens_at if state == "closed" else None,
             "has_news": bool(material), "theme": theme,

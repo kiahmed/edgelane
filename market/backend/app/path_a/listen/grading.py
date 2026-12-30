@@ -343,6 +343,16 @@ def summarize(rows: Sequence[dict], *, min_materiality: float = 0.6) -> dict:
         "volume_watch": {k: sum(1 for r in rows if isinstance(r, dict)
                                 and volume_watch_kind(r) == k)
                          for k in ("not_qualified", "unexplained")},
+        # confirmed-move signals (§18.35 c): a line of their own — the items they sit
+        # on are counted above as the ``unconfirmed`` items they are
+        "move_signals": {
+            "booked": sum(1 for r in rows if isinstance(r, dict)
+                          and _step_of(r, "move_signal").get("ok") is True),
+            "not_booked": sum(1 for r in rows if isinstance(r, dict)
+                              and _step_of(r, "move_signal").get("ok") is False),
+            "same_move": sum(1 for r in rows if isinstance(r, dict)
+                             and _step_of(r, "move_signal")
+                             and _step_of(r, "move_signal").get("ok") is None)},
         "cut_off_by_close": sum(1 for r in rows if isinstance(r, dict) and cut_by_close(r)),
         "cut_off": sum(1 for r in rows if isinstance(r, dict)
                        and (r.get("grading") or {}).get("status") == "cut_off"),

@@ -473,8 +473,11 @@ class PaperAccount:
 
     def __init__(self, store: Optional[PaperStore] = None, account_key: Optional[str] = None,
                  settings: Optional[dict] = None, *, users_for: Optional[UsersFor] = None,
-                 book: Optional[PaperBook] = None):
+                 book: Optional[PaperBook] = None, origin: str = ORIGIN):
         self.s = {**PAPER_DEFAULTS, **(settings or {})}
+        # what the rows in the users' paper accounts are booked under: "watchlist" for
+        # news trades; the confirmed-move book passes "move" (paper only, §18.35)
+        self.origin = origin
         self.store = store
         self.account_key = account_key or self.s["account_key"]
         self.users_for = users_for
@@ -706,7 +709,7 @@ class PaperAccount:
         for u in users:
             try:
                 row = await self.book.open_trade(
-                    u, idea.ticker, origin=ORIGIN, structure=structure,
+                    u, idea.ticker, origin=self.origin, structure=structure,
                     expiration=str(idea.expiration or idea.legs[0].expiration),
                     entry_price=fill, short_strike=short_k, long_strike=long_k,
                     spot=idea.spot, confidence=decision.conviction,

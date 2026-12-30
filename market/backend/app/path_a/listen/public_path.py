@@ -448,6 +448,46 @@ def summary(path: Sequence[dict], row: dict) -> Optional[dict]:
     return None
 
 
+#: A confirmed move that booked a paper trade (§18.35 c) — the row's outcome word.
+MOVE_WORD = "Paper trade"
+MOVE_NOTE = "Paper only — not sent to your broker."
+
+
+def move_path(path: Sequence[dict], paper: dict) -> list[dict]:
+    """The decision path of a confirmed move that booked a paper trade: the checks it
+    passed stay as they are; where the item's own path stopped (no news strong enough)
+    it says so without calling it a stop of the trade, and the trade node shows the
+    paper trade. Nothing reads "no trade" and nothing reads "not confirmed"."""
+    lab = paper.get("contract") or "option"
+    e = paper.get("entry")
+    at = f" at ${e:.2f}" if isinstance(e, (int, float)) else ""
+    out: list[dict] = []
+    for n in path:
+        n = dict(n)
+        if n["key"] == "trade":
+            n.update(state=PASSED, value=lab,
+                     why=f"Paper trade booked: {lab}{at}. {MOVE_NOTE}")
+        elif n["key"] == "stock" and n["state"] == PASSED:
+            n.update(why="The stock made a sharp move on heavy volume.")   # no news to move "with"
+        elif n["state"] in (STOPPED, CHECKING):
+            n.update(state=NEUTRAL, value="no strong news",
+                     why="No news strong enough to explain the move was found.")
+        elif n["state"] is None:
+            n.update(state=NOT_REACHED, value="", why="")
+        out.append(n)
+    return out
+
+
+def move_summary(paper: dict) -> dict:
+    lab = paper.get("contract") or "option"
+    e = paper.get("entry")
+    at = f" at ${e:.2f}" if isinstance(e, (int, float)) else ""
+    return {"tone": "confirmed", "at": None,
+            "text": "Confirmed move — the stock and the options both confirmed it; no news "
+                    f"strong enough to explain it was found. Paper trade booked: {lab}{at}. "
+                    + MOVE_NOTE}
+
+
 def outcome_word(row: dict, paper: Optional[dict] = None) -> str:
     o = row.get("outcome") or "pending"
     if o == "would_trade":

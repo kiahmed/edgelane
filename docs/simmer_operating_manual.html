@@ -500,22 +500,32 @@
     are left out of the 90-day clean-up, with the minute data of their days), so they can be judged later. The
     weekly replay (<code>tools/path_a_relate.py</code>, section 5) prints how many moves have a closed test trade
     — "N of 30" — and the results after fees. A full re-analysis is due when 30 moves have closed, or on
-    2027-01-29, whichever comes first (open item in <code>docs/open_items.md</code>). <strong>The judging is built and runs by itself (2026-12-29); the signal is not.</strong> The engine
+    2027-01-29, whichever comes first (open item in <code>docs/open_items.md</code>). <strong>The judging is built and runs by itself (2026-12-29), and so is what follows from it (2026-12-30).</strong> The engine
     counts the same moves as the replay, judges each block ten minutes after the close of the day that
     completes it, records the verdict (table <code>pa_promotions</code>, kept for good) and emails the admin once.
     The Listeners page shows one line for it under the test-trade totals — "Test rule's bar: block 1: 5 of 30
     moves, 2 of 10 trading days, 4 of 8 tickers; 0 of 2 passing blocks in a row" — and, in red, any reason the rule could not be judged (the test
     ledger or the weak-reason trial switched off or unreadable, a trade it could not save (nothing is judged until it is saved), a test trade still
     open after the close, the record unreadable, a bad <code>promotion</code> setting, a verdict email that
-    could not be sent). A rule that passes its bar is only <em>recorded</em> as
-    passed: sending paper signals for it is designed (spec §18.35) and not built, so nothing is booked or
-    alerted because of a verdict. What is built for it already (2026-12-29): such a trade will carry an origin of
-    its own, <code>move</code>, and the code that copies paper trades to a real broker now works from a list —
+    could not be sent, the confirmed-move book not running). <strong>While the rule has passed its bar</strong>
+    — and is not held, and nothing above is in a fault state — each new move it measures (a test trade or a
+    weak-reason trial trade was really booked for it) is also booked as a <strong>paper trade for every user
+    who watches the ticker and has paper on</strong>: one call or put, the same entry as a news trade, always
+    at the default stop and take profit (25% / 40% — the exits the bar was measured with, not the user's own
+    news-trade exits), one per move, at most 2 a ticker a day and 3 open at once per user, counted apart from
+    the news trades. The item itself does not change: it still ends "not confirmed", moves no readiness score
+    and sends <strong>no alert</strong> to anyone. On the customer News tab the move is listed as "Confirmed
+    move … Paper trade", with "Paper only — not sent to your broker."; on the Listeners page the item shows
+    "confirmed move: paper ×n". While the rule is test-only, <strong>none of this happens</strong> — no step,
+    no row, no change on any page — and that is the state today: nothing can pass before 60 counted moves from
+    at least 20 trading days. Open confirmed-move trades always run to their exits, whatever the rule's state.
+    To stop it by hand: <code>promotion.hold</code> in the listeners' settings row. Such a trade carries an
+    origin of its own, <code>move</code>, and the code that copies paper trades to a real broker works from a list —
     overnight credit spreads, and news trades when "RQ tickers only" is off — so a <code>move</code> trade is
     <strong>never sent to a broker</strong>, whatever a user's live settings are; the table of live orders
     refuses such a row as well, as a second lock. On the Performance page it
-    will be listed with the news trades, tagged "Confirmed move · paper only". <strong>Rollback rule</strong>,
-    from the day those signals are switched on: no engine image older than 2026-12-29's is used again (an
+    is listed with the news trades, tagged "Confirmed move · paper only". <strong>Rollback rule</strong>,
+    to be met before the rule can first pass (it has no switch of its own): no engine image older than 2026-12-29's is used again (an
     older one would copy such a trade to a broker), the old <code>before-*</code> image tags are removed then,
     and <code>promotion.hold</code> is switched on before any rollback.
     The owner's decisions for it (2026-12-29): a promoted signal stays <strong>paper-only</strong> until real
