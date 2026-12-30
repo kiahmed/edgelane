@@ -483,8 +483,9 @@ class ApiService:
     def request_refresh(self):
         self.refreshes += 1
 
-    async def recheck_x_now(self):
+    async def recheck_x_now(self, dry=False):
         self.rechecks += 1
+        self.dry = dry
         return {"ok": True, "why": None, "switched_on": [], "still_off": [], "waiting": []}
 
 
@@ -533,6 +534,8 @@ def test_recheck_now_is_for_the_admin_only(monkeypatch):
     c, svc = client(monkeypatch, [])
     r = c.post("/simmer/path-a/listen/x-recheck")
     assert r.status_code == 200 and r.json()["ok"] is True and svc.rechecks == 1
+    assert svc.dry is False                       # a plain call writes, as before
+    assert c.post("/simmer/path-a/listen/x-recheck?dry=true").status_code == 200 and svc.dry is True
     c2, svc2 = client(monkeypatch, [], user_={"id": "u-9", "auth": "supabase"})
     assert c2.post("/simmer/path-a/listen/x-recheck").status_code in (401, 403)
     assert svc2.rechecks == 0
@@ -942,3 +945,162 @@ def test_the_label_alone_does_not_make_a_small_account_the_companys_person():
     # with 5,000 followers nothing changes: the old rule (a tie is enough) still applies
     big = user("Pat", "Process engineer at Micron Technology", "none", 9_000, handle="pat")
     assert judge_user(big, **kw)[0] is True
+
+
+# ------------------------------- the company's main name (owner, 2026-12-30) ----
+
+CSCO = dict(aliases=["Cisco Systems", "Cisco Systems Inc"], ticker="CSCO")
+
+
+def test_the_main_name_is_the_first_word_unless_it_is_an_everyday_one():
+    from app.path_a.listen.x_verify import EVERYDAY, main_names
+    for names, want in ((["Cisco Systems", "Cisco Systems Inc"], ["Cisco"]),
+                        (["Zscaler Inc"], ["Zscaler"]), (["Tesla Inc"], ["Tesla"]),
+                        (["Intel Corp"], ["Intel"]), (["Anthropic, PBC"], ["Anthropic"]),
+                        (["MODERNA INC"], ["MODERNA"]), (["3M Co"], ["3M"]),
+                        (["Moody's Corp"], ["Moody"]), (["AT&T Inc"], ["AT&T"]),
+                        (["CrowdStrike", "CrowdStrike Holdings Inc"], ["CrowdStrike"]),
+                        # an everyday first word names no company: nothing changes for these
+                        (["Strategy Inc"], []), (["STRATEGY INC"], []), (["Target Corp"], []),
+                        (["Visa Inc"], []), (["Space Exploration Technologies"], []),
+                        (["Palo Alto Networks"], []), (["Rocket Lab"], []),
+                        (["General Motors Co"], []), (["American Airlines Group"], []),
+                        # too short to mean one thing, unless it is written as a name
+                        (["Arm Holdings plc"], []), (["Gap Inc"], []), (["KLA Corp"], ["KLA"]),
+                        ([], []), ([None, "", "  "], [])):
+        assert main_names(names) == want, names
+    assert all(w == w.lower() and " " not in w for w in EVERYDAY)
+
+
+def test_xs_business_check_and_the_main_name_is_the_company():
+    # the real accounts the legal name switched off (CSCO, ZS, 2026-12-30)
+    assert judge_user(user("Cisco", "Making the world a more connected place", "business",
+                           1_000_000), label="company", **CSCO) == (
+        True, "business, 1000000 followers, its main name Cisco is its handle")
+    for name, handle in (("Cisco Networking", "cisconetworking"), ("Cisco Meraki", "meraki")):
+        got = judge_user(user(name, "", "business", 80_000, handle=handle), label="product", **CSCO)
+        assert got == (True, "business, 80000 followers, its main name Cisco is its display name")
+    # the handle as a part is nothing, with any badge
+    assert not judge_user(user("Support", "", "business", 80_000, handle="cisco_help"),
+                          label="company", **CSCO)[0]
+    # no business check: the handle AND the display name, on a large account
+    zs = dict(aliases=["Zscaler Inc"], ticker="ZS")
+    assert judge_user(user("Zscaler", "Zero trust", "blue", 90_000), label="company", **zs) == (
+        True, "blue, 90000 followers, its main name Zscaler is its handle and display name")
+    for u in (user("Zscaler", "", "blue", 49_999),                        # too small
+              user("Zero Trust Daily", "", "blue", 90_000, handle="zscaler"),  # the handle alone
+              user("Zscaler", "", "blue", 90_000, handle="zscaler_news")):   # the name alone
+        assert judge_user(u, label="company", **zs) == (
+            False, "name/bio doesn't name Zscaler Inc"), u["username"]
+
+
+def test_a_first_word_that_is_not_the_companys_own_ties_nothing():
+    """Reviewer, 2026-12-30 — each of these passed the first draft of the rule."""
+    def no(name, handle, vt, followers, aliases):
+        u = user(name, "", vt, followers, handle=handle)
+        ok, why = judge_user(u, label="company", aliases=aliases, ticker="ZZZZ")
+        assert ok is False and "doesn't name" in why, (name, why)
+    # a government check is never a company
+    no("Ministry of Foreign Affairs, ROC (Taiwan)", "mofa_taiwan", "government", 400_000,
+       ["Taiwan Semiconductor Manufacturing"])
+    no("City of Cincinnati", "cityofcincy", "government", 90_000, ["Cincinnati Financial"])
+    no("Trump White House Archived", "whitehouse45", "government", 10**7,
+       ["Trump Media & Technology Group"])
+    no("Zscaler Ministry", "zscaler", "government", 10**6, ["Zscaler Inc"])
+    # another company with X's business check, sharing the first word
+    no("Deutsche Telekom", "deutschetelekom", "business", 300_000, ["Deutsche Bank"])
+    no("Johnson Controls", "johnsoncontrols", "business", 100_000, ["Johnson & Johnson"])
+    no("Hawaiian Airlines", "hawaiianair", "business", 300_000, ["Hawaiian Electric Industries"])
+    # the handle alone, no business check, just over the ordinary floor
+    no("toast", "toast", "none", 6_000, ["Toast Inc"])
+    no("Dave", "dave", "blue", 6_000, ["Dave Inc"])
+    no("Charles", "charles", "blue", 6_000, ["Charles Schwab"])
+    no("Morgan", "morgan", "blue", 6_000, ["Morgan Stanley"])
+    # … and the same four on a very large account: the word is nobody's own
+    for name, aliases in (("Toast", ["Toast Inc"]), ("Dave", ["Dave Inc"]),
+                          ("Charles", ["Charles Schwab"]), ("Morgan", ["Morgan Stanley"])):
+        no(name, name.lower(), "blue", 5_000_000, aliases)
+        no(name, name.lower(), "business", 5_000_000, aliases)
+    from app.path_a.listen.x_verify import main_names
+    shared = ("Taiwan Deutsche Johnson Morgan Charles Wells Walt Philip Ross Trump Hawaiian "
+              "Cincinnati Norfolk Alaska China Israel Oklahoma Banco Martin Thomson Baker "
+              "Williams Ralph Dutch Berkshire Dave Toast Root Bloom Plug Archer Oscar Circle "
+              "Chime Bullish Gemini Galaxy Riot Cipher Quantum Grab Shell Credo Booking "
+              "Progress Lemonade Monday Nano Micro").split()
+    assert [w for w in shared if main_names([f"{w} Holdings"])] == []
+
+
+def test_an_account_accepted_by_its_main_name_is_no_anchor():
+    """An anchor lets other accounts in (its badge, a mention of it). A first word can
+    be another company's, so an account that passed on it alone must not be one."""
+    from app.path_a.listen.x_verify import MAIN_NAME_WHY, company_anchors
+    day = NOW.date()
+    by_name = SourceRow("CSCO", "x", "cisco", label="company", note=with_mark(
+        None, "ok", day, "business, 1000000 followers, its main name Cisco is its handle"))
+    by_site = SourceRow("CSCO", "x", "ciscoir", label="company", note=with_mark(
+        None, "ok", day, "business, 9000 followers, links cisco.com"))
+    by_badge = SourceRow("CSCO", "x", "ciscoinc", label="company", note=with_mark(
+        None, "ok", day, "business, 9000 followers"))
+    typed = SourceRow("CSCO", "x", "mine", label="company", origin="manual")
+    assert MAIN_NAME_WHY in (by_name.note or "")
+    assert company_anchors([by_name, by_site, by_badge, typed]) == {
+        "CSCO": {"ciscoir", "ciscoinc", "mine"}}
+
+
+async def test_within_one_run_a_main_name_account_lets_nobody_in():
+    # @cisco passes by its main name; the CEO whose only tie is a mention of @cisco does not
+    profiles = {"cisco": user("Cisco", "", "business", 1_000_000),
+                "theceo": user("Pat Doe", "CEO @cisco", "blue", 20_000, handle="theceo")}
+    v, _ = verifier(profiles)
+    rows = [off("CSCO", "cisco"), off("CSCO", "theceo", label="CEO")]
+    res = await v.verify(rows, lambda t: CSCO["aliases"])
+    assert [(r["handle"], r["ok"]) for r in res["results"]] == [("cisco", True), ("theceo", False)]
+
+
+async def test_a_dry_run_judges_and_writes_nothing():
+    store = Store()
+    v, looked = verifier({"cisco": user("Cisco", "", "business", 1_000_000),
+                          "nobody": user("Nobody", "", "none", 12)}, store=store)
+    rows = [off("CSCO", "cisco"), off("CSCO", "nobody")]
+    res = await v.verify(rows, lambda t: CSCO["aliases"], dry=True)
+    assert (res["checked"], res["rejected"]) == (2, 1)
+    yes, no_ = res["results"]
+    # what was judged comes with the verdict, to be read before anything is written
+    assert (yes["ok"], yes["name"], yes["badge"], yes["followers"], yes["label"]) == (
+        True, "Cisco", "business", 1_000_000, "company")
+    assert yes["why"].endswith("its main name Cisco is its handle") and no_["ok"] is False
+    assert store.recorded == [] and (v.checked, v.rejected) == (0, 0)
+    # the real run that follows looks nothing up again, and writes
+    again = await v.verify(rows, lambda t: CSCO["aliases"])
+    assert len(looked) == 1 and len(store.recorded) == 2 and (v.checked, v.rejected) == (2, 1)
+    assert "name" not in again["results"][0]
+
+
+def test_a_bio_that_drops_the_main_name_is_still_no_tie():
+    """A bought blue check with "CEO @ Cisco" in its bio names no company it belongs to
+    (reviewer, batch 3) — the main name counts in the handle and in an org-verified
+    display name only."""
+    for vt in ("blue", "business"):
+        for bio in ("CEO @ Cisco", "Chair and CEO, Cisco", "ex-Cisco engineer", "I love Cisco"):
+            u = user("Jane Doe", bio, vt, 50_000)
+            assert judge_user(u, label="CEO", **CSCO)[0] is False, (vt, bio)
+    # the full name in a bio still counts, exactly as before
+    assert judge_user(user("Jane Doe", "Chair and CEO, Cisco Systems", "blue", 50_000),
+                      label="CEO", **CSCO)[0]
+
+
+def test_the_main_name_changes_nothing_else():
+    # the follower floor, a protected or missing account and a parody come first
+    assert judge_user(user("Cisco", "", "none", 100), label="company", **CSCO) == (
+        False, "none check, 100 followers < 5000")
+    assert judge_user(user("Cisco", "parody account", "business", 50_000), label="company",
+                      **CSCO) == (False, "parody / fan / unofficial account")
+    assert judge_user(None, label="company", **CSCO) == (False, "not found or suspended")
+    # a company with an everyday first word is judged as it was: the handle is no tie
+    for names, handle in ((["Strategy Inc"], "strategy"), (["Target Corp"], "target")):
+        u = user(handle.title(), "", "business", 500_000, handle=handle)
+        ok, why = judge_user(u, label="company", aliases=names, ticker="ZZZZ")
+        assert ok is False and why == f"name/bio doesn't name {names[0]}"
+    # a reporter needs no company at all, as before
+    assert judge_user(user("Jane", "I cover networking", "blue", 50_000), label="reporter",
+                      **CSCO)[0]

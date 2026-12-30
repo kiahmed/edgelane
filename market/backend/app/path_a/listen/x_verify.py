@@ -384,7 +384,9 @@ def _own_proof(user: Optional[Mapping[str, Any]], sites: Iterable[str]) -> bool:
 def company_anchors(rows: Iterable[Any]) -> dict[str, set[str]]:
     """ticker → its own accepted X accounts: a row labelled as the company's own
     (``is_company_label``), switched on, not removed, that the owner typed or that the
-    check passed on X's organisation check or the company's site (its mark says so)."""
+    check passed on X's organisation check or the company's site (its mark says so).
+    One the check accepted by its main name alone (``main_name_tie``) is not an anchor:
+    a first word can be another company's, and an anchor lets other accounts in."""
     out: dict[str, set[str]] = {}
     for r in rows or ():
         if getattr(r, "platform", None) != "x" or getattr(r, "ticker", None) in (None, DESK):
@@ -393,8 +395,9 @@ def company_anchors(rows: Iterable[Any]) -> dict[str, set[str]]:
             continue
         if not is_company_label(getattr(r, "label", None)):
             continue
+        note = getattr(r, "note", None) or ""
         if getattr(r, "origin", "auto") == "manual" or \
-                _STRONG_MARK_RE.search(getattr(r, "note", None) or ""):
+                (_STRONG_MARK_RE.search(note) and not _MAIN_MARK_RE.search(note)):
             out.setdefault(str(r.ticker).upper(), set()).add(
                 str(r.handle).strip().lstrip("@").lower())
     return out
@@ -447,6 +450,135 @@ def _names_match(user: Mapping[str, Any], aliases: Iterable[str]) -> bool:
         if re.search(r"(?<![a-z0-9])" + re.escape(a) + r"(?![a-z0-9])", hay):
             return True
     return False
+
+
+#: First words that say nothing about WHICH company: everyday words, places, and the
+#: words half the market starts with. A company whose name begins with one of these
+#: ("Strategy Inc", "Space Exploration Technologies", "Target", "Visa", "General
+#: Motors", "Palo Alto Networks") is not matched by that word alone — the full name,
+#: the cashtag, the company's site or its own account still tie it, as before.
+EVERYDAY = frozenset("""
+    advance advanced affirm air alliance allied alpha america american analog apple applied
+    arch arm arrow associated atlantic atlas aurora auto bank bath beyond best big bio black
+    block blue boston box bright british broad brown builders camping canadian capital cardinal
+    carnival carrier celsius central century charter chart check choice church cinemark citizens
+    city civic clean clear coastal coherent college columbia comfort commerce community compass
+    concrete consolidated constellation continental core corning corporate costar country credit
+    crown data delta digital direct discover discovery dollar domino dominion dover dream duke
+    dynamic eagle east eastern edge element elastic electronic emerald emerging energy enterprise
+    entergy equity essential eastman ever evolution exact express extra extreme federal fidelity
+    fifth first five flex focus ford fortune forward four franklin freedom frontier fresh
+    gap general genuine global globe gold golden grand granite great green group guardian
+    harbor health healthcare heritage hill home honest host hub huntington ideal illinois
+    independent industrial insight inspire integrated intelligent inter international intuitive
+    iron jack james key keystone kinder king lake land las liberty life light lincoln live
+    madison main marathon marine market match meridian meta metro mid middle midland mister
+    modern monster morning mountain mister mobile national nations native natural navigator
+    new news next noble north northern northwest nova ocean old one open option oracle orange
+    organic pacific palo paramount park partners path patriot peak penn people performance
+    phillips pilgrim pinnacle pioneer planet plains planet point polar pool popular post power
+    premier presidio pride prime principal progressive prosperity public pure quality quest
+    range rapid real red regional regions reliance republic resources rent rocket rock royal
+    rush safe safety saint salt san sea select sensata service seven shift signature silver
+    simply sirius six sky smart snap solar sonic sound south southern southwest space spirit
+    sprouts square standard star state steel sterling stone strategy summit sun super superior
+    sweet target team terra texas the three tidewater title total tower toll trade tractor
+    travel tri trinity triumph true trust twin two ultra under union united unity universal
+    urban valley value vertex victory viking village vintage virgin visa vista vital waste
+    water wave west western white wolverine wolf world worthington xcel yellow york zoom zions
+    alaska arizona atlanta austin baltimore banco bangkok beijing berkshire berlin brazil
+    britain california canada carolina chicago chile china cincinnati colorado dakota dallas
+    denver detroit deutsche dublin dutch england europe florida france georgia german germany
+    greek hawaii hawaiian hong houston india indiana indonesia iowa ireland irish israel italy
+    japan jersey kansas kentucky korea london madrid maine manhattan maryland mexico miami
+    michigan milan minnesota missouri montana nevada norfolk norway ohio oklahoma oregon paris
+    philadelphia portland quebec rome royal russia scotland seattle shanghai singapore spain
+    swiss sydney taiwan tennessee tokyo toronto turkey utah vermont virginia washington
+    wisconsin wyoming
+    adam alan albert alex alexander allen anderson andrew anthony arthur baker bell ben
+    benjamin bill bob brian brown carl carter charles chris clark dan daniel dave david davis
+    dean donald douglas edward edwards eli eric evans frank fred gary george gordon graham
+    grant harris henry howard jack jackson jacob jacobs jason jeff jim joe john johnson jones
+    joseph kelly ken kevin larry lee lewis lloyd louis marcus mark marsh martin mary mason
+    matthew max michael miller mitchell moore morgan morris murphy nelson norman oscar oliver
+    owen parker paul peter philip phillip ralph raymond richard robert roberts robinson roger
+    ross roy russell ryan sam samuel scott simon smith stanley stephen steve stewart sullivan
+    taylor thomas thomson tim tom trump turner walt walter warren watson wells william
+    williams wilson wright young
+    archer arena bloom booking bridge bullish chime cipher circle cloud coin copper credo
+    crypto diamond dragon echo falcon fire flow forge fuel galaxy gemini genius giant grab
+    hero horizon impact infinity jet joy legend lemonade lemon link lion logic lucid lunar
+    magic maple matrix micro mint monday moon nano net nexus olive opera orbit origin oxford
+    palm panda pearl phoenix pixel plug progress pulse quantum radius rebel riot river root
+    rover sage shell signal spark sprint spring storm stride swift tempo thunder tiger titan
+    toast torch unit vector venture wonder zenith
+""".split())
+_FIRST_WORD_RE = re.compile(r"^[^A-Za-z0-9]*([A-Za-z0-9][A-Za-z0-9&'’-]*)")
+
+
+def main_names(aliases: Iterable[str]) -> list[str]:
+    """The company's MAIN name — the first word of each name it goes by ("Cisco" for
+    "Cisco Systems", "Zscaler" for "Zscaler Inc", "Intel" for "Intel Corp") — when
+    that word can only mean the company (owner, 2026-12-30). Accounts use the brand,
+    the market data gives the legal name: the real @Cisco, @Zscaler and "Cisco Meraki"
+    were switched off for not spelling "Cisco Systems" / "Zscaler Inc". An ``EVERYDAY``
+    first word, or one under four letters that is not ``distinctive``, is no main
+    name: nothing changes for that company."""
+    from app.path_a.listen.names import distinctive
+    out: list[str] = []
+    for a in aliases:
+        m = _FIRST_WORD_RE.match(" ".join(str(a or "").split()))
+        if not m:
+            continue
+        w = m.group(1).rstrip("'’-&")
+        for tail in ("'s", "’s"):
+            if w.lower().endswith(tail):
+                w = w[:-2]
+        if w.lower() in EVERYDAY:
+            continue
+        if distinctive(w) or (len(w) >= 4 and w.isalpha()):
+            out.append(w)
+    return list(dict.fromkeys(out))
+
+
+#: Without X's business check, the handle AND the display name must both be the main
+#: name, on an account this large (ten times the ordinary floor).
+MAIN_NAME_MIN_FOLLOWERS = 50_000
+#: In every reason ``main_name_tie`` gives, and so in the row's mark: an account
+#: accepted this way is never an anchor (``company_anchors``, ``verify``).
+MAIN_NAME_WHY = "main name"
+_MAIN_MARK_RE = re.compile(r"\[x:ok [^\]]*" + MAIN_NAME_WHY + r"[^\]]*\]")
+
+
+def main_name_tie(user: Mapping[str, Any], aliases: Iterable[str], vt: str,
+                  followers: int = 0) -> str:
+    """Is this the company's account by its main name? Never by the bio — a bought
+    blue check with "CEO @ Tesla" in its bio names no company it belongs to (reviewer,
+    batch 3) — and never on a government check: a ministry or a city is not a company
+    ("Ministry of Foreign Affairs, ROC (Taiwan)" for TSM). Two ways:
+
+    - X's BUSINESS check, and the main name is the handle (@cisco) or stands in the
+      display name ("Cisco Networking", "Cisco Meraki");
+    - no business check: the handle IS the main name AND the display name carries it
+      AND the account has ``MAIN_NAME_MIN_FOLLOWERS``. A handle alone proves nothing:
+      nobody else has @toast, but that does not make it Toast Inc's — and the rows come
+      from a model's list, whose wrong guess for a company's handle is its first word
+      (reviewer, 2026-12-30).
+
+    → what tied it ("" = nothing). Every reason carries ``MAIN_NAME_WHY``."""
+    words = main_names(aliases)
+    if not words or vt == "government":
+        return ""
+    handle = str(user.get("username") or "").strip().lstrip("@").lower()
+    nm = {"name": user.get("name") or ""}
+    for w in words:
+        is_handle = bool(handle) and handle == w.lower()
+        in_name = _names_match(nm, [w])
+        if vt == "business" and (is_handle or in_name):
+            return f"its {MAIN_NAME_WHY} {w} is its {'handle' if is_handle else 'display name'}"
+        if is_handle and in_name and followers >= MAIN_NAME_MIN_FOLLOWERS:
+            return f"its {MAIN_NAME_WHY} {w} is its handle and display name"
+    return ""
 
 
 def _strong_aliases(aliases: Iterable[str]) -> list[str]:
@@ -524,6 +656,7 @@ def judge_user(user: Optional[Mapping[str, Any]], *, label: Optional[str] = None
     if claims:
         if site:
             return True, f"{vt}, {followers} followers, links {site}"
+        aliases = list(aliases)
         names = _strong_aliases(aliases)
         # An org-verified account (business / government — not a bought blue check)
         # whose display NAME carries the company name is the company, even for a
@@ -533,7 +666,7 @@ def judge_user(user: Optional[Mapping[str, Any]], *, label: Optional[str] = None
             weak = [a for a in aliases if len(" ".join(str(a or "").split())) >= 2]
             if weak and _names_match(nm, weak):
                 return True, f"{vt}, {followers} followers"
-        tie = company_tie(user, anchors)
+        tie = company_tie(user, anchors) or main_name_tie(user, aliases, vt, followers)
         if tie:
             return True, f"{vt}, {followers} followers, {tie}"
         if not names and not ticker:
@@ -625,7 +758,7 @@ class HandleVerifier:
                      sites_for: Callable[[str], Sequence[str]] = lambda t: (),
                      can_fail: Callable[[str], bool] = lambda t: True,
                      anchors_for: Callable[[str], Sequence[str]] = lambda t: (),
-                     force: bool = False) -> dict:
+                     force: bool = False, dry: bool = False) -> dict:
         """Look up the rows' handles (cache first, ≤ 100 a call), judge each row and
         record the result on it. ``sites_for``: a ticker's own sites (``company_sites``).
         ``can_fail(ticker)`` False = its company name has not been read: a row that
@@ -634,6 +767,10 @@ class HandleVerifier:
         are added: a new ticker's rows are all judged in one run). A switched-off row that passes is
         switched back on. After a lookup that gave nothing, no lookup is made for
         ``retry_s`` (``force`` — an admin's own request — tries once anyway).
+        ``dry``: look up and judge, record nothing and count nothing — each result
+        then also carries what was judged ("name", "badge", "followers"), so what a
+        run would switch on can be read BEFORE it is written. The lookups are kept, so
+        the run that follows makes none.
         Never raises. → {"checked", "rejected", "waiting",
         "stopped", "results": [{"ticker", "handle", "ok", "why", "was_on"}]}."""
         out: dict = {"checked": 0, "rejected": 0, "waiting": 0, "stopped": None, "results": []}
@@ -681,8 +818,9 @@ class HandleVerifier:
                 h = s.handle.strip().lstrip("@").lower()
                 if s.ticker == DESK or h not in self._cache or not is_company_label(s.label):
                     continue
-                if judge(s, h)[0] and _own_proof(self._cache[h].user,
-                                                 sites_for(s.ticker) or ()):
+                ok, why = judge(s, h)
+                if ok and MAIN_NAME_WHY not in why and \
+                        _own_proof(self._cache[h].user, sites_for(s.ticker) or ()):
                     own.setdefault(s.ticker, set()).add(h)
             for s in rows:
                 h = s.handle.strip().lstrip("@").lower()
@@ -692,15 +830,24 @@ class HandleVerifier:
                     {str(a).strip().lstrip("@").lower() for a in anchors_for(s.ticker) or ()}
                     | own.get(s.ticker, set()))
                 ok, why = judge(s, h, anchors)
-                out["results"].append({"ticker": s.ticker, "handle": h, "ok": ok, "why": why,
-                                       "was_on": bool(s.enabled)})
+                one = {"ticker": s.ticker, "handle": h, "ok": ok, "why": why,
+                       "was_on": bool(s.enabled)}
+                if dry:
+                    u = self._cache[h].user or {}
+                    one.update(name=u.get("name"), label=s.label,
+                               badge=str(u.get("verified_type") or "none").lower(),
+                               followers=(u.get("public_metrics") or {}).get("followers_count"))
+                out["results"].append(one)
                 if ok is None:                   # not a verdict: the row waits
                     out["waiting"] += 1
                     continue
                 out["checked"] += 1
-                self.checked += 1
                 if not ok:
                     out["rejected"] += 1
+                if dry:
+                    continue
+                self.checked += 1
+                if not ok:
                     self.rejected += 1
                     log.info("path_a.listen x check: %s @%s rejected (%s)", s.ticker, h, why)
                 await self._record(s, ok, why, day)

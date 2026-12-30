@@ -5632,6 +5632,52 @@ inactive, protected). With no accepted company account there is nothing to tie t
 the row stays off with its reason. `RULES_DAY` moved to 2026-12-28, so every earlier
 verdict is judged once more; a row the owner switched by hand stays the owner's.
 
+**The company's main name (owner, 2026-12-30).** "It should really look up just by the
+main name of the company, first word." The market data gives the legal name and the
+check knew nothing shorter: for "Cisco Systems" it wanted those two words, and for
+"Zscaler Inc", "Tesla Inc" or "Intel Corp" — a one-word name is too loose to match as
+text — only the full form with its suffix. So the real @cisco, "Cisco Networking",
+"Cisco Meraki" and @zscaler were switched off as "name/bio doesn't name Cisco
+Systems / Zscaler Inc". Now the first word of each of the company's names is its
+*main name* (`main_names`), and an account is the company's when (`main_name_tie`):
+
+- **it carries X's business check, and the main name is its handle (@cisco) or stands
+  in its display name** ("Cisco Networking", "Cisco Meraki"); or
+- **without the business check: its handle IS the main name AND its display name
+  carries it AND it has 50,000 followers** (`MAIN_NAME_MIN_FOLLOWERS`, ten times the
+  ordinary floor).
+
+Reviewed the same day, and tightened to the above. The first draft took the handle
+alone ("a handle is one of a kind") and any organisation check. Both were wrong:
+nobody else has @toast, but that does not make it Toast Inc's — and the rows come
+from a model's list, whose wrong guess for a company's handle is exactly its first
+word; and a government check is a ministry or a city, never a company ("Ministry of
+Foreign Affairs, ROC (Taiwan)" passed for TSM, "City of Cincinnati" for CINF,
+"Deutsche Telekom" for Deutsche Bank). So:
+
+- **never a government check**, and **never the bio**: a bought blue check with "CEO @
+  Cisco" in its bio is still no tie — the paragraph above about a role beside a short
+  name stands unchanged, and so do its tests;
+- **never a first word that is not the company's own** (`EVERYDAY`, about 670 words):
+  everyday words ("Strategy", "Target", "Space", "Toast", "Shell", "Circle"), places
+  ("Taiwan", "Deutsche", "Hawaiian", "Cincinnati") and given or family names
+  ("Johnson", "Morgan", "Charles", "Dave", "Wells"), and any word under four letters
+  that is not written as a name. For those companies nothing changes — the full name,
+  the cashtag, the company's site or its own account tie them as before, and the owner
+  can switch an account on by hand. The list cannot be complete: a word missing from it
+  is the gap that remains;
+- **such an account is never an anchor** (`MAIN_NAME_WHY` in its mark; `company_anchors`
+  and the run's own list both skip it): an anchor lets other accounts in by its badge
+  or a mention, and a first word can be another company's.
+
+The floors come first as always (followers or X's organisation check, protected,
+parody, inactive). The rule only ever turns a "no" into a "yes", so `RULES_DAY` does
+not move. **The list comes before the write:** the admin's re-check has a dry run
+(`POST …/x-recheck?dry=true`) that looks the switched-off accounts up, judges them and
+writes nothing; it returns what a real run would switch on with the display name, the
+badge and the followers each was judged on. That list is read first; the real run that
+follows makes no second lookup. After that the 7-day re-check applies as always.
+
 The source-list prompt now asks by name for the founders and for each main product's
 own account, with the labels `founder` and `product`. Every X row is a real handle that
 is looked up: one that does not exist is rejected as "not found or suspended" — there

@@ -6,6 +6,8 @@
 	import ListenCosts from '$lib/components/ListenCosts.svelte';
 	import {
 		LISTENER_LABEL,
+		paneTabs,
+		type PaneKey,
 		LISTENER_ORDER,
 		OUTCOME_LABEL,
 		addListenSource,
@@ -95,6 +97,9 @@
 	let admin = $state<boolean | null>(null);
 	let overview = $state<ListenOverview | null>(null);
 	let view = $state<'listen' | 'costs'>('listen');   // the page's two views
+	// the selected ticker's right-hand pane: what was heard, or its sources (kept while
+	// moving between tickers, so a run of source fixes does not jump back each time)
+	let pane = $state<PaneKey>('heard');
 	let detail = $state<TickerDetail | null>(null);
 	let report = $state<ListenReport | null>(null);
 	let selected = $state<string | null>(null);
@@ -584,100 +589,107 @@
 						{/if}
 						{#if noteMsg}<p class="text-xs text-slate-300">{noteMsg}</p>{/if}
 					{/if}
-					<h4 class="text-xs tracking-wide text-slate-400 uppercase" title="today's news lines for this ticker; it starts fresh every morning (a spent line says so)">Today's story</h4>
+					<h4 class="text-xs tracking-wide text-slate-400 uppercase" title="today's news lines for this ticker; it starts fresh every morning. 'reaction faded' = trading volume went back to normal after that line">Today's story</h4>
 					{#each d?.story ?? [] as line, i (i)}
 						<div class="text-xs">
 							<span class="text-slate-400">{time(line.at)}</span>
 							<span class:text-emerald-300={line.direction === 'up'} class:text-rose-300={line.direction === 'down'}>{arrow(line.direction)}</span>
 							<span class="text-slate-200">{line.gist}</span>
-							<span class="text-slate-400">({line.platform}{line.live === false ? ', spent' : ''})</span>
+							<span class="text-slate-400">({line.platform}{line.live === false ? ', reaction faded' : ''})</span>
 						</div>
 					{:else}
 						<p class="text-xs text-slate-400">{d ? 'Nothing new today.' : detailError ? 'Not loaded.' : 'Loading…'}</p>
 					{/each}
-
-					{#if d?.repo_notes?.length}
-						<h4 class="pt-2 text-xs tracking-wide text-slate-400 uppercase" title="what an organisation on the repo watch published that was judged to affect this ticker, over the last days. {RECORD_ONLY_HELP}">
-							Repo watch <span class="rec" title={RECORD_ONLY_HELP}>{RECORD_ONLY}</span>
-						</h4>
-						{#each d.repo_notes as it (it.id)}
-							{@const n = selected ? repoNoteFor(it, selected) : null}
-							<div class="space-y-0.5 text-xs">
-								<div>
-									<span class="text-slate-400">{day(it.heard_at)}</span>
-									{#if n}<span class:text-emerald-300={n.hit.direction === 'up'} class:text-rose-300={n.hit.direction === 'down'} title="the direction judged for {selected}{n.hit.confidence !== undefined ? ` (confidence ${n.hit.confidence.toFixed(2)})` : ''}">{arrow(n.hit.direction)}</span>{/if}
-									{#if it.url}<a href={n?.doc.url || it.url} target="_blank" rel="noopener noreferrer" class="text-slate-200 hover:text-emerald-300">{it.headline}</a>{:else}<span class="text-slate-200">{it.headline}</span>{/if}
-								</div>
-								{#if n}
-									<p class="text-slate-400">
-										{n.hit.why ?? n.doc.reason}
-										<span class="text-slate-400" title="stance on {n.doc.asset || 'the asset'} · sentiment −1 to +1 · materiality 0–1: how much this could move prices">
-											· {n.doc.stance} {signed(n.doc.sentiment)} · m {n.doc.materiality?.toFixed(2) ?? '—'} · {it.author}</span>
-									</p>
-								{/if}
-							</div>
-						{/each}
-					{/if}
-
-					<h4 class="pt-2 text-xs tracking-wide text-slate-400 uppercase" title="where this ticker's news is first published: auto = found by the source map, manual = added by hand. Each one is marked read live (a listener reads it), not read (a fault: switched on, nothing reads it) or reference (the company's own pages, kept so its X accounts can be recognised).">Sources</h4>
-					{#if coverageSummary(d?.coverage)}
-						<p class="text-[0.7rem]" class:text-amber-300={(d?.coverage?.not_read ?? 0) > 0} class:text-slate-400={!d?.coverage?.not_read}
-							title="read live = a listener reads it · not read = switched on, but nothing reads it (hover the row for why) · rejected = the automatic X account check switched it off (the reason is under the row; switch it on to follow it anyway) · off = switched off by hand · reference = the company's own pages, kept so its X accounts can be recognised, not read for news">{coverageSummary(d?.coverage)}</p>
-					{/if}
-					{#each d?.sources ?? [] as s (s.platform + s.handle)}
-						<div class="text-xs" title={sourceHelp(s)}>
-							<div class="flex items-center gap-2">
-								<span class="w-16 text-slate-400">{s.platform}</span>
-								<span class="min-w-0 flex-1 truncate" class:text-slate-200={s.enabled} class:text-slate-400={!s.enabled} title={s.note ?? ''}>{sourceName(s)}</span>
-								{#if s.label}<span class="text-slate-400">{s.label}</span>{/if}
-								<span class="text-slate-400">{s.origin}</span>
-								{#if s.coverage}<span class="cov cov-{coverageTone(s.coverage)}" title={s.coverage.text}>{isNotRead(s.coverage) ? '! ' : ''}{coverageLabel(s.coverage)}</span>{/if}
-								<button type="button" class="btn" disabled={busy} onclick={() => toggleSource(s)}
-									title={s.enabled ? 'switched on — click to switch it off' : 'switched off — click to switch it on'}>{s.enabled ? 'on' : 'off'}</button>
-								<button type="button" class="btn" disabled={busy} onclick={() => removeSource(s)} aria-label="remove {sourceName(s)}"
-									title="remove this source for good: it is no longer listed, and the automatic list will not bring it back (add it by hand to undo). A wire, SEC filings and the news feed are still read: they are read for every watched ticker.">×</button>
-							</div>
-							{#if coverageReason(s.coverage)}
-								<div class="pl-[4.5rem] text-[0.68rem] text-amber-300/90">{coverageReason(s.coverage)}</div>
-							{/if}
-							{#if lastDelivery(s.coverage, d?.coverage)}
-								<div class="pl-[4.5rem] text-[0.68rem] text-slate-400">{lastDelivery(s.coverage, d?.coverage)}</div>
-							{/if}
-						</div>
-					{:else}
-						<p class="text-xs text-slate-400">{d ? 'No sources yet — the source map adds them.' : detailError ? 'Not loaded.' : 'Loading…'}</p>
-					{/each}
-
-					{#if d?.coverage?.feeds?.length}
-						<h4 class="pt-2 text-xs tracking-wide text-slate-400 uppercase" title="feeds read for every watched ticker; they need no source row">Also read for this ticker</h4>
-						{#each d.coverage.feeds as f (f.key)}
-							<div class="text-xs" title={f.text}>
-								<div class="flex items-center gap-2">
-									<span class="min-w-0 flex-1 truncate text-slate-200">{f.name}</span>
-									<span class="cov cov-{coverageTone(f)}">{isNotRead(f) ? '! ' : ''}{coverageLabel(f)}</span>
-								</div>
-								<div class="text-[0.68rem]" class:text-amber-300={isNotRead(f)} class:text-slate-400={!isNotRead(f)}>{f.state === 'live' ? lastDelivery(f, d.coverage) : f.text}</div>
-							</div>
-						{/each}
-					{/if}
-
-					<form class="flex flex-wrap gap-1 pt-2" onsubmit={addSource}>
-						<select bind:value={form.platform} class="text-xs" title="where the source lives (x = an X account). Kinds marked (not read) have no listener: a source added there is kept on file and flagged, not read (an investor-relations page is kept for reference, not flagged).">
-							{#each PLATFORMS as p (p)}<option value={p}>{p}{overview?.unread_platforms?.includes(p) ? ' (not read)' : ''}</option>{/each}
-						</select>
-						<label class="flex min-w-0 flex-1 items-center gap-1">
-							{#if handlePrefix(form.platform)}<span class="text-xs text-slate-400" aria-hidden="true">{handlePrefix(form.platform)}</span>{/if}
-							<input class="field min-w-0 flex-1" placeholder={handlePlaceholder(form.platform)} aria-label="source" bind:value={form.handle} maxlength="300" />
-						</label>
-						<input class="field w-24" placeholder="label" bind:value={form.label} maxlength="60" />
-						<button type="submit" class="btn btn-primary" disabled={busy || !form.handle.trim()}
-							title="add this source for the selected ticker (manual sources are never changed by the automatic lists)">Add</button>
-					</form>
-					{#if formMsg}<p class="text-xs text-slate-400">{formMsg}</p>{/if}
 				</section>
 
 				<section class="card space-y-2 p-3 md:col-span-2">
-					<h3 class="text-sm font-semibold text-slate-200">Heard today</h3>
+					<div class="flex flex-wrap items-baseline gap-1 text-sm" role="tablist" aria-label="what to show for {selected}">
+						{#each paneTabs(d) as tab (tab.key)}
+							<button type="button" role="tab" aria-selected={pane === tab.key} title={tab.title}
+								class="rounded px-2 py-0.5 font-semibold {pane === tab.key ? 'bg-slate-700 text-slate-100' : 'text-slate-400 hover:text-slate-100'}"
+								onclick={() => (pane = tab.key)}>{#if tab.fault}<span class="text-amber-300">! </span>{/if}{tab.label}</button>
+						{/each}
+					</div>
+					{#if pane === 'sources'}
+						<p class="text-xs text-slate-300">Where {selected}'s news is first published. <span class="text-slate-400">auto = found by the source map · manual = added by hand.</span></p>
+						{#if coverageSummary(d?.coverage)}
+							<p class="text-[0.7rem]" class:text-amber-300={(d?.coverage?.not_read ?? 0) > 0} class:text-slate-400={!d?.coverage?.not_read}
+								title="read live = a listener reads it · not read = switched on, but nothing reads it (hover the row for why) · rejected = the automatic X account check switched it off (the reason is under the row; switch it on to follow it anyway) · off = switched off by hand · reference = the company's own pages, kept so its X accounts can be recognised, not read for news">{coverageSummary(d?.coverage)}</p>
+						{/if}
+						{#each d?.sources ?? [] as s (s.platform + s.handle)}
+							<div class="text-xs" title={sourceHelp(s)}>
+								<div class="flex items-center gap-2">
+									<span class="w-16 shrink-0 text-slate-400">{s.platform}</span>
+									<span class="min-w-0 flex-1 break-all" class:text-slate-200={s.enabled} class:text-slate-400={!s.enabled} title={s.note ?? ''}>{sourceName(s)}</span>
+									{#if s.label}<span class="text-slate-400">{s.label}</span>{/if}
+									<span class="text-slate-400">{s.origin}</span>
+									{#if s.coverage}<span class="cov cov-{coverageTone(s.coverage)}" title={s.coverage.text}>{isNotRead(s.coverage) ? '! ' : ''}{coverageLabel(s.coverage)}</span>{/if}
+									<button type="button" class="btn" disabled={busy} onclick={() => toggleSource(s)}
+										title={s.enabled ? 'switched on — click to switch it off' : 'switched off — click to switch it on'}>{s.enabled ? 'on' : 'off'}</button>
+									<button type="button" class="btn" disabled={busy} onclick={() => removeSource(s)} aria-label="remove {sourceName(s)}"
+										title="remove this source for good: it is no longer listed, and the automatic list will not bring it back (add it by hand to undo). A wire, SEC filings and the news feed are still read: they are read for every watched ticker.">×</button>
+								</div>
+								{#if coverageReason(s.coverage)}
+									<div class="pl-[4.5rem] text-[0.68rem] text-amber-300/90">{coverageReason(s.coverage)}</div>
+								{/if}
+								{#if lastDelivery(s.coverage, d?.coverage)}
+									<div class="pl-[4.5rem] text-[0.68rem] text-slate-400">{lastDelivery(s.coverage, d?.coverage)}</div>
+								{/if}
+							</div>
+						{:else}
+							<p class="text-xs text-slate-400">{d ? 'No sources yet — the source map adds them.' : detailError ? 'Not loaded.' : 'Loading…'}</p>
+						{/each}
+
+						{#if d?.coverage?.feeds?.length}
+							<h4 class="pt-2 text-xs tracking-wide text-slate-400 uppercase" title="feeds read for every watched ticker; they need no source row">Also read for this ticker</h4>
+							{#each d.coverage.feeds as f (f.key)}
+								<div class="text-xs" title={f.text}>
+									<div class="flex items-center gap-2">
+										<span class="min-w-0 flex-1 text-slate-200">{f.name}</span>
+										<span class="cov cov-{coverageTone(f)}">{isNotRead(f) ? '! ' : ''}{coverageLabel(f)}</span>
+									</div>
+									<div class="text-[0.68rem]" class:text-amber-300={isNotRead(f)} class:text-slate-400={!isNotRead(f)}>{f.state === 'live' ? lastDelivery(f, d.coverage) : f.text}</div>
+								</div>
+							{/each}
+						{/if}
+
+						<h4 class="pt-2 text-xs tracking-wide text-slate-400 uppercase">Add a source</h4>
+						<form class="flex flex-wrap gap-1" onsubmit={addSource}>
+							<select bind:value={form.platform} class="text-xs" title="where the source lives (x = an X account). Kinds marked (not read) have no listener: a source added there is kept on file and flagged, not read (an investor-relations page is kept for reference, not flagged).">
+								{#each PLATFORMS as p (p)}<option value={p}>{p}{overview?.unread_platforms?.includes(p) ? ' (not read)' : ''}</option>{/each}
+							</select>
+							<label class="flex min-w-0 flex-1 items-center gap-1">
+								{#if handlePrefix(form.platform)}<span class="text-xs text-slate-400" aria-hidden="true">{handlePrefix(form.platform)}</span>{/if}
+								<input class="field min-w-0 flex-1" placeholder={handlePlaceholder(form.platform)} aria-label="source" bind:value={form.handle} maxlength="300" />
+							</label>
+							<input class="field w-24" placeholder="label" bind:value={form.label} maxlength="60" />
+							<button type="submit" class="btn btn-primary" disabled={busy || !form.handle.trim()}
+								title="add this source for the selected ticker (manual sources are never changed by the automatic lists)">Add</button>
+						</form>
+						{#if formMsg}<p class="text-xs text-slate-400">{formMsg}</p>{/if}
+						{#if d?.repo_notes?.length}
+							<h4 class="pt-2 text-xs tracking-wide text-slate-400 uppercase" title="what an organisation on the repo watch published that was judged to affect this ticker, over the last days. {RECORD_ONLY_HELP}">
+								Repo watch <span class="rec" title={RECORD_ONLY_HELP}>{RECORD_ONLY}</span>
+							</h4>
+							{#each d.repo_notes as it (it.id)}
+								{@const n = selected ? repoNoteFor(it, selected) : null}
+								<div class="space-y-0.5 text-xs">
+									<div>
+										<span class="text-slate-400">{day(it.heard_at)}</span>
+										{#if n}<span class:text-emerald-300={n.hit.direction === 'up'} class:text-rose-300={n.hit.direction === 'down'} title="the direction judged for {selected}{n.hit.confidence !== undefined ? ` (confidence ${n.hit.confidence.toFixed(2)})` : ''}">{arrow(n.hit.direction)}</span>{/if}
+										{#if it.url}<a href={n?.doc.url || it.url} target="_blank" rel="noopener noreferrer" class="text-slate-200 hover:text-emerald-300">{it.headline}</a>{:else}<span class="text-slate-200">{it.headline}</span>{/if}
+									</div>
+									{#if n}
+										<p class="text-slate-400">
+											{n.hit.why ?? n.doc.reason}
+											<span class="text-slate-400" title="stance on {n.doc.asset || 'the asset'} · sentiment −1 to +1 · materiality 0–1: how much this could move prices">
+												· {n.doc.stance} {signed(n.doc.sentiment)} · m {n.doc.materiality?.toFixed(2) ?? '—'} · {it.author}</span>
+										</p>
+									{/if}
+								</div>
+							{/each}
+						{/if}
+					{:else}
 					<div class="flex flex-wrap items-center gap-1 text-[0.68rem] text-slate-400" aria-label="Step colours">
 						<span>Steps:</span>
 						{#each STEP_LEGEND as l (l.tone)}
@@ -764,6 +776,7 @@
 					{:else}
 						<p class="text-xs text-slate-400">{d ? 'Nothing heard for this ticker today.' : detailError ? 'Not loaded.' : 'Loading…'}</p>
 					{/each}
+					{/if}
 				</section>
 			</div>
 		{/if}

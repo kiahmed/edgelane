@@ -24,7 +24,8 @@ import {
 	lastDelivery,
 	stepTitle,
 	tickerChipHelp,
-	type FlowStep
+	type FlowStep,
+	paneTabs
 } from './listen';
 
 const step = (name: string, ok: boolean | null, reason = ''): FlowStep => ({ name, ok, reason });
@@ -79,13 +80,14 @@ describe('outcome, tier, chip and source tooltips', () => {
 
 	it('explains tiers, chips and sources in plain words', () => {
 		expect(TIER_HELP.stock_only).toContain('stock only');
-		expect(tickerChipHelp('XOM', { on_demand: true, counts: {} })).toContain('market desk for today');
-		expect(tickerChipHelp('KLAC', { rq: true, counts: { would_trade: 1 } })).toContain('overnight (RQ)');
-		expect(tickerChipHelp('NVDA', { company: 'NVIDIA', counts: {} })).toBe('NVDA — NVIDIA · on a watchlist');
+		// where a ticker came from is not repeated in the tooltip: the chip's marks show it
+		expect(tickerChipHelp('XOM', { on_demand: true, counts: {} })).toBe('XOM');
+		expect(tickerChipHelp('KLAC', { rq: true, counts: { would_trade: 1 } })).toBe('KLAC · ● 1 would-trade today');
+		expect(tickerChipHelp('NVDA', { company: 'NVIDIA', counts: {} })).toBe('NVDA — NVIDIA');
 		// a story today is named first, so the row of tickers can be read without opening each
 		expect(
 			tickerChipHelp('MU', { company: 'Micron', counts: {}, story: [{ gist: 'Export curbs', direction: 'down', live: true }] })
-		).toBe('MU — Micron · ▼ story today: 1 line, latest down · on a watchlist');
+		).toBe('MU — Micron · ▼ story today: 1 line, latest down');
 		expect(sourceHelp({ platform: 'x', origin: 'manual', enabled: true })).toContain('added by hand');
 		expect(sourceHelp({ platform: 'x', origin: 'auto', enabled: false })).toContain('off — not listened to');
 	});
@@ -226,6 +228,44 @@ describe("a ticker's story mark", () => {
 		expect(mixed).toMatchObject({ glyph: '▲', spent: false, lines: 2 });
 		const spent = storyMark([{ gist: 'Old rumour', direction: 'down', live: false }]);
 		expect(spent).toMatchObject({ glyph: '▽', spent: true });
-		expect(spent?.help).toBe('▽ story today: 1 line, latest down (all spent)');
+		expect(spent?.help).toBe('▽ story today: 1 line, latest down — reaction faded');
+		expect(spent?.help).not.toContain('spent'); // read as a budget (owner, 2026-12-30)
+	});
+});
+
+describe("a ticker's right-hand pane", () => {
+	const cov = { live: 2, listed: 0, off: 0, held: 0, last_known: true, lookback_days: 30, feeds: [] };
+
+	it('has two tabs, heard first, each saying how much is in it', () => {
+		const tabs = paneTabs({ items: [{}, {}, {}] as never, sources: [{}, {}] as never, coverage: cov });
+		expect(tabs.map((t) => [t.key, t.label, t.fault])).toEqual([
+			['heard', 'Heard today (3)', false],
+			['sources', 'Sources (2)', false]
+		]);
+		// nothing loaded, or nothing there: the plain names, no "(0)"
+		expect(paneTabs(null).map((t) => t.label)).toEqual(['Heard today', 'Sources']);
+		expect(paneTabs({ items: [], sources: [], coverage: null }).map((t) => t.label)).toEqual(['Heard today', 'Sources']);
+	});
+
+	it('marks the Sources tab when a source is switched on but not read', () => {
+		// the rows that say so are behind the tab now: the tab itself has to show the fault
+		const one = paneTabs({ items: [], sources: [{}] as never, coverage: { ...cov, listed: 1 } })[1];
+		expect(one.fault).toBe(true);
+		expect(one.title).toBe('! 1 source switched on but not read — open to see why');
+		const three = paneTabs({ items: [], sources: [{}] as never, coverage: { ...cov, listed: 1, held: 2 } })[1];
+		expect(three.title).toContain('! 3 sources switched on but not read');
+		// a feed read for every ticker is no source row, and coverage counts it nowhere:
+		// when it is not being read, the tab says so too (reviewer, 2026-12-30)
+		const feed = (state: string) => ({ key: 'wire', name: 'Newswires', state, text: '' }) as never;
+		const down = paneTabs({ items: [], sources: [{}] as never, coverage: { ...cov, feeds: [feed('live'), feed('held')] } })[1];
+		expect(down.fault).toBe(true);
+		expect(down.title).toBe('! 1 feed not being read — open to see why');
+		const both = paneTabs({ items: [], sources: [], coverage: { ...cov, held: 1, feeds: [feed('listed'), feed('held')] } })[1];
+		expect(both.title).toBe('! 1 source switched on but not read · 2 feeds not being read — open to see why');
+		expect(paneTabs({ items: [], sources: [], coverage: { ...cov, feeds: [feed('live'), feed('off')] } })[1].fault).toBe(false);
+		// rejected, switched off and reference rows are not faults
+		const quiet = paneTabs({ items: [], sources: [{}] as never, coverage: { ...cov, off: 2, rejected: 3, reference: 1 } });
+		expect(quiet.map((t) => t.fault)).toEqual([false, false]);
+		expect(quiet[0].fault).toBe(false);
 	});
 });

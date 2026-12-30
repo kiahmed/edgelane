@@ -1054,8 +1054,10 @@ export function outcomeKey(item: Pick<FlowItem, 'steps' | 'outcome'>): string {
 /**
  * The mark before a ticker's name when it has a story today (owner, 2026-12-28: see
  * from the row of tickers which ones have a story, without opening each). The arrow is
- * the latest line's direction; `spent` = every line is spent (a hollow mark — nothing on
- * the site is shown faded). null = no story today.
+ * the latest line's direction; `spent` = the market's reaction to every line has faded
+ * (trading volume back to normal for a while) — a hollow mark, since nothing on the site
+ * is shown faded. It is about the reaction, never about money (owner, 2026-12-30: "all
+ * spent" read as a budget). null = no story today.
  */
 export function storyMark(
 	story: StoryLine[] | null | undefined
@@ -1076,11 +1078,11 @@ export function storyMark(
 		direction,
 		lines: lines.length,
 		spent,
-		help: `${glyph} story today: ${n}, latest ${way}${live.length ? '' : ' (all spent)'}`
+		help: `${glyph} story today: ${n}, latest ${way}${live.length ? '' : ' — reaction faded'}`
 	};
 }
 
-/** A ticker chip's tooltip: where the ticker came from and its marks. */
+/** A ticker chip's tooltip: the company and what its marks mean. */
 export function tickerChipHelp(
 	t: string,
 	s:
@@ -1090,9 +1092,8 @@ export function tickerChipHelp(
 	const parts = [s?.company && s.company !== t ? `${t} — ${s.company}` : t];
 	const mark = storyMark(s?.story);
 	if (mark) parts.push(mark.help);
-	if (s?.on_demand) parts.push('◆ added by the market desk for today only (not on a watchlist)');
-	else if (s?.rq) parts.push('on the overnight (RQ) board');
-	else parts.push('on a watchlist');
+	// (where the ticker came from is not said here: the chip's own marks already show it —
+	// owner, 2026-12-30)
 	if (s?.counts?.would_trade) parts.push(`● ${s.counts.would_trade} would-trade today`);
 	if (s?.not_read)
 		parts.push(`! ${s.not_read} source${s.not_read === 1 ? '' : 's'} switched on but not read — open it to see why`);
@@ -1176,6 +1177,43 @@ export function lastDelivery(
 	}
 	if (cov && cov.last_known === false) return 'last delivery unknown';
 	return `nothing in ${cov?.lookback_days ?? 30} days`;
+}
+
+export type PaneKey = 'heard' | 'sources';
+
+/** The two tabs of a ticker's right-hand pane (owner, 2026-12-30: the left column holds
+ * only what is pending and today's story; the sources get the wide pane, behind a tab).
+ * Each label carries its count, so the tab that is not open still says what is in it —
+ * and a source that is switched on but not read, or a feed read for every ticker that is
+ * not being read, marks the Sources tab as a fault, since the rows that say so are no
+ * longer always on screen. */
+export function paneTabs(
+	d?: Pick<TickerDetail, 'items' | 'sources' | 'coverage'> | null
+): { key: PaneKey; label: string; fault: boolean; title: string }[] {
+	const heard = d?.items?.length ?? 0;
+	const sources = d?.sources?.length ?? 0;
+	const rows = (d?.coverage?.listed ?? 0) + (d?.coverage?.held ?? 0);
+	// the feeds are not source rows: coverage counts them nowhere, so they are counted here
+	const feeds = (d?.coverage?.feeds ?? []).filter((f) => isNotRead(f)).length;
+	const faults: string[] = [];
+	if (rows) faults.push(`${rows} source${rows === 1 ? '' : 's'} switched on but not read`);
+	if (feeds) faults.push(`${feeds} feed${feeds === 1 ? '' : 's'} not being read`);
+	return [
+		{
+			key: 'heard',
+			label: heard ? `Heard today (${heard})` : 'Heard today',
+			fault: false,
+			title: 'every headline and volume move heard for this ticker today, and the steps each went through'
+		},
+		{
+			key: 'sources',
+			label: sources ? `Sources (${sources})` : 'Sources',
+			fault: faults.length > 0,
+			title: faults.length
+				? `! ${faults.join(' · ')} — open to see why`
+				: "where this ticker's news is first published: see each one's state, add one, switch one off or remove it"
+		}
+	];
 }
 
 /** "3 of 9 read live · 5 not read · 2 rejected by the account check · 1 off · 2 kept

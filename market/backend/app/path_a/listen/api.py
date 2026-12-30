@@ -354,9 +354,10 @@ def build_router(*, get_service: Getter = _state) -> APIRouter:
         return {"ok": True, "removed": True}
 
     @router.post(f"{PREFIX}/x-recheck", dependencies=[Depends(require_listen_admin)])
-    async def listen_x_recheck(request: Request):
-        """Judge every X account the automatic check switched off again, now."""
-        return await svc_or_503(request).recheck_x_now()
+    async def listen_x_recheck(request: Request, dry: bool = False):
+        """Judge every X account the automatic check switched off again, now.
+        ``?dry=true``: write nothing — list what a real run would switch on."""
+        return await svc_or_503(request).recheck_x_now(dry=dry)
 
     @router.post(f"{PREFIX}/exclude", dependencies=[Depends(require_listen_admin)])
     async def listen_exclude(request: Request, body: ExcludeIn):

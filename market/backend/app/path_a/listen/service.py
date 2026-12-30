@@ -777,11 +777,15 @@ class ListenService:
         except Exception as e:                                    # noqa: BLE001
             self._err("x_usage", e)
 
-    async def recheck_x_now(self) -> dict:
+    async def recheck_x_now(self, dry: bool = False) -> dict:
         """Admin: judge every account the check switched off again, now — any ticker,
         any hour (an X lookup, never a Tradier read). The lease and the kill switch
         still apply. → {"ok", "why", "switched_on": [...], "still_off": [...],
-        "waiting": [...]} (handles and the check's reasons only)."""
+        "waiting": [...]} (handles and the check's reasons only).
+        ``dry``: nothing is written and no row changes — "switched_on" is what a real
+        run WOULD switch on, each with the profile it was judged on (display name,
+        badge, followers), to be read before that run. The lookups are kept, so the
+        real run makes none."""
         v = self.parts.x_verify
         if v is None:
             return {"ok": False, "why": "The X account check is not running (no X listener)."}
@@ -806,11 +810,15 @@ class ListenService:
         off = list(v.switched_off(rows, due_only=False))
         await self._seed_x_usage()             # outside the window nothing has read it
         # the admin asked: one try even inside the pause after a failed lookup
-        res = await self._verify_x(off, go, force=True) if off else {}
+        res = await self._verify_x(off, go, force=True, dry=dry) if off else {}
         out: dict = {"ok": not res.get("stopped"), "why": res.get("stopped"),
                      "switched_on": [], "still_off": [], "waiting": []}
+        if dry:
+            out["dry"] = True
         for r in res.get("results") or []:
             one = {"ticker": r["ticker"], "handle": r["handle"], "why": r["why"]}
+            if dry:
+                one.update({k: r.get(k) for k in ("name", "label", "badge", "followers")})
             out["switched_on" if r["ok"] else "waiting" if r["ok"] is None
                 else "still_off"].append(one)
         judged = {(r["ticker"], r["handle"]) for r in res.get("results") or []}
@@ -821,7 +829,7 @@ class ListenService:
         return out
 
     async def _verify_x(self, rows: list, keep_going: Callable[[], bool], *,
-                        force: bool = False) -> dict:
+                        force: bool = False, dry: bool = False) -> dict:
         v = self.parts.x_verify
         if v is None or not rows:
             return {}
@@ -875,12 +883,14 @@ class ListenService:
 
         try:
             async with self._x_verify_lock:
+                kw = {"dry": True} if dry else {}       # (a plain run is called as before)
                 res = await v.verify(rows, aliases_for, keep_going, sites_for=sites_for,
-                                     can_fail=can_fail, anchors_for=anchors_for, force=force)
+                                     can_fail=can_fail, anchors_for=anchors_for, force=force,
+                                     **kw)
         except Exception as e:                                    # noqa: BLE001
             self._err("x_verify", e)
             return {}
-        if res and res.get("checked"):
+        if res and res.get("checked") and not dry:
             self.request_refresh()
         return res or {}
 
