@@ -657,6 +657,75 @@ async def test_open_trade_books_a_long_call_from_the_move_catcher(book):
     assert t["source"] == "live" and t["qty"] == 1 and t["entry_conf"] == 71.26
 
 
+async def test_a_confirmed_move_books_under_its_own_origin_and_its_own_slot(book):
+    """Spec §18.35 b: `move` is a third origin — paper only (tests/simmer/test_live.py
+    holds that it is never copied). Its own slot per name, like every origin."""
+    assert paper.ORIGINS == ("rq", "watchlist", "move")
+    kw = dict(structure="buy_call", expiration="2026-12-24", entry_price=1.2, long_strike=181)
+    w = await paper.open_trade("u1", "NVDA", origin="watchlist", **kw)
+    m = await paper.open_trade("u1", "NVDA", origin="move", **kw)
+    assert w["origin"] == "watchlist" and m["origin"] == "move" and m["id"] != w["id"]
+    assert m["kind"] == "debit" and m["source"] == "live" and m["status"] == "open"
+    assert await paper.open_trade("u1", "NVDA", origin="move", **kw) is None    # one open per origin
+
+
+def _migration_checks(tables=("simmer_paper_trades", "simmer_live_orders")) -> dict:
+    """{constraint name: {migration file: its check, whitespace squeezed}} for every
+    check a migration ADDS by name on these tables (comments stripped)."""
+    import re
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[4] / "supabase" / "migrations"
+    out: dict = {}
+    for path in sorted(root.glob("*.sql")):
+        sql = re.sub(r"--[^\n]*", "", path.read_text(encoding="utf-8"))
+        for m in re.finditer(r"alter\s+table\s+public\.(\w+)\s+add\s+constraint\s+(\w+)\s+check\s*(\(.*?\))\s*;",
+                             sql, re.S | re.I):
+            if m.group(1) in tables:
+                out.setdefault(m.group(2), {})[path.name] = re.sub(r"\s+", " ", m.group(3)).strip()
+    return out
+
+
+def _in_list(check: str) -> tuple:
+    import re
+    return tuple(x.strip().strip("'") for x in re.search(r"in\s*\(([^)]*)\)", check).group(1).split(","))
+
+
+def test_every_copy_of_a_re_added_check_holds_the_final_list():
+    """db_push re-runs every migration in order and stops at the first failure. A file
+    that drops a check and adds it again with an OLDER list fails as soon as one row
+    uses a newer value — and nothing after it runs. Found in review (2026-12-29): 0050
+    re-added the four-spread structure list, so the first single-leg news trade in a
+    user's paper account would have stopped every later push. Every copy of a check
+    that more than one file adds must be the same."""
+    checks = _migration_checks()
+    again = {name: by for name, by in checks.items() if len(by) > 1}
+    assert sorted(again) == ["simmer_paper_trades_origin_check", "simmer_paper_trades_structure_check"], sorted(again)
+    for name, by in again.items():
+        assert len(set(by.values())) == 1, (name, by)
+    # … and the lists are the code's
+    origin = checks["simmer_paper_trades_origin_check"]
+    assert sorted(origin) == ["0056_simmer_one_account.sql", "0069_paper_origin_move.sql"]
+    assert all(_in_list(v) == paper.ORIGINS for v in origin.values()), origin
+    structure = checks["simmer_paper_trades_structure_check"]
+    assert all(set(_in_list(v)) == set(paper._SIDE) for v in structure.values()), structure
+
+
+def test_the_table_of_live_orders_refuses_every_origin_that_is_not_copied():
+    """The second lock (spec §18.35 b): the engine writes the live order's row before it
+    sends anything and sends nothing when that write is refused. The table takes `rq`
+    and `watchlist` only — the same two `simmer_live._copies` copies — so no engine
+    image, old or new, can turn a `move` paper trade into a broker order."""
+    from app import simmer_live
+    (by,) = [v for k, v in _migration_checks().items() if k == "simmer_live_orders_origin_check"]
+    assert list(by) == ["0069_paper_origin_move.sql"]
+    allowed = _in_list(by["0069_paper_origin_move.sql"])
+    assert allowed == ("rq", "watchlist") and "move" not in allowed
+    sel = {"rq_only": False}
+    for origin in paper.ORIGINS:
+        copied = any(simmer_live._copies({"origin": origin, "structure": st}, sel) for st in paper._SIDE)
+        assert copied is (origin in allowed), origin
+
+
 async def test_open_trade_refuses_a_second_open_position_for_the_same_origin_only(book):
     kw = dict(structure="sell_bull_put", expiration="2026-12-24", entry_price=0.4, short_strike=180,
               long_strike=179)
@@ -674,7 +743,8 @@ async def test_open_trade_does_nothing_when_paper_is_off(book):
 
 @pytest.mark.parametrize("kw", [
     dict(origin="other", structure="buy_call", long_strike=181),
-    dict(origin="move", structure="buy_call", long_strike=181),
+    dict(origin="Move", structure="buy_call", long_strike=181),
+    dict(origin=None, structure="buy_call", long_strike=181),
     dict(origin="rq", structure="buy_call", long_strike=181),               # Path B books its own
     dict(origin="watchlist", structure="sell_iron_condor", short_strike=1, long_strike=2),
     dict(origin="watchlist", structure="buy_call", short_strike=180, long_strike=181),

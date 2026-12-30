@@ -210,7 +210,9 @@ def paper(st, uid="u1", variant="base", sym="NVDA", age=30, credit=0.43, structu
     t = {"id": f"p{len(st['paper']) + 1}", "user_id": uid, "symbol": sym, "session_date": SESSION,
          "structure": structure, "kind": "credit", "variant": variant, "source": "live",
          "expiration": "2026-12-24", "short_strike": 180.0, "long_strike": 179.0, "qty": 1,
-         "entry_credit": credit, "entry_at": _iso(age), "status": "open", **kw}
+         "entry_credit": credit, "entry_at": _iso(age), "status": "open",
+         "origin": "rq",                        # as the table: not null default 'rq'
+         **kw}
     st["paper"].append(t)
     return t
 
@@ -1401,6 +1403,70 @@ async def test_rq_only_off_copies_every_origin_credit_and_debit(env):
     assert sent["NVDA"]["legs"] == [("NVDA261224C00181000", "BUY_TO_OPEN")]
     assert sent["NVDA"]["limit"] == 1.21 and sent["NVDA"]["kind"] == "debit"   # bids 1¢ over paper
     assert {o["origin"] for o in env["orders"]} == {"watchlist"}
+
+
+# ---- what is copied is a LIST (spec §18.35 b): rq and watchlist, nothing else ----------------
+_NVDA_CALL = dict(structure="buy_call", kind="debit", short_strike=None, long_strike=181.0, credit=1.20)
+
+
+def test_copies_is_a_list_of_origins_and_what_was_copied_before_is_unchanged():
+    on, off, unset = {"rq_only": True}, {"rq_only": False}, {"target": "tradier"}   # unset = on
+    credit = {"structure": "sell_bull_put", "kind": "credit"}
+    debit = {"structure": "buy_call", "kind": "debit"}
+    # rq: the credit spread only, whatever "RQ tickers only" says — as before
+    for sel in (on, off, unset):
+        assert live._copies({**credit, "origin": "rq"}, sel) is True
+        assert live._copies({**debit, "origin": "rq"}, sel) is False
+        assert live._copies({"structure": "sell_bear_call", "origin": "rq"}, sel) is True    # kind from the structure
+    # watchlist: credit or debit, only with "RQ tickers only" switched off — as before
+    for row in (credit, debit):
+        assert live._copies({**row, "origin": "watchlist"}, off) is True
+        assert live._copies({**row, "origin": "watchlist"}, on) is False
+        assert live._copies({**row, "origin": "watchlist"}, unset) is False
+    # every other origin: never — the paper-only one, one added later, a wrong spelling, none
+    for origin in ("move", "pending", "RQ", "Watchlist", " rq", "", None, 0, True):
+        for row in (credit, debit):
+            for sel in (on, off, unset):
+                assert live._copies({**row, "origin": origin}, sel) is False, (origin, row, sel)
+    for row in (credit, debit):                                  # the key missing altogether
+        for sel in (on, off, unset):
+            assert live._copies(dict(row), sel) is False
+    # no live setup: nothing, as before
+    for origin in ("rq", "watchlist", "move"):
+        assert live._copies({**credit, "origin": origin}, None) is False
+        assert live._copies({**credit, "origin": origin}, {}) is False
+
+
+async def test_a_confirmed_move_paper_trade_is_never_sent_to_the_broker(env):
+    """Paper only (owner, 2026-12-29): with live orders on, the account tested and "RQ
+    tickers only" OFF — the setup that copies every news trade — a `move` row places
+    no order, credit or debit; the news trade beside it still goes."""
+    account(env)
+    env["accounts"][0]["rq_only"] = False
+    paper(env, origin="move", **_NVDA_CALL)
+    paper(env, origin="move", sym="AMD")                         # a credit spread, origin move
+    paper(env, origin="move", sym="TSLA", structure="buy_bull_call", kind="debit",
+          short_strike=182.0, long_strike=181.0, credit=0.50)
+    await tick(env)
+    assert env["orders"] == [] and env["broker"].sent == []
+    w = paper(env, origin="watchlist", sym="MSFT", **_NVDA_CALL)
+    await tick(env)
+    assert [o["paper_trade_id"] for o in env["orders"]] == [w["id"]]
+    assert {o["origin"] for o in env["orders"]} == {"watchlist"}
+    await tick(env)
+    await tick(env)
+    assert [o["paper_trade_id"] for o in env["orders"]] == [w["id"]]   # still only that one
+
+
+async def test_a_paper_row_with_an_unknown_or_missing_origin_places_no_order(env):
+    account(env)
+    env["accounts"][0]["rq_only"] = False
+    paper(env, origin="something_new")
+    t = paper(env, sym="AMD")
+    del t["origin"]                                              # cannot happen in the table
+    paper(env, sym="TSLA", origin=None)
+    await tick(env)
+    assert env["orders"] == [] and env["broker"].sent == []
 
 
 async def test_one_live_position_per_name_across_origins(env):

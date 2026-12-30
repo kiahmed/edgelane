@@ -1173,19 +1173,26 @@ async def _advance_all(provider, now_et: datetime, closing: bool, market_from: t
 
 
 def _copies(t: dict, sel: Optional[dict]) -> bool:
-    """Does this user's live setup copy this paper trade? RQ: the credit spread only (the
-    debit twin stays paper). Other origins: credit or debit, unless "RQ tickers only"."""
+    """Does this user's live setup copy this paper trade? A list of what IS copied
+    (docs/simmer_path_a_spec.md §18.35): RQ — the credit spread only (the debit twin
+    stays paper); watchlist — credit or debit, unless "RQ tickers only". Nothing else:
+    not `move` (a confirmed move with no strong news is paper-only until real money is
+    separately approved), not an origin added later, and not a row with no origin (the
+    column is `not null default 'rq'`, so no real row is without one)."""
     if not sel:
         return False
-    if (t.get("origin") or "rq") == "rq":
+    origin = t.get("origin")
+    if origin == "rq":
         return (t.get("kind") or kind_of(t["structure"])) == "credit"
-    return sel.get("rq_only") is False
+    if origin == "watchlist":
+        return sel.get("rq_only") is False
+    return False
 
 
 async def _enter(session: str, closing: bool, now_et: datetime, market_from: tuple[int, int]) -> int:
     """New entries from the user's one paper account (spec §10.6): RQ trades as their credit
     spread in the view the user's settings choose (never the debit twin); with "RQ tickers
-    only" off, also the other origins' trades, credit or debit."""
+    only" off, also the watchlist trades, credit or debit. No other origin (`_copies`)."""
     done = 0
     if not get_settings().simmer_live_orders or closing:
         return done

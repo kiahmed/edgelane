@@ -13,6 +13,8 @@ import {
 	summarize,
 	viewCarried,
 	viewTrades,
+	originGroup,
+	ORIGIN_LABEL,
 	weekLabel,
 	weekTrades,
 	type PaperTrade,
@@ -204,6 +206,25 @@ describe('cautious P&L', () => {
 		expect(cautiousPnl(t({ ...q, entry_bid: null, entry_ask: null }))).toBeNull();
 		const news = { origin: 'watchlist', kind: 'debit', structure: 'buy_call', short_strike: null } as const;
 		expect(cautiousPnl(t({ ...news, entry_credit: 1, exit_debit: 1.4 }))).toBe(40);
+		// a confirmed move fills the same way (at the ask, out at the bid)
+		expect(cautiousPnl(t({ ...news, origin: 'move', entry_credit: 1, exit_debit: 1.4 }))).toBe(40);
+	});
+	it('lists a confirmed move with the news trades, labelled paper only', () => {
+		const move = t({ id: 'm1', origin: 'move', kind: 'debit', structure: 'buy_call', short_strike: null });
+		const news = t({ id: 'w1', origin: 'watchlist', kind: 'debit', structure: 'buy_call', short_strike: null });
+		const rq = t({ id: 'r1' });
+		const ids = (source: 'all' | 'rq' | 'watchlist', s: 'credit' | 'debit' | 'all' = 'all') =>
+			viewTrades([move, news, rq], s, false, source).map((r) => r.id);
+		expect(ids('watchlist')).toEqual(['m1', 'w1']);
+		expect(ids('rq')).toEqual(['r1']); // it was filtered as an overnight trade before
+		expect(ids('all')).toEqual(['m1', 'w1', 'r1']);
+		expect(ids('all', 'credit')).toEqual(['r1']); // long options, never in the credit view
+		expect(originGroup(move)).toBe('watchlist');
+		expect(originGroup(rq)).toBe('rq');
+		expect(ORIGIN_LABEL.move).toBe('Confirmed move · paper only');
+		// the overnight-only columns stay empty for it, as for a news trade
+		expect(callChange(move)).toBe('—');
+		expect(marketChange(move)).toBe('—');
 	});
 	it('totals both results over the same trades', () => {
 		expect(cautiousTotal([t({ ...q, pnl: 30 }), t({ pnl: 99 })])).toEqual({ count: 1, mid: 30, cautious: 15 });

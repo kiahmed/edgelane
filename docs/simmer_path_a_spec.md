@@ -6744,10 +6744,11 @@ judge — looked at again once two weeks of bars exist), the overnight engine.
 
 ### 18.35 A test rule that passes its bar becomes a signal by itself (owner, 2026-12-29)
 
-Status: PART (a) BUILT (2026-12-29) — it counts, records and shows; nothing books or
-alerts because of a verdict. Parts (b) and (c) are NOT built ("As built, part (a)"
-at the end of this section says what the code does and where it differs from the
-text). Third revision of the design (2026-12-29, late): the review's 6 MEDIUM
+Status: PARTS (a) AND (b) BUILT (2026-12-29) — (a) counts, records and shows; (b)
+makes the origin `move` exist and keeps it away from every broker. Nothing books a
+`move` trade and nothing alerts: part (c) is NOT built ("As built, part (a)" and "As
+built, part (b)" at the end of this section say what the code does and where it
+differs from the text). Third revision of the design (2026-12-29, late): the review's 6 MEDIUM
 and 4 LOW on the first revision and 1 MEDIUM and 5 LOW on the second are each
 answered below and marked. Parts (b) and (c) wait as section 8 says. Owner
 decisions in force (2026-12-29, "yes to all"): a promoted signal stays paper-only
@@ -7070,7 +7071,10 @@ beyond one contract; whether the other three labels get bars of their own.
   at all** (review, LOW): such a trade is saved later with its real closing time, and
   behind the last move a block consumed it would never count. Which day it belongs
   to is not in the database, so every day waits — a late verdict, not a different
-  one.
+  one. (The number is read before the trades and again after, so a trade saved
+  during the read still holds that run.) Known limit: an unsaved trade lives in the
+  engine's memory only — a restart before it is saved loses it from the count for
+  good; the ledger's own retry is what keeps that window short.
 - *Also shown:* a verdict email that could not be sent (it is tried again at each
   run); the number of moves closed with no saved result (in no count). More than
   20,000 stored rows is a fault, never a count of the oldest rows only.
@@ -7095,6 +7099,63 @@ beyond one contract; whether the other three labels get bars of their own.
 - *Not in part (a):* "live for the admin / live for everyone" (part c, and the open
   owner question); the day report's and the closeout summary's own lines for promoted
   moves (part c — there are none before it).
+
+**As built, part (b)** (2026-12-29). Reviewed as real-money code. Nothing in it books.
+
+- *`simmer_live._copies` is a list of what is copied.* `rq` → the credit spread only;
+  `watchlist` → credit or debit when "RQ tickers only" is off; anything else → not
+  copied: `move`, an origin added later, a wrong spelling, and a row with no origin.
+  For the rows that exist today the answer is the same as before, case by case
+  (test: every origin × credit/debit × the three states of "RQ tickers only").
+  `_enter` reads its rows with `select *` from `simmer_paper_trades`, whose `origin`
+  is `not null default 'rq'`, so no real row is without one. The function reads no
+  setting: there is no switch that turns a live copy of a `move` trade on.
+- *The one behaviour that changes on purpose:* a row with NO origin was read as `rq`
+  (its credit spread would have been copied); now it is not copied. No such row can
+  come from the table. The test helper that builds paper rows now sets `origin: "rq"`
+  as the table does.
+- *`simmer_paper.ORIGINS`* = `rq`, `watchlist`, `move`; `open_trade` accepts `move`
+  (and still refuses `rq` and anything else). No code calls it with `move` yet. A
+  `move` row has its own one-open-position slot per name, as every origin has; the
+  pass that closes non-overnight trades at 15:55 and settles expired ones
+  (`wind_down_others`, `origin neq.rq`) covers it without a change — so a `move`
+  trade can never be left unmanaged, whatever the rule's state.
+- *The table's check* is the same three-value list in `0056` and in the new `0069`.
+- *An older fault of the same kind, found in the review and fixed here:* `0050` drops
+  the STRUCTURE check and adds it again with the four spreads only; the single-leg
+  `buy_call` / `buy_put` came in `0056`. Because `db-push` re-runs every file and
+  stops at the first failure, the first single-leg row in `simmer_paper_trades` —
+  that is, the first news trade ever booked in a user's paper account, not only a
+  `move` — would have stopped every later push at `0050`. Production had no such row
+  on 2026-12-29 (checked), which is why the pushes so far went through. `0050` now
+  holds the final six-value list. **The rule for migrations from now on:** every copy
+  of a check that more than one file adds holds the FINAL list; a test parses all
+  migrations and fails otherwise, and holds the lists equal to the code's
+  (`ORIGINS`, the structures). The reviewer ran all 69 files twice on a throwaway
+  Postgres with news and `move` single-leg rows present.
+- *A second lock, in the database* (review): `simmer_live_orders.origin` gets a check
+  — `rq` or `watchlist` only (`0069`). `_open` writes the order's row before it sends
+  anything and sends nothing when the write is refused, so even an engine image from
+  before the `_copies` list cannot turn a `move` paper trade into a broker order
+  (reviewer's run with the old rule: 1 order without the check, 0 with it).
+  Production's live orders held no other origin on 2026-12-29 (checked).
+- *The page* (`paper.ts`): a `move` row is listed with the news trades under every
+  filter (before, it would have been filtered as an overnight trade and missing under
+  "News"), tagged "Confirmed move · paper only". `live.ts` is unchanged: no `move`
+  row ever reaches a live order.
+- *For part (c), found here:* the brokerage settings say "Live copies every paper
+  trade" when "RQ tickers only" is off. That is true today and stops being true with
+  the first `move` trade — the wording changes in (c), with "Paper only — not sent to
+  your broker" on the trade and its alert.
+- **The rollback rule, in force from the day part (c) is switched on** — now the
+  second line of defence behind the database check above, and kept: an engine
+  image older than this part copies every non-RQ origin, so without that check it
+  would send a `move` paper trade to a broker. Therefore (1) part (c) is switched on only when every
+  container that can run `simmer_live` runs an image that has this list; (2) at that
+  moment every older `edgelane-backend:before-*` / `a2-*` tag is removed, and none
+  older is ever used for a rollback; (3) `promotion.hold` is switched on BEFORE any
+  rollback. Until (c) exists no `move` row can be written, so today's rollback tags
+  stay usable.
 
 ## Future listeners
 

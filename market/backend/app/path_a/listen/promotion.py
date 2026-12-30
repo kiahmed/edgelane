@@ -517,6 +517,9 @@ class PromotionWatch:
         if how != "ok":
             self.settings_fault = ("the promotion settings could not be read — held, and "
                                    "no early stop is judged")
+        # read before the trades AND after: a trade saved while the trades are being
+        # read is in neither the rows nor the unsaved number of a single later look
+        held = int(self._unsaved_trades() or 0)
         rows = await self._read_all(TABLE, "*", {"rule": f"eq.{RULE}"}, "block_no.asc")
         if rows is None:
             self.read_ok = False
@@ -535,7 +538,7 @@ class PromotionWatch:
         # a day with a test trade still open is not settled: judge only up to the day before
         open_days = sorted(d for t in trades if not is_closed(t) and (d := trade_day(t)) and d <= day)
         self.waiting = None
-        held = int(self._unsaved_trades() or 0)
+        held = max(held, int(self._unsaved_trades() or 0))
         if open_days:
             self.waiting = (f"a test trade of {open_days[0].isoformat()} is still open: "
                             "that day is not judged yet")
@@ -548,8 +551,8 @@ class PromotionWatch:
         if held > 0:
             # which day the unsaved trade belongs to is not in the database: no day at
             # all is judged until it is saved — a late verdict, not a different one
-            self.waiting = (f"{held} test trade{'' if held == 1 else 's'} could not be saved "
-                            "yet: nothing is judged until then")
+            self.waiting = ("a test trade could not be saved yet: nothing is judged until "
+                            "it is saved")
             new_rows: list[dict] = []
         else:
             _, new_rows = replay(
@@ -566,7 +569,8 @@ class PromotionWatch:
             self.rows.append(dict(r))
             done += 1
         else:
-            self.counted_through = day
+            if held <= 0:                        # only when the days really were judged
+                self.counted_through = day
         st = state_of(self.rows)
         self.block_fill, self.block_days, self.block_tickers = spread(
             [m for m in counted if m.key > st.last_key])

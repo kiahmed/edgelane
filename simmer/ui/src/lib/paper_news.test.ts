@@ -63,7 +63,7 @@ describe('news trades on the Performance page', () => {
 	});
 
 	it('labels origins without engine names', () => {
-		expect(ORIGIN_LABEL).toEqual({ rq: 'Overnight', watchlist: 'News' });
+		expect(ORIGIN_LABEL).toEqual({ rq: 'Overnight', watchlist: 'News', move: 'Confirmed move · paper only' });
 	});
 
 	it('lists tickers A–Z', () => {

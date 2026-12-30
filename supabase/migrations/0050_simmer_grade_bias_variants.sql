@@ -44,8 +44,13 @@ alter table public.simmer_paper_trades
     add column if not exists entry_grade text,
     add column if not exists exit_grade  text;
 alter table public.simmer_paper_trades drop constraint if exists simmer_paper_trades_structure_check;
+-- (2026-12-29: the list is the FINAL one — with 'buy_call' / 'buy_put', which 0056 added.
+-- db_push re-runs every file in order and stops at the first failure: with the old four
+-- here, the first single-leg row in the table made this statement fail and nothing after
+-- it ran. Every copy of a re-added check must hold the final list; a test holds that.)
 alter table public.simmer_paper_trades add constraint simmer_paper_trades_structure_check
-    check (structure in ('sell_bull_put', 'sell_bear_call', 'buy_bull_call', 'buy_bear_put'));
+    check (structure in ('sell_bull_put', 'sell_bear_call', 'buy_bull_call', 'buy_bear_put',
+                         'buy_call', 'buy_put'));
 alter table public.simmer_paper_trades drop constraint if exists simmer_paper_trades_kind_check;
 alter table public.simmer_paper_trades add constraint simmer_paper_trades_kind_check
     check (kind in ('credit', 'debit'));

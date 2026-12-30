@@ -6,8 +6,8 @@ export interface PaperTrade {
 	symbol: string;
 	session_date: string; // YYYY-MM-DD, the trading day it was opened
 	structure: 'sell_bull_put' | 'sell_bear_call' | 'buy_bull_call' | 'buy_bear_put' | 'buy_call' | 'buy_put';
-	/** where it came from: rq (overnight movers, Path B) or watchlist (Path A2) */
-	origin?: 'rq' | 'watchlist';
+	/** rq: overnight · watchlist: a news signal · move: a confirmed move, paper only (never sent to a broker) */
+	origin?: 'rq' | 'watchlist' | 'move';
 	/** credit spread, or its debit shadow (same direction, opened and closed with it) */
 	kind?: 'credit' | 'debit';
 	/** base = the engine's call; bias = with the user's market bias for that day */
@@ -95,6 +95,11 @@ export interface BiasDay {
 
 export type Strategy = 'credit' | 'debit' | 'all';
 
+/** Which of the two lists a trade belongs to: the overnight one, or the news one (every other origin). */
+export function originGroup(t: Pick<PaperTrade, 'origin'>): 'rq' | 'watchlist' {
+	return (t.origin ?? 'rq') === 'rq' ? 'rq' : 'watchlist';
+}
+
 /** The trades one view shows: the strategy picked, with or without the market bias. */
 export function viewTrades(
 	trades: PaperTrade[],
@@ -104,10 +109,12 @@ export function viewTrades(
 ): PaperTrade[] {
 	const variant = withBias ? 'bias' : 'base';
 	return trades.filter((t) => {
-		const origin = t.origin ?? 'rq';
-		if (source !== 'all' && origin !== source) return false;
+		// every origin that is not the overnight one is listed with the news trades — a
+		// confirmed move too (it was filtered as an overnight trade, and missing under "news")
+		const group = originGroup(t);
+		if (source !== 'all' && group !== source) return false;
 		// news trades have no market-bias twin (one row each) and are always long options
-		if (origin === 'watchlist') return source === 'watchlist' || strategy !== 'credit';
+		if (group === 'watchlist') return source === 'watchlist' || strategy !== 'credit';
 		return (t.variant ?? 'base') === variant && (strategy === 'all' || (t.kind ?? 'credit') === strategy);
 	});
 }
@@ -234,7 +241,7 @@ export function cautiousPnl(t: PaperTrade): number | null {
 	const debit = (t.kind ?? 'credit') === 'debit';
 	const top = t.short_strike == null ? Infinity : Math.abs(t.short_strike - t.long_strike);
 	const fill = (px: number, bid: number | null | undefined, ask: number | null | undefined, buy: boolean) => {
-		if (bid == null || ask == null) return t.origin === 'watchlist' ? Number(px) : null;
+		if (bid == null || ask == null) return originGroup(t) === 'watchlist' ? Number(px) : null;
 		const held = Math.min(Math.max(Number(buy ? ask : bid), 0), top); // never worth < 0 or > the width
 		const worst = buy ? Math.max(held, Number(px)) : Math.min(held, Number(px)); // never a better fill
 		return (Number(px) + worst) / 2;
@@ -325,7 +332,8 @@ export const strikes = (t: { short_strike: number | null; long_strike: number })
 
 export const ORIGIN_LABEL: Record<string, string> = {
 	rq: 'Overnight',
-	watchlist: 'News'
+	watchlist: 'News',
+	move: 'Confirmed move · paper only'
 };
 
 /** The engine's call the trade was opened on → what it was when it closed. */

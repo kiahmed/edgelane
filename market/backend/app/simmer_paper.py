@@ -47,7 +47,11 @@ _SIDE = {"sell_bull_put": "put", "sell_bear_call": "call",
          "buy_bull_call": "call", "buy_bear_put": "put",
          "buy_call": "call", "buy_put": "put"}         # single-leg long options: long_strike only
 SINGLE = ("buy_call", "buy_put")
-ORIGINS = ("rq", "watchlist")
+# rq: Path B's overnight movers · watchlist: a news signal · move: a confirmed move with
+# no strong news (docs/simmer_path_a_spec.md §18.35) — PAPER ONLY: `simmer_live._copies`
+# copies `rq` and `watchlist` and nothing else. The same list is the table's check in
+# migrations 0056 and 0069 (a test holds the three together).
+ORIGINS = ("rq", "watchlist", "move")
 EXIT_REASONS = ("exit", "flip", "close", "stop", "target", "expired")
 VARIANTS = ("base", "bias")
 OPTIONS_FROM_MIN = 9 * 60 + 33         # option prices count from 09:33 ET (spec §C3b)
@@ -247,7 +251,8 @@ async def open_trade(user_id: str, symbol: str, *, origin: str, structure: str, 
                      variant: str = "base") -> dict | None:
     """Book a paper trade in the user's one paper account, for any origin (spec §10.6).
 
-    origin       'watchlist' (Path A2). 'rq' is Path B's own pass and isn't booked here.
+    origin       'watchlist' (a news signal) or 'move' (a confirmed move, paper only —
+                 never copied to a broker). 'rq' is Path B's own pass and isn't booked here.
     structure    credit: sell_bull_put | sell_bear_call (short + long strike);
                  debit:  buy_bull_call | buy_bear_put (short + long strike)
                          buy_call | buy_put (single long option: long_strike only).
@@ -257,7 +262,7 @@ async def open_trade(user_id: str, symbol: str, *, origin: str, structure: str, 
     Raises PaperRefused for input it can't book. The live copy (if the user has one)
     follows from the row; close it with close_trade."""
     if origin not in ORIGINS or origin == "rq":
-        raise PaperRefused("origin must be 'watchlist' (RQ trades are booked by Path B's pass)")
+        raise PaperRefused("origin must be 'watchlist' or 'move' (RQ trades are booked by Path B's pass)")
     if structure not in _SIDE:
         raise PaperRefused(f"unknown structure {structure!r}")
     if structure in SINGLE:

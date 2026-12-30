@@ -509,7 +509,15 @@
     open after the close, the record unreadable, a bad <code>promotion</code> setting, a verdict email that
     could not be sent). A rule that passes its bar is only <em>recorded</em> as
     passed: sending paper signals for it is designed (spec §18.35) and not built, so nothing is booked or
-    alerted because of a verdict.
+    alerted because of a verdict. What is built for it already (2026-12-29): such a trade will carry an origin of
+    its own, <code>move</code>, and the code that copies paper trades to a real broker now works from a list —
+    overnight credit spreads, and news trades when "RQ tickers only" is off — so a <code>move</code> trade is
+    <strong>never sent to a broker</strong>, whatever a user's live settings are; the table of live orders
+    refuses such a row as well, as a second lock. On the Performance page it
+    will be listed with the news trades, tagged "Confirmed move · paper only". <strong>Rollback rule</strong>,
+    from the day those signals are switched on: no engine image older than 2026-12-29's is used again (an
+    older one would copy such a trade to a broker), the old <code>before-*</code> image tags are removed then,
+    and <code>promotion.hold</code> is switched on before any rollback.
     The owner's decisions for it (2026-12-29): a promoted signal stays <strong>paper-only</strong> until real
     money is separately approved, and the bar is <strong>two blocks of 30 moves in a row</strong>, each with a
     positive average after fees and at least half winners — one block alone is passed too often by luck. A

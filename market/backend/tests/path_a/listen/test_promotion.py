@@ -463,8 +463,16 @@ async def test_nothing_is_judged_while_a_test_trade_could_not_be_saved():
     e.w._unsaved_trades = lambda: n["v"]
     assert await e.w.run() == 0 and e.db.rows == [] and e.sent == []
     st = e.w.status()
-    assert st["faults"] == ["1 test trade could not be saved yet: nothing is judged until then"]
+    assert st["faults"] == ["a test trade could not be saved yet: nothing is judged until it is saved"]
     assert st["effective"] == "test" and st["block_fill"] == 60
+    assert st["counted_through"] is None                 # nothing was judged: no day is "counted"
+    # saved WHILE the trades were being read: unsaved before the read, gone after it, and
+    # not in the rows that were read — the look before the read still holds the run
+    seen = iter([1, 0])
+    r = Env(TWO)
+    r.w._unsaved_trades = lambda: next(seen, 0)
+    assert await r.w.run() == 0 and r.db.rows == []
+    assert await r.w.run() == 2                          # the next run reads it with the rest
     # saved (it closed in the middle of block 1): it is in the count, and the verdicts come late
     n["v"] = 0
     e.db.trades.append(trade(900, D0 + timedelta(days=4), -30.0, ticker="ZZZ"))
