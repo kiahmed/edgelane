@@ -500,12 +500,26 @@
     are left out of the 90-day clean-up, with the minute data of their days), so they can be judged later. The
     weekly replay (<code>tools/path_a_relate.py</code>, section 5) prints how many moves have a closed test trade
     — "N of 30" — and the results after fees. A full re-analysis is due when 30 moves have closed, or on
-    2027-01-29, whichever comes first (open item in <code>docs/open_items.md</code>). Nothing is promoted to a
-    real signal by itself yet: turning a rule into a signal automatically is designed (spec §18.35) and not built.
+    2027-01-29, whichever comes first (open item in <code>docs/open_items.md</code>). <strong>The judging is built and runs by itself (2026-12-29); the signal is not.</strong> The engine
+    counts the same moves as the replay, judges each block ten minutes after the close of the day that
+    completes it, records the verdict (table <code>pa_promotions</code>, kept for good) and emails the admin once.
+    The Listeners page shows one line for it under the test-trade totals — "Test rule's bar: block 1: 5 of 30
+    moves, 2 of 10 trading days, 4 of 8 tickers; 0 of 2 passing blocks in a row" — and, in red, any reason the rule could not be judged (the test
+    ledger or the weak-reason trial switched off or unreadable, a trade it could not save, a test trade still
+    open after the close, the record unreadable, a bad <code>promotion</code> setting, a verdict email that
+    could not be sent). A rule that passes its bar is only <em>recorded</em> as
+    passed: sending paper signals for it is designed (spec §18.35) and not built, so nothing is booked or
+    alerted because of a verdict.
     The owner's decisions for it (2026-12-29): a promoted signal stays <strong>paper-only</strong> until real
     money is separately approved, and the bar is <strong>two blocks of 30 moves in a row</strong>, each with a
-    positive average after fees, at least half winners, and moves from at least 10 trading days and 8 tickers —
-    one block alone is passed too often by luck. Test trades do not appear in the Performance tab.</p>
+    positive average after fees and at least half winners — one block alone is passed too often by luck. A
+    block is complete only when it has at least 30 moves from at least 10 trading days and 8 tickers; until
+    then it goes on filling, so it holds <strong>more than 30 when moves come fast</strong> (30 moves in a
+    few days are "not complete yet", never a failure). Every failed block, and every early pull-back of a rule that
+    had passed (10 or more moves since it passed, averaging −10 % or worse), asks for one more passing block in
+    a row, up to four. The owner's switches are in the listeners' settings row, section <code>promotion</code>:
+    <code>auto</code> (on), <code>hold</code> (off), <code>stop_min_moves</code> (10), <code>stop_avg_pct</code>
+    (−10); a value that cannot be read means "hold". Test trades do not appear in the Performance tab.</p>
     <p><strong>On the dashboard.</strong> When a trial rule books a trade, the admin — and nobody else — gets a
     <strong>trial</strong> alert in the dashboard's Alerts list: the ticker, the rule, the contract and the entry
     price, with a sound of its own (three soft rising notes). <strong>ack</strong> works as for any alert, and it

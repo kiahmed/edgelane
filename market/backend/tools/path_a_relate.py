@@ -401,42 +401,23 @@ def move_booked(r: dict) -> bool:
         or step(r, "test").get("ok") is True
 
 
-BAR_KINDS = ("weak reason", "no reason")    # the cases the §18.31 bar is counted on
-BAR_LEDGERS = ("listen_test", "listen_trial_weak_reason")
-BAR_MOVES = 30
+# The bar is counted by the engine's own functions (``app.path_a.listen.promotion``,
+# spec §18.35): this report and the nightly verdict cannot disagree. A move is the test
+# ledgers' trades of one ticker and direction opened within ``same_move_min``; it counts
+# once, with its first closed trade that has a saved net result (after fees).
+from app.path_a.listen import promotion as bar          # noqa: E402
+
+BAR_LEDGERS = bar.LEDGERS
+BAR_MOVES = bar.BLOCK
+net_pct = bar.net_pct
+is_closed = bar.is_closed
+first_closed = bar.first_closed
 
 
 def iid(x: Any) -> str:
     """An item id as one spelling: the engine writes the bare hex (on a trade, in
     ``same_move_of``), the items table returns the same id as a dashed uuid."""
     return str(x or "").replace("-", "").lower()
-
-
-def net_pct(t: dict) -> Optional[float]:
-    """A closed test trade's result AFTER the spread and the fees, in percent of the
-    premium paid: the ledger's saved ``net_usd`` (realised − fees; it fills at the ask
-    and marks at the bid) over entry premium × 100 × contracts. ``realised_pct`` is not
-    used — it leaves the fees out, and $1.30 a round trip is points on a cheap option.
-    None = no saved net result (never a fall-back to the gross figure)."""
-    net = (js(t.get("detail"), {}) or {}).get("net_usd")
-    try:
-        paid = float(t.get("entry_premium")) * 100.0 * int(t.get("contracts"))
-        if isinstance(net, bool) or paid <= 0:
-            return None
-        return float(net) / paid * 100.0
-    except (TypeError, ValueError):
-        return None
-
-
-def is_closed(t: dict) -> bool:
-    return str(t.get("status") or "") != "open"
-
-
-def first_closed(trades: Sequence[dict]) -> Optional[dict]:
-    """Of a move's test-ledger trades, the closed one that opened first and has a saved
-    net result — a move can book in both ledgers, and then counts once (§18.31)."""
-    done = [t for t in trades if is_closed(t) and net_pct(t) is not None]
-    return min(done, key=lambda t: str(t.get("opened_at") or "")) if done else None
 
 
 async def read_ledgers(d0: date) -> Optional[list[dict]]:
@@ -446,7 +427,7 @@ async def read_ledgers(d0: date) -> Optional[list[dict]]:
         return await read_all(
             "pa_paper_trades",
             "trade_id,account_key,ticker,status,opened_at,closed_at,entry_premium,"
-            "contracts,detail,tca",
+            "contracts,detail,tca,trading_day",
             {"account_key": f"in.({','.join(BAR_LEDGERS)})", "opened_at": f"gte.{d0}"},
             "opened_at.asc,trade_id.asc")
     except (Exception, SystemExit) as e:                          # noqa: BLE001
@@ -559,24 +540,14 @@ def trial_section(items: list[dict], day_of: Any, same_move_min: float = 25.0,
         w("**The bar.** The test ledgers were not read: no count of moves with a closed "
           "trade here.")
         return L
-    by_item: dict[str, list[dict]] = defaultdict(list)
-    mine_all = [t for t in trades if t.get("account_key") in BAR_LEDGERS]
-    for t in mine_all:
-        by_item[iid((js(t.get("tca"), {}) or {}).get("item_id"))].append(t)
-    counted, still_open, unsaved, used = [], 0, 0, set()
-    for m in moves:
-        mine = [t for i in m["ids"] for t in by_item.get(i, [])]
-        used.update(id(t) for t in mine)
-        if m["kind"] not in BAR_KINDS:
-            continue
-        got = first_closed(mine)
-        if got is not None:
-            counted.append((m, got))
-        elif any(is_closed(t) for t in mine):
-            unsaved += 1
-        elif mine:
-            still_open += 1
-    res = [net_pct(t) for _, t in counted]
+    # The count is the engine's (trades alone). The items are joined only to print the
+    # stock's move beside a counted trade.
+    of_item = {i: m for m in moves for i in m["ids"]}
+    pm = bar.moves_of(trades, same_move_min)
+    counted = bar.counted_moves(pm)
+    still_open = sum(1 for x in pm if x.state == "open")
+    unsaved = sum(1 for x in pm if x.state == "unsaved")
+    res = [x.pct for x in counted]
     w(f"**The bar (§18.31): {len(counted)} of {BAR_MOVES} moves with a closed test trade**, "
       "one move counted once (its first closed trade when it booked in both ledgers). "
       + (f"Average result {statistics.fmean(res):+.1f}% of the premium paid, after the "
@@ -585,18 +556,31 @@ def trial_section(items: list[dict], day_of: Any, same_move_min: float = 25.0,
       + (f"{still_open} more with a trade still open. " if still_open else "")
       + (f"{unsaved} more closed with no saved net result — not counted. " if unsaved else "")
       + ("Below the count: nothing is judged yet." if len(counted) < BAR_MOVES else
-         "The count is reached: the two numbers go to the owner."))
-    for m, t in counted[:60]:
+         f"{BAR_MOVES} moves are reached: the engine judges a block at the end of the "
+         f"day it is complete — at least {BAR_MOVES} moves from at least {bar.MIN_DAYS} "
+         f"trading days and {bar.MIN_TICKERS} tickers, so it may hold more than "
+         f"{BAR_MOVES} (Listeners page, and the admin's email).")
+      + " (These are the test trades opened in this report's range; the engine's own "
+        "count, which is the one that judges, covers every stored test trade.)")
+    unmatched = 0
+    for x in counted[:60]:
+        t = x.counted
+        m = next((of_item[i] for tr in x.trades
+                  if (i := iid((js(tr.get("tca"), {}) or {}).get("item_id"))) in of_item), None)
+        if m is None:
+            unmatched += 1
+            w(f"- {str(t.get('opened_at'))[:16]} {x.ticker} {x.direction or '?'}: "
+              f"{x.pct:+.1f}% in {t.get('account_key')}; its item is not in this range "
+              "(or has no saved bars or pass) — counted, shown without the stock's move")
+            continue
         w(f"- {m['t'].date()} {hm(m['t'])} {m['ticker']} {m['dir']} ({m['kind']}): "
-          f"{net_pct(t):+.1f}% in {t.get('account_key')}; stock from "
-          f"the tier pass {' / '.join(sp(m['got'].get(x)) for x in AFTER)}")
-    lost = [t for t in mine_all if is_closed(t) and id(t) not in used]
-    if lost:
+          f"{x.pct:+.1f}% in {t.get('account_key')}; stock from "
+          f"the tier pass {' / '.join(sp(m['got'].get(x_)) for x_ in AFTER)}")
+    if unmatched:
         w("")
-        w(f"**{len(lost)} closed trade(s) in these ledgers matched no counted move** (its "
-          "item is outside the range, or has no saved bars or pass) — not in the count: "
-          + ", ".join(f"{t.get('ticker')} opened {str(t.get('opened_at'))[:16]}" for t in lost[:30])
-          + ".")
+        w(f"**{unmatched} counted trade(s) matched no item in this range** — they count "
+          "(the ledger is the rule); if this is most of them, the join by item id is "
+          "broken, not the count.")
     return L
 
 

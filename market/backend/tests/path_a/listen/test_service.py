@@ -674,3 +674,63 @@ async def test_the_pending_part_is_ticked_while_the_lease_is_held_and_shown_on_t
     s3, _, _ = make()
     await s3.step(); await tick()
     assert s3.snapshot()["pending"] is None and (await s3.ticker_detail("NVDA"))["pending"] is None
+
+
+# ------------------------------------------ the test rule's bar (§18.35, part a) ---
+
+class FakePromotion:
+    def __init__(self):
+        self.ticks = 0
+        self.seen: list[dict] = []
+
+    async def tick(self):
+        self.ticks += 1
+
+    def status(self, **kw):
+        self.seen.append(kw)
+        return {"state": "test", "faults": []}
+
+
+async def test_the_promotion_count_is_ticked_while_held_and_told_which_series_are_on():
+    p = FakePromotion()
+    s, state, _ = make(promotion=p)
+    await s.step(); await tick()
+    assert p.ticks == 1
+    assert s.snapshot()["promotion"] == {"state": "test", "faults": []}
+    # neither ledger the bar counts is built in this fixture: both are said, with the reason
+    assert p.seen[-1]["warnings"] == [] and len(p.seen[-1]["series"]) == 2
+    assert all("its moves are not counted" in x for x in p.seen[-1]["series"])
+    health = SimpleNamespace(health=lambda: {"open": 0})
+    assert s._bar_series("test ledger", health, True) is None
+    assert s._bar_series("test ledger", health, False) == \
+        "the test ledger is switched off: its moves are not counted"
+    assert s._bar_series("test ledger", None, True) == \
+        "the test ledger is not running: its moves are not counted"
+    assert s._bar_series("weak-reason trial", SimpleNamespace(health=lambda: {"open": None}), True) == \
+        "the weak-reason trial's stored trades could not be read"
+    bad = SimpleNamespace(health=lambda: {"open": 0, "ledger": "failed", "unsaved": 0})
+    assert s._bar_series("test ledger", bad, True) == "the test ledger's stored trades could not be read"
+    for ledger in ("ok", "unread"):                       # not read yet is not a fault
+        ok = SimpleNamespace(health=lambda: {"open": 0, "ledger": ledger, "unsaved": 0})   # noqa: B023
+        assert s._bar_series("test ledger", ok, True) is None
+    one = SimpleNamespace(health=lambda: {"open": 0, "ledger": "ok", "unsaved": 1})
+    assert s._bar_series("test ledger", one, True) == \
+        "the test ledger has 1 trade it could not save: missing from the count"
+    # which settings the count may trust
+    s.settings_source, s.warnings = "db", []
+    assert s._bar_settings_state() == "ok"
+    s.warnings = ["trial.zzz: unknown key ignored", "promotion.auto: not a bool ('x') — held"]
+    assert s._bar_settings_state() == "promotion"
+    s.warnings = ["path_a_listen: not valid JSON — fail closed"]
+    assert s._bar_settings_state() == "error"
+    s.settings_source, s.warnings = "error", []
+    assert s._bar_settings_state() == "error"
+    s.settings_source = "none"                            # not read yet
+    assert s._bar_settings_state() == "error"
+    # not held: not run here; not built: null
+    q = FakePromotion()
+    s2, _, _ = make(held=False, promotion=q)
+    await s2.step(); await tick()
+    assert q.ticks == 0
+    s3, _, _ = make()
+    assert s3.snapshot()["promotion"] is None

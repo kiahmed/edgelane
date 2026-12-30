@@ -177,6 +177,8 @@ export interface ListenOverview {
 		window?: string;
 		exits?: string;
 	} | null;
+	/** Where the "confirmed move" test rule stands against its bar (null = not built) */
+	promotion?: PromotionState | null;
 	/** The test ledger: confirmed volume moves with no news found (null = not built) */
 	test_paper?: {
 		state: 'on' | 'off';
@@ -315,6 +317,97 @@ export function itemTrial(item: Pick<FlowItem, 'steps'>): { booked: boolean; lab
 					? 'faded · no trade'
 					: 'no trade',
 		help: `${plainStep('trial', st)} Looser rule tried: ${label}. A test only, not a signal.`
+	};
+}
+
+// ---- the bar the "confirmed move" test rule is judged by (a record: nothing is booked from it)
+export interface PromotionVerdict {
+	block_no: number;
+	day: string;
+	/** passed | failed | promoted | pulled_back */
+	event: string;
+	cut?: boolean;
+	n: number;
+	avg_pct?: number | null;
+	win_share?: number | null;
+	days?: number;
+	tickers?: number;
+	reason?: string;
+}
+export interface PromotionState {
+	/** what the record says: test | live (= has passed its bar) | unknown */
+	state: string;
+	/** what it may act on: live only with no fault, auto on and hold off */
+	effective?: string;
+	/** "not built": nothing books or alerts because of a verdict */
+	signals?: string;
+	required?: number;
+	streak?: number;
+	block_no?: number;
+	/** counted moves waiting for a block, and the trading days and tickers they come from */
+	block_fill?: number;
+	block_days?: number;
+	block_tickers?: number;
+	/** a block is complete with at least this many moves, trading days and tickers */
+	block_size?: number;
+	min_days?: number;
+	min_tickers?: number;
+	/** moves closed with no saved result: in no count */
+	unsaved?: number;
+	promoted_day?: string | null;
+	since?: { n: number; avg_pct: number | null } | null;
+	auto?: boolean;
+	hold?: boolean;
+	started?: boolean;
+	faults?: string[];
+	last?: PromotionVerdict[];
+}
+
+const PROMO_EVENT: Record<string, string> = {
+	passed: 'passed',
+	failed: 'failed',
+	promoted: 'passed — the rule passed its bar',
+	pulled_back: 'pulled back to test-only'
+};
+
+/**
+ * The header line about the test rule's bar. A fault is said first, in red, with its
+ * reason — a rule that cannot be judged is not "test-only, all fine".
+ */
+export function promotionLine(p: PromotionState | null | undefined): { text: string; tone: 'bad' | 'plain'; title: string } | null {
+	if (!p) return null;
+	const title =
+		'The test rule "a move the stock and the options both confirmed, with no strong news" is judged in blocks of moves (each counted once, after fees). ' +
+		'A block is complete with at least 30 moves from at least 10 trading days and 8 tickers — it holds more than 30 when moves come fast. ' +
+		'A complete block passes with a positive average and at least half winners. ' +
+		'Enough passing blocks in a row and it has passed its bar; every failed block or pull-back asks for one more, up to four. ' +
+		'This is a record: paper signals for a rule that passed are not built — nothing is booked or alerted, and nothing is ever sent to a broker.';
+	const faults = p.faults ?? [];
+	if (p.state === 'unknown' || faults.length)
+		return { text: `Test rule's bar — not working: ${faults.join('; ') || 'its state could not be read'}.`, tone: 'bad', title };
+	if (p.started === false) return { text: "Test rule's bar: not counted yet.", tone: 'plain', title };
+	const need = (n: number | undefined, k: number, word: string) => ((n ?? 0) >= k ? `${n} ${word}` : `${n ?? 0} of ${k} ${word}`);
+	const u = p.unsaved ?? 0;
+	const block =
+		`block ${p.block_no ?? 1}: ${need(p.block_fill, p.block_size ?? 30, 'moves')}, ` +
+		`${need(p.block_days, p.min_days ?? 10, 'trading days')}, ${need(p.block_tickers, p.min_tickers ?? 8, 'tickers')}` +
+		(u > 0 ? ` (${u} more closed without a saved result, not counted)` : '');
+	const l = p.last?.[0];
+	const last = l ? ` Last: block ${l.block_no} ${PROMO_EVENT[l.event] ?? l.event} (${shortDate(l.day)}${typeof l.avg_pct === 'number' ? `, average ${l.avg_pct > 0 ? '+' : ''}${l.avg_pct}%` : ''}).` : '';
+	if (p.state === 'live') {
+		const s = p.since;
+		const since = s && s.n ? `; since then ${s.n} move${s.n === 1 ? '' : 's'}${typeof s.avg_pct === 'number' ? `, average ${s.avg_pct > 0 ? '+' : ''}${s.avg_pct}%` : ''}` : '';
+		const hand = p.hold ? ' Held by the hold switch.' : p.auto === false ? ' Automatic promotion is switched off.' : '';
+		return {
+			text: `Test rule's bar: passed on ${shortDate(p.promoted_day)} — paper signals for it are not built yet, nothing is booked. Now ${block}${since}.${hand}${last}`,
+			tone: 'plain',
+			title
+		};
+	}
+	return {
+		text: `Test rule's bar: ${block}; ${p.streak ?? 0} of ${p.required ?? 2} passing blocks in a row.${last}`,
+		tone: 'plain',
+		title
 	};
 }
 

@@ -546,6 +546,11 @@ class PaperAccount:
                 await self._save_trade(t, ts)
         return len(self._unsaved)
 
+    @property
+    def unsaved(self) -> int:
+        """Trades whose last ledger save failed — in memory, not (or stale) in the ledger."""
+        return len(self._unsaved)
+
     # ---- queries (for playbook.pretrade_checks)
     def open_trades(self) -> list[PaperTrade]:
         return [t for t in self.trades.values() if t.is_open]

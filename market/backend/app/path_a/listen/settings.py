@@ -139,6 +139,17 @@ class RepoSettings:
 
 
 @dataclass(frozen=True)
+class PromotionSettings:
+    """The bar a test rule is judged by (spec §18.35). The verdicts are always counted
+    and recorded; these say whether a rule that passed may act on it, and when a
+    promoted rule is pulled back early. A value that cannot be read is "hold"."""
+    auto: bool = True                 # off: verdicts are recorded and mailed, nothing goes live
+    hold: bool = False                # on: test-only whatever the verdict
+    stop_min_moves: int = 10          # the early stop: this many moves since promotion …
+    stop_avg_pct: float = -10.0       # … averaging this or worse (percent of premium)
+
+
+@dataclass(frozen=True)
 class PendingSettings:
     """What is pending for a ticker (spec §18.32, owner 2026-12-29): the owner's notes
     and the morning lookup. Stage 1 knows and shows — no signal, no read of the live
@@ -280,6 +291,7 @@ class ListenSettings:
     trial: TrialSettings = TrialSettings()
     repos: RepoSettings = RepoSettings()
     pending: PendingSettings = PendingSettings()
+    promotion: PromotionSettings = PromotionSettings()
 
 
 def big_thresholds(s: "ListenSettings", premarket: bool = False) -> tuple[float, float]:
@@ -605,6 +617,40 @@ _PENDING_NUMS: dict[str, tuple[float, float]] = {
 }
 
 
+_PROMOTION_NUMS: dict[str, tuple[float, float]] = {
+    "stop_min_moves": (5, 30),
+    "stop_avg_pct": (-50.0, -1.0),
+}
+
+
+def _promotion(v: Any, warn: list[str]) -> PromotionSettings:
+    """Anything here that cannot be read puts the rule on hold (it fails to test-only),
+    with a warning that names ``promotion`` — the Listeners page shows it as a fault."""
+    d = PromotionSettings()
+    if not isinstance(v, dict):
+        warn.append("promotion: not an object — held")
+        return replace(d, hold=True)
+    vals: dict[str, Any] = {}
+    bad = False
+    for k, x in v.items():
+        if k in ("auto", "hold"):
+            if isinstance(x, bool):
+                vals[k] = x
+            else:
+                warn.append(f"promotion.{k}: not a bool ({x!r}) — held")
+                bad = True
+        elif k in _PROMOTION_NUMS:
+            before = len(warn)
+            got = _num(f"promotion.{k}", x, getattr(d, k), _PROMOTION_NUMS[k], warn)
+            vals[k] = int(got) if k == "stop_min_moves" else float(got)
+            bad = bad or len(warn) > before
+        else:
+            warn.append(f"promotion.{k}: unknown key ignored")
+    if bad:
+        vals["hold"] = True
+    return replace(d, **vals)
+
+
 def _pending(v: Any, warn: list[str]) -> PendingSettings:
     d = PendingSettings()
     if not isinstance(v, dict):
@@ -709,6 +755,8 @@ def parse(raw: Any) -> tuple[ListenSettings, list[str]]:
             vals[k] = _repos(v, warn)
         elif k == "pending":
             vals[k] = _pending(v, warn)
+        elif k == "promotion":
+            vals[k] = _promotion(v, warn)
         else:
             warn.append(f"{k}: unknown key ignored")
     s = replace(DEFAULTS, **vals)

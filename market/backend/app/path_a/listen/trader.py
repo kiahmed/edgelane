@@ -330,6 +330,7 @@ class ListenTrader:
         self.last_reason: Optional[str] = None
         self.last_error: Optional[str] = None
         self._loaded = False
+        self._load_failed = False                 # the last ledger read was tried and failed
         self._lock = asyncio.Lock()
 
     # ---- health
@@ -346,7 +347,15 @@ class ListenTrader:
             flat = f"{self._flatten_at(now, ()).astimezone(ET):%H:%M}"
         except Exception:                                         # noqa: BLE001
             until, flat = s.paper_until, "15:55"
+        try:
+            unsaved = int(getattr(self.d.paper, "unsaved", 0) or 0)
+        except Exception:                                         # noqa: BLE001
+            unsaved = 0
         return {"state": "on" if s.enabled and s.paper else "off", "open": open_n, "booked": self.booked,
+                # the ledger behind it: "ok" (read), "unread" (not tried yet — it is read at
+                # the first booking or exit pass), "failed" (tried, could not be read)
+                "ledger": "ok" if self._loaded else "failed" if self._load_failed else "unread",
+                "unsaved": unsaved,               # trades whose last ledger save failed
                 "refused": self.refused, "closed": self.closed, "errors": self.errors,
                 "held": self.held,
                 "last_reason": self.last_reason, "last_error": self.last_error,
@@ -597,12 +606,14 @@ class ListenTrader:
         except Exception as e:                                    # noqa: BLE001
             self.errors += 1
             self.last_error = f"restore: {type(e).__name__}"
+            self._load_failed = True
             return
         if ok is False:
             self.errors += 1
             self.last_error = "restore: ledger read failed (retrying)"
+            self._load_failed = True
             return
-        self._loaded = True
+        self._loaded, self._load_failed = True, False
 
     async def _quotes(self, symbols: Sequence[str]) -> dict[str, tuple[float, float]]:
         out: dict[str, tuple[float, float]] = {}

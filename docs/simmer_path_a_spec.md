@@ -6744,10 +6744,12 @@ judge — looked at again once two weeks of bars exist), the overnight engine.
 
 ### 18.35 A test rule that passes its bar becomes a signal by itself (owner, 2026-12-29)
 
-Status: DESIGN — NOT BUILT. Third revision (2026-12-29, late): the review's 6 MEDIUM
+Status: PART (a) BUILT (2026-12-29) — it counts, records and shows; nothing books or
+alerts because of a verdict. Parts (b) and (c) are NOT built ("As built, part (a)"
+at the end of this section says what the code does and where it differs from the
+text). Third revision of the design (2026-12-29, late): the review's 6 MEDIUM
 and 4 LOW on the first revision and 1 MEDIUM and 5 LOW on the second are each
-answered below and marked. Part (a) of section 8 — records and shows only — may be
-built from this text; parts (b) and (c) wait as section 8 says. Owner
+answered below and marked. Parts (b) and (c) wait as section 8 says. Owner
 decisions in force (2026-12-29, "yes to all"): a promoted signal stays paper-only
 until real money is separately approved; the bar is two blocks of 30 moves in a row.
 **One owner question is open** — who receives a promoted signal first (section 5).
@@ -6838,10 +6840,29 @@ old `before-*` tags are removed at that point.
 - A *move* is counted once: its first closed test trade, the result after the spread
   and fees, in percent of the premium paid (exactly as the replay counts today; the
   counting moves from `tools/path_a_relate.py` into one function both use).
-- A *block* is 30 counted moves in the order they closed. A block **passes** when its
-  average result is above zero, at least half of its moves were profitable, AND its
-  moves come from at least **10 different trading days and 8 different tickers**. A
-  block that is too concentrated fails with that reason.
+- A *block* is counted moves in the order they closed. It is **complete** as soon as
+  it has at least 30 moves from at least **10 different trading days and 8 different
+  tickers**; until then it goes on filling. A complete block **passes** when its
+  average result is above zero and at least half of its moves were profitable.
+  *(Changed in the review of part (a), 2026-12-29 — MEDIUM.* The earlier text closed a
+  block at exactly 30 moves and failed it when those came from fewer than 10 days.
+  Above about three counted moves a day 30 moves never span 10 days, so a busy rule
+  failed every block however good it was — the reviewer's run of a rule that wins
+  80 % of the time: promoted 100 % of the time at 2.5 moves a day, 25 % at 3.5, 0 % at
+  5 — and each such "failure" raised the required number for good. Too concentrated
+  now means "not complete yet", never "failed". So a block may hold more than 30
+  moves when they come fast; **to be told to the owner**, who said "two blocks of
+  30". The simulated figures below were run with blocks of exactly 30; a longer block
+  is judged on more moves, which makes luck count for less, not more. Measured on the
+  built rule (2026-12-29; trades of +30 % / −30 %, 12 tickers, 130 trading days, 100
+  to 300 runs a cell): a rule that wins 80 % of the time is promoted in 100 % of runs
+  at 2.5, 3.5, 5 and 8 moves a day, with no failed block. A rule with **no edge** is
+  promoted at some time in 32 % of runs at 2.5 moves a day and 52 % at 5 a day — a
+  busier rule completes more blocks in the same days (14 against 10), so it gets more
+  tries; and a block with an odd number of moves cannot tie at zero, which this
+  two-outcome model otherwise counts as a fail. Real results are not two-valued, so
+  read "about one in three to one in two over half a year", not the second digit.
+  That is the reason it stays paper-only and has the early stop.)
 - The rule is **promoted when the required number of blocks in a row pass** — two to
   begin with, the later ones made only of moves closed after the earlier verdict.
 - **Every failed block, and every pull-back, raises that number by one, up to four.**
@@ -6935,9 +6956,12 @@ old `before-*` tags are removed at that point.
   `pa_promotions` (rule, block number, what happened, count, average, share
   profitable, days, tickers, blocks now required, the day, the reason; kept for good;
   RLS on, no policy), **unique on (rule, block number)** so a closeout that runs twice
-  cannot judge twice; a pull-back between blocks has a key of its own (rule, the
-  day). And one admin email with those numbers — the "tell me"; nothing waits for an
-  answer.
+  cannot judge twice. A pull-back by the early stop uses the SAME key: it is the row
+  of the block it ends (the next block number, marked `cut`, with the moves that
+  block had — possibly none) — one row and one email, and the number of blocks
+  required goes up once for it, not once for the pull-back and again for the block
+  (review nit; an earlier draft gave it a key of (rule, the day)). And one admin
+  email with those numbers — the "tell me"; nothing waits for an answer.
 
 **5. Who receives a promoted signal — OWNER QUESTION, open** (review MEDIUM 5 and its
 answer to question 5; second review, MEDIUM). A promoted signal puts paper trades in
@@ -6997,6 +7021,75 @@ the early-stop level is changeable; the question of section 5; one line when the
 
 **Not decided here.** Whether a `move` signal may ever use real money; position size
 beyond one contract; whether the other three labels get bars of their own.
+
+**As built, part (a)** (2026-12-29). `app/path_a/listen/promotion.py`, table
+`pa_promotions` (migration 0068), settings section `promotion`.
+
+- *One count.* `moves_of` / `counted_moves` / `net_pct` / `first_closed` live in
+  `promotion.py`; `tools/path_a_relate.py` imports them, so the weekly replay's "N of
+  30" and the engine's verdict are the same numbers by construction. The count is
+  made **from the trades alone**: a move is the two test ledgers' trades of one ticker
+  and direction opened within `same_move_min` of the move's latest trade. (Before, the
+  replay counted from the items and joined the trades to them; a closed trade whose
+  item could not be joined was left out and only reported. Now it counts — the ledger
+  is the rule — and the replay says when it could not show the stock's move beside
+  it.) On the trades stored on 2026-12-29 both give 5 of 30, average +2.8 %, 2 of 5
+  profitable.
+- *When.* `PromotionWatch.tick()` runs from the engine's step while it holds the
+  lease: every 30 minutes and at once when a day settles (10 minutes after that day's
+  close, from the market calendar — a half day's early close included). It reads the
+  database only — no model, no market data — so it runs at any hour, and a start
+  after a missed evening judges every day since the last recorded row, in order.
+- *A day with a test trade still open is not judged* (it would change which trade of
+  a move counts): the days before it are judged, and the Listeners page says which
+  day is waiting.
+- *The state is the last row.* Each row carries, after its event: blocks required,
+  passing blocks in a row, test or passed-its-bar, the promotion day and the last
+  move it consumed. Nothing else is stored; a restart reads the rows.
+- *Events:* `passed`, `failed`, `promoted`, `pulled_back`. A promoted rule whose
+  block fails is `failed` (test-only, one more block asked for). `pulled_back` is the
+  early stop: the block being filled ends there, `cut`, failed, with the moves it has.
+- *A block is complete, then judged* (`complete_len`, `judge`): the shortest run of
+  unconsumed moves with at least 30 moves, 10 trading days and 8 tickers; the row's
+  `n` is 30 or more (fewer only on a `cut` row). The Listeners page shows all three
+  counts for the block being filled ("34 moves, 7 of 10 trading days, 9 tickers").
+- *Settings that cannot be read never judge on a default.* With the listeners'
+  settings not read at all, nothing is judged (the window that makes a move is a
+  setting). With only the `promotion` section unreadable, blocks are judged and **no
+  early stop is** — its level would be the default, and a pull-back is kept for good;
+  it is judged at the next run with readable settings, as a late verdict.
+- *`same_move_min`* decides which trades are one move. Changing it regroups the
+  stored trades: moves already consumed by a recorded block are not judged again, so
+  only the block being filled can change.
+- *A ledger that cannot be counted is a fault.* `ListenTrader.health()` now says
+  `ledger` ("ok", "unread" — not tried yet —, "failed") and `unsaved` (trades whose
+  ledger save keeps failing). A failed read, or an unsaved trade, of the test ledger
+  or the weak-reason trial shows on the bar's line as a fault: that move is missing
+  from the count.
+- *Also shown:* a verdict email that could not be sent (it is tried again at each
+  run); the number of moves closed with no saved result (in no count). More than
+  20,000 stored rows is a fault, never a count of the oldest rows only.
+- *A read that fails records nothing*; an insert that is refused (already judged, or
+  the write failed) stops the run and shows as "not counted since …" until a later
+  run completes the day.
+- *The email* is sent once per row (`mailed_at`); a send that fails is tried again at
+  the next run; a sent mail whose mark could not be saved is not sent again by that
+  process (after a restart it could be sent once more).
+- *The admin view* is the overview's `promotion` block and one line on the Listeners
+  page: the block being filled ("block 1: 5 of 30 moves, 2 of 10 trading days, 4 of 8
+  tickers"), passing blocks in a row
+  against the number required, the last verdict, and — in red, first — any fault:
+  the record or the trades unreadable; a malformed `promotion.*` setting (held); the
+  test ledger or the weak-reason trial switched off, not running or unreadable; a day
+  waiting on an open test trade; a day not counted; the count not having run for an
+  hour. `effective` is "live" only with no fault, `promotion.auto` on and
+  `promotion.hold` off — and nothing reads it yet: `signals` says "not built".
+- *It cannot book or alert:* the module imports nothing of the application; it is
+  given a database client, the settings, the admin's inbox and the market calendar.
+  A test holds that.
+- *Not in part (a):* "live for the admin / live for everyone" (part c, and the open
+  owner question); the day report's and the closeout summary's own lines for promoted
+  moves (part c — there are none before it).
 
 ## Future listeners
 

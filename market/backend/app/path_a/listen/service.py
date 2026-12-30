@@ -293,6 +293,8 @@ class Parts:
     state: Any = None                 # ticker_state.TickerState (0063): one row per ticker
     #: (subject, detail) -> sent? — the operator's inbox (``_admin_notice``)
     notify_admin: Optional[Callable[[str, str], Awaitable[bool]]] = None
+    promotion: Any = None             # promotion.PromotionWatch (§18.35 a): ``tick()`` counts
+                                      # the bar and records verdicts — it cannot book or alert
     pending: Any = None               # pending.PendingWatch (§18.32): ``tick()`` makes at
                                       # most one note check / lookup a minute; admin only
     repos: Any = None                 # repo_watch.RepoWatch: ``run()`` round the clock while
@@ -1243,6 +1245,57 @@ class ListenService:
         if rw is not None:
             rw.nudge()
 
+    def _promotion_health(self) -> Optional[dict]:
+        """Where the "confirmed move" test rule stands against its bar (§18.35 a): its
+        blocks, the last verdicts, and any reason it could not act on a verdict. A
+        record only — nothing books or alerts from it."""
+        p = self.parts.promotion
+        if p is None:
+            return None
+        try:
+            s = self.settings
+            on = bool(s.enabled and s.paper)
+            series = [
+                self._bar_series("test ledger", self.parts.test_trader,
+                                 on and s.paper_test_unexplained),
+                self._bar_series("weak-reason trial",
+                                 (self.parts.trial_traders or {}).get("weak_reason"),
+                                 on and s.trial.enabled and s.trial.weak_reason)]
+            return p.status(series=[x for x in series if x],
+                            warnings=list(self.warnings or []))
+        except Exception as e:                                    # noqa: BLE001
+            self._err("promotion", e)
+            return {"state": "unknown", "faults": ["the promotion state could not be read"]}
+
+    @staticmethod
+    def _bar_series(name: str, trader: Any, on: bool) -> Optional[str]:
+        """What is wrong with one of the two ledgers the bar is counted on — None when
+        it is switched on, running and readable."""
+        if not on:
+            return f"the {name} is switched off: its moves are not counted"
+        if trader is None:
+            return f"the {name} is not running: its moves are not counted"
+        try:
+            h = trader.health()
+        except Exception:                                         # noqa: BLE001
+            return f"the {name}'s state could not be read"
+        if h.get("ledger") == "failed" or h.get("open") is None:
+            return f"the {name}'s stored trades could not be read"
+        n = h.get("unsaved")
+        if isinstance(n, int) and n > 0:
+            return (f"the {name} has {n} trade{'' if n == 1 else 's'} it could not save: "
+                    "missing from the count")
+        return None
+
+    def _bar_settings_state(self) -> str:
+        """For the bar's count: "error" when the listeners' settings were not read at
+        all (nothing is judged), "promotion" when that section could not be read (no
+        early stop), else "ok"."""
+        warn = [str(w) for w in (self.warnings or [])]
+        if self.settings_source in ("error", "none") or any("fail closed" in w for w in warn):
+            return "error"
+        return "promotion" if any(w.startswith("promotion") for w in warn) else "ok"
+
     def _pending_health(self) -> Optional[dict]:
         """The pending-stories block of the overview (§18.32): its state and counts,
         and the tickers with something due today or tomorrow (the clock mark). No note
@@ -1729,6 +1782,10 @@ class ListenService:
                 # listening window alone, one a minute at most, within its caps.
                 if self.parts.pending is not None:
                     self._spawn_once("once:pending", self.parts.pending.tick)
+                # the test rule's bar (§18.35 a): counted from the stored test trades
+                # every half hour, any hour — database and the admin's inbox only
+                if self.parts.promotion is not None:
+                    self._spawn_once("once:promotion", self.parts.promotion.tick)
             day = self._closeout_due(self.clock())
             if day is not None:
                 self._spawn_once("once:closeout", lambda d=day: self.closeout(d))
@@ -2029,6 +2086,7 @@ class ListenService:
                 "trial": self._trial_health(),
                 "repos": self._repos_health(),
                 "pending": self._pending_health(),
+                "promotion": self._promotion_health(),
                 "minute_data": self._archive_health(),
                 "ticker_state": self._state_health(),
                 "history_roll_off": self.last_roll_off,
@@ -2841,8 +2899,14 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
         sources_of=lambda t: holder["svc"]._rows_of(t) if holder.get("svc") else [],
         in_window=lambda: bool(holder["svc"].window_open) if holder.get("svc") else False,
         hours=hours)) if llm is not None else None
+    from app.path_a.listen.promotion import PromotionWatch
+    promotion = _try("promotion", lambda: PromotionWatch(
+        client=supabase, settings=get_settings, notify=_admin_notice(app_settings),
+        hours=hours,
+        settings_state=lambda: (holder["svc"]._bar_settings_state()
+                                if holder.get("svc") else "error")))
     parts = Parts(router=router, listeners=listeners, make_analyst=make_analyst, llm=llm,
-                  background=background, repos=repos, pending=pending,
+                  background=background, repos=repos, pending=pending, promotion=promotion,
                   target_sinks=[p for p in (options,) if p is not None],
                   source_map_tick=source_map_tick, summarize=summarize, stoppers=stoppers,
                   desk=desk, publisher=publisher, x_verify=x_verify, budget=budget,

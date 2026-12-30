@@ -302,7 +302,8 @@ def test_the_bar_counts_a_move_with_a_closed_trade_once_with_its_first_closed_tr
              mv("d", 13, 0, **none),                                # still open
              mv("e", 14, 0, **none)]                                # no trade row at all
     so = move_item("TSLA", at(15, 0), passes=[{"s": 60}], verdict={"fail": "none", "found_nothing": True})
-    so["id"] = uid("f")                                             # stock only: not the bar's case
+    so["id"] = uid("f")                 # a stock-only item: live never books one in these
+                                        # ledgers — if a trade is there, the ledger is the rule
 
     def tr(item, ledger, opened, net, status="closed", entry=1.0):
         # one contract at $1.00 = $100 paid: a net of $20 is +20 %
@@ -317,12 +318,17 @@ def test_the_bar_counts_a_move_with_a_closed_trade_once_with_its_first_closed_tr
               tr("f", "listen_test", "2026-12-23T20:01:00+00:00", 90.0),
               tr("a", "listen_trial_window", "2026-12-23T15:00:00+00:00", 90.0)]   # another ledger
     text = "\n".join(relate.trial_section(items + [so], lambda r: d, 25.0, trades))
-    assert "**The bar (§18.31): 2 of 30 moves with a closed test trade**" in text
-    assert "Average result +5.0% of the premium paid, after the spread and fees" in text
-    assert "profitable 1/2 (50%)" in text
+    # counted by the engine's own function, from the trades alone (§18.35): a + b are one
+    # move, c one, f one; d is still open; the other ledger is not the rule's
+    assert "**The bar (§18.31): 3 of 30 moves with a closed test trade**" in text
+    assert "Average result +33.3% of the premium paid, after the spread and fees" in text
+    assert "profitable 2/3 (67%)" in text
     assert "1 more with a trade still open" in text and "nothing is judged yet" in text
     assert "(no reason): +20.0% in listen_test" in text             # the FIRST closed, not −50 %
-    assert "-50.0%" not in text and "+90.0%" not in text and "999" not in text
+    assert "-50.0%" not in text and "999" not in text
+    from app.path_a.listen import promotion
+    mine = promotion.counted_moves(promotion.moves_of(trades, 25.0))
+    assert [round(m.pct, 1) for m in mine] == [20.0, -10.0, 90.0]    # the same numbers, by construction
     # ledgers not read: said, never a zero
     text = "\n".join(relate.trial_section(items, lambda r: d, 25.0, None))
     assert "The test ledgers were not read" in text and "of 30 moves" not in text
@@ -361,9 +367,10 @@ def test_a_closed_trade_that_matches_no_move_is_said():
                        verdict={"fail": "none", "found_nothing": True}))
     it["id"] = "x"
     text = "\n".join(relate.trial_section([it], lambda r: d, 25.0, [row, {**row, "status": "open"}]))
-    assert "0 of 30 moves" in text
-    assert "**1 closed trade(s) in these ledgers matched no counted move**" in text
-    assert "RKLB opened 2026-12-23T15:11" in text
+    # the trade counts (the ledger is the rule) and the broken join is said in words
+    assert "1 of 30 moves" in text and "1 more with a trade still open" not in text
+    assert "**1 counted trade(s) matched no item in this range**" in text
+    assert "2026-12-23T15:11 RKLB" in text and "its item is not in this range" in text
 
 
 async def test_a_ledger_read_that_fails_is_said_and_the_report_goes_on(monkeypatch, capsys):

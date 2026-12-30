@@ -686,3 +686,44 @@ describe("what is pending for a ticker (the note box and the lookup)", () => {
 		expect(NOTE_GOES_TO).toBe("Your note, and the text of a page you link, are sent to Google's Gemini to be checked.");
 	});
 });
+
+import { promotionLine, type PromotionState } from './listen';
+
+describe("the test rule's bar (a record: nothing is booked from it)", () => {
+	const base: PromotionState = { state: 'test', effective: 'test', signals: 'not built', required: 2, streak: 0, block_no: 1, block_fill: 5, block_days: 2, block_tickers: 4, block_size: 30, min_days: 10, min_tickers: 8, started: true, faults: [], last: [] };
+
+	it('not built, and not counted yet', () => {
+		expect(promotionLine(null)).toBeNull();
+		expect(promotionLine({ ...base, started: false })?.text).toBe("Test rule's bar: not counted yet.");
+	});
+
+	it('says how full the block is and how many passing blocks in a row are needed', () => {
+		const l = promotionLine(base);
+		expect(l?.text).toBe("Test rule's bar: block 1: 5 of 30 moves, 2 of 10 trading days, 4 of 8 tickers; 0 of 2 passing blocks in a row.");
+		// a busy rule: the block goes on filling past 30 until it has the days too
+		expect(promotionLine({ ...base, block_fill: 34, block_days: 7, block_tickers: 9, unsaved: 1 })?.text).toBe(
+			"Test rule's bar: block 1: 34 moves, 7 of 10 trading days, 9 tickers (1 more closed without a saved result, not counted); 0 of 2 passing blocks in a row."
+		);
+		expect(l?.title).toContain('it holds more than 30 when moves come fast');
+		expect(l?.tone).toBe('plain');
+		expect(l?.title).toContain('nothing is ever sent to a broker');
+		const after = promotionLine({ ...base, required: 3, block_no: 3, block_fill: 0, block_days: 0, block_tickers: 0, last: [{ block_no: 2, day: '2027-01-23', event: 'failed', n: 30, avg_pct: -4.2 }] });
+		expect(after?.text).toBe("Test rule's bar: block 3: 0 of 30 moves, 0 of 10 trading days, 0 of 8 tickers; 0 of 3 passing blocks in a row. Last: block 2 failed (Jan 23, average -4.2%).");
+	});
+
+	it('a rule that passed its bar says that nothing is booked yet', () => {
+		const l = promotionLine({ ...base, state: 'live', effective: 'live', streak: 2, block_no: 3, block_fill: 4, promoted_day: '2027-01-23', since: { n: 4, avg_pct: 6.5 }, last: [{ block_no: 2, day: '2027-01-23', event: 'promoted', n: 30, avg_pct: 10 }] });
+		expect(l?.text).toBe(
+			"Test rule's bar: passed on Jan 23 — paper signals for it are not built yet, nothing is booked. Now block 3: 4 of 30 moves, 2 of 10 trading days, 4 of 8 tickers; since then 4 moves, average +6.5%. Last: block 2 passed — the rule passed its bar (Jan 23, average +10%)."
+		);
+		expect(promotionLine({ ...base, state: 'live', promoted_day: '2027-01-23', hold: true })?.text).toContain('Held by the hold switch.');
+		expect(promotionLine({ ...base, state: 'live', promoted_day: '2027-01-23', auto: false })?.text).toContain('Automatic promotion is switched off.');
+	});
+
+	it('what is not working is said first, in red, with its reason', () => {
+		const l = promotionLine({ ...base, state: 'live', faults: ['the test ledger is switched off: no move is counted', 'not counted since 2027-01-22'] });
+		expect(l?.tone).toBe('bad');
+		expect(l?.text).toBe("Test rule's bar — not working: the test ledger is switched off: no move is counted; not counted since 2027-01-22.");
+		expect(promotionLine({ state: 'unknown', faults: [] })?.text).toBe("Test rule's bar — not working: its state could not be read.");
+	});
+});

@@ -145,9 +145,23 @@ async def test_failed_ledger_read_after_restart_is_retried_until_it_succeeds():
     acct.trades.clear()                               # a restart: memory is empty
     acct.store = _Ledger(None)                        # first read fails
     tr._loaded = False
+    assert tr.health()["ledger"] == "unread"          # not tried yet: not a fault
     await tr._load(fresh=True)
     assert tr._loaded is False and acct.open_trades() == []
+    # review (§18.35 a, MEDIUM): memory is empty, so "open: 0" looked healthy — the
+    # failed read is said in the health, and the bar shows it as a fault
+    h = tr.health()
+    assert (h["ledger"], h["open"], h["unsaved"]) == ("failed", 0, 0)
+    from app.path_a.listen.service import ListenService
+    assert ListenService._bar_series("test ledger", tr, True) == \
+        "the test ledger's stored trades could not be read"
     acct.store = _Ledger([row])                       # next pass: the read works
     await tr.mark()
-    assert tr._loaded is True
+    assert tr._loaded is True and tr.health()["ledger"] == "ok"
+    assert ListenService._bar_series("test ledger", tr, True) is None
     assert [x.trade_id for x in acct.open_trades()] == [t.trade_id]
+    # a trade whose ledger save keeps failing is in memory only: missing from the count
+    acct._unsaved.add(t.trade_id)
+    assert tr.health()["unsaved"] == 1
+    assert ListenService._bar_series("test ledger", tr, True) == \
+        "the test ledger has 1 trade it could not save: missing from the count"
