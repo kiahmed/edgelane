@@ -6368,12 +6368,63 @@ check).
 
 ### 18.32 What is pending for a ticker: the owner's note and the morning lookup (owner, 2026-12-29)
 
-Status: DESIGN — not built. Revised after two reviews (stage 1 found sound; stage 2
+Status: **STAGE 1 BUILT (2026-12-29)** — the note box and the lookup; stage 2 is
+DESIGN, not built. Revised after two reviews (stage 1 found sound; stage 2
 changed as marked). **Owner's go-ahead for stage 1, 2026-12-29 (evening): build both the
 note box and the morning lookup** ("either way, if input comes in on a particular
 ticker, it will try to find the narrative and sentiment and watch for that"); a note
 lives until its event date has passed, else 5 trading days. The three points at the
 end were put to the owner the same evening and stand as written.
+
+*As built (stage 1).* `listen/pending.py` (`PendingWatch`), migration
+`0067_pa_pending.sql`, `research.fetch_text`, settings section `pending`, admin routes
+`POST …/listen/pending/note` and `…/pending/remove`, the block "What's pending" in the
+ticker panel. Points where the build is more exact than the text below:
+
+- The supervisor starts `PendingWatch.tick()` in a task of its own while the engine
+  holds the lease. At any hour it reads the table once (so the page shows the notes
+  in the evening); the check — the only model call — runs inside the window alone, one
+  a minute, notes before lookups.
+- `status` is stored as `unchecked` / `confirmed` / `not found` / `nothing` /
+  `failed` / `dismissed`; "passed" is not stored — a row past `expires` is simply no
+  longer shown.
+- *Remove* (review, MEDIUM): a note is deleted; a story the lookup found is KEPT as
+  `dismissed` (hidden). Its row is also the record that the lookup ran — deleting it
+  made the ticker "never looked up", one paid search per removal — and a later lookup
+  that finds the same event (same kind and date; undated: same kind and words) writes
+  it as `dismissed` again.
+- *A table that cannot be read is a fault* (review, MEDIUM): health `down` with the
+  reason, the panel says "Not working: …" in red and hides the note box; tried again
+  every minute. Never shown as "not looked up yet".
+- *The page text is stripped in one linear pass* (review, MEDIUM): the two regexes
+  first used took 17–30 s on a 200 KB page of unclosed tags, on the event loop, where
+  the 10 s limit cannot stop them. A timed test holds each hostile shape under 1 s.
+- *Whose turn*: the due ticker that waited longest (never looked up, then the oldest
+  lookup) — by name, late tickers starved once 12 early ones had something near.
+- A note whose check failed still counts as due (the clock mark, and the daily lookup).
+- One load at a time: a note saved while the table is first being read waits for it.
+- A removed note's words stay in its recorded prompt (`pa_llm_calls`, admin only)
+  until that row's 90-day clean-up; a linked page's text also goes to Gemini — both
+  said in the manual, the second under the box.
+- A lookup REPLACES the ticker's lookup rows: the new rows are written first, the old
+  ones deleted after, so a failed write leaves what was found. A failed lookup keeps
+  the stories already found and adds a `failed` record (the fault on the panel).
+- A result that cannot be saved is remembered in memory as a failed lookup, so it is
+  retried by the failed-check rule (10 minutes apart, 3 a day) and not searched again
+  every minute while the database is down.
+- The day's counts are rebuilt from the rows after a restart (each row's `checked_at`
+  and `tries` — a lookup that succeeded on its third try counts three), so a restart
+  neither searches again nor resets the caps. Known limit: a note checked and then
+  removed is not counted after a restart.
+- A found date that is already past, or more than 400 days ahead, is dropped (the
+  story is kept, undated). Proposed sources are cleaned by the same handle rules the
+  source list uses; only X accounts and wires are proposed, at most 4 a story.
+- No edit route: a changed note is removed and written again.
+- The costs view totals by provider, not by stage: these searches are inside its
+  Gemini figure. The stage `listen_pending` is on each row of `pa_llm_calls`, and the
+  overview's `pending` block carries the day's counts and cost.
+- Still open: whether the Gemini key is on Google's paid tier (the page's line says
+  only where the note goes).
 
 **The gap (COGT and MSTR, 2026-12-29).** COGT was added to the watch list because an FDA
 decision was due the next day. Nothing in the system knew that: the source map answers

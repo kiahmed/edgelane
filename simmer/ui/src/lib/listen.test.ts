@@ -25,7 +25,13 @@ import {
 	orderedSteps,
 	platformLabel,
 	stateTone,
-	stepTone
+	stepTone,
+	pendingLine,
+	pendingLookupLine,
+	shortDate,
+	dueSoon,
+	NOTE_GOES_TO,
+	type PendingStory,
 } from './listen';
 
 describe('listen helpers', () => {
@@ -598,5 +604,85 @@ describe('one short plain sentence per step', () => {
 		expect(plainStep('decision', st('decision', true, 'would trade: strong', { tier: 'strong' }))).toBe('Signal: the market confirmed the news.');
 		expect(stepTitle('options', undefined, 'skip')).toBe('Options: not reached.');
 		expect(stepTitle('verdict', undefined, 'wait')).toBe('Verdict: checking now.');
+	});
+});
+
+describe("what is pending for a ticker (the note box and the lookup)", () => {
+	const story = (o: Partial<PendingStory>): PendingStory => ({ id: 'a', origin: 'note', status: 'unchecked', text: 'FDA decision due tomorrow', summary: '', ...o });
+
+	it('writes a calendar date as written, with no time zone applied', () => {
+		expect(shortDate('2026-12-30')).toBe('Dec 30');
+		expect(shortDate('2027-01-01T00:30:00+00:00')).toBe('Jan 1');
+		expect(shortDate(null)).toBe('');
+		expect(shortDate('soon')).toBe('');
+	});
+
+	it('a note not checked yet says so, and when it will be', () => {
+		const l = pendingLine(story({ date: '2026-12-30', owner_date: '2026-12-30' }), '7:00 AM ET');
+		expect(l.when).toBe('due Dec 30');
+		expect(l.what).toBe('FDA decision due tomorrow');
+		expect(l.note).toBe('your note — not checked yet (checks at 7:00 AM ET)');
+		expect(l.tone).toBe('plain');
+		expect(pendingLine(story({}), null).when).toBe('no date');
+	});
+
+	it('a confirmed note shows what the search found, the time, and its sources', () => {
+		const l = pendingLine(
+			story({ status: 'confirmed', summary: 'FDA decision on the drug expected', date: '2026-12-30', owner_date: '2026-12-30', found_date: '2026-12-30', found_time: '16:30', sources: [{ url: 'https://a' }, { url: 'https://b' }] })
+		);
+		expect(l.when).toBe('due Dec 30, 16:30 ET');
+		expect(l.what).toBe('FDA decision on the drug expected');
+		expect(l.note).toBe('your note, confirmed, 2 sources');
+		expect(l.tone).toBe('ok');
+		expect(l.title).toBe('Your note: FDA decision due tomorrow');
+	});
+
+	it("the owner's date stays, with the search's date beside it", () => {
+		const l = pendingLine(story({ status: 'confirmed', summary: 'x', date: '2026-12-30', owner_date: '2026-12-30', found_date: '2027-01-15', found_time: '09:00' }));
+		expect(l.when).toBe('due Dec 30 (the search found Jan 15)');
+	});
+
+	it('a note the search could not support is kept and said so; a check that failed is a fault', () => {
+		expect(pendingLine(story({ status: 'not found' })).note).toBe('your note — the search found nothing to support it');
+		// the owner's words stay the headline; what the search said is on hover
+		const nf = pendingLine(story({ status: 'not found', summary: 'no public record of this' }));
+		expect(nf.what).toBe('FDA decision due tomorrow');
+		expect(nf.title).toBe('Your note, as typed. The search said: no public record of this');
+		expect(pendingLine(story({ status: 'not found' })).tone).toBe('warn');
+		const f = pendingLine(story({ status: 'failed', fail_reason: "today's AI budget is used up" }));
+		expect(f.note).toBe("your note — not checked: today's AI budget is used up");
+		expect(f.tone).toBe('bad');
+	});
+
+	it('a story the lookup found is named as that', () => {
+		const l = pendingLine(story({ origin: 'lookup', status: 'confirmed', text: '', summary: 'Q4 results after the close', date: '2027-01-14', found_date: '2027-01-14', sources: [{ url: 'https://a' }] }));
+		expect(l.note).toBe('found by the lookup, 1 source');
+		expect(l.title).toBe("Found by the engine's own lookup.");
+	});
+
+	it("the lookup's own line: ran and found nothing, failed, not yet, switched off", () => {
+		const v = { stories: [], enabled: true, loaded: true };
+		expect(pendingLookupLine(null)).toBeNull();
+		expect(pendingLookupLine({ ...v, lookup: { status: 'nothing', checked_at: '2026-12-29T15:01:00+00:00' } })).toEqual({ text: 'Checked Dec 29: nothing scheduled.', tone: 'plain' });
+		expect(pendingLookupLine({ ...v, lookup: { status: 'failed', checked_at: '2026-12-29T15:01:00+00:00', fail_reason: 'the AI search failed (timeout)' } })).toEqual({
+			text: 'Lookup failed Dec 29: the AI search failed (timeout).',
+			tone: 'bad'
+		});
+		expect(pendingLookupLine({ ...v, lookup: null, checks_from: '7:00 AM ET' })?.text).toBe('Not looked up yet — the lookup runs from 7:00 AM ET.');
+		expect(pendingLookupLine({ ...v, enabled: false, lookup: null })?.text).toBe('Pending stories are switched off.');
+		// a table that cannot be read is a fault with its reason, never "not looked up yet"
+		expect(pendingLookupLine({ ...v, loaded: false, lookup: null, fault: 'the pending stories could not be read from the database' })).toEqual({
+			text: 'Not working: the pending stories could not be read from the database. Nothing is shown or checked until it is read.',
+			tone: 'bad'
+		});
+		expect(pendingLookupLine({ ...v, loaded: false, lookup: null })?.text).toBe('Reading…');
+	});
+
+	it('the clock mark and the line under the box', () => {
+		expect(dueSoon({ pending: { due_soon: ['COGT'] } }, 'COGT')).toBe(true);
+		expect(dueSoon({ pending: { due_soon: ['COGT'] } }, 'MSTR')).toBe(false);
+		expect(dueSoon({ pending: null }, 'COGT')).toBe(false);
+		expect(dueSoon(null, 'COGT')).toBe(false);
+		expect(NOTE_GOES_TO).toBe("Your note, and the text of a page you link, are sent to Google's Gemini to be checked.");
 	});
 });

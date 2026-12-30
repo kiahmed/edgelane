@@ -160,6 +160,7 @@
         <li><a href="#listen-steps">The steps &amp; their colours</a></li>
         <li><a href="#listen-desk">Market desk &amp; ◆ tickers</a></li>
         <li><a href="#listen-repos">Repo watch</a></li>
+        <li><a href="#listen-pending">What's pending</a></li>
         <li><a href="#listen-watch">What gets watched</a></li>
         <li><a href="#listen-newstab">The News tab on a card</a></li>
         <li><a href="#listen-paper">News paper trades</a></li>
@@ -583,6 +584,60 @@
       GitHub's limit from 60 to 5,000 requests an hour; the watch works without one.</li>
     </ol>
 
+    <h3 id="listen-pending">What's pending — your note and the lookup</h3>
+    <p>The listeners hear what is published while they listen. They did not know what is <em>coming up</em>: COGT was
+    added in December 2026 because an FDA decision was due the next day, and nothing in the system knew that. A
+    <strong>pending story</strong> is a short, dated fact about a ticker that is expected to matter and has not
+    played out yet. There are two ways one gets in, and both end up in the same list.</p>
+    <ol class="body">
+      <li><strong>Your note.</strong> Listeners page → a ticker's panel → <strong>What's pending</strong> → the box
+      "What I know". Up to 500 characters, a date if you know it, a link if you have one — neither is needed.
+      It is saved and shown at once as "your note — not checked yet".</li>
+      <li><strong>The lookup.</strong> For every watched ticker the engine asks one web search what is scheduled or
+      still pending: an earnings date, a regulatory decision, a vote, a court date, an offering or lock-up, a deal's
+      closing. It runs when a ticker is first listened to, then once every 7 days, and <strong>daily</strong> for a
+      ticker that has something dated within the next 5 days.</li>
+      <li><strong>The check.</strong> A note is checked by one web search: is it true, when, what exactly is
+      expected, and who will publish the outcome. The result is written <em>beside</em> your note — your words are
+      never rewritten, and <strong>your date wins</strong>; when the search finds another date it is shown next to
+      yours. A note the search cannot support is <strong>kept</strong> and shown as "the search found nothing to
+      support it" — you may know things the web does not yet.</li>
+      <li><strong>Your link.</strong> If you gave one, the page is read first and shown as "your link, read" or
+      "your link, could not be read: <em>reason</em>" (a login wall, a site that refuses, a page that is too large);
+      the check then runs on your words alone. Only public web addresses are read.</li>
+      <li><strong>When.</strong> Checks run inside the listening hours only, one a minute at most. A note typed in the
+      evening is saved and says "not checked yet (checks at 7:00 AM ET)".</li>
+      <li><strong>How long it stays.</strong> A dated story stays until the close of the first trading day
+      <em>after</em> its date (a result published after the close is traded the next morning). With no date: 5
+      trading days. <strong>remove</strong> takes one off the list at once: a note is deleted; a story the lookup
+      found is kept hidden, so the same event is not shown again and removing it costs no new search.</li>
+      <li><strong>The clock mark.</strong> A ticker's chip shows a hollow clock (◷) when something is due today or
+      tomorrow.</li>
+      <li><strong>Sources it proposes.</strong> When the check names an X account or a wire that is not on the
+      ticker's source list, the panel says so with an <strong>add</strong> link. Nothing is added by itself — an X
+      account costs per post and still goes through the account check.</li>
+      <li><strong>What it does NOT do yet.</strong> It is shown to the admin only. It changes no read, no signal, no
+      trade and nothing a customer sees. Using a pending story as a recorded second opinion on a move is the next
+      stage and is not built.</li>
+      <li><strong>Where your words go.</strong> The note, and the text of a page you link, are sent to Google's
+      Gemini to be checked, and nowhere else. The page says so under the box. <strong>remove</strong> deletes the
+      note, but its words stay in the recorded AI call (the prompt, admin-only) until that record's 90-day
+      clean-up.</li>
+      <li><strong>When it is not working</strong> it says so in red with the reason, on the line itself: "not
+      checked: today's AI budget is used up", "Lookup failed Dec 29: the AI search failed (timeout)". A failed check
+      is tried twice more that day, 10 minutes apart, and a note whose check failed keeps its clock mark. If the
+      stored stories cannot be read at all (the database is down, or the table is missing) the block says
+      "Not working: …" in red and the note box is hidden until it is read — it is tried again every minute.</li>
+      <li><strong>Whose turn.</strong> With more tickers due than the day's 12 lookups, the one that has waited
+      longest goes first: never looked up, then the oldest lookup.</li>
+      <li><strong>Cost and limits.</strong> One search is about 3–9 cents. At most 12 lookups and 10 note checks a
+      day, and 5 notes per ticker, all inside the listeners' daily AI budget. Sources &amp; costs totals by provider, so these searches are part
+      of the Gemini figure there; each one is in the AI call log under its own name (<code>listen_pending</code>),
+      and the day's counts are in the overview's <code>pending</code> block. Settings: <code>pending</code> in the listeners' settings
+      row (<code>enabled</code>, <code>lookup_days</code>, <code>near_days</code>, <code>daily</code>,
+      <code>note_checks_daily</code>, <code>notes_per_ticker</code>).</li>
+    </ol>
+
     <h3 id="listen-watch">What gets watched</h3>
     <ul>
       <li>Every ticker on <strong>any user's active watchlist</strong>, including RQ (overnight) tickers, up to
@@ -640,11 +695,11 @@
       <tr><td>Why it moved, source maps</td><td>Gemini with Google Search. Source maps try free first and search only when free finds fewer than 3 accounts.</td></tr>
     </table>
     <ul>
-      <li><strong>Daily caps:</strong> $5 a day for all listening model and search spend; grounded source maps at most
+      <li><strong>Daily caps:</strong> $10 a day for all listening model and search spend (the built-in default is $5; raised to $10 on 2026-12-29 in the listeners' settings row, <code>llm.daily_cap_usd</code> — X posts have their own limit, 2,000 units a day, about $10 at most); grounded source maps at most
       <strong>$0.75</strong> a day (watched and RQ names first, ETFs skipped). Desk triage is capped per author and per day.
       At the cap the LLM pill shows <code>fallback</code>/<code>capped</code> and listening continues on what's left.
       When the day's AI budget starts refusing reads the admin gets <strong>one email</strong> ("Simmer news: today's AI budget is used up", once per New York day, to the support inbox). Headline reads stop at 90 % of the limit; the last 10 % is kept for the final check of an item already under way. The LLM pill turns <code>capped</code> at the same moment, and every item that could not be read says so on its step ("Not read: today's AI budget is used up."). Only the admin sees either: the Listeners page is admin-only, and customers' News tab never shows it. The budget resets at midnight New York time; raise <code>llm.daily_cap_usd</code> to read again the same day.</li>
-      <li><strong>A listener that hears nothing.</strong> The admin also gets <strong>one email</strong> when a listener stops hearing during the listening day: at once when its key is rejected, missing, or the provider's credit is gone (these need a person), and after 5 minutes without a working connection when it is just down (it reconnects by itself, so a short drop is not mailed). The subject names the listener and the fault ("Simmer news: the Benzinga listener had its key rejected"); the body gives the reason shown on the pill and what to do. One email per listener and fault per New York day. A listener that is switched off, or closed for the day, is not a fault. The Volume watch and Options flow pills turn <code>down</code> ("no read has succeeded for 3 min") when every price or option read keeps failing — before, they stayed green through a data outage. After an engine restart a fault that is still there is mailed again.</li>
+      <li><strong>A listener that hears nothing.</strong> The admin also gets <strong>one email</strong> when a listener stops hearing during the listening day: at once when its key is rejected, missing, or the provider's credit is gone (these need a person), and after 5 minutes without a working connection when it is just down (it reconnects by itself, so a short drop is not mailed). The subject names the listener and the fault ("Simmer news: the Benzinga listener had its key rejected"); the body gives the reason shown on the pill and what to do. One email per listener and fault per New York day. A listener that is switched off, or closed for the day, is not a fault. The Volume watch and Options flow pills turn <code>down</code> ("no read has succeeded for 3 min") when every price or option read keeps failing — before, they stayed green through a data outage. That is at the usual pace: it takes two failed reads in a row and 3 minutes, so with a slower pace set it takes longer, and the email for these two comes about 8 minutes into an outage. One good read clears it at once. After an engine restart a fault that is still there is mailed again.</li>
       <li><strong>X:</strong> about $0.005 a post read and $0.01 an account check; capped at 2,000 posts a day (~$10). The
       "X today" line on the Listeners page shows posts, checks and units against the cap.</li>
     </ul>
@@ -1356,7 +1411,7 @@ curl -X POST "$SUPABASE_URL/auth/v1/recover?redirect_to=https://simmer.facades.t
       <tr><td>Listeners: a pill is amber / red</td>
           <td><code>up</code> (green) working · <code>starting</code> connecting · <code>no key</code> / <code>no credit</code> missing key or out of credit (check the provider account) · <code>key rejected</code> (red) a key is configured and the provider refuses it or the app — the pill's tooltip gives the reason. For Alpaca (the Benzinga pill) the key was regenerated, revoked, or the paper account was reset: put a new key in the config and restart the engine. For X: check the key and the app in the X developer console. A sign-in that merely timed out, or an X access token that expired, is <code>down</code> and retries by itself · <code>fallback</code> (LLM) the free models failed, Gemini is answering (only without the Flash-Lite read) · <code>capped</code> / <code>cap</code> a daily cap was reached, back tomorrow · <code>down</code> (red) lost the connection, it retries itself · <code>closed</code> (grey) outside 07:00–16:00. Hover the pill for the detail.</td></tr>
       <tr><td>Listeners: "LLM fallback" all day</td>
-          <td>The free models are rate-limited or slow. Results still come (from Gemini) but cost more; check the OpenRouter account and the LLM pill's spend vs. the $5 cap.</td></tr>
+          <td>The free models are rate-limited or slow. Results still come (from Gemini) but cost more; check the OpenRouter account and the LLM pill's spend vs. the daily cap ($10).</td></tr>
       <tr><td>Listeners: "N sources … switched on but NOT read"</td>
           <td>Sources are on file that no listener reads (GlobeNewswire, a custom RSS feed, StockTwits, a web page added by hand), or that should be read and are not right now. Open a ticker marked <strong>!</strong>: each amber row gives its reason. News for those tickers still arrives through X, Benzinga, SEC filings and the two wires. Switch a row off to accept the gap for that source.</td></tr>
       <tr><td>Listeners: "options starved"</td>

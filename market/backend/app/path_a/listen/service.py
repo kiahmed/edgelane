@@ -293,6 +293,8 @@ class Parts:
     state: Any = None                 # ticker_state.TickerState (0063): one row per ticker
     #: (subject, detail) -> sent? — the operator's inbox (``_admin_notice``)
     notify_admin: Optional[Callable[[str, str], Awaitable[bool]]] = None
+    pending: Any = None               # pending.PendingWatch (§18.32): ``tick()`` makes at
+                                      # most one note check / lookup a minute; admin only
     repos: Any = None                 # repo_watch.RepoWatch: ``run()`` round the clock while
                                       # the lease is held (REPOS_KEY) — record only
     x_parent: Any = None              # x_parent.ParentContext: ``enrich(item)`` (a thin
@@ -1241,6 +1243,19 @@ class ListenService:
         if rw is not None:
             rw.nudge()
 
+    def _pending_health(self) -> Optional[dict]:
+        """The pending-stories block of the overview (§18.32): its state and counts,
+        and the tickers with something due today or tomorrow (the clock mark). No note
+        text is in it."""
+        p = self.parts.pending
+        if p is None:
+            return None
+        try:
+            return {**dict(p.health()), "due_soon": list(p.due_soon())}
+        except Exception as e:                                    # noqa: BLE001
+            self._err("pending", e)
+            return {"state": "unknown", "due_soon": []}
+
     def _repos_health(self) -> Optional[dict]:
         """The repo watch block of the overview: its state, the organisations it is
         given (on and off, for the page's add / pause / remove), and its recent
@@ -1708,6 +1723,12 @@ class ListenService:
             if self.held:
                 self._budget_notice()
                 self._source_notice()
+                # what is pending for a ticker (§18.32), in a task of its own. At any
+                # hour it reads its table once (so the page shows the notes in the
+                # evening too); a check — the only model call — is made inside the
+                # listening window alone, one a minute at most, within its caps.
+                if self.parts.pending is not None:
+                    self._spawn_once("once:pending", self.parts.pending.tick)
             day = self._closeout_due(self.clock())
             if day is not None:
                 self._spawn_once("once:closeout", lambda d=day: self.closeout(d))
@@ -2007,6 +2028,7 @@ class ListenService:
                 "test_paper": self._test_paper_health(),
                 "trial": self._trial_health(),
                 "repos": self._repos_health(),
+                "pending": self._pending_health(),
                 "minute_data": self._archive_health(),
                 "ticker_state": self._state_health(),
                 "history_roll_off": self.last_roll_off,
@@ -2187,8 +2209,17 @@ class ListenService:
                 notes = list(self.parts.repos.notes_for(t))
             except Exception as e:                                # noqa: BLE001
                 self._err("repos", e)
+        pending = None
+        if self.parts.pending is not None:
+            try:
+                pending = self.parts.pending.view(t)
+            except Exception as e:                                # noqa: BLE001
+                self._err("pending", e)
         return {"ticker": t, "company": self.tickers.get(t, t), "watched": t in self.tickers,
                 "sources": sources, "coverage": coverage,
+                # what is pending for it: the owner's notes and the lookup (admin only —
+                # this dict is returned by the admin route alone)
+                "pending": pending,
                 # what the repo watch recorded that names this ticker (record only)
                 "repo_notes": notes,
                 "story": (snap or {}).get("story") or [],
@@ -2803,8 +2834,15 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
         app_settings, llm, store,
         lambda: holder["svc"]._rows_of(DESK) if holder.get("svc") else [],
         get_settings)) if llm is not None else None
+    from app.path_a.listen.pending import PendingWatch
+    pending = _try("pending", lambda: PendingWatch(
+        llm=llm, client=supabase, settings=lambda: get_settings().pending,
+        tickers=lambda: dict(holder["svc"].tickers) if holder.get("svc") else {},
+        sources_of=lambda t: holder["svc"]._rows_of(t) if holder.get("svc") else [],
+        in_window=lambda: bool(holder["svc"].window_open) if holder.get("svc") else False,
+        hours=hours)) if llm is not None else None
     parts = Parts(router=router, listeners=listeners, make_analyst=make_analyst, llm=llm,
-                  background=background, repos=repos,
+                  background=background, repos=repos, pending=pending,
                   target_sinks=[p for p in (options,) if p is not None],
                   source_map_tick=source_map_tick, summarize=summarize, stoppers=stoppers,
                   desk=desk, publisher=publisher, x_verify=x_verify, budget=budget,

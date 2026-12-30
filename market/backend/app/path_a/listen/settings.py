@@ -139,6 +139,24 @@ class RepoSettings:
 
 
 @dataclass(frozen=True)
+class PendingSettings:
+    """What is pending for a ticker (spec §18.32, owner 2026-12-29): the owner's notes
+    and the morning lookup. Stage 1 knows and shows — no signal, no read of the live
+    path changes."""
+    enabled: bool = True
+    # a ticker's own lookup, at least this many days apart
+    lookup_days: int = 7
+    # … and daily while one of its pending stories is dated within this many days
+    near_days: int = 5
+    # lookups a New York day (one web-grounded search each)
+    daily: int = 12
+    # note checks a New York day
+    note_checks_daily: int = 10
+    # live notes one ticker may hold
+    notes_per_ticker: int = 5
+
+
+@dataclass(frozen=True)
 class TrialSettings:
     """Trial rules (spec §18.29, owner 2026-12-26): looser rules tried on the listeners'
     own test ledger only. They run after an item's own outcome is final and never change
@@ -261,6 +279,7 @@ class ListenSettings:
     desk: DeskSettings = DeskSettings()
     trial: TrialSettings = TrialSettings()
     repos: RepoSettings = RepoSettings()
+    pending: PendingSettings = PendingSettings()
 
 
 def big_thresholds(s: "ListenSettings", premarket: bool = False) -> tuple[float, float]:
@@ -577,6 +596,35 @@ def _repos(v: Any, warn: list[str]) -> RepoSettings:
     return replace(d, **vals)
 
 
+_PENDING_NUMS: dict[str, tuple[float, float]] = {
+    "lookup_days": (1, 60),
+    "near_days": (0, 30),
+    "daily": (0, 200),
+    "note_checks_daily": (0, 200),
+    "notes_per_ticker": (1, 20),
+}
+
+
+def _pending(v: Any, warn: list[str]) -> PendingSettings:
+    d = PendingSettings()
+    if not isinstance(v, dict):
+        warn.append("pending: not an object — pending stories off")
+        return replace(d, enabled=False)
+    vals: dict[str, Any] = {}
+    for k, x in v.items():
+        if k == "enabled":
+            if isinstance(x, bool):
+                vals[k] = x
+            else:
+                warn.append(f"pending.enabled: not a bool ({x!r}) — off")
+                vals[k] = False
+        elif k in _PENDING_NUMS:
+            vals[k] = int(_num(f"pending.{k}", x, getattr(d, k), _PENDING_NUMS[k], warn))
+        else:
+            warn.append(f"pending.{k}: unknown key ignored")
+    return replace(d, **vals)
+
+
 def _trial(v: Any, warn: list[str]) -> TrialSettings:
     d = TrialSettings()
     if not isinstance(v, dict):
@@ -659,6 +707,8 @@ def parse(raw: Any) -> tuple[ListenSettings, list[str]]:
             vals[k] = _trial(v, warn)
         elif k == "repos":
             vals[k] = _repos(v, warn)
+        elif k == "pending":
+            vals[k] = _pending(v, warn)
         else:
             warn.append(f"{k}: unknown key ignored")
     s = replace(DEFAULTS, **vals)

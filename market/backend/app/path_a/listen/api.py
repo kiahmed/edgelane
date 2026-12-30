@@ -143,6 +143,18 @@ class SourceIn(BaseModel):
     weight: float = Field(default=1.0, ge=0.0, le=5.0)
 
 
+class PendingNoteIn(BaseModel):
+    ticker: str = Field(max_length=10)
+    text: str = Field(min_length=1, max_length=500)
+    date: Optional[str] = Field(default=None, max_length=10)
+    url: Optional[str] = Field(default=None, max_length=500)
+
+
+class PendingRemoveIn(BaseModel):
+    ticker: str = Field(max_length=10)
+    id: str = Field(max_length=40)
+
+
 class SourceSwitch(BaseModel):
     ticker: str = Field(max_length=10)
     platform: str = Field(max_length=20)
@@ -373,6 +385,46 @@ def build_router(*, get_service: Getter = _state) -> APIRouter:
         if new is None:
             raise HTTPException(503, "could not save the pace")
         return {"ok": True, "setting": body.setting, "seconds": sec, "pace": new}
+
+    # ---- what is pending for a ticker (spec §18.32, stage 1): admin only ----------
+    def pending_or_503(request: Request) -> Any:
+        p = getattr(getattr(svc_or_503(request), "parts", None), "pending", None)
+        if p is None:
+            raise HTTPException(503, "pending stories are not running")
+        return p
+
+    @router.post(f"{PREFIX}/pending/note")
+    async def listen_pending_note(request: Request, body: PendingNoteIn,
+                                  user: dict = Depends(require_listen_admin)):
+        """Save the admin's note about a ticker. Saved at once; checked by one web
+        search inside the listening hours. The note's words go to that search's model
+        and to nobody else; no customer route returns them."""
+        p = pending_or_503(request)
+        ticker = _clean_ticker(body.ticker)
+        if ticker == DESK:
+            raise HTTPException(422, "bad ticker")
+        row, why = await p.add_note(ticker, body.text, body.date, body.url,
+                                    written_by=str(user.get("id") or user.get("auth") or ""))
+        if row is None:
+            from app.path_a.listen.pending import STORE_FAULTS
+            # the storage's fault is a 503; a note that cannot be stored is a 422
+            raise HTTPException(503 if why in STORE_FAULTS else 422,
+                                why or "the note could not be saved")
+        return {"ok": True, "pending": p.view(ticker)}
+
+    @router.post(f"{PREFIX}/pending/remove", dependencies=[Depends(require_listen_admin)])
+    async def listen_pending_remove(request: Request, body: PendingRemoveIn):
+        p = pending_or_503(request)
+        ticker = _clean_ticker(body.ticker)
+        rid = str(body.id or "").strip().lower()
+        if not _ITEM_ID.match(rid):
+            raise HTTPException(422, "bad id")
+        row = getattr(p, "rows", {}).get(rid)
+        if row is None or row.get("ticker") != ticker:
+            raise HTTPException(404, "no such pending story")
+        if not await p.remove(rid):
+            raise HTTPException(503, "could not remove it")
+        return {"ok": True, "pending": p.view(ticker)}
 
     return router
 

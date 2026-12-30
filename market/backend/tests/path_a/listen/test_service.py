@@ -630,3 +630,47 @@ async def test_the_admin_mail_goes_to_the_support_inbox_and_not_through_the_shar
                     {"from_email": "alerts@example.com"})]
     none = svc_mod._admin_notice(SimpleNamespace(support_email=""))
     assert await none("Subject", "x") is False and len(got) == 1
+
+
+# ------------------------------------------ pending stories (§18.32, stage 1) ---
+
+class FakePending:
+    def __init__(self):
+        self.ticks = 0
+        self.broken = False
+
+    async def tick(self):
+        self.ticks += 1
+
+    def view(self, t):
+        if self.broken:
+            raise RuntimeError("x")
+        return {"stories": [{"id": "a", "text": f"note for {t}"}], "lookup": None,
+                "enabled": True, "loaded": True, "checks_from": None}
+
+    def due_soon(self):
+        return ["NVDA"]
+
+    def health(self):
+        return {"state": "up", "lookups_today": 1}
+
+
+async def test_the_pending_part_is_ticked_while_the_lease_is_held_and_shown_on_the_admin_views():
+    p = FakePending()
+    s, state, _ = make(pending=p)
+    await s.step(); await tick()
+    assert p.ticks == 1                                 # its own task; it paces itself
+    assert s.snapshot()["pending"] == {"state": "up", "lookups_today": 1, "due_soon": ["NVDA"]}
+    d = await s.ticker_detail("NVDA")
+    assert d["pending"]["stories"][0]["text"] == "note for NVDA"
+    p.broken = True                                     # a fault here never breaks the panel
+    assert (await s.ticker_detail("NVDA"))["pending"] is None
+    # not held: this engine does not run it
+    q = FakePending()
+    s2, _, _ = make(held=False, pending=q)
+    await s2.step(); await tick()
+    assert q.ticks == 0
+    # not built: the views say so with null, nothing else changes
+    s3, _, _ = make()
+    await s3.step(); await tick()
+    assert s3.snapshot()["pending"] is None and (await s3.ticker_detail("NVDA"))["pending"] is None

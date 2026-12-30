@@ -1020,14 +1020,15 @@ async def resolve_public(host: str, port: int, resolver: Optional[Resolver] = No
     return str(addrs[0])
 
 
-def pinned_request(url: str, scheme: str, host: str, port: int, ip: str) -> httpx.Request:
+def pinned_request(url: str, scheme: str, host: str, port: int, ip: str,
+                   ua: str = FETCH_UA) -> httpx.Request:
     """GET to the pinned IP, keeping the original Host header and the TLS SNI /
     certificate name (``sni_hostname``), so TLS still verifies the real host."""
     target = httpx.URL(url).copy_with(host=ip)
     host_hdr = host if port == _DEFAULT_PORT[scheme] else f"{host}:{port}"
     ext = {"sni_hostname": host} if scheme == "https" else {}
     return httpx.Request("GET", target, headers={
-        "Host": host_hdr, "User-Agent": FETCH_UA, "Accept": "text/html"}, extensions=ext)
+        "Host": host_hdr, "User-Agent": ua, "Accept": "text/html"}, extensions=ext)
 
 
 @dataclass
@@ -1095,6 +1096,123 @@ async def fetch_published_time(url: str, *, timeout: float = FETCH_TIMEOUT_S,
 
 
 FetchFn = Callable[[str], Awaitable[Optional[PageTime]]]
+
+
+# ------------------------------------------------- a page's TEXT (spec §18.32) ---
+# The reader above returns a publish time only. The owner's note may carry a URL whose
+# words are needed; this reads them behind the SAME guard, with no way round it.
+NOTE_UA = "Mozilla/5.0 (compatible; PathA-NoteCheck/1.0)"     # never a browser's
+NOTE_TIMEOUT_S = 10.0                  # in all, redirects included
+NOTE_MAX_BYTES = 200_000
+NOTE_MAX_REDIRECTS = 3
+NOTE_TEXT_CHARS = 4000
+
+#: elements whose whole content is dropped (never shown text)
+_DROP_ELEMENTS = ("script", "style", "noscript", "template", "svg", "head")
+
+
+@dataclass
+class PageText:
+    text: str                             # "" when the page could not be read
+    final_url: str
+    error: Optional[str] = None           # why not, in plain words (never the page's)
+
+
+def html_to_text(html: str, limit: int = NOTE_TEXT_CHARS) -> str:
+    """Plain text of an HTML page: scripts and styles dropped, tags removed, entities
+    decoded, white space collapsed, cut to ``limit`` characters.
+
+    One pass with ``str.find`` — the time is linear in the page's size whatever is in
+    it. (Two regexes did this before; on a page of unclosed ``<script `` or bare ``<``
+    they took tens of seconds, on the event loop, where no timeout can stop them —
+    review, 2026-12-29.) A tag or dropped element that is never closed ends the text:
+    what follows it is not shown text."""
+    from html import unescape
+    s = html or ""
+    low = s.lower()
+    n, i = len(s), 0
+    out: list[str] = []
+    while i < n:
+        lt = s.find("<", i)
+        if lt < 0:
+            out.append(s[i:])
+            break
+        if lt > i:
+            out.append(s[i:lt])
+        out.append(" ")
+        if low.startswith("!--", lt + 1):                    # a comment
+            end = s.find("-->", lt + 4)
+            if end < 0:
+                break
+            i = end + 3
+            continue
+        name = next((t for t in _DROP_ELEMENTS if low.startswith(t, lt + 1)
+                     and not low[lt + 1 + len(t):lt + 2 + len(t)].isalnum()), None)
+        if name is not None:                                  # skip to after its end tag
+            close = low.find("</" + name, lt + 1 + len(name))
+            if close < 0:
+                break
+            gt = s.find(">", close)
+        else:
+            gt = s.find(">", lt + 1)
+        if gt < 0:                                            # never closed: no text after it
+            break
+        i = gt + 1
+    return " ".join(unescape("".join(out)).split())[:max(0, int(limit))]
+
+
+async def fetch_text(url: str, *, timeout: float = NOTE_TIMEOUT_S,
+                     max_bytes: int = NOTE_MAX_BYTES,
+                     resolver: Optional[Resolver] = None,
+                     transport: Optional[httpx.AsyncBaseTransport] = None) -> PageText:
+    """Read ``url`` and return its text (≤ ``NOTE_TEXT_CHARS``), or why it could not be
+    read. Never raises.
+
+    The same SSRF guard as ``fetch_published_time``, on **every hop** (redirects are
+    followed by hand, ≤ ``NOTE_MAX_REDIRECTS``): ``check_url_shape`` →
+    ``resolve_public`` → the pinned IP with the original Host and SNI. GET only,
+    http(s) only, ``timeout`` in all, at most ``max_bytes`` read. ``resolver`` /
+    ``transport`` are test seams; the guard runs regardless. The text is untrusted
+    data: the caller fences it."""
+    async def _go(c: httpx.AsyncClient) -> PageText:
+        cur = url
+        for _ in range(NOTE_MAX_REDIRECTS + 1):
+            scheme, host, port = check_url_shape(cur)
+            ip = await resolve_public(host, port, resolver)
+            r = await c.send(pinned_request(cur, scheme, host, port, ip, NOTE_UA), stream=True)
+            try:
+                if r.status_code in _REDIRECT_STATUS and r.headers.get("location"):
+                    cur = str(httpx.URL(cur).join(r.headers["location"]))
+                    continue
+                if r.status_code >= 400:
+                    return PageText("", cur, f"the site answered {r.status_code}")
+                ctype = r.headers.get("content-type", "").lower()
+                if ctype and "html" not in ctype and "text/plain" not in ctype:
+                    return PageText("", cur, "not a web page")
+                buf = bytearray()
+                async for chunk in r.aiter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) >= max_bytes:
+                        break
+                text = html_to_text(buf[:max_bytes].decode("utf-8", "replace"))
+                if not text:
+                    return PageText("", cur, "the page has no readable text")
+                return PageText(text, cur)
+            finally:
+                await r.aclose()
+        return PageText("", cur, "too many redirects")
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False,
+                                     transport=transport) as c:
+            return await asyncio.wait_for(_go(c), timeout)
+    except UnsafeURL as e:
+        log.info("note link refused %s: %s", str(url)[:120], e)
+        return PageText("", str(url), "not a public web address")
+    except asyncio.TimeoutError:
+        return PageText("", str(url), "timed out")
+    except Exception as e:                                        # noqa: BLE001
+        return PageText("", str(url), f"could not be fetched ({type(e).__name__})")
 
 
 async def verify_sources(raw: Sequence[RawSource], window_start: datetime,

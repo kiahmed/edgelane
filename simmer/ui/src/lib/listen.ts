@@ -162,6 +162,8 @@ export interface ListenOverview {
 	desk?: DeskBlock | null;
 	/** the repo watch (null = not built) */
 	repos?: RepoWatch | null;
+	/** pending stories (null = not built): state, today's counts, tickers due today / tomorrow */
+	pending?: { state?: string; due_soon?: string[]; lookups_today?: number; note_checks_today?: number; last_error?: string | null } | null;
 	/** Stage 2 paper trades (null = not built) */
 	paper?: {
 		state: 'on' | 'off';
@@ -392,7 +394,134 @@ export interface TickerDetail extends TickerSummary {
 	coverage?: TickerCoverage | null;
 	/** what the repo watch recorded that names this ticker (record only) */
 	repo_notes?: FlowItem[];
+	/** what is pending for it: the admin's notes and the engine's lookup (null = not built) */
+	pending?: PendingView | null;
 }
+
+// ---- what is pending for a ticker: the note box and the morning lookup ----------
+export interface PendingSource {
+	url: string;
+	publisher?: string | null;
+	published?: string | null;
+	/** the link the admin gave with the note */
+	yours?: boolean;
+	/** "read" or "could not be read: <reason>" (the admin's link only) */
+	read?: string;
+}
+export interface PendingProposed {
+	platform: string;
+	handle: string;
+	label?: string | null;
+}
+export interface PendingStory {
+	id: string;
+	origin: 'note' | 'lookup';
+	/** unchecked | confirmed | not found | failed */
+	status: string;
+	text: string;
+	summary: string;
+	owner_date?: string | null;
+	found_date?: string | null;
+	found_time?: string | null;
+	kind?: string;
+	/** the date it lives by: the admin's when given, else the found one */
+	date?: string | null;
+	days_away?: number | null;
+	fail_reason?: string | null;
+	sources?: PendingSource[];
+	proposed?: PendingProposed[];
+	url?: string | null;
+	checked_at?: string | null;
+}
+export interface PendingView {
+	stories: PendingStory[];
+	lookup: { status: string; checked_at?: string | null; fail_reason?: string | null } | null;
+	enabled: boolean;
+	loaded: boolean;
+	/** the table could not be read: why (a fault, never "nothing pending") */
+	fault?: string | null;
+	/** set while the listening hours are closed: when the next check runs */
+	checks_from?: string | null;
+}
+export const NOTE_MAX = 500;
+/** Told under the box: the note's words leave the building to one place only. */
+export const NOTE_GOES_TO = "Your note, and the text of a page you link, are sent to Google's Gemini to be checked.";
+
+export const addPendingNote = (row: { ticker: string; text: string; date?: string; url?: string }) =>
+	postJSON<{ ok: boolean; pending: PendingView }>('/simmer/path-a/listen/pending/note', row);
+export const removePendingStory = (row: { ticker: string; id: string }) =>
+	postJSON<{ ok: boolean; pending: PendingView }>('/simmer/path-a/listen/pending/remove', row);
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+/** "2026-12-30" → "Dec 30" (a calendar date as written: no time zone is applied). */
+export function shortDate(iso?: string | null): string {
+	const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso ?? '');
+	if (!m) return '';
+	const mon = MONTHS[Number(m[2]) - 1];
+	return mon ? `${mon} ${Number(m[3])}` : '';
+}
+
+/**
+ * One pending story as the panel shows it: what is expected and when, then where it
+ * came from and how the check ended. A check that did not happen is a fault ('bad'),
+ * never a finding; a note the search could not support is kept and said so ('warn').
+ */
+export function pendingLine(
+	s: PendingStory,
+	checksFrom?: string | null
+): { what: string; when: string; note: string; tone: 'ok' | 'warn' | 'bad' | 'plain'; title: string } {
+	const mine = s.origin === 'note';
+	// the search's own wording is the headline only when it confirmed the note; a note
+	// it could not support, or has not checked, is shown in the owner's words
+	const found = !mine || s.status === 'confirmed';
+	const what = ((found ? s.summary : '') || s.text || s.summary || '').trim();
+	let when = s.date ? `due ${shortDate(s.date)}` : 'no date';
+	if (s.found_time && s.date && s.date === s.found_date) when += `, ${s.found_time} ET`;
+	if (mine && s.owner_date && s.found_date && s.owner_date !== s.found_date)
+		when += ` (the search found ${shortDate(s.found_date)})`;
+	const n = (s.sources ?? []).length;
+	const src = n ? `, ${n} source${n === 1 ? '' : 's'}` : '';
+	let note: string;
+	let tone: 'ok' | 'warn' | 'bad' | 'plain' = 'plain';
+	if (s.status === 'confirmed') {
+		note = `${mine ? 'your note, confirmed' : 'found by the lookup'}${src}`;
+		tone = 'ok';
+	} else if (s.status === 'not found') {
+		note = 'your note — the search found nothing to support it';
+		tone = 'warn';
+	} else if (s.status === 'failed') {
+		note = `your note — not checked: ${s.fail_reason || 'the check failed'}`;
+		tone = 'bad';
+	} else {
+		note = `your note — not checked yet${checksFrom ? ` (checks at ${checksFrom})` : ''}`;
+	}
+	const title = !mine
+		? "Found by the engine's own lookup."
+		: found && s.summary && s.summary !== s.text
+			? `Your note: ${s.text}`
+			: !found && s.summary
+				? `Your note, as typed. The search said: ${s.summary}`
+				: 'Your note, as typed.';
+	return { what, when, note, tone, title };
+}
+
+/** The lookup's own line under the stories: when it last ran and what it found. */
+export function pendingLookupLine(v: PendingView | null | undefined): { text: string; tone: 'bad' | 'plain' } | null {
+	if (!v) return null;
+	if (!v.enabled) return { text: 'Pending stories are switched off.', tone: 'plain' };
+	if (v.fault) return { text: `Not working: ${v.fault}. Nothing is shown or checked until it is read.`, tone: 'bad' };
+	if (!v.loaded) return { text: 'Reading…', tone: 'plain' };
+	const l = v.lookup;
+	if (!l) return { text: v.checks_from ? `Not looked up yet — the lookup runs from ${v.checks_from}.` : 'Not looked up yet.', tone: 'plain' };
+	const day = shortDate((l.checked_at ?? '').slice(0, 10));
+	if (l.status === 'failed') return { text: `Lookup failed${day ? ` ${day}` : ''}: ${l.fail_reason || 'the check failed'}.`, tone: 'bad' };
+	if (l.status === 'nothing') return { text: `Checked${day ? ` ${day}` : ''}: nothing scheduled.`, tone: 'plain' };
+	return { text: `Looked up${day ? ` ${day}` : ''}.`, tone: 'plain' };
+}
+
+/** Is something due today or tomorrow for this ticker? (the hollow clock on its chip) */
+export const dueSoon = (o: Pick<ListenOverview, 'pending'> | null | undefined, ticker: string): boolean =>
+	!!o?.pending?.due_soon?.includes(ticker);
 
 export type ListenReport = { ok: boolean; days: number; error?: string } & Record<string, unknown>;
 

@@ -9,6 +9,15 @@
 		LISTENER_ORDER,
 		OUTCOME_LABEL,
 		addListenSource,
+		addPendingNote,
+		removePendingStory,
+		pendingLine,
+		pendingLookupLine,
+		dueSoon,
+		NOTE_MAX,
+		NOTE_GOES_TO,
+		type PendingStory,
+		type PendingProposed,
 		deskRead,
 		deskTickers,
 		fmtLag,
@@ -196,6 +205,9 @@
 		}
 		detail = null;
 		detailError = null;
+		// a note half typed for one ticker is never saved to the next one picked
+		note = { text: '', date: '', url: '' };
+		noteMsg = null;
 		void loadDetail();
 	}
 
@@ -274,6 +286,62 @@
 			await loadDetail();
 		} catch (e) {
 			formMsg = errorMessage(e);
+		} finally {
+			busy = false;
+		}
+	}
+
+	// ---- what is pending for the ticker: the note box and the engine's own lookup
+	let note = $state({ text: '', date: '', url: '' });
+	let noteMsg = $state<string | null>(null);
+	async function addNote(ev: SubmitEvent) {
+		ev.preventDefault();
+		if (!selected || !note.text.trim()) return;
+		busy = true;
+		noteMsg = null;
+		try {
+			await addPendingNote({
+				ticker: selected,
+				text: note.text.trim(),
+				date: note.date || undefined,
+				url: note.url.trim() || undefined
+			});
+			note = { text: '', date: '', url: '' };
+			noteMsg = 'Saved.';
+			await loadDetail();
+			void refresh();
+		} catch (e) {
+			noteMsg = errorMessage(e);
+		} finally {
+			busy = false;
+		}
+	}
+	async function removeNote(s: PendingStory) {
+		if (!selected) return;
+		if (!confirm(s.origin === 'note' ? 'Remove this note?' : 'Remove this found item? The next lookup may find it again.')) return;
+		busy = true;
+		noteMsg = null;
+		try {
+			await removePendingStory({ ticker: selected, id: s.id });
+			await loadDetail();
+			void refresh();
+		} catch (e) {
+			noteMsg = errorMessage(e);
+		} finally {
+			busy = false;
+		}
+	}
+	// a source the check named: added only when asked (an X account costs per post)
+	async function addProposed(p: PendingProposed) {
+		if (!selected) return;
+		busy = true;
+		noteMsg = null;
+		try {
+			const res = await addListenSource({ ticker: selected, platform: p.platform, handle: p.handle, label: p.label || undefined });
+			noteMsg = addedMessage(res?.not_read);
+			await loadDetail();
+		} catch (e) {
+			noteMsg = errorMessage(e);
 		} finally {
 			busy = false;
 		}
@@ -417,6 +485,7 @@
 						<span class="mr-1 text-[0.65rem]" class:text-emerald-300={sm?.direction === 'up'} class:text-rose-300={sm?.direction === 'down'}
 							class:text-slate-300={sm?.direction === 'none'}>{sm?.glyph}</span>
 					{/if}
+					{#if dueSoon(overview, t)}<span class="mr-1 text-[0.7rem] text-amber-300" title="something is due today or tomorrow — see What's pending">◷</span>{/if}
 					{t}
 					{#if overview?.tickers[t]?.on_demand}<span class="ml-1 text-sky-300">◆</span>{/if}
 					{#if overview?.tickers[t]?.rq}<span class="ml-1 text-[0.6rem] text-slate-400">RQ</span>{/if}
@@ -461,6 +530,52 @@
 							title="never watch this ticker in the listeners, even on a watchlist or RQ"
 							onclick={() => selected && setExcluded(selected, true)}>stop listening</button>
 					</h3>
+					{#if d?.pending}
+						{@const pv = d.pending}
+						<h4 class="text-xs tracking-wide text-slate-400 uppercase" title="what is expected for this ticker and has not happened yet: your own notes, and what the engine's lookup found scheduled. Shown here only — it changes no signal.">What's pending</h4>
+						{#each pv.stories as s (s.id)}
+							{@const pl = pendingLine(s, pv.checks_from)}
+							<div class="space-y-0.5 text-xs">
+								<div>
+									<span class="text-amber-300" title={pl.title}>{pl.when}</span>
+									<span class="text-slate-200" title={pl.title}>{pl.what}</span>
+									<span class:text-emerald-300={pl.tone === 'ok'} class:text-amber-300={pl.tone === 'warn'} class:text-rose-300={pl.tone === 'bad'}
+										class:text-slate-300={pl.tone === 'plain'}>({pl.note})</span>
+									<button type="button" class="text-rose-300 hover:underline" disabled={busy} title="remove it from this list" onclick={() => removeNote(s)}>remove</button>
+								</div>
+								{#each s.sources ?? [] as src (src.url)}
+									<div class="pl-3 text-slate-300">
+										<a href={src.url} target="_blank" rel="noopener noreferrer" class="hover:text-emerald-300">{src.publisher || src.url}</a>
+										{#if src.yours}<span class:text-rose-300={src.read !== 'read'}>— your link, {src.read}</span>{/if}
+									</div>
+								{/each}
+								{#each s.proposed ?? [] as p (p.platform + p.handle)}
+									<div class="pl-3 text-slate-300">
+										the outcome may be published by <span class="text-slate-200">{p.platform === 'x' ? '@' : ''}{p.handle}</span>{p.label ? ` (${p.label})` : ''} — not on this ticker's source list
+										<button type="button" class="text-emerald-300 hover:underline" disabled={busy} title="add it as a source for this ticker (an X account is checked first, and costs per post)" onclick={() => addProposed(p)}>add</button>
+									</div>
+								{/each}
+							</div>
+						{/each}
+						{#if pendingLookupLine(pv)}
+							{@const ll = pendingLookupLine(pv)}
+							<p class="text-xs" class:text-rose-300={ll?.tone === 'bad'} class:text-slate-300={ll?.tone !== 'bad'}>{ll?.text}</p>
+						{/if}
+						{#if pv.enabled && !pv.fault}
+							<form class="space-y-1 pt-1" onsubmit={addNote}>
+								<textarea class="field w-full text-xs" rows="2" maxlength={NOTE_MAX} bind:value={note.text} aria-label="what I know"
+									placeholder="What I know — e.g. FDA decision on the drug is due tomorrow"></textarea>
+								<div class="flex flex-wrap items-center gap-1">
+									<input class="field text-xs" type="date" bind:value={note.date} aria-label="date, if known" title="the date, if you know it — your date wins over what the search finds" />
+									<input class="field min-w-0 flex-1 text-xs" type="url" maxlength="500" bind:value={note.url} placeholder="link, if you have one" aria-label="link" />
+									<button type="submit" class="btn btn-primary" disabled={busy || !note.text.trim()}
+										title="save the note for this ticker; it is checked by one web search during listening hours">Save note</button>
+								</div>
+								<p class="text-xs text-slate-300">{NOTE_GOES_TO} {note.text.length}/{NOTE_MAX}</p>
+							</form>
+						{/if}
+						{#if noteMsg}<p class="text-xs text-slate-300">{noteMsg}</p>{/if}
+					{/if}
 					<h4 class="text-xs tracking-wide text-slate-400 uppercase" title="today's news lines for this ticker; it starts fresh every morning (a spent line says so)">Today's story</h4>
 					{#each d?.story ?? [] as line, i (i)}
 						<div class="text-xs">
