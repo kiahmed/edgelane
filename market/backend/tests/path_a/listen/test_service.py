@@ -789,11 +789,13 @@ async def test_a_restart_does_not_empty_a_tickers_day():
                        "outcome": "unconfirmed"}]}
     s._analyst_snapshot = lambda t: dict(snap) if t == "NVDA" else None
     # before the saved rows were read: the analyst's lines alone, nothing invented
-    assert s.snapshot()["tickers"]["NVDA"]["story"] == [new_line]
+    heard = {**new_line, "outcome": "unconfirmed", "stopped": None}   # + what became of it
+    assert s.snapshot()["tickers"]["NVDA"]["story"] == [heard]
     d = await s.ticker_detail("NVDA")
     assert [r["id"] for r in d["items"]] == ["n1", "m1", "m0"]            # newest first
     assert d["items"][0]["outcome"] == "unconfirmed"                      # memory's row wins
-    assert d["story"] == [{**MORNING, "live": False, "carried": True}, new_line]
+    assert d["story"] == [{**MORNING, "live": False, "carried": True}, heard]
+    assert "outcome" not in new_line                  # the analyst's own line is not changed
     # the ticker's chip reads the same story
     assert s.snapshot()["tickers"]["NVDA"]["story"] == d["story"]
     # a panel that is polled does not read the database on every look …
@@ -888,3 +890,92 @@ async def test_a_ticker_taken_off_the_list_and_put_back_shows_its_whole_day():
                        {"id": "a", "heard_at": "2026-12-22T13:00:00+00:00"}]
     snap["items"] = [{"id": "d", "heard_at": "2026-12-22T14:50:00+00:00"}]
     assert [r["id"] for r in (await s.ticker_detail("NVDA"))["items"]] == ["d", "c", "b", "a"]
+
+
+# ------------------------------------- what became of a headline (2026-12-30) ---
+
+def test_what_became_of_an_item_is_its_outcome_and_the_first_check_it_failed():
+    from app.path_a.listen.models import result_of
+    steps = [{"name": "filter", "ok": True}, {"name": "verdict", "ok": True},
+             {"name": "stock", "ok": False}, {"name": "decision", "ok": False}]
+    assert result_of("unconfirmed", steps) == {"outcome": "unconfirmed", "stopped": "stock"}
+    # the engine's own step objects read the same; a step not judged (ok None) is no failure
+    assert result_of("would_trade", [SimpleNamespace(name="stock", ok=True),
+                                     SimpleNamespace(name="trial", ok=None)]) == {
+        "outcome": "would_trade", "stopped": None}
+    assert result_of(None, None) == {"outcome": None, "stopped": None}
+    assert result_of("weak", [{"name": "verdict", "ok": False}, "junk"])["stopped"] == "verdict"
+    # stored as "unconfirmed", but the stock never had its chance: told apart, as the
+    # row's own label does (review 2026-12-30: both read "not confirmed")
+    assert result_of("unconfirmed", [{"name": "verdict", "ok": True}, {
+        "name": "decision", "ok": False, "data": {"cut_by_close": True}}]) == {
+        "outcome": "cut_off", "stopped": "decision"}
+    assert result_of("unconfirmed", [SimpleNamespace(
+        name="stock", ok=None, reason="session ended: the market is shut", data={})]) == {
+        "outcome": "session_ended", "stopped": None}
+    # only "unconfirmed" is split
+    assert result_of("would_trade", [{"name": "decision", "ok": True,
+                                      "data": {"cut_by_close": True}}])["outcome"] == "would_trade"
+
+
+async def test_a_story_line_says_what_became_of_its_headline_and_claims_nothing_it_cannot_know():
+    """Owner, 2026-12-30: a headline read as "up" showed a green arrow though the stock
+    had not followed. A story line now carries its item's result; a line whose item is
+    not at hand carries none (the page then says only what the headline says)."""
+    store = FakeStore()
+    store.item_rows = [{"id": "m1", "heard_at": "2026-12-22T14:32:05+00:00", "outcome": "unconfirmed",
+                        "steps": [{"name": "verdict", "ok": True}, {"name": "stock", "ok": False}]}]
+    st = SavedState({"NVDA": [MORNING, {**MORNING, "item_id": "gone", "gist": "an older line"}]})
+    s, _, _ = make(store=store, state=st)
+    await s.step()
+    mine = {"at": "2026-12-22T14:58:00+00:00", "item_id": "n1", "platform": "x",
+            "gist": "new deal", "direction": "up", "materiality": 0.8, "live": True}
+    snap = {"day": "2026-12-22", "story": [mine],
+            "items": [{"id": "n1", "heard_at": "2026-12-22T14:58:01+00:00", "outcome": "would_trade",
+                       "steps": [{"name": "stock", "ok": True}, {"name": "options", "ok": True}]}]}
+    s._analyst_snapshot = lambda t: dict(snap) if t == "NVDA" else None
+    d = await s.ticker_detail("NVDA")
+    by = {x["item_id"]: x for x in d["story"]}
+    assert (by["n1"]["outcome"], by["n1"]["stopped"]) == ("would_trade", None)
+    # a line from before the restart: its row was stored, so its result is known too
+    assert (by["m1"]["outcome"], by["m1"]["stopped"], by["m1"]["carried"]) == ("unconfirmed", "stock", True)
+    # no row for it anywhere: no result, not a guessed one
+    assert "outcome" not in by["gone"] and "stopped" not in by["gone"]
+    # the analyst's own line object is not changed (it is what gets saved)
+    assert "outcome" not in mine
+
+
+class DeskOf:
+    def __init__(self, items):
+        self.items = items
+
+    def snapshot(self):
+        return {"items": self.items, "counts": {"items_today": len(self.items)}}
+
+
+def test_the_desk_says_what_became_of_a_post_at_each_ticker_it_named():
+    from app.path_a.listen.models import flow_id
+    recs = [{"ticker": "NVDA", "direction": "up", "routed": True, "reason": "sent to analyst"},
+            {"ticker": "SMH", "direction": "up", "routed": True, "reason": "sent to analyst"},
+            {"ticker": "AMD", "direction": "up", "routed": False, "reason": "on-demand cap for this post"}]
+    item = {"id": "d1", "ticker": "$DESK", "platform": "x", "item_key": "tweet-9", "outcome": "routed",
+            "steps": [{"name": "judge", "ok": True, "data": {"tickers": [{"ticker": "NVDA"}]}},
+                      {"name": "decision", "ok": True, "data": {"tickers": recs}}]}
+    s, _, _ = make(desk=DeskOf([item, "junk"]))
+    s.analysts["NVDA"] = SimpleNamespace(items=[
+        SimpleNamespace(id="other", outcome="would_trade", steps=[]),
+        SimpleNamespace(id=flow_id("NVDA", "x", "tweet-9"), outcome="unconfirmed", direction="down",
+                        steps=[SimpleNamespace(name="verdict", ok=True),
+                               SimpleNamespace(name="stock", ok=False)])])
+    out = s.desk_snapshot()["items"]
+    assert len(out) == 1
+    got = {r["ticker"]: r for r in out[0]["steps"][1]["data"]["tickers"]}
+    # the result goes with the direction the TICKER's analyst read (here "down", the
+    # desk's was "up"): the page must not put the desk's arrow beside the ticker's result
+    assert got["NVDA"]["result"] == {"outcome": "unconfirmed", "stopped": "stock", "direction": "down"}
+    assert got["NVDA"]["direction"] == "up"
+    # no analyst for it (dropped since), or never handed on: no result, nothing guessed
+    assert "result" not in got["SMH"] and "result" not in got["AMD"]
+    # the desk's own records are not changed, and the other steps pass through as they are
+    assert all("result" not in r for r in recs)
+    assert out[0]["steps"][0] is item["steps"][0]

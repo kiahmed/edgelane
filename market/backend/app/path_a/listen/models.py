@@ -198,6 +198,34 @@ def flow_id(ticker: str, platform: str, item_key: str) -> str:
     return uuid.uuid5(FLOW_NS, f"{ticker.upper()}|{platform}|{item_key}").hex
 
 
+def result_of(outcome: Any, steps: Any) -> dict[str, Any]:
+    """What became of an item, for the mark a page puts beside a direction: its outcome
+    (``unconfirmed`` split into ``cut_off`` — heard too close to the close — and
+    ``session_ended``) and the first check it did not pass (``stopped``; None when none
+    failed). The
+    direction is what the headline SAYS; only this says whether the stock agreed —
+    a page that shows the first without the second reads as a call (owner, 2026-12-30:
+    three desk tickers showed a green up arrow while the stock had not followed)."""
+    def of(s: Any, key: str) -> Any:
+        return s.get(key) if isinstance(s, dict) else getattr(s, key, None)
+
+    stopped, cut, ended = None, False, False
+    for s in steps or ():
+        name, data = of(s, "name"), of(s, "data")
+        if stopped is None and of(s, "ok") is False and name:
+            stopped = str(name)
+        if name == "decision" and isinstance(data, dict) and data.get("cut_by_close"):
+            cut = True
+        if str(of(s, "reason") or "").startswith("session ended"):
+            ended = True
+    out = str(outcome) if outcome else None
+    # "unconfirmed" covers two cases where the stock was never given its chance; a page
+    # must not read them as "did not follow" (the same split the row's own label makes)
+    if out == "unconfirmed":
+        out = "cut_off" if cut else "session_ended" if ended else out
+    return {"outcome": out, "stopped": stopped}
+
+
 def item_row(f: FlowItem) -> dict[str, Any]:
     """FlowItem → the pa_listen_items row (jsonable values only)."""
     def iso(t: Optional[datetime]) -> Optional[str]:

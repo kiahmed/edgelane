@@ -47,6 +47,10 @@
 		tickerChipHelp,
 		storyMark,
 		storyNote,
+		lineMark,
+		directionMark,
+		deskMark,
+		itemResult,
 		moveReasons,
 		TIER_HELP,
 		sourceHelp,
@@ -497,8 +501,8 @@
 					title={tickerChipHelp(t, overview?.tickers[t])}>
 					{#if storyMark(overview?.tickers[t]?.story)}
 						{@const sm = storyMark(overview?.tickers[t]?.story)}
-						<span class="mr-1 text-[0.65rem]" class:text-emerald-300={sm?.direction === 'up'} class:text-rose-300={sm?.direction === 'down'}
-							class:text-slate-300={sm?.direction === 'none'}>{sm?.glyph}</span>
+						<span class="mr-1 text-[0.65rem]" class:text-emerald-300={sm?.confirmed && sm?.direction === 'up'} class:text-rose-300={sm?.confirmed && sm?.direction === 'down'}
+							class:text-slate-300={!sm?.confirmed}>{sm?.glyph}</span>
 					{/if}
 					{#if dueSoon(overview, t)}<span class="mr-1 text-[0.7rem] text-amber-300" title="something is due today or tomorrow — see What's pending">◷</span>{/if}
 					{t}
@@ -594,11 +598,12 @@
 					{/if}
 					<h4 class="text-xs tracking-wide text-slate-400 uppercase" title="today's news lines for this ticker; it starts fresh every morning. 'reaction faded' = trading volume went back to normal after that line. 'from earlier today' = heard earlier today and no longer tracked (after an engine restart or the evening's reset); its reaction is no longer measured. Below them: reasons found behind a volume move that did not count as news — what a 'no signal' or a test trade on that move was based on.">Today's story</h4>
 					{#each d?.story ?? [] as line, i (i)}
+						{@const lm = lineMark(line)}
 						<div class="text-xs">
 							<span class="text-slate-400">{time(line.at)}</span>
-							<span class:text-emerald-300={line.direction === 'up'} class:text-rose-300={line.direction === 'down'}>{arrow(line.direction)}</span>
+							{#if lm?.confirmed}<span class:text-emerald-300={lm.direction === 'up'} class:text-rose-300={lm.direction === 'down'} title={lm.help}>{lm.glyph}</span>{/if}
 							<span class="text-slate-200">{line.gist}</span>
-							<span class="text-slate-400">({line.platform}{storyNote(line)})</span>
+							<span class="text-slate-400" title={lm && !lm.confirmed ? lm.help : undefined}>({line.platform}{lm && !lm.confirmed ? ` · ${lm.text}` : ''}{storyNote(line)})</span>
 						</div>
 					{:else}
 						{#if !reasons.length}<p class="text-xs text-slate-400">{d ? 'Nothing new today.' : detailError ? 'Not loaded.' : 'Loading…'}</p>{/if}
@@ -606,7 +611,6 @@
 					{#each reasons as r (r.key)}
 						<div class="text-xs" title="A reason the engine found when it looked for why the stock moved at {time(r.moveAt)}. It did not count as news ({r.why}), so there was no signal on it. Not part of the news lines above.">
 							<span class="text-slate-400">{time(r.at)}</span>
-							<span class:text-emerald-300={r.direction === 'up'} class:text-rose-300={r.direction === 'down'}>{arrow(r.direction)}</span>
 							{#if r.url}<a class="text-slate-200 underline decoration-slate-500" href={r.url} target="_blank" rel="noopener noreferrer">{r.gist}</a>{:else}<span class="text-slate-200">{r.gist}</span>{/if}
 							<span class="text-slate-400">({r.note})</span>
 						</div>
@@ -734,7 +738,11 @@
 									{@const mv = itemMove(it)}
 									{#if mv}<span class="paper" class:paper-booked={mv.booked} title="the confirmed-move rule has passed its bar: a paper trade for every user who watches the ticker, at the default stop and take profit. Paper only — never sent to a broker. The item's own result does not change">{mv.text}</span>{/if}
 								{/if}
-								{#if it.direction && it.direction !== 'none'}<span class:text-emerald-300={it.direction === 'up'} class:text-rose-300={it.direction === 'down'}>{arrow(it.direction)}</span>{/if}
+								{#if directionMark(it.direction)}
+									{@const dm = directionMark(it.direction, itemResult(it), { move: it.platform === 'tape' })}
+									{#if dm?.confirmed}<span class:text-emerald-300={dm.direction === 'up'} class:text-rose-300={dm.direction === 'down'} title={dm.help}>{dm.glyph}</span>
+									{:else if dm}<span class="text-slate-300" title={dm.help}>{dm.text}</span>{/if}
+								{/if}
 							</div>
 							<div class="text-sm text-slate-200">
 								{#if it.url}<a href={it.url} target="_blank" rel="noopener noreferrer" class="hover:text-emerald-300">{it.headline}</a>{:else}{it.headline}{/if}
@@ -836,9 +844,11 @@
 						{/if}
 						<div class="flex flex-wrap gap-1 text-xs">
 							{#each deskTickers(it) as tk (tk.ticker)}
-								<span class="pill" class:text-emerald-300={tk.routed} class:text-slate-400={!tk.routed}
-									title={`${tk.routed ? 'handed to this ticker' : 'not handed on'}${tk.reason || tk.why ? ' — ' + (tk.reason ?? tk.why) : ''}${tk.on_demand ? ' · ◆ started for today' : ''}`}>
-									{arrow(tk.direction)} {tk.ticker}{tk.on_demand ? ' ◆' : ''}
+								{@const dm = deskMark(tk)}
+								<span class="pill" class:text-emerald-300={dm?.confirmed && dm.direction === 'up'} class:text-rose-300={dm?.confirmed && dm.direction === 'down'}
+									class:text-slate-200={!dm?.confirmed && tk.routed} class:text-slate-400={!tk.routed}
+									title={`${tk.routed ? 'handed to this ticker' : 'not handed on'}${tk.reason || tk.why ? ' — ' + (tk.reason ?? tk.why) : ''}${tk.on_demand ? ' · ◆ started for today' : ''}${dm ? ' · ' + dm.help : ''}`}>
+									{dm?.confirmed ? dm.glyph + ' ' : ''}{tk.ticker}{tk.on_demand ? ' ◆' : ''}{dm?.text ? ` · ${dm.text}` : ''}
 								</span>
 							{/each}
 						</div>

@@ -83,11 +83,131 @@ export interface StoryLine {
 	live?: boolean;
 	/** heard earlier today and no longer tracked (a restart, the evening's reset): its reaction is not measured */
 	carried?: boolean;
+	/** what became of its headline, when its row is at hand (see ItemResult) */
+	outcome?: string | null;
+	stopped?: string | null;
+}
+
+/** What became of an item: its outcome and the first check it did not pass. */
+export interface ItemResult {
+	outcome?: string | null;
+	stopped?: string | null;
+}
+
+/** How a direction is shown: an arrow only when the stock confirmed it, else in words. */
+export interface DirectionMark {
+	direction: 'up' | 'down';
+	/** the stock and the options agreed with it — only then is it a green or red arrow */
+	confirmed: boolean;
+	/** ▲ / ▼ when confirmed, else '' */
+	glyph: string;
+	/** the words that stand in place of the arrow when it is not confirmed */
+	text: string;
+	/** what became of it, alone ("stock did not follow"); '' when confirmed or not known */
+	why: string;
+	help: string;
+}
+
+const NEWS_WHY: Record<string, [string, string]> = {
+	pending: ['checking the stock', 'the stock and options check is still running'],
+	weak: ['too weak to act on', 'the headline was rated too weak, so the stock was not checked'],
+	repeat: ['already known', 'it repeats a story heard earlier today'],
+	cut_off: ['too close to the close', 'heard too close to the close to act on'],
+	session_ended: ['session ended first', 'the session ended before the check finished']
+};
+const NEWS_STOPPED: Record<string, [string, string]> = {
+	stock: ['stock did not follow', 'the stock did not move that way on enough volume inside the check window'],
+	options: ['options did not confirm', 'the stock moved, but the options did not agree']
+};
+const MOVE_STOPPED: Record<string, [string, string]> = {
+	verdict: ['no news behind it that counts', 'no reason was found for the move, or the one found did not count as news'],
+	options: ['options did not confirm', 'the options did not agree with the move']
+};
+
+/**
+ * A direction is what a headline SAYS (or which way a move went). It is drawn as a green
+ * or red arrow only when the stock and options confirmed it; otherwise it is written
+ * out with what happened — "news up, stock did not follow" (owner, 2026-12-30: three
+ * desk tickers showed a green up arrow while the stock was falling; it read as a call).
+ * With no result at hand it says only what the headline says.
+ */
+export function directionMark(
+	direction: string | null | undefined,
+	result?: ItemResult | null,
+	opts: { move?: boolean; carried?: boolean } = {}
+): DirectionMark | null {
+	if (direction !== 'up' && direction !== 'down') return null;
+	const subject = opts.move ? 'move' : 'news';
+	const says = `${subject} ${direction}`;
+	const outcome = result?.outcome ?? null;
+	if (outcome === 'would_trade')
+		return {
+			direction,
+			confirmed: true,
+			glyph: direction === 'up' ? '▲' : '▼',
+			text: '',
+			why: '',
+			help: opts.move ? `${says}: confirmed — it would trade` : `${says}: the stock and options confirmed it — it would trade`
+		};
+	const not = (text: string, why: string, help: string): DirectionMark => ({ direction, confirmed: false, glyph: '', text, why, help });
+	const head = opts.move ? `The stock moved ${direction}` : `The headline reads ${direction}`;
+	if (!outcome) return not(says, '', `${head}. What the stock did after it is not known here — not a call.`);
+	let why: [string, string] | undefined;
+	if (outcome === 'pending' && opts.carried) why = ['check not finished', 'the check was cut short when the engine restarted'];
+	else if (outcome === 'unconfirmed')
+		why = (opts.move ? MOVE_STOPPED : NEWS_STOPPED)[result?.stopped ?? ''] ?? [
+			opts.move ? 'no signal' : 'not confirmed',
+			'it did not pass the checks'
+		];
+	else if (outcome === 'pending' && opts.move) why = ['checking', 'the check is still running'];
+	else why = NEWS_WHY[outcome] ?? ['not checked', 'the stock was not checked for it'];
+	return not(`${says}, ${why[0]}`, why[0], `${head}; ${why[1]}. No signal — not a call.`);
+}
+
+/** An item's own result, from its row (the outcome as the row's label splits it). */
+export const itemResult = (it: {
+	outcome?: string | null;
+	steps?: { name: string; ok?: boolean | null; reason?: string | null; data?: unknown }[] | null;
+}): ItemResult => ({
+	outcome: it.outcome ? outcomeKey(it as Pick<FlowItem, 'outcome' | 'steps'>) : null,
+	stopped: (it.steps ?? []).find((s) => s.ok === false)?.name ?? null
+});
+
+/**
+ * A desk pill's mark. The desk reads the post; the ticker's own analyst reads it again
+ * and sets its OWN direction, and the result (did the stock follow, would it trade)
+ * belongs to that one. So with a result the mark is the ticker's direction; when the two
+ * differ the pill says so — never the desk's "up" beside a put the engine called.
+ */
+export function deskMark(tk: Pick<DeskTicker, 'direction' | 'routed' | 'result'>): DirectionMark | null {
+	const res = tk.routed ? tk.result : null;
+	if (!res?.outcome) {
+		const m = directionMark(tk.direction);
+		return m && !tk.routed ? { ...m, text: `${m.text}, not handed on` } : m;
+	}
+	const desk = tk.direction === 'up' || tk.direction === 'down' ? tk.direction : null;
+	const own = res.direction === 'up' || res.direction === 'down' ? res.direction : null;
+	if (own && (own === desk || !desk)) return directionMark(own, res);
+	// no direction at all (not "none"): the ticker's analyst has not read the post — it is
+	// still waiting, or the item ended before its read (a repeat, dropped, an error). Only
+	// the desk's read exists, so say that with what became of it; never "this ticker read…"
+	if (!own && res.direction !== 'none')
+		return directionMark(desk, res.outcome === 'would_trade' ? null : res);
+	// the two reads differ: the desk's, then this ticker's, then what became of it
+	const reads = `${desk ? `desk read ${desk}` : 'desk read no direction'}, this ticker read ${own ?? 'no clear direction'}`;
+	const m = own ? directionMark(own, res) : desk ? directionMark(desk, { ...res, outcome: res.outcome === 'would_trade' ? 'unconfirmed' : res.outcome }) : null;
+	if (!m) return null;
+	if (m.confirmed) return { ...m, text: reads, help: `${reads}. ${m.help}` };
+	return { ...m, direction: own ?? m.direction, text: m.why ? `${reads}, ${m.why}` : reads, help: `${reads}. No signal — not a call.` };
 }
 
 /** What follows a story line's source: whether its reaction is still measured. */
 export const storyNote = (l: Pick<StoryLine, 'live' | 'carried'>): string =>
 	l.carried ? ', from earlier today' : l.live === false ? ', reaction faded' : '';
+
+/** A story line's mark: its direction with what became of the headline. */
+export const lineMark = (l: StoryLine): DirectionMark | null =>
+	directionMark(l.direction, l.outcome ? { outcome: l.outcome, stopped: l.stopped } : null, { carried: l.carried });
 
 export interface FlowStep {
 	name: string;
@@ -513,6 +633,9 @@ export interface DeskTicker {
 	on_demand?: boolean;
 	routed?: boolean;
 	reason?: string;
+	/** what became of the post at this ticker's own analyst, and the direction THAT
+	 *  analyst read — it can differ from the desk's (absent when not known) */
+	result?: ItemResult & { direction?: string | null };
 }
 
 /** The market desk (spec §18.11): global accounts → tickers, on demand. */
@@ -1060,14 +1183,6 @@ export function outcomeKey(item: Pick<FlowItem, 'steps' | 'outcome'>): string {
 	return any ? 'session_ended' : 'unconfirmed';
 }
 
-/**
- * The mark before a ticker's name when it has a story today (owner, 2026-12-28: see
- * from the row of tickers which ones have a story, without opening each). The arrow is
- * the latest line's direction; `spent` = the market's reaction to every line has faded
- * (trading volume back to normal for a while) — a hollow mark, since nothing on the site
- * is shown faded. It is about the reaction, never about money (owner, 2026-12-30: "all
- * spent" read as a budget). null = no story today.
- */
 /** A reason the engine found behind a volume move that did NOT count as news. */
 export interface MoveReason {
 	key: string;
@@ -1140,14 +1255,23 @@ export function moveReasons(items: Pick<FlowItem, 'heard_at' | 'steps'>[] | null
 	const out = [...by.values()];
 	for (const r of out) {
 		const behind = r.moves > 1 ? `found behind ${r.moves} moves` : 'found behind a move';
-		r.note = [r.source, behind, r.why, r.booked ? 'test trade taken' : ''].filter(Boolean).join(' · ');
+		const says = r.direction === 'none' ? '' : `news ${r.direction}`;
+		r.note = [says, r.source, behind, r.why, r.booked ? 'test trade taken' : ''].filter(Boolean).join(' · ');
 	}
 	return out.sort((a, b) => a.at.localeCompare(b.at));
 }
 
+/**
+ * The mark before a ticker's name when it has a story today (owner, 2026-12-28: see
+ * from the row of tickers which ones have a story, without opening each). The arrow is
+ * the latest line's direction; `spent` = the market's reaction to every line has faded
+ * (trading volume back to normal for a while) — a hollow mark, since nothing on the site
+ * is shown faded. It is about the reaction, never about money (owner, 2026-12-30: "all
+ * spent" read as a budget). null = no story today.
+ */
 export function storyMark(
 	story: StoryLine[] | null | undefined
-): { glyph: string; direction: 'up' | 'down' | 'none'; lines: number; spent: boolean; help: string } | null {
+): { glyph: string; direction: 'up' | 'down' | 'none'; confirmed: boolean; lines: number; spent: boolean; help: string } | null {
 	const lines = (story ?? []).filter((l) => l && (l.gist ?? '').trim());
 	if (!lines.length) return null;
 	const live = lines.filter((l) => l.live !== false);
@@ -1158,10 +1282,13 @@ export function storyMark(
 		? direction === 'up' ? '△' : direction === 'down' ? '▽' : '□'
 		: direction === 'up' ? '▲' : direction === 'down' ? '▼' : '■';
 	const n = `${lines.length} line${lines.length === 1 ? '' : 's'}`;
-	const way = direction === 'none' ? 'no direction' : direction;
+	const mark = lineMark(last);
+	// green or red only when the stock confirmed the latest line; else it is said in words
+	const way = !mark ? 'no direction' : mark.confirmed ? `news ${direction}, confirmed by the stock` : mark.text;
 	return {
 		glyph,
 		direction,
+		confirmed: !!mark?.confirmed,
 		lines: lines.length,
 		spent,
 		help: `${glyph} story today: ${n}, latest ${way}${live.length ? '' : lines.every((l) => l.carried) ? ' — from earlier today, no longer measured' : ' — reaction faded'}`

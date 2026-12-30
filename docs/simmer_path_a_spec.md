@@ -7454,6 +7454,85 @@ the whole day after the close; a ticker taken off the list and put back; a faile
 is retried; yesterday's analyst day is not mixed with today's saved lines), `test_ticker_state.py` (carried lines; the saved
 story is unknown until read), `listen_help.test.ts` (the reason lines; the "from earlier today" note).
 
+### 18.37 A direction is an arrow only when the stock confirmed it (owner, 2026-12-30)
+
+**What the owner saw.** The market desk read one post at 11:03 ET as good for chips and
+named NVDA, SMH and SOXX. All three showed a green up arrow for the next hours while the
+sector fell. Owner: "it says on demand and pointing green up arrow, but in reality it's
+exactly opposite … Did the market desk mean to get into puts?" Nothing had been called:
+at each ticker the stock check had failed (NVDA: volume 1.1× against 2.5×, move −0.07%
+against +0.4%) and the row ended "no signal". The arrow drew only what the headline
+said. Owner: "'news up, stock did not follow' — do that, replacing the green arrow."
+
+**The rule (admin Listeners page; display only).** A direction is what a headline says,
+or which way a volume move went. It is drawn as a green ▲ / red ▼ **only when the item
+would trade** (the stock and options confirmed it). Otherwise it is written out with
+what became of it (`directionMark` in `listen.ts`):
+
+| item | shown |
+|---|---|
+| would trade | ▲ / ▼ in green / red |
+| not confirmed, stopped at the stock check | news up, stock did not follow |
+| not confirmed, stopped at the options check | news up, options did not confirm |
+| not confirmed, other | news up, not confirmed |
+| too weak / a repeat | news up, too weak to act on / already known |
+| still being checked | news up, checking the stock |
+| heard too close to the close / session over | news up, too close to the close / session ended first |
+| dropped, error, anything else | news up, not checked |
+| result not at hand | news up |
+| a volume row (`tape`) | move down, no news behind it that counts / options did not confirm / no signal |
+
+Where it applies: the desk's ticker pills (they were green whenever the post was handed
+on, whatever its direction); a ticker's Today's story lines (the words go in the line's
+brackets); the row beside its stages; the ticker's mark in the ticker row (same shape —
+solid while the reaction is going, hollow once faded — but coloured only when confirmed;
+the hover carries the words); the reasons found behind a move (§18.36) say "news down"
+in words, never an arrow, since by definition they did not count.
+
+**What the engine adds (no read, rule, prompt or signal changes).**
+- `models.result_of(outcome, steps)` → `{outcome, stopped}`: the item's outcome and the
+  first check it did not pass. A stored "unconfirmed" is split into `cut_off` (the
+  decision step's `cut_by_close`) and `session_ended` (a step reason starting "session
+  ended") — the stock never had its chance, so neither may read "did not follow"; the
+  page's `itemResult` makes the same split through `outcomeKey`, as the row's own label
+  does. (Found in review: the first version listed the two wordings and could never show
+  them.)
+- A story line carries its item's result (`ListenService._with_results`, by the line's
+  `item_id`, from the analyst's rows, else the stored rows the panel last read). A line
+  whose row is not at hand carries none — the page then says "news up" and claims
+  nothing about the stock. The analyst's own line, and so the saved story row, is not
+  changed. A line from before a restart whose row is still "pending" reads "check not
+  finished", not "checking".
+- A desk item's named ticker carries `result` (`_desk_results`): the desk hands the same
+  post under the same key to the ticker's analyst, so the row is
+  `flow_id(ticker, platform, item_key)`; its result is read from that analyst. Not handed
+  on, or the analyst is gone: no result. The desk's own step data is copied, not changed.
+- **The desk's direction and the ticker's are two reads.** The ticker's analyst reads
+  the post itself and sets its own direction; the desk's is only passed along. The
+  result belongs to the ticker's read, so `result.direction` carries it and the pill
+  (`deskMark`) is drawn from it. When the two differ the pill says both: "desk read up,
+  this ticker read down" — with a red ▼ if that would trade, or followed by what became
+  of it. A ticker row with no direction yet (null, not "none") has not been read by
+  its analyst — still waiting, a repeat, dropped — so the pill says only the desk's
+  read with the outcome ("news up, checking the stock"), never "this ticker read…". (Found in review: the first version put the desk's "up" beside the ticker's
+  result, so a put the engine called read as a confirmed green ▲.)
+
+**What the desk does, as told to the owner.** Event-driven, no sweep: each post of the
+market-wide accounts is judged once when it arrives and never re-judged. A stock it adds
+is a watched ticker for the rest of the day (volume watch, its own news); an ETF it adds
+takes further desk posts only. At most `desk.max_on_demand_daily` tickers a day; all are
+dropped at the evening's reset and at a restart (owner: "let them get lost").
+
+**Left as they are.** Repo-watch notes and documents: their arrow is the direction read
+from a document, and no stock check exists for them. The customer News tab: it lists
+only items that passed the read and shows each one's path to a signal; whether its
+arrow should follow this rule is the owner's to say.
+
+Tests: `test_service.py` (`result_of`; a story line's result, none when the row is
+unknown, the analyst's line unchanged; the desk's ticker result, copies only),
+`listen_help.test.ts` (the table above; only a would-trade is an arrow; a move is not
+news; the story line and the ticker's mark follow the same rule).
+
 ## Future listeners
 
 Designs for listeners beyond the news path. Each one says what it would hear, what it

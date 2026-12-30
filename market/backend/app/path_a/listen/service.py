@@ -69,7 +69,7 @@ from zoneinfo import ZoneInfo
 from app.path_a.listen import costs as costs_mod
 from app.path_a.listen import coverage as coverage_mod
 from app.path_a.listen import settings as listen_settings
-from app.path_a.listen.models import DESK, RawItem, SourceRow, Targets
+from app.path_a.listen.models import DESK, RawItem, SourceRow, Targets, flow_id, result_of
 from app.path_a.listen.etfs import BROAD_ETFS, INDEX_SYMBOLS, is_etf
 from app.path_a.listen.hours import CLOSEOUT_AFTER
 from app.path_a.listen.settings import FAIL_CLOSED, LISTENERS, ListenSettings
@@ -2092,14 +2092,70 @@ class ListenService:
         mine = [x for x in (snap.get("story") or []) if isinstance(x, dict)]
         today = self._today_et()
         st = self.parts.state
-        if st is None or str(snap.get("day") or today.isoformat()) != today.isoformat():
-            return mine
+        lines = mine
+        if st is not None and str(snap.get("day") or today.isoformat()) == today.isoformat():
+            try:
+                from app.path_a.listen.ticker_state import day_story
+                lines = day_story(st.saved_story(t, today), mine)
+            except Exception as e:                                # noqa: BLE001
+                self._err("ticker_state", e)
+        return self._with_results(t, lines, snap)
+
+    def _with_results(self, t: str, lines: list[dict], snap: Mapping) -> list[dict]:
+        """Each story line with what became of its headline (``models.result_of``),
+        where the item is known — the analyst's rows, else the stored rows the panel
+        last read. A line whose item is not at hand carries no result: a page then
+        says what the headline says and claims nothing about the stock."""
+        rows: dict[str, Mapping] = {}
+        held = self._stored_items.get(t)
+        for r in list(held[1] if held and held[0] == self._today_et() else ()) + [
+                r for r in (snap.get("items") or []) if isinstance(r, dict)]:
+            if r.get("id"):
+                rows[str(r["id"])] = r                # the analyst's own row wins
+        out = []
+        for ln in lines:
+            r = rows.get(str(ln.get("item_id") or ""))
+            out.append({**ln, **result_of(r["outcome"], r.get("steps"))}
+                       if r and r.get("outcome") else ln)
+        return out
+
+    def _desk_results(self, items: list) -> list:
+        """The desk's items, each ticker it named with what became of the post at that
+        ticker's own analyst (``result``: its outcome, the check it stopped at, and the
+        direction THAT analyst read). The desk only reads the post; whether the stock
+        followed is decided there — same post, same key, so the row's id is known.
+        Copies: the desk's own step data is not touched."""
+        out = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            steps = []
+            for st in it.get("steps") or []:
+                data = st.get("data") if isinstance(st, dict) else None
+                recs = data.get("tickers") if isinstance(data, dict) else None
+                if isinstance(st, dict) and st.get("name") == "decision" and isinstance(recs, list):
+                    st = {**st, "data": {**data, "tickers": [
+                        self._desk_ticker(it, r) for r in recs]}}
+                steps.append(st)
+            out.append({**it, "steps": steps})
+        return out
+
+    def _desk_ticker(self, it: Mapping, rec: Any) -> Any:
+        if not isinstance(rec, dict) or not rec.get("routed"):
+            return rec
         try:
-            from app.path_a.listen.ticker_state import day_story
-            return day_story(st.saved_story(t, today), mine)
-        except Exception as e:                                    # noqa: BLE001
-            self._err("ticker_state", e)
-            return mine
+            fid = flow_id(str(rec.get("ticker") or ""), str(it.get("platform") or ""),
+                          str(it.get("item_key") or ""))
+            a = self.analysts.get(str(rec.get("ticker") or "").upper())
+            f = next((x for x in getattr(a, "items", None) or () if getattr(x, "id", None) == fid), None)
+        except Exception:                                         # noqa: BLE001
+            f = None
+        if f is None:
+            return rec
+        # the ticker's analyst reads the post itself and sets its OWN direction, which
+        # can differ from the desk's; the result belongs to that one, so it goes with it
+        return {**rec, "result": {**result_of(getattr(f, "outcome", None), getattr(f, "steps", None)),
+                                  "direction": getattr(f, "direction", None)}}
 
     async def load_saved_story(self) -> None:
         """Read the day's saved story lines once (a database read, no market data).
@@ -2393,7 +2449,7 @@ class ListenService:
                "global_handles": sorted(self.targets.global_handles or ()),
                "counts": counts, "publish": publish}
         if items:
-            out["items"] = list(snap.get("items") or [])
+            out["items"] = self._desk_results(list(snap.get("items") or []))
         return out
 
     async def ticker_detail(self, ticker: str) -> Optional[dict]:

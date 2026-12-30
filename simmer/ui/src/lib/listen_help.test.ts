@@ -87,7 +87,7 @@ describe('outcome, tier, chip and source tooltips', () => {
 		// a story today is named first, so the row of tickers can be read without opening each
 		expect(
 			tickerChipHelp('MU', { company: 'Micron', counts: {}, story: [{ gist: 'Export curbs', direction: 'down', live: true }] })
-		).toBe('MU — Micron · ▼ story today: 1 line, latest down');
+		).toBe('MU — Micron · ▼ story today: 1 line, latest news down');
 		expect(sourceHelp({ platform: 'x', origin: 'manual', enabled: true })).toContain('added by hand');
 		expect(sourceHelp({ platform: 'x', origin: 'auto', enabled: false })).toContain('off — not listened to');
 	});
@@ -215,7 +215,8 @@ describe("a ticker's story mark", () => {
 			{ gist: 'Export curbs', direction: 'down', live: true }
 		]);
 		expect(m).toMatchObject({ glyph: '▼', direction: 'down', lines: 2, spent: false });
-		expect(m?.help).toBe('▼ story today: 2 lines, latest down');
+		expect(m?.help).toBe('▼ story today: 2 lines, latest news down');
+		expect(m?.confirmed).toBe(false);
 		expect(storyMark([{ gist: 'Guidance raised', direction: 'up' }])).toMatchObject({ glyph: '▲', lines: 1 });
 		expect(storyMark([{ gist: 'CEO interview', direction: 'none' }])?.help).toBe('■ story today: 1 line, latest no direction');
 	});
@@ -228,7 +229,7 @@ describe("a ticker's story mark", () => {
 		expect(mixed).toMatchObject({ glyph: '▲', spent: false, lines: 2 });
 		const spent = storyMark([{ gist: 'Old rumour', direction: 'down', live: false }]);
 		expect(spent).toMatchObject({ glyph: '▽', spent: true });
-		expect(spent?.help).toBe('▽ story today: 1 line, latest down — reaction faded');
+		expect(spent?.help).toBe('▽ story today: 1 line, latest news down — reaction faded');
 		expect(spent?.help).not.toContain('spent'); // read as a budget (owner, 2026-12-30)
 	});
 });
@@ -304,7 +305,7 @@ describe("today's story: what a decision on a move rested on, and lines from ear
 			url: 'https://247wallst.com/a',
 			moves: 2,
 			booked: true,
-			note: '24/7 Wall St. · found behind 2 moves · too minor to count as news (materiality 0.50 < 0.6) · test trade taken'
+			note: 'news down · 24/7 Wall St. · found behind 2 moves · too minor to count as news (materiality 0.50 < 0.6) · test trade taken'
 		});
 	});
 
@@ -321,7 +322,7 @@ describe("today's story: what a decision on a move rested on, and lines from ear
 		const { moveReasons } = await import('./listen');
 		const against = verdict({ fail: 'direction', rating: { sentiment: 0.7 }, sources: [{ url: 'javascript:alert(1)', publisher: 'A wire' }] }, 'the reason found points up, the move is down: x');
 		const [r] = moveReasons([{ heard_at: '2026-12-30T15:33:01+00:00', steps: [against] }]);
-		expect(r).toMatchObject({ direction: 'up', url: null, at: '2026-12-30T15:33:01+00:00', moves: 1, booked: false, note: 'A wire · found behind a move · points the other way' });
+		expect(r).toMatchObject({ direction: 'up', url: null, at: '2026-12-30T15:33:01+00:00', moves: 1, booked: false, note: 'news up · A wire · found behind a move · points the other way' });
 		const [n] = moveReasons([{ heard_at: 't', steps: [verdict({ fail: 'no_direction', rating: {}, sources: [] }, 'x')] }]);
 		expect(n).toMatchObject({ direction: 'none', source: '', note: 'found behind a move · points neither way' });
 	});
@@ -335,5 +336,106 @@ describe("today's story: what a decision on a move rested on, and lines from ear
 		const mark = storyMark([{ gist: 'price target raised', direction: 'up', live: false, carried: true }]);
 		expect(mark?.glyph).toBe('△');
 		expect(mark?.help).toContain('from earlier today, no longer measured');
+	});
+});
+
+describe('a direction is an arrow only when the stock confirmed it', () => {
+	it('a headline the stock did not follow is said in words, never as an arrow', async () => {
+		const { directionMark } = await import('./listen');
+		// owner, 2026-12-30: the desk read a post as "up"; NVDA, SMH and SOXX showed a green
+		// up arrow while the stock had not followed (and was falling)
+		const m = directionMark('up', { outcome: 'unconfirmed', stopped: 'stock' });
+		expect(m).toMatchObject({ confirmed: false, glyph: '', text: 'news up, stock did not follow' });
+		expect(m?.help).toContain('not a call');
+		expect(directionMark('down', { outcome: 'unconfirmed', stopped: 'options' })?.text).toBe('news down, options did not confirm');
+		expect(directionMark('up', { outcome: 'unconfirmed', stopped: 'decision' })?.text).toBe('news up, not confirmed');
+		expect(directionMark('up', { outcome: 'weak', stopped: 'verdict' })?.text).toBe('news up, too weak to act on');
+		expect(directionMark('up', { outcome: 'repeat' })?.text).toBe('news up, already known');
+		expect(directionMark('up', { outcome: 'pending' })?.text).toBe('news up, checking the stock');
+		expect(directionMark('down', { outcome: 'cut_off' })?.text).toBe('news down, too close to the close');
+		expect(directionMark('up', { outcome: 'error' })?.text).toBe('news up, not checked');
+	});
+
+	it('only a would-trade is a green or red arrow', async () => {
+		const { directionMark } = await import('./listen');
+		expect(directionMark('up', { outcome: 'would_trade' })).toMatchObject({ confirmed: true, glyph: '▲', text: '' });
+		expect(directionMark('down', { outcome: 'would_trade' }, { move: true })).toMatchObject({ confirmed: true, glyph: '▼' });
+		for (const outcome of ['pending', 'dropped', 'repeat', 'weak', 'unconfirmed', 'cut_off', 'session_ended', 'routed', 'noted', 'error', 'something new'])
+			expect(directionMark('up', { outcome })?.confirmed, outcome).toBe(false);
+	});
+
+	it('with no result at hand it says what the headline says and nothing about the stock', async () => {
+		const { directionMark } = await import('./listen');
+		expect(directionMark('up')).toMatchObject({ confirmed: false, text: 'news up' });
+		expect(directionMark('up', null)?.help).toContain('not known here');
+		expect(directionMark('none', { outcome: 'would_trade' })).toBeNull();
+		expect(directionMark(undefined)).toBeNull();
+	});
+
+	it("a volume move is the stock's own move, not news", async () => {
+		const { directionMark, itemResult } = await import('./listen');
+		const row = { outcome: 'unconfirmed', steps: [{ name: 'filter', ok: true }, { name: 'verdict', ok: false }, { name: 'trial', ok: null }] };
+		expect(itemResult(row)).toEqual({ outcome: 'unconfirmed', stopped: 'verdict' });
+		expect(directionMark('down', itemResult(row), { move: true })?.text).toBe('move down, no news behind it that counts');
+		expect(directionMark('down', { outcome: 'unconfirmed', stopped: 'options' }, { move: true })?.text).toBe('move down, options did not confirm');
+		expect(directionMark('up', { outcome: 'pending' }, { move: true })?.text).toBe('move up, checking');
+		expect(itemResult({ outcome: 'would_trade', steps: [] })).toEqual({ outcome: 'would_trade', stopped: null });
+	});
+
+	it('a row cut off by the close, or whose session ended, is not "did not follow"', async () => {
+		const { directionMark, itemResult } = await import('./listen');
+		// real rows: both are stored as "unconfirmed"; the steps tell them apart
+		const cut = { outcome: 'unconfirmed', steps: [{ name: 'verdict', ok: true }, { name: 'decision', ok: false, reason: 'too close to the close', data: { cut_by_close: true } }] };
+		expect(itemResult(cut).outcome).toBe('cut_off');
+		expect(directionMark('up', itemResult(cut))?.text).toBe('news up, too close to the close');
+		const ended = { outcome: 'unconfirmed', steps: [{ name: 'verdict', ok: true }, { name: 'stock', ok: null, reason: 'session ended: the market is shut — not checked' }] };
+		expect(itemResult(ended)).toEqual({ outcome: 'session_ended', stopped: null });
+		expect(directionMark('down', itemResult(ended))?.text).toBe('news down, session ended first');
+	});
+
+	it("a desk pill shows the ticker's own read, and says when it differs from the desk's", async () => {
+		const { deskMark } = await import('./listen');
+		// same read, stock did not follow (the owner's NVDA case)
+		expect(deskMark({ direction: 'up', routed: true, result: { outcome: 'unconfirmed', stopped: 'stock', direction: 'up' } })).toMatchObject({
+			confirmed: false,
+			text: 'news up, stock did not follow'
+		});
+		// review 2026-12-30: desk "up", the ticker read "down" and it would trade (a put) —
+		// never a green up arrow with "confirmed"
+		const put = deskMark({ direction: 'up', routed: true, result: { outcome: 'would_trade', stopped: null, direction: 'down' } });
+		expect(put).toMatchObject({ confirmed: true, direction: 'down', glyph: '▼', text: 'desk read up, this ticker read down' });
+		// the ticker read "down" and the stock did not fall: not "news up, stock did not follow"
+		const no = deskMark({ direction: 'up', routed: true, result: { outcome: 'unconfirmed', stopped: 'stock', direction: 'down' } });
+		expect(no).toMatchObject({ confirmed: false, direction: 'down', text: 'desk read up, this ticker read down, stock did not follow' });
+		// the ticker's analyst found no direction in it
+		const none = deskMark({ direction: 'up', routed: true, result: { outcome: 'weak', stopped: 'verdict', direction: 'none' } });
+		expect(none).toMatchObject({ confirmed: false, text: 'desk read up, this ticker read no clear direction, too weak to act on' });
+		// no direction yet is NOT "read no clear direction": the ticker has not read the post
+		// (review 2026-12-30: every pill said so just after the hand-over)
+		expect(deskMark({ direction: 'up', routed: true, result: { outcome: 'pending', direction: null } })?.text).toBe('news up, checking the stock');
+		expect(deskMark({ direction: 'up', routed: true, result: { outcome: 'repeat', stopped: 'filter' } })?.text).toBe('news up, already known');
+		expect(deskMark({ direction: 'down', routed: true, result: { outcome: 'error', direction: null } })?.text).toBe('news down, not checked');
+		expect(deskMark({ direction: 'up', routed: true, result: { outcome: 'would_trade', direction: null } })).toMatchObject({ confirmed: false, text: 'news up' });
+		expect(deskMark({ direction: 'none', routed: true, result: { outcome: 'pending', direction: null } })).toBeNull();
+		// the desk had none, the ticker read one: the ticker's
+		expect(deskMark({ direction: 'none', routed: true, result: { outcome: 'would_trade', direction: 'up' } })).toMatchObject({ confirmed: true, glyph: '▲', text: '' });
+		// no result at hand, or never handed on: only what the desk read
+		expect(deskMark({ direction: 'up', routed: true })?.text).toBe('news up');
+		expect(deskMark({ direction: 'up', routed: false, result: { outcome: 'would_trade', direction: 'up' } })).toMatchObject({ confirmed: false, text: 'news up, not handed on' });
+		expect(deskMark({ direction: 'none', routed: true })).toBeNull();
+	});
+
+	it("a story line and the ticker's mark follow the same rule", async () => {
+		const { lineMark, storyMark } = await import('./listen');
+		const line = { at: 't', platform: 'x', gist: 'chips running', direction: 'up' as const, live: true };
+		expect(lineMark({ ...line, outcome: 'unconfirmed', stopped: 'stock' })?.text).toBe('news up, stock did not follow');
+		// a check a restart cut short is not "still checking"
+		expect(lineMark({ ...line, outcome: 'pending', carried: true, live: false })?.text).toBe('news up, check not finished');
+		const not = storyMark([{ ...line, outcome: 'unconfirmed', stopped: 'stock' }]);
+		expect(not).toMatchObject({ glyph: '▲', direction: 'up', confirmed: false });
+		expect(not?.help).toBe('▲ story today: 1 line, latest news up, stock did not follow');
+		const yes = storyMark([{ ...line, outcome: 'would_trade' }]);
+		expect(yes?.confirmed).toBe(true);
+		expect(yes?.help).toBe('▲ story today: 1 line, latest news up, confirmed by the stock');
 	});
 });
