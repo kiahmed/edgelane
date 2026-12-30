@@ -34,7 +34,7 @@ import logging
 import math
 import time as _time
 from datetime import date, datetime
-from typing import Any, Callable, Iterable, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from app.path_a.listen.listeners.base import utcnow
@@ -110,9 +110,26 @@ def merge_story(saved: Any, mine: Sequence[dict]) -> list[dict]:
     for x in list(saved if isinstance(saved, list) else []) + list(mine or []):
         if not isinstance(x, dict):
             continue
-        key = str(x.get("item_id") or f"{x.get('at')}|{x.get('gist')}")
-        by[key] = x
+        by[_line_key(x)] = x
     return sorted(by.values(), key=lambda x: str(x.get("at") or ""))[-STORY_MAX:]
+
+
+def _line_key(x: Mapping) -> str:
+    return str(x.get("item_id") or f"{x.get('at')}|{x.get('gist')}")
+
+
+def day_story(saved: Any, mine: Sequence[dict]) -> list[dict]:
+    """The day's story as a page shows it: the analyst's own lines, and before them the
+    lines the saved row holds that it does not track — heard earlier today, before a
+    restart, the evening's reset, or the ticker being taken off the list and put back. A
+    saved line nobody tracks is marked ``carried`` and not ``live`` — whether its
+    reaction is still going is no longer measured, so it must not read as "still
+    going"."""
+    have = {_line_key(x) for x in (mine or []) if isinstance(x, dict)}
+    carried = [{**x, "live": False, "carried": True}
+               for x in (saved if isinstance(saved, list) else [])
+               if isinstance(x, dict) and _line_key(x) not in have]
+    return merge_story(carried, mine)
 
 
 class TickerState:
@@ -234,6 +251,19 @@ class TickerState:
                       for r in rows if isinstance(r, dict) and r.get("ticker")}
         self._base_day = day
         return True
+
+    async def load_saved(self, day: date) -> bool:
+        """Read the day's saved rows now (once a day; the first write does the same).
+        False = the read failed — counted as a fault, tried again on the next call."""
+        return await self._load_base(day)
+
+    def saved_story(self, ticker: str, day: date) -> Optional[list[dict]]:
+        """The story lines the saved row of ``day`` holds for a ticker — None while
+        the day's rows have not been read yet (not "there are none")."""
+        if self._base_day != day:
+            return None
+        story = (self._base.get(str(ticker).upper()) or {}).get("story")
+        return [x for x in story if isinstance(x, dict)] if isinstance(story, list) else []
 
     async def flush(self, tickers: Sequence[str], watched: Iterable[str],
                     now: Optional[datetime] = None, *, force: bool = False,

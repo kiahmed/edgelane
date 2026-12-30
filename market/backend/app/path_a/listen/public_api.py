@@ -623,7 +623,15 @@ def build_router(*, get_service: Getter = _service, get_store: Getter = _default
                 db = await store.items(ticker=sym, day=day, limit=DB_LIMIT)
             except Exception:                                     # noqa: BLE001
                 db = None
-        return merge_rows(memory, db), (snap.get("story") if today else None)
+        story = snap.get("story") if today else None
+        if today and hasattr(svc, "day_story"):
+            # the lines saved before a restart earlier today belong to the day too
+            try:
+                await svc.load_saved_story()
+                story = svc.day_story(sym, snap)
+            except Exception:                                     # noqa: BLE001
+                pass
+        return merge_rows(memory, db), story
 
     def paper_on(svc: Any) -> bool:
         try:

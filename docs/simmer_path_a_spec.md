@@ -7384,6 +7384,76 @@ beyond one contract; whether the other three labels get bars of their own.
   and the database's own check (0069) holds in any case: no image can write a `move`
   live order.
 
+### 18.36 A ticker's day survives a restart on the page, and Today's story shows what a move's decision rested on (owner, 2026-12-30)
+
+**What the owner saw.** ANT, 2026-12-30: a trial alert fired at 10:33 ET; the ticker's
+panel showed two rows, each ending "the reason found is too weak", and on the left
+"Today's story: nothing new today". Owner: "what decision is talking about based on what
+finding? If there was a decision made, that has to be told what was it based on … How
+come the finding is empty and we are deciding based on that also firing trial alert?"
+
+**What had happened.** The move (−0.75% on 3.7× volume, puts confirming) had a reason:
+one article, published 10:18, rated materiality 0.50 against a bar of 0.60. So no signal;
+the `weak_reason` test rule (§18.31) booked a test put and alerted. Two things hid that:
+
+1. *A reason found behind a move is a story line only when it counts.* `_why` adds the
+   line after `passes()`; a reason rated too minor, or pointing against the move, is
+   written on the row's `verdict` step (`data.gist`, `data.rating`, `data.sources`,
+   `data.fail` = `weak` / `direction` / `no_direction`) and nowhere else.
+2. *The engine had been restarted twice that morning.* An analyst starts empty; the
+   panel read the analyst's rows and fell back to the stored rows only while it had
+   none — so the first item heard after a restart hid the morning's three rows. The
+   morning's story line was in `pa_ticker_state` (a restart never shortens that row)
+   and no page read it.
+
+**Built — display only; no read, prompt, rule or signal changes.**
+
+- *The day's rows* (`ListenService.day_items`): the analyst's rows, and the rows stored
+  today that it does not hold; the analyst's wins for the same id; newest first. With
+  nothing in memory — right after a restart, after the evening's reset, a ticker with
+  no analyst — the store is the whole answer and is read on every look. Otherwise the
+  last read serves for 60 s (`STORED_ITEMS_HOLD_S`), so a polled panel does not read the
+  database each time and nothing shown is older than a minute; the held rows are
+  dropped at the day's reset and when a ticker's analyst is dropped. A read that fails
+  is tried again on the next look and is never taken for "none". (First version, found
+  in review: read once a day and kept — a pane opened at 09:00 then showed only that
+  morning's rows after the evening's reset.)
+- *The day's story* (`ListenService.day_story`, `ticker_state.day_story`): the
+  analyst's own lines, and before them the lines the saved row holds that the analyst
+  does not track — heard before a restart, before the evening's reset, or before the
+  ticker was taken off the list and put back. Such a line is marked `carried` and is
+  never `live`: nobody measures its reaction any more, so it must not read as "still
+  going". The page says "from earlier today" (true in each of those cases; "from before
+  a restart" was wrong every evening), the ticker's mark is hollow. The saved lines are read once a day
+  (`TickerState.load_saved`, the same read its first write makes); until then a page
+  shows the analyst's lines alone. Used by the admin ticker panel, the ticker marks of
+  the Listeners page, and the customer News tab's theme (`public_api.rows_and_story`),
+  which lost the morning the same way. The saved row itself is written as before.
+- *What a move's decision rested on* (page, `moveReasons` in `listen.ts`): under the
+  story lines, one line per reason found behind a move that did NOT count — its gist,
+  when it was published, its publisher (linked, web addresses only), "found behind a
+  move" (or "behind 2 moves": a second move that finds the same article adds no line),
+  why it did not count ("too minor to count as news (materiality 0.50 < 0.6)", "points
+  the other way", "points neither way"), and "test trade taken" when a trial booked on
+  it. A reason that counted is a story line already; a move with no reason found has
+  nothing to list. These lines are the admin page's: they are not story lines, do not
+  reach a prompt, and are not on the customer tab.
+
+**Not built — to be decided.** After a restart the analyst itself still starts the day
+empty: when it reads the next headline it does not know the morning's lines (its "is
+this new" context), its duplicate memory holds only what it heard since, and a headline
+of before the restart cannot be the `own_story` reason of a later move. Restoring that
+is a change to the live read (baselines, liveness and the duplicate memory would have
+to be rebuilt from the stored rows) and needs its own spec and review. The desk's
+on-demand tickers of the day are also memory-only and are lost at a restart — the
+owner, 2026-12-30: "let them get lost. I don't care."
+
+Tests: `test_service.py` (a restart does not empty a ticker's day — rows, story, the
+mark; a polled panel reads the store once a minute; a pane opened in the morning shows
+the whole day after the close; a ticker taken off the list and put back; a failed read
+is retried; yesterday's analyst day is not mixed with today's saved lines), `test_ticker_state.py` (carried lines; the saved
+story is unknown until read), `listen_help.test.ts` (the reason lines; the "from earlier today" note).
+
 ## Future listeners
 
 Designs for listeners beyond the news path. Each one says what it would hear, what it

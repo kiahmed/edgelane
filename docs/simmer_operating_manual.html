@@ -432,6 +432,15 @@
     with its full name, the feeds read for every ticker, the add form and any repo-watch notes; it shows an amber <strong>!</strong>
     when a source is switched on but not read, or when one of the feeds read for every ticker is not being read, so a fault is visible without opening it. The tab you chose stays open while you
     move between tickers.)
+    <strong>Today's story</strong> has two kinds of line. First the news lines the listeners took in; a line ends
+    "reaction faded" once volume is back to normal, or "from earlier today" when the engine no longer tracks it
+    (it was heard before an engine restart, or the evening's reset has run): it is kept, but its reaction is no
+    longer measured. Under them, since
+    2026-12-30: <em>reasons found behind a volume move that did not count as news</em> — the article the engine
+    found when it looked for why the stock moved, who published it and when, and why it did not count ("too minor
+    to count as news", "points the other way"), with "test trade taken" when a test rule booked on it. That line is
+    what a "no signal" or a trial alert on that move was based on. A restart no longer empties a ticker's pane:
+    the rows and lines of earlier today are read back from the database (re-read at most once a minute).
     Each row's <strong>on/off</strong> switches that source without deleting it. Index and broad-ETF symbols get no source
     map.</p>
     <p><strong>Is a source actually read?</strong> Every source row carries a label, with the reason on hover and

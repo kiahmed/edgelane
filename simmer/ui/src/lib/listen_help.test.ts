@@ -269,3 +269,71 @@ describe("a ticker's right-hand pane", () => {
 		expect(quiet[0].fault).toBe(false);
 	});
 });
+
+describe("today's story: what a decision on a move rested on, and lines from earlier today", () => {
+	const verdict = (over: Record<string, unknown>, reason: string) => ({
+		name: 'verdict',
+		ok: false,
+		reason,
+		data: {
+			why: true,
+			searched: true,
+			gist: "CrowdStrike CEO criticized Anthropic's safety reputation.",
+			rating: { sentiment: -0.6, materiality: 0.5, min_materiality: 0.6 },
+			sources: [{ url: 'https://247wallst.com/a', publisher: '24/7 Wall St.', published_at: '2026-12-30T15:18:16+00:00' }],
+			fail: 'weak',
+			...over
+		}
+	});
+	const weak = 'the reason found is too weak (materiality 0.50 < 0.6): CrowdStrike CEO criticized…';
+
+	it('a reason rated too minor is listed once, with what it was behind and that a test trade was taken', async () => {
+		const { moveReasons } = await import('./listen');
+		const items = [
+			// newest first, as the panel holds them: the second move found the same article again
+			{ heard_at: '2026-12-30T15:37:01+00:00', steps: [verdict({ gist: 'Reworded: CEO criticism.' }, weak), { name: 'trial', ok: null, reason: 'no trial trade: this move already has one', data: { booked: 0 } }] },
+			{ heard_at: '2026-12-30T15:33:01+00:00', steps: [verdict({}, weak), { name: 'trial', ok: true, reason: 'trial trade booked @ $3.40', data: { booked: 1 } }] }
+		];
+		const got = moveReasons(items);
+		expect(got).toHaveLength(1);
+		expect(got[0]).toMatchObject({
+			at: '2026-12-30T15:18:16+00:00',
+			moveAt: '2026-12-30T15:33:01+00:00',
+			gist: "CrowdStrike CEO criticized Anthropic's safety reputation.",
+			direction: 'down',
+			url: 'https://247wallst.com/a',
+			moves: 2,
+			booked: true,
+			note: '24/7 Wall St. · found behind 2 moves · too minor to count as news (materiality 0.50 < 0.6) · test trade taken'
+		});
+	});
+
+	it('a reason that counted, a move with no reason, and plain news are not listed', async () => {
+		const { moveReasons } = await import('./listen');
+		const passed = { ...verdict({ fail: undefined }, 'reason: a deal'), ok: true };
+		const none = { name: 'verdict', ok: false, reason: 'no public reason found for the move', data: { why: true, searched: true, sources: [], fail: 'none' } };
+		const news = { name: 'verdict', ok: true, reason: 'up, sentiment +0.80', data: { tier: 'gemini' } };
+		expect(moveReasons([{ heard_at: 'a', steps: [passed] }, { heard_at: 'b', steps: [none] }, { heard_at: 'c', steps: [news] }, { heard_at: 'd', steps: [] }])).toEqual([]);
+		expect(moveReasons(null)).toEqual([]);
+	});
+
+	it('a reason that points against the move says so, and a link that is not a web address is not a link', async () => {
+		const { moveReasons } = await import('./listen');
+		const against = verdict({ fail: 'direction', rating: { sentiment: 0.7 }, sources: [{ url: 'javascript:alert(1)', publisher: 'A wire' }] }, 'the reason found points up, the move is down: x');
+		const [r] = moveReasons([{ heard_at: '2026-12-30T15:33:01+00:00', steps: [against] }]);
+		expect(r).toMatchObject({ direction: 'up', url: null, at: '2026-12-30T15:33:01+00:00', moves: 1, booked: false, note: 'A wire · found behind a move · points the other way' });
+		const [n] = moveReasons([{ heard_at: 't', steps: [verdict({ fail: 'no_direction', rating: {}, sources: [] }, 'x')] }]);
+		expect(n).toMatchObject({ direction: 'none', source: '', note: 'found behind a move · points neither way' });
+	});
+
+	it('a line the engine no longer tracks says so and never reads as still going', async () => {
+		const { storyNote, storyMark } = await import('./listen');
+		expect(storyNote({ live: true })).toBe('');
+		expect(storyNote({ live: false })).toBe(', reaction faded');
+		expect(storyNote({ live: false, carried: true })).toBe(', from earlier today');
+		// the ticker's mark: a carried line alone is hollow, not solid
+		const mark = storyMark([{ gist: 'price target raised', direction: 'up', live: false, carried: true }]);
+		expect(mark?.glyph).toBe('△');
+		expect(mark?.help).toContain('from earlier today, no longer measured');
+	});
+});

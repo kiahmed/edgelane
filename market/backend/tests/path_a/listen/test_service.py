@@ -745,3 +745,146 @@ async def test_the_promotion_count_is_ticked_while_held_and_told_which_series_ar
     assert q.ticks == 0
     s3, _, _ = make()
     assert s3.snapshot()["promotion"] is None
+
+
+# ------------------------------ a restart does not empty a ticker's day (2026-12-30) --
+
+class SavedState:
+    """ticker_state.TickerState as the service uses it for the pages: the day's saved
+    story lines, read once."""
+
+    def __init__(self, story=None, fail=False):
+        self.story, self.fail, self.loads, self.day = story or {}, fail, 0, None
+
+    async def load_saved(self, day):
+        self.loads += 1
+        if self.fail:
+            return False
+        self.day = day
+        return True
+
+    def saved_story(self, ticker, day):
+        return None if self.day != day else list(self.story.get(ticker, []))
+
+
+MORNING = {"at": "2026-12-22T14:32:00+00:00", "item_id": "m1", "platform": "benzinga",
+           "gist": "price target raised", "direction": "up", "materiality": 0.7, "live": True}
+
+
+async def test_a_restart_does_not_empty_a_tickers_day():
+    """ANT, 2026-12-30: two restarts in the morning; from the first item heard after
+    them the panel showed only what came since — the morning's rows and its story line
+    were in the database and nowhere on the page."""
+    store = FakeStore()
+    store.item_rows = [{"id": "m1", "ticker": "NVDA", "heard_at": "2026-12-22T14:33:00+00:00"},
+                       {"id": "m0", "ticker": "NVDA", "heard_at": "2026-12-22T12:49:00+00:00"},
+                       {"id": "n1", "ticker": "NVDA", "heard_at": "2026-12-22T14:58:00+00:00",
+                        "outcome": "pending"}]
+    st = SavedState({"NVDA": [MORNING]})
+    s, clock, _ = make(store=store, state=st)
+    await s.step()
+    new_line = {"at": "2026-12-22T14:58:00+00:00", "item_id": "n1", "gist": "new", "live": True}
+    snap = {"day": "2026-12-22", "story": [new_line], "counts": {"unconfirmed": 1},
+            "items": [{"id": "n1", "ticker": "NVDA", "heard_at": "2026-12-22T14:58:00+00:00",
+                       "outcome": "unconfirmed"}]}
+    s._analyst_snapshot = lambda t: dict(snap) if t == "NVDA" else None
+    # before the saved rows were read: the analyst's lines alone, nothing invented
+    assert s.snapshot()["tickers"]["NVDA"]["story"] == [new_line]
+    d = await s.ticker_detail("NVDA")
+    assert [r["id"] for r in d["items"]] == ["n1", "m1", "m0"]            # newest first
+    assert d["items"][0]["outcome"] == "unconfirmed"                      # memory's row wins
+    assert d["story"] == [{**MORNING, "live": False, "carried": True}, new_line]
+    # the ticker's chip reads the same story
+    assert s.snapshot()["tickers"]["NVDA"]["story"] == d["story"]
+    # a panel that is polled does not read the database on every look …
+    calls = len(store.item_calls)
+    await s.ticker_detail("NVDA")
+    await s.ticker_detail("NVDA")
+    assert len(store.item_calls) == calls and st.loads >= 1
+    # … but nothing it shows is older than a minute: a row stored since is picked up
+    store.item_rows = store.item_rows + [{"id": "n2", "ticker": "NVDA",
+                                          "heard_at": "2026-12-22T14:59:30+00:00"}]
+    clock.t = svc_mod.STORED_ITEMS_HOLD_S + 1
+    assert [r["id"] for r in (await s.ticker_detail("NVDA"))["items"]] == ["n2", "n1", "m1", "m0"]
+    assert len(store.item_calls) == calls + 1
+    # a line this process tracks itself is its own: never marked carried
+    snap["story"] = [{**MORNING, "live": True, "gist": "price target raised (ours)"}, new_line]
+    assert [(x["item_id"], x.get("carried"), x["live"]) for x in (await s.ticker_detail("NVDA"))["story"]] == [
+        ("m1", None, True), ("n1", None, True)]
+
+
+async def test_stored_rows_that_cannot_be_read_are_tried_again_and_nothing_is_lost():
+    store = FakeStore()
+    store.item_rows = None                                               # the read failed
+    st = SavedState({"NVDA": [MORNING]}, fail=True)
+    s, _, _ = make(store=store, state=st)
+    await s.step()
+    snap = {"day": "2026-12-22", "story": [], "items": [{"id": "n1", "heard_at": "2026-12-22T14:58:00+00:00"}]}
+    s._analyst_snapshot = lambda t: dict(snap) if t == "NVDA" else None
+    d = await s.ticker_detail("NVDA")
+    assert [r["id"] for r in d["items"]] == ["n1"] and d["story"] == []
+    store.item_rows = [{"id": "m1", "heard_at": "2026-12-22T14:33:00+00:00"}]
+    st.fail = False
+    d = await s.ticker_detail("NVDA")
+    assert [r["id"] for r in d["items"]] == ["n1", "m1"]
+    assert d["story"] == [{**MORNING, "live": False, "carried": True}]
+    # yesterday's analyst day is not mixed with today's saved lines
+    snap["day"] = "2026-12-21"
+    snap["story"] = [{"item_id": "y", "gist": "yesterday"}]
+    assert (await s.ticker_detail("NVDA"))["story"] == [{"item_id": "y", "gist": "yesterday"}]
+
+
+async def test_a_pane_opened_in_the_morning_still_shows_the_whole_day_after_the_close():
+    """Review 2026-12-30: the stored rows were read once a day and kept. The evening's
+    reset empties every analyst — a pane first opened at 09:00 then showed only what
+    was stored by 09:00, and a row the closeout closed kept its old "pending"."""
+    store = FakeStore()
+    store.item_rows = [{"id": "a", "heard_at": "2026-12-22T13:00:00+00:00", "outcome": "pending"}]
+    st = SavedState({"NVDA": [MORNING]})
+    s, clock, _ = make(store=store, state=st)
+    await s.step()
+    snap = {"day": "2026-12-22", "story": [dict(MORNING)],
+            "items": [{"id": "a", "heard_at": "2026-12-22T13:00:00+00:00", "outcome": "pending"}]}
+    s._analyst_snapshot = lambda t: dict(snap) if t == "NVDA" else None
+    assert [r["id"] for r in (await s.ticker_detail("NVDA"))["items"]] == ["a"]
+    # the day goes on: b and c are stored, the closeout closes a, the evening empties memory
+    store.item_rows = [{"id": "c", "heard_at": "2026-12-22T19:00:00+00:00", "outcome": "unconfirmed"},
+                       {"id": "b", "heard_at": "2026-12-22T16:00:00+00:00", "outcome": "unconfirmed"},
+                       {"id": "a", "heard_at": "2026-12-22T13:00:00+00:00", "outcome": "unconfirmed"}]
+    s._reset_day(drop_on_demand=True)
+    snap["items"], snap["story"] = [], []
+    d = await s.ticker_detail("NVDA")                                     # no time has passed
+    assert [(r["id"], r["outcome"]) for r in d["items"]] == [
+        ("c", "unconfirmed"), ("b", "unconfirmed"), ("a", "unconfirmed")]
+    # the day's line is still listed — as "from earlier today", nothing was restarted
+    assert d["story"] == [{**MORNING, "live": False, "carried": True}]
+    # with nothing in memory every look reads the store: nothing can go stale
+    calls = len(store.item_calls)
+    await s.ticker_detail("NVDA")
+    assert len(store.item_calls) == calls + 1
+
+
+async def test_a_ticker_taken_off_the_list_and_put_back_shows_its_whole_day():
+    store = FakeStore()
+    store.item_rows = [{"id": "a", "heard_at": "2026-12-22T13:00:00+00:00"}]
+    s, state, analysts = make(store=store, state=SavedState())
+    await s.step()
+    snap = {"day": "2026-12-22", "story": [], "items": [{"id": "a", "heard_at": "2026-12-22T13:00:00+00:00"}]}
+    s._analyst_snapshot = lambda t: dict(snap) if t == "NVDA" else None
+    assert [r["id"] for r in (await s.ticker_detail("NVDA"))["items"]] == ["a"]
+    assert "NVDA" in s._stored_items
+    # taken off the watch list: its analyst is dropped, and with it the rows held for it
+    state.watch = [{"symbol": "TSLA", "active": True}]
+    s.request_refresh()
+    await s.step()
+    assert "NVDA" not in s.analysts and "NVDA" not in s._stored_items
+    # put back: b and c were stored meanwhile; the new analyst holds only d
+    state.watch = WATCH
+    s.request_refresh()
+    await s.step()
+    store.item_rows = [{"id": "d", "heard_at": "2026-12-22T14:50:00+00:00"},
+                       {"id": "c", "heard_at": "2026-12-22T14:20:00+00:00"},
+                       {"id": "b", "heard_at": "2026-12-22T14:10:00+00:00"},
+                       {"id": "a", "heard_at": "2026-12-22T13:00:00+00:00"}]
+    snap["items"] = [{"id": "d", "heard_at": "2026-12-22T14:50:00+00:00"}]
+    assert [r["id"] for r in (await s.ticker_detail("NVDA"))["items"]] == ["d", "c", "b", "a"]

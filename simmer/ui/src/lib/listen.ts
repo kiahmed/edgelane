@@ -81,7 +81,13 @@ export interface StoryLine {
 	direction?: 'up' | 'down' | 'none';
 	materiality?: number;
 	live?: boolean;
+	/** heard earlier today and no longer tracked (a restart, the evening's reset): its reaction is not measured */
+	carried?: boolean;
 }
+
+/** What follows a story line's source: whether its reaction is still measured. */
+export const storyNote = (l: Pick<StoryLine, 'live' | 'carried'>): string =>
+	l.carried ? ', from earlier today' : l.live === false ? ', reaction faded' : '';
 
 export interface FlowStep {
 	name: string;
@@ -1062,6 +1068,83 @@ export function outcomeKey(item: Pick<FlowItem, 'steps' | 'outcome'>): string {
  * is shown faded. It is about the reaction, never about money (owner, 2026-12-30: "all
  * spent" read as a budget). null = no story today.
  */
+/** A reason the engine found behind a volume move that did NOT count as news. */
+export interface MoveReason {
+	key: string;
+	/** when the reason was published (else when the move was heard) */
+	at: string;
+	/** when the first move it was found behind was heard */
+	moveAt: string;
+	gist: string;
+	direction: 'up' | 'down' | 'none';
+	source: string;
+	url: string | null;
+	why: string;
+	/** how many moves today it was found behind */
+	moves: number;
+	/** a test trade was booked on one of them */
+	booked: boolean;
+	note: string;
+}
+
+const REASON_FAIL: Record<string, string> = {
+	weak: 'too minor to count as news',
+	direction: 'points the other way',
+	no_direction: 'points neither way'
+};
+
+/**
+ * Today's reasons found behind a move that were not counted (owner, 2026-12-30: a
+ * decision and a trial alert rested on a finding that "Today's story" did not show).
+ * A reason that counted is a story line already; these are the rest — rated too minor,
+ * or pointing against the move. One line per reason, however many moves it sat behind.
+ */
+export function moveReasons(items: Pick<FlowItem, 'heard_at' | 'steps'>[] | null | undefined): MoveReason[] {
+	const by = new Map<string, MoveReason>();
+	const rows = [...(items ?? [])].sort((a, b) => String(a.heard_at).localeCompare(String(b.heard_at)));
+	for (const it of rows) {
+		const st = (it.steps ?? []).find((s) => s.name === 'verdict');
+		const d = (st?.data ?? {}) as Record<string, unknown>;
+		const fail = typeof d.fail === 'string' ? d.fail : '';
+		const gist = typeof d.gist === 'string' ? d.gist.trim() : '';
+		if (!st || d.why !== true || !gist || !(fail in REASON_FAIL)) continue;
+		const src = (Array.isArray(d.sources) ? d.sources[0] : null) as Record<string, unknown> | null;
+		const publisher = typeof src?.publisher === 'string' ? src.publisher : '';
+		const published = typeof src?.published_at === 'string' ? src.published_at : '';
+		const key = publisher && published ? `${publisher}|${published}` : gist.toLowerCase();
+		const trial = (it.steps ?? []).find((s) => s.name === 'trial');
+		const booked = typeof trial?.data?.booked === 'number' && trial.data.booked > 0;
+		const had = by.get(key);
+		if (had) {
+			had.moves += 1;
+			had.booked = had.booked || booked;
+			continue;
+		}
+		const rating = (d.rating ?? {}) as Record<string, unknown>;
+		const sent = typeof rating.sentiment === 'number' ? rating.sentiment : 0;
+		const detail = fail === 'weak' ? (/too weak \(([^)]+)\)/.exec(st.reason ?? '')?.[1] ?? '') : '';
+		by.set(key, {
+			key,
+			at: published || it.heard_at,
+			moveAt: it.heard_at,
+			gist,
+			direction: sent > 0 ? 'up' : sent < 0 ? 'down' : 'none',
+			source: publisher,
+			url: typeof src?.url === 'string' && /^https?:\/\//i.test(src.url) ? src.url : null,
+			why: REASON_FAIL[fail] + (detail ? ` (${detail})` : ''),
+			moves: 1,
+			booked,
+			note: ''
+		});
+	}
+	const out = [...by.values()];
+	for (const r of out) {
+		const behind = r.moves > 1 ? `found behind ${r.moves} moves` : 'found behind a move';
+		r.note = [r.source, behind, r.why, r.booked ? 'test trade taken' : ''].filter(Boolean).join(' · ');
+	}
+	return out.sort((a, b) => a.at.localeCompare(b.at));
+}
+
 export function storyMark(
 	story: StoryLine[] | null | undefined
 ): { glyph: string; direction: 'up' | 'down' | 'none'; lines: number; spent: boolean; help: string } | null {
@@ -1081,7 +1164,7 @@ export function storyMark(
 		direction,
 		lines: lines.length,
 		spent,
-		help: `${glyph} story today: ${n}, latest ${way}${live.length ? '' : ' — reaction faded'}`
+		help: `${glyph} story today: ${n}, latest ${way}${live.length ? '' : lines.every((l) => l.carried) ? ' — from earlier today, no longer measured' : ' — reaction faded'}`
 	};
 }
 

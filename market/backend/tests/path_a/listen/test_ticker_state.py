@@ -389,3 +389,26 @@ def test_migration_0063_is_additive_locked_down_and_never_rolled_off():
             assert "pa_ticker_state" not in f.read_text().lower(), f.name
     import app.path_a.listen.minute_archive as MA
     assert MA.TABLE != TABLE
+
+
+def test_a_line_saved_before_a_restart_is_carried_and_never_shown_as_still_going():
+    from app.path_a.listen.ticker_state import day_story
+    mine = [{"at": "2026-12-22T15:30:00+00:00", "item_id": "a3", "gist": "analyst cut", "live": True}]
+    got = day_story([{**x, "live": True} for x in LINES], mine)
+    assert [(x["item_id"], x.get("carried"), x["live"]) for x in got] == [
+        ("a1", True, False), ("a2", True, False), ("a3", None, True)]
+    # a line this process tracks is its own, whatever the saved copy says
+    assert day_story([{**LINES[0], "live": False}], [{**LINES[0], "live": True}]) == [{**LINES[0], "live": True}]
+    assert day_story(None, mine) == mine and day_story("junk", []) == []
+
+
+async def test_the_saved_story_is_unknown_until_read_and_read_once():
+    st, tape, opts, db, mono = make(rows=[SAVED])
+    assert st.saved_story("TSLA", DAY) is None                           # not read: not "none"
+    assert await st.load_saved(DAY) is True
+    assert st.saved_story("TSLA", DAY) == LINES and st.saved_story("NONE", DAY) == []
+    reads = db.reads
+    assert await st.load_saved(DAY) is True and db.reads == reads
+    db.fail_read = True
+    other = DAY + timedelta(days=1)
+    assert await st.load_saved(other) is False and st.saved_story("TSLA", other) is None

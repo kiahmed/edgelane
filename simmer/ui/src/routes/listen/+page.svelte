@@ -46,6 +46,8 @@
 		outcomeKey,
 		tickerChipHelp,
 		storyMark,
+		storyNote,
+		moveReasons,
 		TIER_HELP,
 		sourceHelp,
 		addedMessage,
@@ -526,6 +528,7 @@
 
 		{#if selected}
 			{@const d = detail}
+			{@const reasons = moveReasons(d?.items)}
 			{#if detailError}
 				<p class="text-sm text-amber-300">
 					! {selected} could not be read ({detailError}) — trying again every few seconds.
@@ -589,16 +592,24 @@
 						{/if}
 						{#if noteMsg}<p class="text-xs text-slate-300">{noteMsg}</p>{/if}
 					{/if}
-					<h4 class="text-xs tracking-wide text-slate-400 uppercase" title="today's news lines for this ticker; it starts fresh every morning. 'reaction faded' = trading volume went back to normal after that line">Today's story</h4>
+					<h4 class="text-xs tracking-wide text-slate-400 uppercase" title="today's news lines for this ticker; it starts fresh every morning. 'reaction faded' = trading volume went back to normal after that line. 'from earlier today' = heard earlier today and no longer tracked (after an engine restart or the evening's reset); its reaction is no longer measured. Below them: reasons found behind a volume move that did not count as news — what a 'no signal' or a test trade on that move was based on.">Today's story</h4>
 					{#each d?.story ?? [] as line, i (i)}
 						<div class="text-xs">
 							<span class="text-slate-400">{time(line.at)}</span>
 							<span class:text-emerald-300={line.direction === 'up'} class:text-rose-300={line.direction === 'down'}>{arrow(line.direction)}</span>
 							<span class="text-slate-200">{line.gist}</span>
-							<span class="text-slate-400">({line.platform}{line.live === false ? ', reaction faded' : ''})</span>
+							<span class="text-slate-400">({line.platform}{storyNote(line)})</span>
 						</div>
 					{:else}
-						<p class="text-xs text-slate-400">{d ? 'Nothing new today.' : detailError ? 'Not loaded.' : 'Loading…'}</p>
+						{#if !reasons.length}<p class="text-xs text-slate-400">{d ? 'Nothing new today.' : detailError ? 'Not loaded.' : 'Loading…'}</p>{/if}
+					{/each}
+					{#each reasons as r (r.key)}
+						<div class="text-xs" title="A reason the engine found when it looked for why the stock moved at {time(r.moveAt)}. It did not count as news ({r.why}), so there was no signal on it. Not part of the news lines above.">
+							<span class="text-slate-400">{time(r.at)}</span>
+							<span class:text-emerald-300={r.direction === 'up'} class:text-rose-300={r.direction === 'down'}>{arrow(r.direction)}</span>
+							{#if r.url}<a class="text-slate-200 underline decoration-slate-500" href={r.url} target="_blank" rel="noopener noreferrer">{r.gist}</a>{:else}<span class="text-slate-200">{r.gist}</span>{/if}
+							<span class="text-slate-400">({r.note})</span>
+						</div>
 					{/each}
 				</section>
 

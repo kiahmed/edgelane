@@ -90,6 +90,7 @@ TEST_STATS_EVERY_S = 300.0          # the test ledger's totals are re-read this 
 REPOS_KEY = "repos"                 # the repo watch: round the clock while the lease is held
 EXITS_KEY = "exits:paper"           # the news paper trades' exits loop (runs while the lease is held)
 CLOSEOUT_RETRY_S = 60.0
+STORED_ITEMS_HOLD_S = 60.0          # a ticker panel's stored rows are re-read after this
 NUDGE_MIN_GAP_S = 3.0             # watchlist-changed refreshes started right away, at most
 HOURS_PREFETCH_MAX_S = 10.0       # the calendar read inside a supervisor step
 ROLL_OFF_MAX_S = 60.0             # the 90-day clean-up call
@@ -377,6 +378,11 @@ class ListenService:
         self._source_map_at: Optional[float] = None
         self._lock = asyncio.Lock()
         self.on_demand: dict[str, date] = {}   # desk-started ticker → its ET day
+        # ticker → (day, today's stored rows, read at): what the panel adds to memory's
+        # rows, so a restart does not empty a ticker's day. Held for STORED_ITEMS_HOLD_S
+        # only — a panel that is polled does not read the database on every look, and
+        # nothing shown is older than that.
+        self._stored_items: dict[str, tuple[date, list[dict], float]] = {}
         self.dropped_tickers: list[str] = []   # watchlist symbols over MAX_TICKERS
         self.dropped_handles: list[str] = []   # X rows over x_max_handles
         self.pending_x: list[SourceRow] = []   # auto X rows waiting for their check
@@ -1097,6 +1103,7 @@ class ListenService:
         want = set(self.tickers) | set(self.on_demand)
         for t in sorted(set(self.analysts) - want):
             a = self.analysts.pop(t)
+            self._stored_items.pop(t, None)
             await self._stop_analyst(t, a)
         # An analyst is made once and lives for days; its company name is read later
         # (inside the window) or again each day, so keep it in line with the names.
@@ -1529,6 +1536,7 @@ class ListenService:
     def _reset_day(self, *, drop_on_demand: bool) -> None:
         """Forget the day in memory: every analyst's story / items / queue, the desk,
         the service's counters and (``drop_on_demand``) the desk's on-demand tickers."""
+        self._stored_items.clear()             # the panel reads the stored rows afresh
         if drop_on_demand:
             for t in self.on_demand:
                 if t not in self.tickers:
@@ -1648,6 +1656,7 @@ class ListenService:
     async def _end_day_memory(self) -> None:
         for t in list(self.on_demand):
             a = self.analysts.pop(t, None)
+            self._stored_items.pop(t, None)
             if a is not None:
                 await self._stop_analyst(t, a)
         self._reset_day(drop_on_demand=True)
@@ -2073,6 +2082,65 @@ class ListenService:
         except Exception:                                         # noqa: BLE001
             return {"state": "unknown", "detail": "health unavailable"}
 
+    def day_story(self, t: str, snap: Optional[Mapping] = None) -> list[dict]:
+        """A ticker's story of the day as a page shows it: its analyst's own lines, and
+        before them the lines saved earlier today that it no longer tracks — after a
+        restart, the evening's reset, or a ticker taken off the list and put back (marked
+        ``carried``, never ``live``). Until the day's saved rows have
+        been read (``load_saved_story``) these are the analyst's lines alone."""
+        snap = snap if snap is not None else (self._analyst_snapshot(t) or {})
+        mine = [x for x in (snap.get("story") or []) if isinstance(x, dict)]
+        today = self._today_et()
+        st = self.parts.state
+        if st is None or str(snap.get("day") or today.isoformat()) != today.isoformat():
+            return mine
+        try:
+            from app.path_a.listen.ticker_state import day_story
+            return day_story(st.saved_story(t, today), mine)
+        except Exception as e:                                    # noqa: BLE001
+            self._err("ticker_state", e)
+            return mine
+
+    async def load_saved_story(self) -> None:
+        """Read the day's saved story lines once (a database read, no market data).
+        Never raises: a failed read is the state keeper's own fault count."""
+        st = self.parts.state
+        if st is None:
+            return
+        try:
+            await st.load_saved(self._today_et())
+        except Exception as e:                                    # noqa: BLE001
+            self._err("ticker_state", e)
+
+    async def day_items(self, t: str, snap: Optional[Mapping] = None) -> list[dict]:
+        """A ticker's rows of today, newest first: the analyst's own (they win), and the
+        rows stored today that it does not hold — after a restart the analyst starts
+        empty, and its first new item must not hide the morning's; after the evening's
+        reset it holds nothing, and the store is the day."""
+        snap = snap if snap is not None else (self._analyst_snapshot(t) or {})
+        today = self._today_et()
+        memory = [r for r in (snap.get("items") or []) if isinstance(r, dict)]
+        held = self._stored_items.get(t)
+        # With nothing in memory (after the evening's reset, a ticker with no analyst,
+        # right after a restart) the store is the whole answer: always read it. Else the
+        # last read serves for a short while.
+        if (not memory or held is None or held[0] != today
+                or self._mono() - held[2] >= STORED_ITEMS_HOLD_S):
+            try:
+                rows = await self.store.items(ticker=t, day=today)
+            except Exception as e:                                # noqa: BLE001
+                self._err("items", e)
+                rows = None
+            if rows is None:                         # unread: not "none" — try again next time
+                self._stored_items.pop(t, None)
+                return memory
+            held = (today, [r for r in rows if isinstance(r, dict)], self._mono())
+            self._stored_items = {k: v for k, v in self._stored_items.items() if v[0] == today}
+            self._stored_items[t] = held
+        mine = {str(r.get("id")) for r in memory}
+        out = memory + [r for r in held[1] if str(r.get("id")) not in mine]
+        return sorted(out, key=lambda r: str(r.get("heard_at") or ""), reverse=True)
+
     def _analyst_snapshot(self, t: str) -> Optional[dict]:
         a = self.analysts.get(t)
         if a is None:
@@ -2123,7 +2191,7 @@ class ListenService:
                           "rq": t in self.rq_tickers,
                           "not_read": len(coverage_mod.settled_faults(faults.get(t, ()))),
                           "sources": [source_dict(s) for s in self.sources if s.ticker == t],
-                          "story": snap.get("story") or [],
+                          "story": self.day_story(t, snap),
                           "counts": snap.get("counts") or snap.get("counters") or {}}
         tradier = self._budget_health()
         warnings = list(self.warnings)
@@ -2334,13 +2402,10 @@ class ListenService:
         sources = [source_dict(s) for s in self._rows_of(t)]
         if snap is None and t not in self.tickers and not sources:
             return None
-        items = (snap or {}).get("items")
-        if not items:
-            try:
-                items = await self.store.items(ticker=t, day=self._today_et()) or []
-            except Exception as e:                                # noqa: BLE001
-                self._err("items", e)
-                items = []
+        # memory's rows and story, plus what was stored earlier today: a restart
+        # must not empty a ticker's day (2026-12-30: ANT lost its morning)
+        items = await self.day_items(t, snap or {})
+        await self.load_saved_story()
         coverage = await self._coverage(t, sources)
         notes: list = []
         if self.parts.repos is not None:
@@ -2361,7 +2426,7 @@ class ListenService:
                 "pending": pending,
                 # what the repo watch recorded that names this ticker (record only)
                 "repo_notes": notes,
-                "story": (snap or {}).get("story") or [],
+                "story": self.day_story(t, snap or {}),
                 "counts": (snap or {}).get("counts") or (snap or {}).get("counters") or {},
                 "items": items}
 
