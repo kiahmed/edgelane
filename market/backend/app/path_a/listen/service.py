@@ -1287,6 +1287,20 @@ class ListenService:
                     "missing from the count")
         return None
 
+    def _bar_unsaved(self) -> int:
+        """Trades the two ledgers of the bar hold in memory and could not save. While
+        there is one, no verdict is recorded (it would be judged without that move).
+        A ledger whose state cannot be read counts as one: not known is not zero."""
+        n = 0
+        for tr in (self.parts.test_trader, (self.parts.trial_traders or {}).get("weak_reason")):
+            if tr is None:
+                continue
+            try:
+                n += max(0, int(tr.health().get("unsaved") or 0))
+            except Exception:                                     # noqa: BLE001
+                n += 1
+        return n
+
     def _bar_settings_state(self) -> str:
         """For the bar's count: "error" when the listeners' settings were not read at
         all (nothing is judged), "promotion" when that section could not be read (no
@@ -2904,7 +2918,8 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
         client=supabase, settings=get_settings, notify=_admin_notice(app_settings),
         hours=hours,
         settings_state=lambda: (holder["svc"]._bar_settings_state()
-                                if holder.get("svc") else "error")))
+                                if holder.get("svc") else "error"),
+        unsaved_trades=lambda: holder["svc"]._bar_unsaved() if holder.get("svc") else 0))
     parts = Parts(router=router, listeners=listeners, make_analyst=make_analyst, llm=llm,
                   background=background, repos=repos, pending=pending, promotion=promotion,
                   target_sinks=[p for p in (options,) if p is not None],

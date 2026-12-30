@@ -505,7 +505,7 @@
     completes it, records the verdict (table <code>pa_promotions</code>, kept for good) and emails the admin once.
     The Listeners page shows one line for it under the test-trade totals — "Test rule's bar: block 1: 5 of 30
     moves, 2 of 10 trading days, 4 of 8 tickers; 0 of 2 passing blocks in a row" — and, in red, any reason the rule could not be judged (the test
-    ledger or the weak-reason trial switched off or unreadable, a trade it could not save, a test trade still
+    ledger or the weak-reason trial switched off or unreadable, a trade it could not save (nothing is judged until it is saved), a test trade still
     open after the close, the record unreadable, a bad <code>promotion</code> setting, a verdict email that
     could not be sent). A rule that passes its bar is only <em>recorded</em> as
     passed: sending paper signals for it is designed (spec §18.35) and not built, so nothing is booked or

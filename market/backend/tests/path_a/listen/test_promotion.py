@@ -326,7 +326,7 @@ async def test_a_day_with_a_test_trade_still_open_is_not_judged_yet():
     e = Env(TWO + [trade(900, late, 0.0, ticker="ZZZ", status="open")])
     assert await e.w.run() == 1                                           # block 1 only: closed days before
     assert [r["event"] for r in e.db.rows] == ["passed"]
-    assert e.w.status()["faults"] == [f"a test trade of {late.isoformat()} is still open: that day is not judged yet"]
+    assert e.w.status()["faults"] == [f"a test trade of {late.isoformat()} is still open: that day is not judged yet"]   # noqa: E501
     e.db.trades[-1].update(status="closed", closed_at="2027-01-23T20:56:00+00:00", detail={"direction": "up", "net_usd": 5.0})
     assert await e.w.run() == 1 and e.db.rows[-1]["event"] == "promoted" and e.w.status()["faults"] == []
 
@@ -452,3 +452,23 @@ async def test_a_closed_trade_with_no_saved_result_is_counted_on_the_page():
     e = Env(TWO + [trade(900, D0, 0.0, ticker="ZZZ", net=False)])
     await e.w.run()
     assert e.w.status()["unsaved"] == 1
+
+
+async def test_nothing_is_judged_while_a_test_trade_could_not_be_saved():
+    """Review (LOW): the block was recorded without that move, and the trade — saved
+    later with its real, earlier closing time — was behind the last consumed move and
+    never counted."""
+    n = {"v": 1}
+    e = Env(TWO)
+    e.w._unsaved_trades = lambda: n["v"]
+    assert await e.w.run() == 0 and e.db.rows == [] and e.sent == []
+    st = e.w.status()
+    assert st["faults"] == ["1 test trade could not be saved yet: nothing is judged until then"]
+    assert st["effective"] == "test" and st["block_fill"] == 60
+    # saved (it closed in the middle of block 1): it is in the count, and the verdicts come late
+    n["v"] = 0
+    e.db.trades.append(trade(900, D0 + timedelta(days=4), -30.0, ticker="ZZZ"))
+    assert await e.w.run() == 2 and e.w.status()["faults"] == []
+    assert [(r["event"], r["n"]) for r in e.db.rows] == [("passed", 30), ("promoted", 30)]
+    used = [m for m in counted(e.db.trades) if m.key <= e.db.rows[0]["last_key"]]
+    assert "ZZZ" in {m.ticker for m in used}

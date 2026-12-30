@@ -414,6 +414,7 @@ class PromotionWatch:
     def __init__(self, *, client: Any, settings: Callable[[], Any],
                  notify: Optional[Callable[[str, str], Awaitable[bool]]] = None,
                  hours: Any = None, settings_state: Optional[Callable[[], str]] = None,
+                 unsaved_trades: Optional[Callable[[], int]] = None,
                  clock: Callable[[], datetime] = _utcnow,
                  monotonic: Callable[[], float] = _time.monotonic):
         self._c, self._s, self._notify, self._hours = client, settings, notify, hours
@@ -421,6 +422,10 @@ class PromotionWatch:
         # | "error" (the settings could not be read at all: nothing is judged — the
         # window that makes a move comes from them)
         self._settings_state = settings_state or (lambda: "ok")
+        # test trades the ledgers hold in memory and could not save (review, LOW):
+        # such a trade is saved later with its real closing time — behind the last
+        # move a block consumed, it would never count. Nothing is judged meanwhile.
+        self._unsaved_trades = unsaved_trades or (lambda: 0)
         self.settings_fault: Optional[str] = None
         self.mail_fault: Optional[str] = None
         self.unsaved = 0                         # moves closed with no saved result
@@ -530,18 +535,27 @@ class PromotionWatch:
         # a day with a test trade still open is not settled: judge only up to the day before
         open_days = sorted(d for t in trades if not is_closed(t) and (d := trade_day(t)) and d <= day)
         self.waiting = None
+        held = int(self._unsaved_trades() or 0)
         if open_days:
-            self.waiting = f"a test trade of {open_days[0].isoformat()} is still open"
+            self.waiting = (f"a test trade of {open_days[0].isoformat()} is still open: "
+                            "that day is not judged yet")
             day = open_days[0] - timedelta(days=1)
         moves = moves_of(trades, float(getattr(s, "same_move_min", 25.0)))
         counted = counted_moves(moves)
         st = state_of(rows)
         p = getattr(s, "promotion", None)
         stop = how == "ok"                       # never an early stop on a default level
-        new_st, new_rows = replay(
-            counted, day, st, at=self._clock(),
-            stop_min_moves=int(getattr(p, "stop_min_moves", 10)) if stop else None,
-            stop_avg_pct=float(getattr(p, "stop_avg_pct", -10.0)) if stop else None)
+        if held > 0:
+            # which day the unsaved trade belongs to is not in the database: no day at
+            # all is judged until it is saved — a late verdict, not a different one
+            self.waiting = (f"{held} test trade{'' if held == 1 else 's'} could not be saved "
+                            "yet: nothing is judged until then")
+            new_rows: list[dict] = []
+        else:
+            _, new_rows = replay(
+                counted, day, st, at=self._clock(),
+                stop_min_moves=int(getattr(p, "stop_min_moves", 10)) if stop else None,
+                stop_avg_pct=float(getattr(p, "stop_avg_pct", -10.0)) if stop else None)
         done = 0
         for r in new_rows:
             if not await self._c.insert_row(TABLE, r):
@@ -614,7 +628,7 @@ class PromotionWatch:
         if late > 2 * RUN_EVERY_S:
             out.append(f"the count has not run for {int(late // 60)} minutes")
         if self.waiting:
-            out.append(self.waiting + ": that day is not judged yet")
+            out.append(self.waiting)
         elif not self.settings_fault and self.read_ok and self._target is not None and \
                 (self.counted_through is None or self.counted_through < self._target):
             # the last run read everything and still did not finish its day (a verdict

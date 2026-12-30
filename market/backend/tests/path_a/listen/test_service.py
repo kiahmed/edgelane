@@ -716,6 +716,15 @@ async def test_the_promotion_count_is_ticked_while_held_and_told_which_series_ar
     one = SimpleNamespace(health=lambda: {"open": 0, "ledger": "ok", "unsaved": 1})
     assert s._bar_series("test ledger", one, True) == \
         "the test ledger has 1 trade it could not save: missing from the count"
+    # trades a ledger of the bar could not save: counted, and "not known" is not zero
+    assert s._bar_unsaved() == 0                          # neither ledger is built here
+    s.parts.test_trader = one
+    s.parts.trial_traders = {"weak_reason": SimpleNamespace(health=lambda: {"unsaved": 2}),
+                             "window": SimpleNamespace(health=lambda: {"unsaved": 9})}
+    assert s._bar_unsaved() == 3                          # the other trial labels are not the bar's
+    s.parts.test_trader = SimpleNamespace(health=lambda: 1 / 0)
+    assert s._bar_unsaved() == 3
+    s.parts.test_trader, s.parts.trial_traders = None, {}
     # which settings the count may trust
     s.settings_source, s.warnings = "db", []
     assert s._bar_settings_state() == "ok"

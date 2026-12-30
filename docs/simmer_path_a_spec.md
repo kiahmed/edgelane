@@ -6852,8 +6852,9 @@ old `before-*` tags are removed at that point.
   5 — and each such "failure" raised the required number for good. Too concentrated
   now means "not complete yet", never "failed". So a block may hold more than 30
   moves when they come fast; **to be told to the owner**, who said "two blocks of
-  30". The simulated figures below were run with blocks of exactly 30; a longer block
-  is judged on more moves, which makes luck count for less, not more. Measured on the
+  30". The simulated figures below were run with blocks of exactly 30. A longer block
+  is judged on more moves, which helps tell a losing rule from a good one — but not a
+  rule with **no edge**: its block stays near a coin flip at any length (review). Measured on the
   built rule (2026-12-29; trades of +30 % / −30 %, 12 tickers, 130 trading days, 100
   to 300 runs a cell): a rule that wins 80 % of the time is promoted in 100 % of runs
   at 2.5, 3.5, 5 and 8 moves a day, with no failed block. A rule with **no edge** is
@@ -7065,7 +7066,11 @@ beyond one contract; whether the other three labels get bars of their own.
   `ledger` ("ok", "unread" — not tried yet —, "failed") and `unsaved` (trades whose
   ledger save keeps failing). A failed read, or an unsaved trade, of the test ledger
   or the weak-reason trial shows on the bar's line as a fault: that move is missing
-  from the count.
+  from the count. **While either ledger has an unsaved trade, no verdict is recorded
+  at all** (review, LOW): such a trade is saved later with its real closing time, and
+  behind the last move a block consumed it would never count. Which day it belongs
+  to is not in the database, so every day waits — a late verdict, not a different
+  one.
 - *Also shown:* a verdict email that could not be sent (it is tried again at each
   run); the number of moves closed with no saved result (in no count). More than
   20,000 stored rows is a fault, never a count of the oldest rows only.
