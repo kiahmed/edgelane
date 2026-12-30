@@ -23,7 +23,7 @@ def page(html=PAGE, ctype="text/html; charset=utf-8", status=200):
 
 
 def test_html_to_text_drops_scripts_styles_tags_and_cuts():
-    assert html_to_text(PAGE) == "FDA sets Dec 30 action date The agency & the company said so."
+    assert html_to_text(PAGE) == "T FDA sets Dec 30 action date The agency & the company said so."
     assert html_to_text("<p>" + "word " * 5000 + "</p>") == ("word " * 5000).strip()[:NOTE_TEXT_CHARS]
     assert html_to_text("") == "" and html_to_text("<script>x</script>") == ""
     assert html_to_text("a<!-- <p>hidden</p> -->b<br/>c &lt;d&gt;") == "a b c <d>"
@@ -32,11 +32,15 @@ def test_html_to_text_drops_scripts_styles_tags_and_cuts():
     # never closed: nothing after it is shown text
     assert html_to_text("before<script>steal()") == "before"
     assert html_to_text("before<!-- open") == "before" and html_to_text("before<p open") == "before"
-    # a page may leave </head> out: the body still reads; </header> is not </head>
-    assert html_to_text("<html><head><title>T</title><body><p>Decision on Dec 30</p>") == "Decision on Dec 30"
-    assert html_to_text("<head><title>T</title></head><header>Top</header><p>x</p>") == "Top x"
-    assert html_to_text("<head><title>T</title><BODY class=a><header>Top</header>x") == "Top x"
-    assert html_to_text("<head><title>T</title>") == ""
+    # the head is not dropped as a block (its title is kept, its scripts and styles are
+    # dropped like any other): a page may leave </head> out, and </header> is not </head>
+    assert html_to_text("<html><head><title>T</title><body><p>Decision on Dec 30</p>") == "T Decision on Dec 30"
+    assert html_to_text("<head><title>T</title></head><header>Top</header><p>x</p>") == "T Top x"
+    assert html_to_text("<head><title>T</title><BODY class=a><header>Top</header>x") == "T Top x"
+    # a script in the head holding the text "<body" does not leak its code
+    assert html_to_text('<head><script>var t="<body>"; junk(1);</script><title>T</title></head>'
+                        "<body><p>Decision</p>") == "T Decision"
+    assert html_to_text("<script>a</scripts>b</script >c") == "c"        # the end tag is a whole name
     # a character whose lower case is longer must not shift the scan (the script stays out)
     assert html_to_text("İ" * 10 + "<SCRIPT>steal()</SCRIPT>after") == "İ" * 10 + " after"
 
@@ -62,7 +66,7 @@ async def test_reads_the_text_through_the_pinned_address_with_its_own_user_agent
     seen: list = []
     got = await fetch_text("https://news.example.com/a", transport=_transport(seen, page()),
                            resolver=_resolver({"news.example.com": [PUBLIC_IP]}))
-    assert got.error is None and got.text.startswith("FDA sets Dec 30 action date")
+    assert got.error is None and got.text.startswith("T FDA sets Dec 30 action date")
     assert "steal" not in got.text and got.final_url == "https://news.example.com/a"
     req = seen[0]
     assert req.url.host == PUBLIC_IP and req.headers["host"] == "news.example.com"

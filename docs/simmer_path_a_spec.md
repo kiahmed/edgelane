@@ -6393,9 +6393,11 @@ ticker panel. Points where the build is more exact than the text below:
   made the ticker "never looked up", one paid search per removal — and a later lookup
   that finds the same event (same kind and date; undated: same kind and words) writes
   it as `dismissed` again. One removed row hides AT MOST ONE found event: of those
-  with its kind and date, the one whose words are most like it, and none when no word
-  is shared — two different events on one date are two stories (review: removing
-  "Merger vote" hid "Share offering closes" as well). A removed story the search does
+  with its kind and date, the one whose telling words are most like it, and none
+  below a likeness of 0.6 (the share of the shorter one's words found in the other).
+  The ticker, the company's own words and common words do not count — two different
+  events on one date are two stories (review: removing "Cogent merger vote" hid
+  "Cogent share offering closes"). A removed story the search does
   not find again keeps its row until it expires, so it is still removed next time.
 - *A table that cannot be read is a fault* (review, MEDIUM): health `down` with the
   reason, the panel says "Not working: …" in red and hides the note box; tried again
@@ -6403,9 +6405,12 @@ ticker panel. Points where the build is more exact than the text below:
 - *The page text is stripped in one linear pass* (review, MEDIUM): the two regexes
   first used took 17–30 s on a 200 KB page of unclosed tags, on the event loop, where
   the 10 s limit cannot stop them. A timed test holds each hostile shape under 1 s.
-  `<head>` also ends at `<body` (a page may leave `</head>` out), an end tag is
-  matched on a whole name (`</header>` is not `</head>`), and letters are lowered
-  A–Z only, so the scan never shifts on a character whose lower case is longer.
+  The head is not dropped as a block: its scripts, styles and templates are dropped
+  like any others and its title is kept — so a page that leaves `</head>` out reads,
+  and a script holding the text "<body" cannot leak its code (the first fix special-
+  cased `<body` and did leak). An end tag is matched on a whole name, and letters
+  are lowered A–Z only, so the scan never shifts on a character whose lower case is
+  longer.
 - *Whose turn*: the due ticker that waited longest (never looked up, then the oldest
   lookup) — by name, late tickers starved once 12 early ones had something near.
 - A note whose check failed still counts as due (the clock mark, and the daily lookup).
@@ -6430,8 +6435,8 @@ ticker panel. Points where the build is more exact than the text below:
 - The costs view totals by provider, not by stage: these searches are inside its
   Gemini figure. The stage `listen_pending` is on each row of `pa_llm_calls`, and the
   overview's `pending` block carries the day's counts and cost.
-- Still open: whether the Gemini key is on Google's paid tier (the page's line says
-  only where the note goes).
+- The Gemini key is on Google's paid tier — confirmed by the owner, 2026-12-29
+  (it cannot be read from the key itself).
 
 **The gap (COGT and MSTR, 2026-12-29).** COGT was added to the watch list because an FDA
 decision was due the next day. Nothing in the system knew that: the source map answers
@@ -6736,13 +6741,16 @@ judge — looked at again once two weeks of bars exist), the overnight engine.
 
 ### 18.35 A test rule that passes its bar becomes a signal by itself (owner, 2026-12-29)
 
-Status: DESIGN — NOT BUILT, and on hold for two owner decisions (review 2026-12-29:
-2 HIGH, 2 MEDIUM on the first draft). Nothing can be promoted before 30 moves exist
-(5 on 2026-12-29), so nothing is lost by waiting for them.
+Status: DESIGN — NOT BUILT. The two owner decisions it was on hold for were made on
+2026-12-29 (evening), both "yes": (1) a promoted signal stays paper-only until real
+money is separately approved; (2) the bar is two separate blocks of 30 moves. This
+text is the design revised for them; it goes to review before anything is built.
+Nothing can be promoted before 60 counted moves exist (5 on 2026-12-29), so there is
+time.
 
-**The decision so far.** Owner: "It has to be automated. Because if we do interactive,
-what's the use of the intelligence?" The judging is to be automatic and the admin is
-told the result — it is not put to the owner as a question each time.
+**The decision.** Owner: "It has to be automated. Because if we do interactive, what's
+the use of the intelligence?" The judging is automatic and the admin is told the result
+— it is not put to the owner as a question each time.
 
 **What is judged.** One rule: *a move the stock and the options both confirmed, with
 no strong news behind it* — the two cases the bar already counts together: no reason
@@ -6750,71 +6758,112 @@ found (ledger `listen_test`) and a reason found but rated too minor
 (`listen_trial_weak_reason`). The other three trial labels are not part of this and
 stay tests.
 
-**Owner decision 1 — real money (review HIGH 1).** The first draft said "no broker
-order is placed by the listeners for any signal". That was wrong. A listener signal
-books ordinary rows in the users' paper accounts, and `simmer_live._copies` copies
-those to the REAL broker for a user whose live account is set up and tested, has "RQ
-tickers only" switched off, while live orders are on (`trader.py` says so itself). The
-owner's "automated" was given while the text said otherwise. So:
+**1. Paper only (owner, 2026-12-29: yes).** A listener signal books ordinary rows in
+the users' paper accounts, and `simmer_live._copies` copies those to the REAL broker
+for a user whose live account is set up and tested, has "RQ tickers only" switched
+off, while live orders are on. (An earlier draft said the listeners place no broker
+order; that was wrong, and the owner was told so.) Therefore:
 
-- the new signal type is NEVER copied to a broker by this change: `_copies` must know
-  the type and refuse it, an unknown type is refused, and a test holds that;
-- whether a *confirmed move* signal may ever place real orders is a separate, explicit
-  owner decision, made on its own numbers after it has run as a paper signal.
+- a promoted signal is booked with an origin of its own, `move` — never `watchlist`;
+- `_copies` is changed from "everything that is not RQ" to a list of what it copies:
+  `rq` (the credit spread, as today) and `watchlist` (as today, unless "RQ tickers
+  only"). Any other origin — `move`, and any origin added later — is NOT copied. A
+  test holds each origin, and an unknown one. This is the one change in
+  `simmer_live.py`; nothing else in it is touched, and what it copies today is
+  unchanged;
+- whether a `move` signal may ever place real orders is a separate, explicit owner
+  decision, made on its own paper numbers. Until then no setting turns it on.
 
-**Owner decision 2 — the bar is easy to pass by luck (review HIGH 2).** Judging only at
-fixed counts (30, 60, 90 … — never "the first day the average is positive") is needed
-but not enough. Simulated by the reviewer, 20,000 runs each:
+Touched outside the listeners, all of it additive: `simmer_paper.ORIGINS` gains
+`move`; a migration adds `move` to the `simmer_paper_trades` origin check;
+`simmer_live._copies` as above.
 
-| a rule that … | passes at 30 moves | passes at one of the looks up to 120 |
+**2. The bar: two separate blocks of 30 (owner, 2026-12-29: yes).**
+
+- A *move* is counted once: its first closed test trade, the result after the spread
+  and fees, in percent of the premium paid (exactly as the replay counts today; the
+  counting moves from `tools/path_a_relate.py` into one function both use).
+- A *block* is 30 counted moves in the order they closed. A block **passes** when its
+  average result is above zero, at least half of its moves were profitable, AND its
+  moves come from at least **10 different trading days and 8 different tickers**
+  (moves of one day rise and fall together and are not 30 independent trials). A block
+  that is too concentrated fails with that reason.
+- The rule is **promoted when two blocks in a row pass**: the second block holds only
+  moves closed after the first block's verdict. A failed block starts the count again
+  — the next block is a first block.
+- Verdicts are given only when a block is complete (30, 60, 90 … — never "the first
+  day the average is positive"), at the day's closeout, after the test trades are
+  closed.
+
+Why two blocks, measured (20,000 simulated rules each, trades of +30 % / −30 % —
+five real closed trades are too few to know the true spread, so this is the shape,
+not a forecast):
+
+| a rule that … | passes one block | passes two in a row |
 |---|---|---|
-| has no edge (+30 % / −30 %, coin flip) | 43 % | 67 % |
-| LOSES 3 % a trade | 23 % | 34 % |
-| has no edge, wins bigger than losses (+40 / −25) | 14 % | 15 % |
+| loses 6 % a trade | 9.5 % | 0.9 % |
+| loses 3 % a trade | 23 % | 5 % |
+| has no edge | 43 % | 18 % |
+| makes 3 % a trade | 65 % | 41 % |
+| makes 6 % a trade | 82 % | 68 % |
 
-"Positive average and at least half winners over 30" therefore promotes a worthless
-rule almost half the time. Proposed instead, for the owner to choose:
+A rule with no edge is still promoted about one time in five. That is why promotion
+is paper-only (1), and why it is pulled back early (below).
 
-- **two separate blocks of 30 moves must each pass**, the second on moves made after
-  the first verdict (a no-edge rule then passes about 18 % of the time, not 43 %);
-- and the moves must come from at least **10 different trading days and 8 different
-  tickers** — moves of one day rise and fall together and are not 30 independent
-  trials;
-- (alternative to the first: one block whose average is above about 1.65 standard
-  errors — harder to explain, same purpose).
+**3. Going back — also by itself.**
 
-**The rest of the design, as corrected.**
+- *Every further block of 30* after promotion is judged by the same bar. A failed
+  block → test-only from the next trading day; it then needs two passing blocks again.
+- *The early stop*: at a closeout where the moves since promotion number **10 or more
+  and average −10 % or worse**, the rule goes back to test-only from the next trading
+  day, without waiting for the block. Measured the same way, over the first 30 moves
+  after promotion, this stops 60 % of rules that lose 6 % a trade, 42 % of those that
+  lose 3 %, 27 % of those with no edge — and wrongly stops 8 % of rules that make 6 %
+  a trade (16 % of those that make 3 %). The level tried beside it, −15 %, wrongly
+  stops only 2 % but catches only 29 % of the −6 % rules.
+- Each verdict, promotion and going back is one row in a new table `pa_promotions`
+  (rule, what happened, the block's count, average, share profitable, days, tickers,
+  the day, the reason; kept for good; RLS on, no policy) and one admin email with
+  those numbers. The email is the "tell me" — nothing waits for an answer.
 
-- *When.* At the day's closeout, after the test trades are closed, the engine counts
-  the bar exactly as the replay does (the counting moves from `tools/path_a_relate.py`
-  into one function both use: one move counted once, its first closed trade, the
-  result after the spread and fees). A verdict is given only when a block of 30 is
-  complete. Each verdict is one row in a new table `pa_promotions` (rule, verdict,
-  count, average, share profitable, days, tickers, the day; kept for good; RLS on, no
-  policy) and one admin email with those numbers.
-- *What "live" means.* The item's outcome becomes `would_trade` with a type of its
-  own — *confirmed move* — so it is never mistaken for a news signal; paper trades in
-  the users' paper accounts and the ordinary alert. No broker copy (decision 1).
-- *News wins* (review MEDIUM 1). A confirmed-move signal does not enter `_fires`: a
-  real news signal on the same move within `same_move_min` is still a signal, not a
-  "repeat". It has limits of its own (per ticker a day, open at once) and takes no
-  slot from the news signals' limits (2 per ticker a day, 3 open).
-- *The measurement goes on — how* (review MEDIUM 2). Today the test trade and the
-  trials run only on an `unconfirmed` item, so a promoted item would book neither.
-  When the rule is live the same booking call is made from the would-trade branch,
-  marked `also_signal`, so the series the bar was judged on continues unbroken.
-- *Going back.* Every further block of 30 is judged by the same bar: failed → test-only
-  from the next day. And an earlier stop, not waiting for 30: when the running result
-  of the moves since promotion is below −X % of the premium paid (X to be set with the
-  bar), the rule goes back to test-only at that closeout. Each has its row and email.
-- *Where it shows.* First version: the admin's Listeners page only — the rule's state
-  and "n of 30" beside the test ledger's totals. The customer News tab does not carry
-  the new type until a second block has confirmed it (review).
-- *The owner's hand.* `promotion.auto` (default on) — off: verdicts are still recorded
-  and mailed, nothing goes live. `promotion.hold` — on: test-only whatever the verdict.
+**4. What "live" means for a promoted rule.**
 
-**Not decided here.** Position size for this type; whether the other three labels get
-bars of their own.
+- The item's outcome becomes `would_trade` with a type of its own — *confirmed move*
+  — so it is never mistaken for a news signal and never called "unconfirmed": paper
+  trades in the users' paper accounts (origin `move`) and the ordinary alert.
+- *News wins.* A confirmed-move signal does not enter `_fires`: a real news signal on
+  the same move within `same_move_min` is still a signal, not a "repeat". It has
+  limits of its own (2 per ticker a day, 3 open at once) and takes no slot from the
+  news signals' limits.
+- *The measurement goes on.* Today the test trade and the trials run only on an
+  `unconfirmed` item, so a promoted item would book neither and the series the bar is
+  judged on would end. When the rule is live the same test-ledger booking is made from
+  the would-trade branch, marked `also_signal`; the bar goes on counting those, so the
+  further blocks and the early stop are judged on the same kind of trade as before.
+- *Position size*: one contract, as the test trade — not decided beyond that.
+
+**5. Where it shows.**
+
+- Admin, Listeners page: the rule's state (test-only · first block passed · live ·
+  pulled back, with the day and reason), "n of 30" for the block being filled, and
+  the last verdicts — beside the test ledger's totals.
+- Customers: a promoted signal appears like any signal, in their paper account and
+  alerts, and on the News tab as its own kind, in words that say what happened ("a
+  sharp move the stock and the options both confirmed; no headline found") — no
+  thresholds, no test numbers, no model names. Nothing about the test ledger or the
+  bar is shown to a customer.
+
+**6. The owner's hand.** `promotion.auto` (default on) — off: verdicts are still
+recorded and mailed, nothing goes live. `promotion.hold` — on: test-only whatever the
+verdict. Both in the listeners' settings row.
+
+**Order of work, when built.** (a) the counting function shared with the replay, the
+verdict at closeout, `pa_promotions`, the admin view and email — no behaviour changes;
+(b) origin `move` and the `_copies` list, with its tests, before anything can book
+with it; (c) the would-trade branch for a live rule. Each part reviewed by itself.
+
+**Not decided here.** Whether a `move` signal may ever use real money; position size
+beyond one contract; whether the other three labels get bars of their own.
 
 ## Future listeners
 

@@ -473,9 +473,9 @@ async def test_removing_one_of_two_events_on_the_same_day_hides_only_that_one():
         {"summary": "Share offering closes", "date": "2027-01-10", "kind": "corporate action"}]}, None)
     assert await again(reworded) == ["Share offering closes"]
     # a search that does not find the removed story keeps its row: next time, still removed
-    only = ({"events": [{"summary": "Share offering closes", "date": "2027-01-10",
+    only = ({"events": [{"summary": "Cogent share offering closes", "date": "2027-01-10",
                          "kind": "corporate action"}]}, None)
-    assert await again(only) == ["Share offering closes"]
+    assert await again(only) == ["Cogent share offering closes"]
     assert sorted(r["status"] for r in e.db.rows.values()) == ["confirmed", "dismissed"]
     assert await again(two) == ["Share offering closes"]
     assert sorted(r["status"] for r in e.db.rows.values()) == ["confirmed", "dismissed"]
@@ -483,6 +483,19 @@ async def test_removing_one_of_two_events_on_the_same_day_hides_only_that_one():
     gone = [{"id": "g", "summary": "Merger vote", "found_date": "2027-01-10", "kind": "corporate action"}]
     ev = [{"summary": "Share offering closes", "found_date": "2027-01-10", "kind": "corporate action"}]
     assert P.dismissed_again(ev, gone) == {}
+    # the company's name is in every summary: it does not make two events the same one
+    # (review: removing "Cogent merger vote" hid "Cogent share offering closes")
+    cg = [{"id": "g", "summary": "Cogent merger vote", "found_date": "2027-01-10", "kind": "corporate action"}]
+    co = [{"summary": "Cogent share offering closes", "found_date": "2027-01-10", "kind": "corporate action"}]
+    names = P.name_words("COGT", "Cogent Biosciences")
+    assert names == {"cogt", "cogent", "biosciences"}
+    assert P.dismissed_again(co, cg, names) == {}
+    assert P.dismissed_again(co, [{**cg[0], "summary": "The expected Cogent merger"}], names) == {}
+    assert P.dismissed_again([{"summary": "Cogent's merger vote is expected", "found_date": "2027-01-10",
+                               "kind": "corporate action"}], cg, names) == {0: "g"}
+    # one telling word in common out of two is not enough ("merger vote" / "merger closes")
+    assert P.dismissed_again([{"summary": "Merger closes", "found_date": "2027-01-10",
+                               "kind": "corporate action"}], gone) == {}
     assert P.dismissed_again(ev + [{"summary": "The merger vote", "found_date": "2027-01-10",
                                     "kind": "corporate action"}] * 2, gone) == {1: "g"}
     assert P.dismissed_again([{"summary": "Investor  DAY", "found_date": None, "kind": "other"}],

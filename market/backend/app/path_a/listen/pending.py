@@ -755,7 +755,8 @@ class PendingWatch:
         have = self._sources_of(t)
         # a story the owner removed stays removed when the search finds it again
         gone = [r for r in self._of(t) if r.get("status") == "dismissed" and is_live(r, now)]
-        again = dismissed_again(events, gone)        # event index → the removed row's id
+        again = dismissed_again(events, gone,        # event index → the removed row's id
+                                name_words(t, company))
         new = [row("dismissed" if n in again else "confirmed",
                    summary=e["summary"], found_date=e["found_date"],
                    found_time=e["found_time"], kind=e["kind"], sources=srcs,
@@ -809,30 +810,49 @@ def _event_key(r: Mapping) -> tuple:
     return (r.get("kind") or "other", " ".join(str(r.get("summary") or "").lower().split()))
 
 
-def _summary_words(r: Mapping) -> set[str]:
+#: words that say nothing about WHICH event it is
+_COMMON_WORDS = frozenset(
+    "the and for with from its has have are was will due date expected scheduled pending "
+    "upcoming company inc corp announces announcement about into over this that".split())
+#: how alike a removed story and a found event must be to count as the same one: the
+#: share of the shorter one's telling words found in the other
+SAME_EVENT_MIN = 0.6
+
+
+def _summary_words(r: Mapping, ignore: Iterable[str] = ()) -> set[str]:
+    skip = _COMMON_WORDS | {str(w).lower() for w in ignore}
     return {w for w in re.findall(r"[a-z0-9]+", str(r.get("summary") or "").lower())
-            if len(w) >= 3}
+            if len(w) >= 3 and w not in skip}
 
 
-def dismissed_again(events: Sequence[Mapping], gone: Sequence[Mapping]) -> dict[int, str]:
+def name_words(ticker: str, company: str) -> set[str]:
+    """The ticker and the company's own words: in almost every summary, so they do not
+    tell two events apart."""
+    return {w for w in re.findall(r"[a-z0-9]+", f"{ticker} {company}".lower()) if len(w) >= 2}
+
+
+def dismissed_again(events: Sequence[Mapping], gone: Sequence[Mapping],
+                    ignore: Iterable[str] = ()) -> dict[int, str]:
     """Which newly found events are stories the owner already removed → {index of the
     event: id of the removed row}. Each removed row hides AT MOST ONE event: the one of
-    the same kind and date whose words are most like it — and none when no word is
-    shared. Two different events on one date ("Merger vote", "Share offering closes")
-    shared a key, and removing one hid both (review, 2026-12-29): better one story too
-    many than one hidden that was never removed."""
+    the same kind and date whose telling words are most like it — and none below
+    ``SAME_EVENT_MIN``. The company's name and common words do not count (``ignore``):
+    "Cogent merger vote" and "Cogent share offering closes" share only the name
+    (review, 2026-12-29). Better one story too many than one hidden that was never
+    removed."""
+    ignore = set(ignore)
     out: dict[int, str] = {}
     for g in gone:
-        key, gw = _event_key(g), _summary_words(g)
+        key, gw = _event_key(g), _summary_words(g, ignore)
         best, score = None, 0.0
         for n, e in enumerate(events):
             if n in out or _event_key(e) != key:
                 continue
-            ew = _summary_words(e)
-            same = len(gw & ew) / max(1, len(gw | ew))
+            ew = _summary_words(e, ignore)
+            same = len(gw & ew) / max(1, min(len(gw), len(ew)))
             if key[1] == " ".join(str(e.get("summary") or "").lower().split()):
                 same = 1.0                           # undated: the key IS the words
-            if same > score:
+            if same >= SAME_EVENT_MIN and same > score:
                 best, score = n, same
         if best is not None:
             out[best] = str(g.get("id"))
