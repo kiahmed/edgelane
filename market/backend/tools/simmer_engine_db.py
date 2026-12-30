@@ -79,8 +79,8 @@ def seed(core: Path, simmer: Path, now: datetime | None = None) -> str:
     Simmer file left on disk is stale: it is retired, never reused."""
     if marker(simmer).exists():
         raise SystemExit(f"{simmer.name} is LIVE (split marker present) — Simmer is split but its "
-                         "container is down. Start it: make simmer-engine-start. To undo the split: "
-                         "make simmer-engine-rollback. Refusing to re-seed over live data.")
+                         "container is down. Start it: make simmer-engine-start. "
+                         "Refusing to re-seed over live data.")
     note = " (stale file retired)" if _retire(simmer, "stale", now) else ""
     if not core.exists():
         marker(simmer).write_text((now or datetime.now()).isoformat())
@@ -190,7 +190,7 @@ def main(argv: list[str]) -> int:
     def check(c, s):
         if marker(s).exists():
             raise SystemExit(f"{s.name} is LIVE (split marker present) — Simmer is already split. "
-                             "Its container is down: make simmer-engine-start. To undo: make simmer-engine-rollback")
+                             "Its container is down: make simmer-engine-start.")
         return "ok     not split"
     def lease(c, s):
         # Simmer runs only while it holds its lease (migration 0054); without the

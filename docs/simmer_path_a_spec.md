@@ -574,7 +574,8 @@ where they are; the route table in the operating manual tags each `/simmer/*` ro
 *platform*, *Path A* or *Path B* — documentation, not a code move.
 
 **Separate Simmer service — decided (owner, 2026-12-20): built FIRST, before any Path A v2
-code.** Same repo, same image, same Supabase, same config file; a new compose service and
+code.** Same repo, same Supabase, same config file (and, until 2026-12-30, the same image —
+see "Two images, not one" below); a new compose service and
 container **`facades-simmer-engine`** (named like `facades-levels-engine`) started with a
 role switch (`EDGELANE_ROLE=simmer`; the existing `edgelane-backend` runs `core`):
 `main.py` starts only that role's loops and mounts only that role's routers; Cloudflare
@@ -608,17 +609,79 @@ the URL Path B's Matrix-bias read already uses) — nothing leaves the host. Wha
 - `config.db_path_expanded` — role `simmer` uses `market-simmer-<env>.duckdb` on the same
   volume; `all`/`core` keep `market-<env>.duckdb`.
 - `deploy/docker-compose.yml` — service `facades-simmer-engine` (profile `simmer`, host
-  port 8792); the backend's role is `${EDGELANE_BACKEND_ROLE:-all}` from `deploy/.env`.
-- **Cutover (one command, outside 07:00–16:30 ET):** set `EDGELANE_BACKEND_ROLE=core` in
-  `deploy/.env` → `make deploy-simmer-engine`: build → stop backend → copy the DuckDB file
-  once (`tools/simmer_engine_db.py seed`, never over an existing file) → start backend
-  (core) + engine → wait for the engine to be healthy → add the Cloudflare tunnel rule
-  `edge.facades.trade ^/simmer/ → http://facades-simmer-engine:8789` (before the host's
-  catch-all; every other rule sent back unchanged — `tools/simmer_tunnel_route.py`). Any
-  failure after the stop brings the backend back as role `all` (Simmer included).
-- **Updates:** `make deploy-be` rebuilds and recreates both containers (same image);
-  `make deploy-be-restart` the backend only; `make simmer-engine-restart` the engine only.
-  Engine stopped (crash, `deploy-down`, reboot) while split → `make simmer-engine-start`.
+  port 8792). (Until 2026-12-30 the backend's role came from `EDGELANE_BACKEND_ROLE` in
+  `deploy/.env`; each image now has one fixed role.)
+- **Two images, not one (owner, 2026-12-30).** Until this date both containers ran the
+  same image: role `core` started no Simmer loop and served no `/simmer/*` route, but
+  every Simmer file was in it, and every Matrix + Torque file was in Simmer's. The owner:
+  "I thought that time you got rid of all the Simmer code from their backend … the simmer
+  code being left active there ruins the purpose of separation … get rid of the simmer
+  files and code and all the configuration and loop and create their own image, and you
+  do the same on your side." Now:
+  - **One Dockerfile, a required build argument** `BACKEND=core|simmer` (no default: a
+    build that does not say which image it wants fails). `edgelane-backend` and
+    `facades-levels-engine` are built with `core`; `facades-simmer-engine` with `simmer`,
+    under its own image name (`SIMMER_ENGINE_IMAGE`, default
+    `facades-simmer-engine:latest`) — never the Matrix + Torque tag, so recreating one
+    service can never start it from the other's code. The role is fixed by the image
+    (`EDGELANE_ROLE` = `BACKEND`); `EDGELANE_BACKEND_ROLE` in `deploy/.env` is no longer
+    read.
+  - **Each image holds the files its own start-up can reach, and nothing else.**
+    `tools/image_closure.py` reads the imports of `app/` (every `import`, those inside
+    functions included; nothing is run) and walks from the image's entry: the shared
+    starter `main.py` plus `core_boot.py` or `simmer_boot.py`, stopping at the other
+    one. The Dockerfile's first stage copies the tree, runs `--check` (fails the build if
+    a module of the other backend is reachable) and `--prune` (deletes everything outside
+    the closure); the final stage copies the result, so no layer of an image ever held
+    the other backend's code. `ui/` and `level_engine/` are in `core` only; the SnapTrade
+    SDK in `simmer` only. Of `tools/`, an image holds only the scripts that are run inside
+    it — Simmer's: `simmer_engine_db.py` (the lease check of `make simmer-engine-restart`)
+    and `simmer_fire_event.py`; core's: none — and what those import is part of the image
+    by the same walk. The research and replay scripts (`path_a_*.py`) run on the host from
+    the checkout and ship in no image: they need lab modules and test data no image has.
+  - **`main.py` is the shared starter and holds no product code**: config, database,
+    Tradier client, CORS, `/healthz`. It imports `core_boot` (Matrix + Torque: its loops,
+    routes, the stop guardian, the strike-profile seed) and `simmer_boot` (Simmer: its
+    loops, `/simmer/*`, its part of `/healthz`) only where the role runs them. Role `all`
+    — local `make run`, the tests — imports both and behaves as before.
+  - **What both backends use moved out of Matrix's files, not copied:**
+    `app/market_session.py` (the market calendar — still the one source of market hours),
+    `app/tradier_contract.py` (the option-contract normaliser), `app/routes/prune.py` (the
+    `/internal/prune` handler). `poller.py` imports them back; the dictionaries are the
+    same objects. Shared as they were: config, db, the Tradier clients, supabase_admin,
+    auth, entitlements, emailer, logsetup, role, ratelimit, broker_resolver, order_builder,
+    walls, dealer_exposures, lookup_tables, level_pick, level_view.
+  - **The two places Matrix + Torque reached into Simmer are gone:** `/status` no longer
+    carries `simmer_lease` (it is on the engine's `/healthz`), and `earnings_engine.py` —
+    used only by `/simmer/*` — is Simmer's file. **The one place Simmer read Matrix's
+    memory** (the SPX bias, engine mode only) is a hook: `simmer_market_direction.
+    engine_bias`, set by the starter with `core_boot.matrix_bias` when both run in one
+    process, `None` in a Simmer-only one (which refuses to start in engine mode).
+  - **Kept from growing back:** `tests/test_image_split.py` (nothing of the other backend
+    reachable; every product module claimed by one side; prune leaves exactly the image's
+    files; the Level Engine finds what it imports) and `tests/test_image_start.py` (each
+    pruned tree, in a fresh interpreter, imports every file that was kept and serves its
+    own routes and none of the other's, and loads each tool that shipped; `main.py`
+    names no product module; a tool the Makefile or `deploy.sh` runs inside a container
+    must be on that image's list).
+  - **Measured:** `core` 59 modules, `simmer` 127, of 160-odd; the core image 467 MB
+    against 514 MB. The gain is separation, not size — the Python base and the packages
+    are the size.
+  - **Not in this step:** the shared `config.py` still carries Simmer's settings and the
+    shared `db.py` Simmer's table definitions (they do nothing in role `core`; splitting
+    them touches every `get_settings()` caller), and `tools/simmer_engine_db.py` still
+    has the one-time cutover commands (`seed`, `copy-back`, `retire`, `check`) that
+    nothing calls any more. Both are open items.
+- **The split is permanent.** The cutover (`make deploy-simmer-engine`, done 2026-12) and
+  the rollback (`make simmer-engine-rollback`, which brought the backend back as role
+  `all`) are removed with their scripts (`ops/simmer_engine_cutover.sh`,
+  `simmer_engine_rollback.sh`, `simmer_role_guard.sh`, `simmer_lib.sh`): an image that
+  holds one backend cannot run both. To go back a version, run the previous image tag of
+  the backend concerned. The tunnel rule `edge.facades.trade ^/simmer/ →
+  http://facades-simmer-engine:8789` stays (`tools/simmer_tunnel_route.py`).
+- **Updates:** `make deploy-be` / `make deploy-be-restart` build and recreate the Matrix +
+  Torque backend; `make simmer-engine-restart` builds and recreates the engine from its
+  own image. Engine stopped (crash, `deploy-down`, reboot) → `make simmer-engine-start`.
 - **Single runner (migration 0054, `app/simmer_runner.py`):** `simmer_loop` (sweep, Path B
   overnight + live orders) runs only in the process holding the Supabase lease
   `simmer` — ONE name for every environment, because DEVMODE shares the Supabase project
@@ -633,27 +696,16 @@ the URL Path B's Matrix-bias read already uses) — nothing leaves the host. Wha
   whether this process still provably holds the lease (for a check right before a
   broker send). Never gives up: it restarts `simmer_loop` on its own after an
   outage, a lost lease or a crash. Fails closed: no Supabase, no Simmer loops. State on
-  `/status` and `/healthz` (`simmer_lease`: held | standby, `missing_table`).
-  **0054 must be applied (`make db-push`) before this code is deployed**: `deploy-be`,
-  `deploy-be-restart`, `simmer-engine-restart` and the cutover all refuse without it.
+  the engine's `/healthz` (`simmer_lease`: held | standby, `missing_table`).
+  **0054 must be applied (`make db-push`) before this code is deployed**:
+  `simmer-engine-restart` refuses without it.
   Known, pre-existing: the Torque guardian lease (0025) still compares client clocks.
-- **Split marker:** the seed writes `market-simmer-<env>.duckdb.split` next to the file; it
-  means "Simmer's file is live" even while its container is down. The cutover refuses to
-  run (checked before anything stops) while it exists; rollback and failed-cutover cleanup
-  remove it. Ops tools pick the container from the role in `deploy/.env` (one shared
-  parser, `ops/simmer_lib.sh`), so a stopped engine fails loudly instead of acting on the
-  backend's frozen copy.
-- **Rollback:** remove the `.env` line → `make simmer-engine-rollback`: tunnel rule off →
-  stop both → copy every `simmer_*` table back into the backend's file (one transaction)
-  and rename Simmer's file `*.rolledback-<stamp>` (a later cutover copies afresh) → start
-  the backend as `all`. No Simmer row written after the cutover is lost.
 - **Guards:** the engine refuses to start unless `MATRIX_DECISION_SOURCE=levels` (in
-  engine mode Matrix's bias lives only in the core process). Every backend deploy/restart
-  refuses `all` while the engine runs (Simmer twice — paper and live orders included) and
-  `core` while it doesn't (Simmer nowhere) — `ops/simmer_role_guard.sh`.
-- Ops tools follow the container: `make db-prune ENGINE=simmer` and `make
-  simmer-fire-event` use `facades-simmer-engine` when it is running. Also:
-  `make simmer-engine-status | -logs | -restart | -down`.
+  engine mode Matrix's bias lives only in the Matrix process). Running Simmer twice or
+  nowhere by a wrong role is no longer possible: each image has one role.
+- Ops tools use the engine's container by name: `make db-prune ENGINE=simmer` and `make
+  simmer-fire-event` act on `facades-simmer-engine` and fail when it is not running.
+  Also: `make simmer-engine-status | -logs | -restart | -start`.
 - Tests: `tests/test_role.py` (role parsing, per-role DuckDB file, routes — `all` serves
   exactly what it did, `core` + `simmer` = `all` — loops per role, the levels-mode guard,
   tunnel rule, DuckDB seed and copy-back).

@@ -24,6 +24,7 @@ services:
     build:
       context: ../market/backend
       dockerfile: Dockerfile
+      args: { BACKEND: core }          # Matrix + Torque + Level Engine; no Simmer code
     image: ${EDGELANE_IMAGE:-edgelane-backend:latest}
     container_name: edgelane-backend
     restart: unless-stopped
@@ -33,11 +34,9 @@ services:
       - "127.0.0.1:${EDGELANE_PORT:-8789}:8789"
     environment:
       EDGELANE_MARKET_CONFIG: /config/edgelane_market.config
-      # What this container runs (app/role.py): `all` = everything, as always.
-      # Set EDGELANE_BACKEND_ROLE=core in deploy/.env ONLY together with running
-      # facades-simmer-engine below (make deploy-simmer-engine) — with `all` here
-      # AND that container up, Simmer's loops would run twice.
-      EDGELANE_ROLE: ${EDGELANE_BACKEND_ROLE:-all}
+      # Matrix + Torque only (app/role.py). Simmer is its own image and container
+      # (facades-simmer-engine below); its code is not in this one.
+      EDGELANE_ROLE: core
       # Torque stop guardian runs ONLY here (production); the shared config file
       # keeps it off so a local dev backend never runs a second one. A Supabase
       # lease (torque_guardian_lease) still lets only one container act.
@@ -129,6 +128,7 @@ services:
     build:
       context: ../market/backend
       dockerfile: Dockerfile
+      args: { BACKEND: core }          # Matrix + Torque + Level Engine; no Simmer code
     image: ${EDGELANE_IMAGE:-edgelane-backend:latest}
     container_name: facades-levels-engine
     restart: unless-stopped
@@ -151,13 +151,14 @@ services:
     networks:
       - edgelane-network
 
-  # Simmer as its own service (docs/simmer_path_a_spec.md §12.5) — same image,
-  # same config file, same Supabase; runs ONLY Simmer's loops and /simmer/*
-  # (EDGELANE_ROLE=simmer). Its DuckDB tables live in their own file on the same
-  # volume (market-simmer-<env>.duckdb; DuckDB allows one writing process per
-  # file). Behind profile `simmer`, so plain `compose up` never starts it:
-  # deploy with `make deploy-simmer-engine`, which also requires
-  # EDGELANE_BACKEND_ROLE=core so the loops never run in both containers.
+  # Simmer's own backend (docs/simmer_path_a_spec.md §12.5) — its own image
+  # (BACKEND=simmer: Simmer's code and what both backends share, nothing of
+  # Matrix, Torque or the Level Engine), same config file, same Supabase; runs
+  # ONLY Simmer's loops and /simmer/* (EDGELANE_ROLE=simmer). Its DuckDB tables
+  # live in their own file on the same volume (market-simmer-<env>.duckdb; DuckDB
+  # allows one writing process per file). Behind profile `simmer`, so plain
+  # `compose up` never starts it: `make simmer-engine-restart` builds and
+  # (re)creates it, `make simmer-engine-start` starts it again.
   # Reaches the Levels Engine container-to-container (LEVEL_ENGINE_READ_URL).
   # Public traffic: edge.facades.trade/simmer/* → http://facades-simmer-engine:8789.
   facades-simmer-engine:
@@ -165,7 +166,10 @@ services:
     build:
       context: ../market/backend
       dockerfile: Dockerfile
-    image: ${EDGELANE_IMAGE:-edgelane-backend:latest}
+      args: { BACKEND: simmer }        # Simmer only; no Matrix, Torque or Level Engine code
+    # Its own image, never the Matrix + Torque one: a recreate of either service
+    # must not be able to start it from the other backend's code.
+    image: ${SIMMER_ENGINE_IMAGE:-facades-simmer-engine:latest}
     container_name: facades-simmer-engine
     restart: unless-stopped
     ports:

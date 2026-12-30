@@ -64,7 +64,7 @@ import httpx
 
 from . import simmer_config as scfg
 from . import simmer_quotes
-from .poller import _normalize_tradier_contract
+from .tradier_contract import _normalize_tradier_contract
 from .simmer_engine import bs_call, bs_delta, bs_put, bs_vega, d1_d2, norm_cdf, norm_pdf
 
 log = logging.getLogger("edgelane.simmer.provider")
@@ -171,7 +171,7 @@ class SimmerDataProvider(Protocol):
     """The exact market-data surface the Simmer watcher consumes.
 
     `chain` returns NORMALIZED contract dicts — the same shape
-    `poller._normalize_tradier_contract` produces (symbol/strike/side/
+    `tradier_contract._normalize_tradier_contract` produces (symbol/strike/side/
     expiration/delta/gamma/theta/vega/iv/open_interest/volume/bid/ask/last/
     last_volume/trade_date/bid_size/ask_size) — so the engine never knows
     which provider fed it. `quote` returns a dict readable by the watcher's

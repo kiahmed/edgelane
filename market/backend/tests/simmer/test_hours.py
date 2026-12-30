@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from app import poller, simmer_hours as hours, simmer_overnight as ov, simmer_paper as paper
+from app import market_session, simmer_hours as hours, simmer_overnight as ov, simmer_paper as paper
 from app import simmer_quotes as sq, simmer_watcher as sw
 from app.tradier_client import TradierError
 
@@ -60,7 +60,7 @@ async def cal():
 
 async def test_a_few_reads_cover_the_days_around_today(cal):
     w = sq.QuoteWatcher(Calendar())
-    poller._sessions.clear(); hours._ahead.clear()
+    market_session._sessions.clear(); hours._ahead.clear()
     assert await hours.load(w, at(HOLIDAY, 8)) and w._raw.reads == 2          # December and January
     assert await hours.load(w, at(HOLIDAY, 8)) and w._raw.reads == 2          # then nothing
 
@@ -126,7 +126,7 @@ async def test_an_unreadable_calendar_means_a_normal_weekday():
     assert c.reads == 1                                                       # asked again in 10 minutes
     assert hours.session(HALF) == (time(9, 30), time(16)) and hours.session(SAT) is None
     c.fail = False
-    poller._session_retry_at.clear()
+    market_session._session_retry_at.clear()
     assert await hours.load(c, at(HALF, 10)) and hours.session(HALF)[1] == time(13)
 
 
@@ -239,7 +239,7 @@ async def test_a_day_read_ahead_stands_while_it_is_read_again(cal, day, close):
     async def slow(month, year):
         during.append(hours.session(day))
         raise TradierError("down")
-    poller._sessions.clear()                                                  # a new day: read again
+    market_session._sessions.clear()                                                  # a new day: read again
     assert await hours.load(cal, at(WED, 10))
     cal.market_calendar = slow
     await hours.load(cal, at(day, 10))
@@ -308,7 +308,7 @@ async def test_an_on_demand_analysis_never_runs_without_the_market_guard(monkeyp
 
 
 async def test_a_client_without_a_calendar_never_holds_up_the_one_that_has_it(cal):
-    poller._sessions.clear(); hours._ahead.clear()
+    market_session._sessions.clear(); hours._ahead.clear()
     assert not await hours.load(None, at(HALF, 10))
     assert await hours.load(cal, at(HALF, 10)) and hours.session(HALF)[1] == time(13)
 

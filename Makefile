@@ -52,7 +52,7 @@ DATA_DUMP    = deploy/edgelane-data.tar.gz
         bump-version \
         levels-show levels-import levels-replay levels-scorecard \
         deploy-levels levels-restart levels-down levels-logs levels-status levels-run-local \
-        deploy-simmer-engine simmer-engine-restart simmer-engine-start simmer-engine-rollback simmer-engine-logs simmer-engine-status
+        simmer-engine-restart simmer-engine-start simmer-engine-logs simmer-engine-status
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*## "} \
@@ -195,35 +195,26 @@ vercel-clean: ## Delete a Vercel project's old deployments (PROJECT=edgelane-sim
 deploy-down: ## Stop + remove the WHOLE stack incl. the level engine, keeping the DB volume (ARGS=-v drops it)
 	@$(COMPOSE) --profile levels --profile simmer down $(ARGS)
 
-# Simmer as its own container (compose service facades-simmer-engine, profile
-# `simmer`; docs/simmer_path_a_spec.md §12.5). The cutover is one command:
-#   1. set EDGELANE_BACKEND_ROLE=core in deploy/.env   (refused without it)
-#   2. make deploy-simmer-engine     build → stop backend → copy the DuckDB file
-#                                    once → start backend (core) + the engine
-# It also routes edge.facades.trade/simmer/* to the engine (Cloudflare tunnel rule).
-# Run it outside market hours. Updates later: `make deploy-be` rebuilds both
-# containers; `make deploy-be-restart` / `make simmer-engine-restart` one each.
-# Roll back: remove the line from deploy/.env, then `make simmer-engine-rollback`
-# (tunnel rule off, Simmer's rows copied back, backend runs everything again).
+# Simmer is its own backend (compose service facades-simmer-engine, profile
+# `simmer`; docs/simmer_path_a_spec.md §12.5): its own image, built from the same
+# Dockerfile with BACKEND=simmer, holding Simmer's code and what both backends share —
+# no Matrix, Torque or Level Engine file. The Matrix + Torque image (BACKEND=core)
+# holds no Simmer file. edge.facades.trade/simmer/* goes to this container
+# (Cloudflare tunnel rule, tools/simmer_tunnel_route.py); everything else to
+# edgelane-backend. The split is permanent: there is no "run everything in one
+# container" in production any more, so no cutover and no rollback target — to go
+# back a version, run the previous image tag of the backend concerned.
 SMR_COMPOSE = $(COMPOSE) --profile simmer
 
-deploy-simmer-engine: deploy-builder ## Cut Simmer over to its own container (needs EDGELANE_BACKEND_ROLE=core in deploy/.env)
-	@bash ops/simmer_engine_cutover.sh "$(BUILDER)"
-
-simmer-engine-restart: deploy-builder ## Rebuild + recreate ONLY the Simmer engine, latest code (backend untouched)
-	@docker ps -q -f name=^facades-simmer-engine$$ | grep -q . || { echo "facades-simmer-engine is not running — cut over first: make deploy-simmer-engine"; exit 1; }
+simmer-engine-restart: deploy-builder ## Rebuild + recreate ONLY the Simmer engine from its own image, latest code (Matrix/Torque untouched)
 	@BUILDX_BUILDER=$(BUILDER) $(SMR_COMPOSE) build facades-simmer-engine
 	@$(SMR_COMPOSE) run --rm --no-deps -T facades-simmer-engine python tools/simmer_engine_db.py lease-check \
 		|| { echo "aborted: a Simmer migration (0054 or 0062, named above) is not in Supabase — make db-push first"; exit 1; }
 	@$(SMR_COMPOSE) up -d --no-deps --no-build --force-recreate facades-simmer-engine \
 		&& { python3 tools/bump_version.py || echo "version bump skipped"; }
 
-simmer-engine-start: ## Start the Simmer engine again after it stopped (split already in place; no rebuild, no data copy)
-	@. ops/simmer_lib.sh; [ "$$(backend_role deploy/.env)" = core ] || { echo "not split (EDGELANE_BACKEND_ROLE is not core in deploy/.env) — cut over with make deploy-simmer-engine"; exit 1; }
+simmer-engine-start: ## Start the Simmer engine again after it stopped (no rebuild)
 	@$(SMR_COMPOSE) up -d --no-deps --no-build facades-simmer-engine
-
-simmer-engine-rollback: ## Undo the split: tunnel rule off, Simmer data copied back, backend runs everything (remove EDGELANE_BACKEND_ROLE from deploy/.env first)
-	@bash ops/simmer_engine_rollback.sh
 
 simmer-engine-logs: ## Follow the Simmer engine logs [N=200]
 	@$(SMR_COMPOSE) logs -f --tail $(or $(N),200) facades-simmer-engine
@@ -239,10 +230,7 @@ deploy-be-down: ## Remove ONLY the backend (cloudflared keeps running)
 
 # Rebuild + recreate ONLY the backend (latest code), without touching cloudflared.
 deploy-be-restart: deploy-builder ## Rebuild + recreate ONLY the backend, latest code
-	@bash ops/simmer_role_guard.sh deploy/.env
 	@BUILDX_BUILDER=$(BUILDER) $(COMPOSE) build edgelane-backend
-	@$(COMPOSE) run --rm --no-deps -T edgelane-backend python tools/simmer_engine_db.py lease-check \
-		|| { echo "aborted: a Simmer migration (0054 or 0062, named above) is not in Supabase — make db-push first"; exit 1; }
 	@$(COMPOSE) up -d --no-deps --no-build edgelane-backend \
 		&& { python3 tools/bump_version.py || echo "version bump skipped"; }
 
@@ -408,7 +396,7 @@ levels-replay: ## Replay a recorded day through the level engine: DATE=YYYY-MM-D
 	@test -n "$(DATE)" || { echo "usage: make levels-replay DATE=YYYY-MM-DD [CONFIG=path] [CONFIG_B=path]"; exit 2; }
 	@cd $(BACKEND) && $(LVL_PY) -m level_engine.replay --date $(DATE) $(if $(CONFIG),--config "$(abspath $(CONFIG))") $(if $(CONFIG_B),--config-b "$(abspath $(CONFIG_B))")
 
-# Builds the shared image tag (EDGELANE_IMAGE, default edgelane-backend:latest) from
+# Builds the Matrix + Torque image tag (EDGELANE_IMAGE, default edgelane-backend:latest) from
 # current code; the running backend keeps its old container until recreated.
 deploy-levels: deploy-builder ## Preflight, then build + (re)create ONLY the level engine container
 	@ops/levels_preflight.sh $(LVL_CONFIG) $(MARKET_CONFIG)
@@ -491,5 +479,5 @@ matrix-postiz-integrate: ## Provision the Matrix→postiz Pub/Sub topic/IAM/secr
 	@bash ops/matrix/edgelane_provision.sh
 
 simmer-fire-event: ## Fire a test Simmer alert end-to-end in the running container (STATE=READY|WATCH)
-	@docker exec $(shell . ops/simmer_lib.sh; simmer_container deploy/.env) python /srv/tools/simmer_fire_event.py \
+	@docker exec facades-simmer-engine python /srv/tools/simmer_fire_event.py \
 		--state $(shell echo "$(or $(STATE),READY)" | tr '[:upper:]' '[:lower:]') $(ARGS)

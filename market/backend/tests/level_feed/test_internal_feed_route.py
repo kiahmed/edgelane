@@ -13,7 +13,7 @@ from app.poller import SNAPSHOT_MAX_AGE_SEC, _utc_iso, state as poller_state
 TOKEN = "feed-test-token"
 SYM = "SPX"
 URL = f"/internal/feed/{SYM}"
-FRESH = _utc_iso()
+FRESH = ""                      # set by _seed
 
 EXPECTED_KEYS = {
     "symbol", "ts", "spot", "expiration", "dte", "expected_move", "contracts",
@@ -30,6 +30,8 @@ def _contract(strike: float, side: str, bid: float, ask: float) -> dict:
 
 
 def _seed() -> None:
+    global FRESH
+    FRESH = _utc_iso()          # now, not at import: a full run reaches this file minutes later
     poller_state.latest_by_symbol[SYM] = {
         "symbol": SYM, "spot": 6650.0, "expiration": "2026-11-23", "dte": 0.5,
         "expected_move": 38.5,

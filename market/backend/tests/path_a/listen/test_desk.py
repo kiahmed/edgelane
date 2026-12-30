@@ -508,7 +508,7 @@ async def test_service_dropped_tickers_warned_and_shown(monkeypatch, caplog):
 
 
 def test_healthz_listen_block_has_desk_counts():
-    from app import main
+    from app import simmer_boot as main
     fake = SimpleNamespace(settings=SimpleNamespace(enabled=True),
                            listener_states=lambda: {"x": "up"},
                            desk_snapshot=lambda items=False: {

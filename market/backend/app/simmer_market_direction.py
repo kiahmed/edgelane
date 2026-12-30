@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 
@@ -33,6 +33,11 @@ STALE_SEC = 1200                  # no reading for 20 min → no auto bias
 BREADTH_HI, BREADTH_LO = 0.60, 0.40
 MATRIX_SYMBOL = "SPX"             # Matrix decides on SPX only (levels mode); Nasdaq comes from RQ
 MATRIX_MAX_AGE = 1200.0
+#: Engine mode only: how Matrix's bias is read when Matrix runs in THIS process (role
+#: `all`: local runs, the tests). symbol → (its bias dict, when it was last polled).
+#: The starter sets it (simmer_boot.start); this module never imports Matrix code. A
+#: Simmer-only process has none — and refuses to start in engine mode (simmer_boot.check).
+engine_bias: Optional[Callable[[str], tuple[dict, Any]]] = None
 
 
 def _now() -> datetime:
@@ -146,12 +151,14 @@ async def matrix_reading(now: datetime | None = None) -> Optional[dict]:
             return {"label": b["bias_label"], "symbol": MATRIX_SYMBOL,
                     "score": b.get("directional_score")}
         return None
-    from .poller import state as poller_state
+    if engine_bias is None:                    # no Matrix in this process
+        return None
     now = now or _now()
-    bias = (poller_state.latest_by_symbol.get(MATRIX_SYMBOL) or {}).get("bias") or {}
+    bias, polled_at = engine_bias(MATRIX_SYMBOL)
+    bias = bias or {}
     label = bias.get("bias_label")
     if label in combiner.BIAS_LABELS and \
-            0 <= _age(poller_state.last_poll_at.get(MATRIX_SYMBOL), now) <= MATRIX_MAX_AGE:
+            0 <= _age(polled_at, now) <= MATRIX_MAX_AGE:
         return {"label": label, "symbol": MATRIX_SYMBOL, "score": bias.get("directional_score")}
     return None
 

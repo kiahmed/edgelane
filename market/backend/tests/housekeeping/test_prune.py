@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.db import Database
-from app.routes import internal_feed
+from app.routes import prune as prune_route
 from level_engine import retention
 
 
@@ -64,10 +64,10 @@ def test_unknown_engine_refused(db):
 # ---- the internal route's guards ------------------------------------------
 def _client(monkeypatch, token="tok", host="127.0.0.1"):
     from types import SimpleNamespace
-    monkeypatch.setattr(internal_feed, "get_settings",
+    monkeypatch.setattr(prune_route, "get_settings",
                         lambda: SimpleNamespace(internal_feed_token=token))
     app = FastAPI()
-    app.include_router(internal_feed.router)
+    app.include_router(prune_route.router)
     return TestClient(app, client=(host, 5555))
 
 
@@ -141,6 +141,7 @@ def test_prune_large_indexed_table(tmp_path):
     """The 2026-12-03 failure shape: thousands of indexed rows, wiped at once."""
     d = Database(tmp_path / "big.duckdb")
     con = d.connect()
+    con.execute("INSERT INTO strike_profiles (symbol) VALUES ('ZZZ')")
     con.execute("INSERT INTO bias_decisions (ts, symbol, expiration, spot_at_decision) "
                 "SELECT TIMESTAMP '2026-11-01' + INTERVAL (i) SECOND, 'SPX', DATE '2026-11-01', 7000 "
                 "FROM range(20000) t(i)")

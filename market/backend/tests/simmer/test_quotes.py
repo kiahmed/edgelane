@@ -268,8 +268,11 @@ def test_it_belongs_to_neither_path():
              if isinstance(node, (ast.Import, ast.ImportFrom))
              for n in [getattr(node, "module", None) or "", *[a.name for a in node.names]]}
     assert not [n for n in names if "path_a" in n or "overnight" in n or "watcher" in n]
-    main = (app / "main.py").read_text()
-    assert main.index("QuoteWatcher(") < main.index("simmer_loop(quotes") < main.index("settings, quotes, may_act")
+    # started before both paths, in Simmer's own start-up (the shared starter, main.py,
+    # holds no Simmer code)
+    boot = (app / "simmer_boot.py").read_text()
+    assert boot.index("QuoteWatcher(") < boot.index("simmer_loop(quotes") < boot.index("settings, quotes, may_act")
+    assert "QuoteWatcher" not in (app / "main.py").read_text()
 
 
 async def test_a_limit_error_stops_the_readers_already_queueing(rig):

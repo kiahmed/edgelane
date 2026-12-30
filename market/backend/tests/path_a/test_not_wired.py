@@ -1,6 +1,8 @@
-"""Path A is wired in exactly one place (spec §3 C2; P2 "wire"): main.py imports
-`app.path_a.wiring` (the lifespan's single start call), `app.path_a.api` and
-`app.path_a.listen.api` (the routers). No route module and no other module outside app/path_a references it."""
+"""Path A is wired in exactly one place (spec §3 C2; P2 "wire"): Simmer's start-up,
+app/simmer_boot.py, imports `app.path_a.wiring` (the single start call), `app.path_a.api`
+and `app.path_a.listen.api` (the routers). The shared starter, main.py, references none
+of it (§12.5: it holds no Simmer code), and neither does any route module or any other
+module outside app/path_a."""
 import re
 from pathlib import Path
 
@@ -11,11 +13,11 @@ _REF = re.compile(r"(\bfrom\s+\.{0,2}(app\.)?path_a\b|\bimport\s+(app\.)?path_a\
 
 APP = Path(__file__).resolve().parents[2] / "app"
 
-# main.py's whole Path A surface, line for line.
-MAIN_ALLOWED = {
+# simmer_boot.py's whole Path A surface, line for line.
+BOOT_ALLOWED = {
     "from .path_a import wiring as path_a_wiring",
-    "from .path_a import api as path_a_api  # noqa: E402",
-    "from .path_a.listen import api as path_a_listen_api  # noqa: E402",
+    "from .path_a import api as path_a_api",
+    "from .path_a.listen import api as path_a_listen_api",
 }
 
 
@@ -29,8 +31,9 @@ def test_routes_do_not_reference_path_a():
     assert offenders == [], offenders
 
 
-def test_main_references_path_a_only_through_wiring_and_api():
-    assert set(_ref_lines((APP / "main.py").read_text())) == MAIN_ALLOWED
+def test_the_starter_references_path_a_only_through_wiring_and_api():
+    assert set(_ref_lines((APP / "simmer_boot.py").read_text())) == BOOT_ALLOWED
+    assert _ref_lines((APP / "main.py").read_text()) == []        # the shared starter: nothing
 
 
 # The credit-readiness sweep is Path A's own component (owner, 2026-12-22): its news
@@ -41,7 +44,7 @@ WATCHER_ALLOWED = {"from .path_a.listen import readiness_feed"}
 def test_no_other_non_path_a_module_imports_path_a():
     offenders = []
     for f in APP.rglob("*.py"):
-        if "path_a" in f.parts or f == APP / "main.py":
+        if "path_a" in f.parts or f == APP / "simmer_boot.py":
             continue
         text = f.read_text()
         if f == APP / "simmer_watcher.py":

@@ -7,6 +7,7 @@
 *.egg-info/
 tests/
 README.md
+ui/*.bak*
 *.duckdb
 *.db
 # never ship local config / secrets in the image (these patterns match at ANY

@@ -23,39 +23,15 @@ a refused request.
 """
 from __future__ import annotations
 
-import asyncio
-import hmac
-from datetime import datetime, timedelta, timezone
 from time import monotonic
 
-from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from ..config import get_settings
 from ..poller import snapshot_stale, state as poller_state
+from .prune import _authorised, _not_found
 
 router = APIRouter()
-
-_TUNNEL_HEADERS = ("cf-connecting-ip", "cf-ray")
-
-
-def _not_found() -> HTTPException:
-    # Same body FastAPI returns for an unknown path.
-    return HTTPException(status_code=404, detail="Not Found")
-
-
-def _authorised(request: Request) -> bool:
-    token = (get_settings().internal_feed_token or "").strip()
-    if not token:
-        return False
-    if any(h in request.headers for h in _TUNNEL_HEADERS):
-        return False
-    presented = request.headers.get("x-internal-token") or ""
-    if not presented:
-        return False
-    return hmac.compare_digest(presented.encode("utf-8"), token.encode("utf-8"))
-
 
 def _with_mid(c: dict) -> dict:
     out = dict(c)
@@ -106,37 +82,3 @@ async def internal_feed(symbol: str, request: Request):
     if payload is None:
         return JSONResponse(status_code=503, content={"error": "no snapshot yet"})
     return payload
-
-
-# ---- retention: `make db-prune` (tools/db_prune.py) ----------------------
-# Destructive, so stricter than the feed: same token + no-tunnel rules, AND the
-# caller must be on loopback — the tool runs `docker exec <backend> curl
-# http://127.0.0.1:…`. Another container on the Docker network (the tunnel
-# connector included) is refused. DuckDB allows one writer process, which is
-# why this runs inside the backend rather than from the host.
-_LOOPBACK = ("127.0.0.1", "::1")
-
-
-class PruneBody(BaseModel):
-    engine: str = Field(pattern="^(legacy|simmer)$")
-    days: int | None = Field(default=None, ge=0, le=3650)
-    skip: list[str] = Field(default_factory=list, max_length=32)
-    dry: bool = True
-    all: bool = False           # legacy with no `days` deletes its whole history: opt-in
-
-
-@router.post("/internal/prune", include_in_schema=False)
-async def internal_prune(body: PruneBody, request: Request):
-    if not _authorised(request) or (request.client and request.client.host) not in _LOOPBACK:
-        raise _not_found()
-    if body.engine == "simmer" and body.days is None:
-        raise HTTPException(400, "simmer needs DAYS (its tables are live data)")
-    if body.engine == "legacy" and body.days is None and not body.all and not body.dry:
-        raise HTTPException(400, "legacy with no DAYS deletes all its history — pass ALL=1")
-    from .. import main as _main
-    db = getattr(_main, "_db", None)
-    if db is None:
-        raise HTTPException(503, "db not ready")
-    before = (datetime.now(timezone.utc) - timedelta(days=body.days)) if body.days is not None else None
-    return await asyncio.to_thread(db.prune, body.engine, before, skip=tuple(body.skip),
-                                   dry=body.dry)

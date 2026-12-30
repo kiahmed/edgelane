@@ -1339,36 +1339,35 @@ python3 tools/supabase_admin.py update simmer_engine_settings \
         <code>/status</code>, CORS, and the auth path.</li>
     </ol>
     <h3 id="simmer-engine">Simmer as its own container (<code>facades-simmer-engine</code>)</h3>
-    <p><strong>Live since 2026-12-20.</strong> Simmer runs in its own container,
-    <code>facades-simmer-engine</code>, next to the backend: same image, same config file. The backend runs
-    Matrix and Torque only (<code>EDGELANE_BACKEND_ROLE=core</code> in <code>deploy/.env</code>; its
-    <code>/healthz</code> says <code>"role":"core"</code> and it answers 404 on <code>/simmer/*</code>). The
-    Simmer container runs Simmer's loops and serves <code>/simmer/*</code> with its own DuckDB file. The
-    Cloudflare tunnel sends <code>edge.facades.trade/simmer/*</code> to it, and everything else still goes
-    to the backend. Simmer reads Matrix's bias from <code>facades-levels-engine</code>, container to
-    container.</p>
+    <p><strong>Live since 2026-12-20; its own image since 2026-12-30.</strong> Simmer runs in its own
+    container, <code>facades-simmer-engine</code>, next to the backend, from <strong>its own image</strong>:
+    Simmer's code and what both backends share, with no Matrix, Torque or Level Engine file in it. The
+    backend's image (<code>edgelane-backend</code>) is the mirror: Matrix and Torque, with no Simmer file.
+    Both are built from one Dockerfile with <code>BACKEND=simmer</code> or <code>BACKEND=core</code>, and
+    the build fails if a file of one backend can be reached from the other. Same config file for both.
+    The backend's <code>/healthz</code> says <code>"role":"core"</code> and it answers 404 on
+    <code>/simmer/*</code>. The Simmer container runs Simmer's loops and serves <code>/simmer/*</code>
+    with its own DuckDB file. The Cloudflare tunnel sends <code>edge.facades.trade/simmer/*</code> to it,
+    and everything else goes to the backend. Simmer reads Matrix's bias from
+    <code>facades-levels-engine</code>, container to container.</p>
     <ol class="body">
-      <li><strong>Cut over</strong> (done 2026-12-20; only needed again after a rollback; never
-        07:00–16:30 ET on a weekday): put
-        <code>EDGELANE_BACKEND_ROLE=core</code> in <code>deploy/.env</code>, run
-        <code>make deploy-simmer-engine</code>. It copies Simmer's data once, starts both containers and
-        routes <code>edge.facades.trade/simmer/*</code> to the new one. Needs
-        <code>MATRIX_DECISION_SOURCE=levels</code>.</li>
       <li><strong>Check</strong>: <code>make simmer-engine-status</code> should show the container
         <code>healthy</code> and <code>"simmer_lease":{"lease":"held"}</code>. Then open Simmer and confirm
         the watchlist and Performance tab load.</li>
-      <li><strong>Later updates</strong>: <code>make deploy-be</code> updates both containers;
-        <code>make simmer-engine-restart</code> only Simmer, <code>make deploy-be-restart</code> only the backend.
-        Logs: <code>make simmer-engine-logs</code>. If the Simmer container stopped (crash, reboot,
-        <code>make deploy-down</code>): <code>make simmer-engine-start</code> — never re-run the cutover
-        (it refuses: Simmer's data lives in its own file).</li>
-      <li><strong>Roll back</strong>: remove the line from <code>deploy/.env</code>, then
-        <code>make simmer-engine-rollback</code>: the route goes back, Simmer's data is copied back, and the
-        backend runs everything again.</li>
+      <li><strong>Updates</strong>: <code>make simmer-engine-restart</code> builds Simmer's image and
+        recreates only Simmer; <code>make deploy-be</code> / <code>make deploy-be-restart</code> do the same
+        for the backend. Neither touches the other. Logs: <code>make simmer-engine-logs</code>. If the
+        Simmer container stopped (crash, reboot, <code>make deploy-down</code>):
+        <code>make simmer-engine-start</code>.</li>
+      <li><strong>Going back a version</strong>: run the previous image tag of the backend concerned.
+        There is no "backend runs everything again" any more: the cutover and rollback commands
+        (<code>make deploy-simmer-engine</code>, <code>make simmer-engine-rollback</code>) were removed with
+        the split into two images, and <code>EDGELANE_BACKEND_ROLE</code> in <code>deploy/.env</code> is no
+        longer read.</li>
     </ol>
-    <p><strong>Never</strong> start the Simmer container while the backend still runs everything: Simmer's
-    loops, paper and live orders included, would run twice. Every deploy command refuses that, and also
-    refuses the opposite (backend set to <code>core</code> with no Simmer container: Simmer would not run).</p>
+    <p><strong>Simmer cannot run twice or nowhere by a wrong setting</strong> any more: each image has one
+    fixed role, and the Simmer service has its own image name, so recreating one service can never start
+    it from the other's code.</p>
     <p><strong>Where Simmer's data lives.</strong> Both containers mount the same Docker volume,
     <code>edgelane-data</code> (at <code>/root/.edgelane</code>), but each writes its own file: the backend
     <code>market-&lt;env&gt;.duckdb</code>, Simmer <code>market-simmer-&lt;env&gt;.duckdb</code>. The volume

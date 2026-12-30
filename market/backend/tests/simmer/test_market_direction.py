@@ -157,11 +157,22 @@ async def test_matrix_reads_the_level_engine_bias_on_spx_in_levels_mode(monkeypa
 
 
 async def test_matrix_reads_the_poller_spx_label_outside_levels_mode(monkeypatch):
-    from app import level_view
+    from app import core_boot, level_view
     from app.poller import state
     monkeypatch.setattr(level_view, "levels_mode", lambda s: False)
     now = datetime.now(timezone.utc)
     monkeypatch.setitem(state.latest_by_symbol, "SPX", {"bias": {"bias_label": "bullish",
                                                                  "directional_score": 70}})
     monkeypatch.setitem(state.last_poll_at, "SPX", now.isoformat())
+    # Simmer never imports the poller: it reads Matrix's bias through the hook the
+    # starter sets when both run in one process (role `all`) — core_boot.matrix_bias
+    monkeypatch.setattr(md, "engine_bias", core_boot.matrix_bias)
     assert (await md.matrix_reading(now))["label"] == "bullish"
+    # stale poll → no reading, as before
+    monkeypatch.setitem(state.last_poll_at, "SPX", (now - timedelta(seconds=md.MATRIX_MAX_AGE + 5)).isoformat())
+    assert await md.matrix_reading(now) is None
+    # a Simmer-only process has no Matrix in it: no reading (and it refuses to start
+    # in engine mode at all — simmer_boot.check)
+    monkeypatch.setattr(md, "engine_bias", None)
+    monkeypatch.setitem(state.last_poll_at, "SPX", now.isoformat())
+    assert await md.matrix_reading(now) is None

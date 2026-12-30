@@ -11,7 +11,7 @@ import pytest
 from fastapi import FastAPI
 
 from app import config as config_module
-from app import main, role
+from app import core_boot, main, role, simmer_boot
 from app.config import Settings
 
 
@@ -115,6 +115,7 @@ def test_core_plus_simmer_is_everything():
 class _FakeDB:
     def __init__(self, path): self.path = path
     def connect(self): return None
+    def seed_strike_profiles(self, profiles): return None
     def close(self): return None
 
 
@@ -136,17 +137,17 @@ def boot(monkeypatch, tmp_path):
     config_module._cached = Settings(db_path=str(tmp_path / "market.duckdb"), auth_enabled=False,
                                      tradier_token="", tradier_sandbox_token="")
     monkeypatch.setattr(main, "Database", _FakeDB)
-    monkeypatch.setattr(main, "poll_loop", loop("poll"))
-    monkeypatch.setattr(main, "evaluator_loop", loop("evaluator"))
-    monkeypatch.setattr(main, "simmer_loop", loop("simmer"))
-    monkeypatch.setattr(main, "evaluator_rehydrate_regime", lambda *a, **k: None)
-    monkeypatch.setattr(main.tcfg, "operator_uids", lambda: [])
-    monkeypatch.setattr(main.tcfg, "refresh_ticker_setup", _true)
-    monkeypatch.setattr(main.tcfg, "ticker_setup_loop", loop("torque_setup"))
-    monkeypatch.setattr(main.scfg, "refresh_setup", _true)
-    monkeypatch.setattr(main.scfg, "setup_loop", loop("simmer_setup"))
-    monkeypatch.setattr(main.torque, "resume_active_torque_watchers", _zero)
-    monkeypatch.setattr(main.supabase_admin, "acquire_simmer_lease", _true)
+    monkeypatch.setattr(core_boot, "poll_loop", loop("poll"))
+    monkeypatch.setattr(core_boot, "evaluator_loop", loop("evaluator"))
+    monkeypatch.setattr(simmer_boot, "simmer_loop", loop("simmer"))
+    monkeypatch.setattr(core_boot, "evaluator_rehydrate_regime", lambda *a, **k: None)
+    monkeypatch.setattr(core_boot.tcfg, "operator_uids", lambda: [])
+    monkeypatch.setattr(core_boot.tcfg, "refresh_ticker_setup", _true)
+    monkeypatch.setattr(core_boot.tcfg, "ticker_setup_loop", loop("torque_setup"))
+    monkeypatch.setattr(simmer_boot.scfg, "refresh_setup", _true)
+    monkeypatch.setattr(simmer_boot.scfg, "setup_loop", loop("simmer_setup"))
+    monkeypatch.setattr(core_boot.torque, "resume_active_torque_watchers", _zero)
+    monkeypatch.setattr(core_boot.supabase_admin, "acquire_simmer_lease", _true)
 
     async def _boot(r: str) -> set[str]:
         started.clear()
@@ -174,6 +175,21 @@ async def test_core_role_starts_no_simmer_loop(boot):
 async def test_simmer_role_starts_only_simmer_loops(boot, monkeypatch):
     monkeypatch.setattr("app.level_view.levels_mode", lambda s: True)
     assert await boot("simmer") == SIMMER_LOOPS
+
+
+async def test_simmer_reads_matrix_bias_from_memory_only_where_matrix_runs(boot, monkeypatch):
+    """Engine mode: Simmer reads Matrix's bias from the poller's memory — possible only
+    when both run in one process. The starter hands it over; Simmer imports no poller."""
+    from app import simmer_market_direction as md
+    monkeypatch.setattr("app.level_view.levels_mode", lambda s: True)
+    monkeypatch.setattr(md, "engine_bias", "unset")
+    await boot("all")
+    assert md.engine_bias is core_boot.matrix_bias
+    await boot("simmer")
+    assert md.engine_bias is None
+    monkeypatch.setattr(md, "engine_bias", "unset")
+    await boot("core")
+    assert md.engine_bias == "unset"              # a core process never touches Simmer
 
 
 # ── Cloudflare tunnel rule (tools/simmer_tunnel_route.py) ────────────────────

@@ -27,6 +27,12 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from . import level_view, supabase_admin
+# The market calendar and the contract shape are shared with Simmer's own image, so they live
+# in their own modules. The `_…` names stay importable from here (tests, tools).
+from .market_session import (  # noqa: F401
+    _FALLBACK_SESSION, _session_retry_at, _sessions, matrix_market_state, matrix_session,
+)
+from .tradier_contract import _normalize_tradier_contract
 
 log = logging.getLogger("edgelane.market.poller")
 
@@ -78,74 +84,6 @@ def _is_market_open(tz_name: str = "America/New_York", now: datetime | None = No
         return False, f"pre_market (opens in {mins}m ET)"
     if t >= time(16, 0):
         return False, "after_hours"
-    return True, "open"
-
-
-# ── Matrix regular session (Tradier market calendar) ─────────────────────────
-# Matrix polls ONLY in the regular session of a trading day: 09:30–16:00 ET,
-# the real close on a half day, nothing on a holiday or weekend. The window
-# comes from Tradier's market calendar (read once per day, like Simmer's
-# simmer_paper.session_close); when the calendar can't be read the plain
-# weekday 09:30–16:00 is used and the read is retried after 10 minutes.
-# `_is_market_open` above stays the simple clock — Simmer imports it.
-_sessions: dict[str, tuple[time, time] | None] = {}
-_session_retry_at: dict[str, float] = {}
-_FALLBACK_SESSION = (time(9, 30), time(16, 0))
-
-
-def _hhmm(v) -> time | None:
-    try:
-        return time(int(str(v)[:2]), int(str(v)[3:5]))
-    except (TypeError, ValueError):
-        return None
-
-
-async def matrix_session(tradier_client, day: date) -> tuple[time, time] | None:
-    """(open, close) ET of `day`'s regular session, or None when the market is
-    closed all day (weekend / holiday). Weekends never call Tradier."""
-    if day.weekday() >= 5:
-        return None
-    key = day.isoformat()
-    if key in _sessions:
-        return _sessions[key]
-    loop_t = asyncio.get_running_loop().time()
-    if loop_t < _session_retry_at.get(key, 0.0):
-        return _FALLBACK_SESSION
-    cal_fn = getattr(tradier_client, "market_calendar", None)
-    try:
-        if cal_fn is None:
-            raise RuntimeError("client has no market calendar")
-        cal = await cal_fn(day.month, day.year)
-        days = (((cal or {}).get("calendar") or {}).get("days") or {}).get("day") or []
-        for d in days if isinstance(days, list) else [days]:
-            if isinstance(d, dict) and d.get("date") == key:
-                if d.get("status") != "open":
-                    _sessions[key] = None                       # holiday
-                else:
-                    o = d.get("open") or {}
-                    start, end = _hhmm(o.get("start")), _hhmm(o.get("end"))
-                    _sessions[key] = (start or _FALLBACK_SESSION[0], end or _FALLBACK_SESSION[1])
-                return _sessions[key]
-        raise RuntimeError(f"{key} not in the calendar")
-    except Exception as e:                                       # noqa: BLE001
-        log.warning("market calendar unavailable for %s (%s) — using 09:30–16:00", key, e)
-        _session_retry_at[key] = loop_t + 600
-        return _FALLBACK_SESSION
-
-
-def matrix_market_state(session: tuple[time, time] | None, now: datetime) -> tuple[bool, str]:
-    """Open / reason for Matrix given today's session window (see matrix_session)."""
-    if now.weekday() >= 5:
-        return False, f"weekend ({now.strftime('%A')})"
-    if session is None:
-        return False, "holiday"
-    start, end = session
-    t = now.time()
-    if t < start:
-        mins = (start.hour * 60 + start.minute) - (t.hour * 60 + t.minute)
-        return False, f"pre_market (opens in {mins}m ET)"
-    if t >= end:
-        return False, "after_hours" + ("" if end == time(16, 0) else f" (early close {end:%H:%M})")
     return True, "open"
 
 
@@ -274,56 +212,6 @@ def _seconds_until_open(tz_name: str = "America/New_York",
 
 def _utc_iso(ago_sec: float = 0.0) -> str:
     return (datetime.now(timezone.utc) - timedelta(seconds=ago_sec)).isoformat().replace("+00:00", "Z")
-
-
-def _normalize_tradier_contract(o: dict) -> dict:
-    """Tradier raw option shape -> internal contract shape consumed by the
-    dealer-exposure aggregator and strategy engine."""
-    g = o.get("greeks") or {}
-
-    def f(v: Any, default: float = 0.0) -> float:
-        if v is None or v == "":
-            return default
-        try:
-            return float(v)
-        except (TypeError, ValueError):
-            return default
-
-    def i(v: Any, default: int = 0) -> int:
-        if v is None or v == "":
-            return default
-        try:
-            return int(v)
-        except (TypeError, ValueError):
-            try:
-                return int(float(v))
-            except (TypeError, ValueError):
-                return default
-
-    return {
-        "symbol": o.get("symbol"),
-        "strike": f(o.get("strike")),
-        "side": "call" if (o.get("option_type") or "").lower() == "call" else "put",
-        "expiration": o.get("expiration_date"),
-        "delta": f(g.get("delta")),
-        "gamma": f(g.get("gamma")),
-        "theta": f(g.get("theta")),
-        "vega":  f(g.get("vega")),
-        "iv":    f(g.get("mid_iv") or g.get("smv_vol")),
-        "open_interest": i(o.get("open_interest")),
-        "volume":        i(o.get("volume")),
-        "bid":  f(o.get("bid")),
-        "ask":  f(o.get("ask")),
-        "last": f(o.get("last")),
-        # Simmer: `last_volume` + `trade_date` turn repeated chain polls into a
-        # poll-sampled quote-rule tape. `trade_date` is the dedup key -- without
-        # it the same print is counted once per poll. Cheap to carry, and the
-        # only way to sign premium flow without a websocket subscription.
-        "last_volume": i(o.get("last_volume")),
-        "trade_date":  o.get("trade_date"),
-        "bid_size":    i(o.get("bidsize")),
-        "ask_size":    i(o.get("asksize")),
-    }
 
 
 def _contract_mid(c: dict) -> float | None:

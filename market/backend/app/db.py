@@ -525,17 +525,15 @@ class Database:
             for table, col, coltype in self._ADDITIVE_COLUMNS:
                 self._conn.execute(
                     f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {coltype}")
-        self._seed_strike_profiles()
 
     # ── Strike profiles (debit smart-picker config) ──────────────────────────
-    def _seed_strike_profiles(self) -> None:
-        """Insert the built-in DEFAULT + SPX profiles on first run. Uses
-        INSERT OR IGNORE so a user's later edits are never clobbered."""
-        from .strike_profiles import SEED_PROFILES
+    def seed_strike_profiles(self, profiles) -> None:
+        """Insert the built-in profiles (strike_profiles.SEED_PROFILES) on first run; Matrix's
+        start-up calls it (core_boot.start). INSERT OR IGNORE: a user's edits are never clobbered."""
         cols = ", ".join(_STRIKE_PROFILE_COLS)
         ph = ", ".join("?" for _ in _STRIKE_PROFILE_COLS)
         with self._lock:
-            for p in SEED_PROFILES:
+            for p in profiles:
                 row = p.to_row()
                 self.connect().execute(
                     f"INSERT OR IGNORE INTO strike_profiles ({cols}, updated_at) "

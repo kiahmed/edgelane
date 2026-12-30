@@ -217,7 +217,7 @@ EXP = _rolling_exp()
 def raw_tradier_chain(spot: float = SPOT, exp: str = EXP,
                       open_interest: int = 2500, size: int = 25) -> list[dict]:
     """CHAIN_ROWS re-emitted in RAW Tradier shape, so the watcher's use of
-    poller._normalize_tradier_contract is exercised for real."""
+    tradier_contract._normalize_tradier_contract is exercised for real."""
     rows = []
     for (side, k, bid, ask, iv, delta) in CHAIN_ROWS:
         cp = "C" if side == "call" else "P"
@@ -397,9 +397,9 @@ def _reset_watcher_state():
         sw.state.outcomes_recorded = 0
         sw.state.last_iv_history_date = None
         sw.state.market_open = False
-        from app import poller
-        poller._sessions.clear()
-        poller._session_retry_at.clear()
+        from app import market_session
+        market_session._sessions.clear()
+        market_session._session_retry_at.clear()
         from app import simmer_hours
         simmer_hours._ahead.clear()
         sw.state.iv_written.clear()

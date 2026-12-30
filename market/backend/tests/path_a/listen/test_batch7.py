@@ -500,7 +500,7 @@ def test_exclude_route(monkeypatch):
 
 
 def test_healthz_shows_the_window_label():
-    from app.main import _listen_health
+    from app.simmer_boot import _listen_health
     svc = SimpleNamespace(settings=ON, listener_states=lambda: {"x": "closed"},
                           window_info=lambda: {"label": "closed until Wed Dec 23 07:00 ET"})
     out = _listen_health(svc)

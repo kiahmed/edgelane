@@ -69,22 +69,18 @@ def today_et() -> date:
 
 # ---- DuckDB (legacy / simmer), inside the backend ---------------------------
 def _duckdb_container(engine: str) -> str:
-    """The container that owns the engine's DuckDB file: Simmer's own container
-    once split (deploy/.env EDGELANE_BACKEND_ROLE=core — docs/simmer_path_a_spec.md
-    §12.5), else the backend. Split but the engine down → fail, never prune the
-    backend's frozen copy instead."""
+    """The container that owns the engine's DuckDB file: Simmer's own container for
+    Simmer (docs/simmer_path_a_spec.md §12.5 — the Matrix + Torque backend holds no
+    Simmer code), the backend for the rest. Simmer's engine down → fail, never prune
+    another container's file instead."""
     if engine != "simmer":
         return BACKEND_CONTAINER
-    r = subprocess.run(["bash", "-c", ". ops/simmer_lib.sh; simmer_container deploy/.env"],
-                       cwd=ROOT, capture_output=True, text=True)
-    name = (r.stdout or "").strip() or BACKEND_CONTAINER
-    if name == SIMMER_CONTAINER:
-        up = subprocess.run(["docker", "ps", "-q", "-f", f"name=^{SIMMER_CONTAINER}$"],
-                            capture_output=True, text=True).stdout.strip()
-        if not up:
-            raise SystemExit(f"ERROR Simmer is split but {SIMMER_CONTAINER} is not running — "
-                             "start it (make simmer-engine-start) and prune again")
-    return name
+    up = subprocess.run(["docker", "ps", "-q", "-f", f"name=^{SIMMER_CONTAINER}$"],
+                        capture_output=True, text=True).stdout.strip()
+    if not up:
+        raise SystemExit(f"ERROR {SIMMER_CONTAINER} is not running — "
+                         "start it (make simmer-engine-start) and prune again")
+    return SIMMER_CONTAINER
 
 
 def prune_duckdb(engine: str, days: int | None, skip: list[str], dry: bool,

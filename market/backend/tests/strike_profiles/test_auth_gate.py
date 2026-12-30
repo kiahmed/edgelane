@@ -11,6 +11,7 @@ from app import config
 from app.config import Settings
 from app.db import Database
 from app.routes import strike_profiles as sp
+from app.strike_profiles import SEED_PROFILES
 
 ADMIN = "test-admin-token"
 
@@ -20,6 +21,7 @@ def _client(tmp_path):
     app.include_router(sp.router)
     db = Database(tmp_path / "x.duckdb")
     db.connect()
+    db.seed_strike_profiles(SEED_PROFILES)            # as Matrix's start-up does
     app.state.db = db
     return TestClient(app, raise_server_exceptions=False)
 

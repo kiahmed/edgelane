@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 from datetime import date, datetime, timezone
 from typing import Any
 
-from . import poller
+from . import market_session
 from . import simmer_config
 from . import simmer_hours
 from . import simmer_overnight_combiner as combiner
@@ -67,7 +67,7 @@ async def session_close(provider, day: str) -> tuple[int, int]:
     on a half day, (0, 0) on a holiday. 16:00 when the calendar can't be read."""
     d = date.fromisoformat(day)
     if not simmer_hours._known(d):
-        await poller.matrix_session(_tradier(provider), d)
+        await market_session.matrix_session(_tradier(provider), d)
     s = simmer_hours.session(d)
     return (s[1].hour, s[1].minute) if s else (0, 0)
 

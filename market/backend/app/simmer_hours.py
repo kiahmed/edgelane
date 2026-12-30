@@ -2,7 +2,7 @@
 
 The one source for everything Path B and the shared market-data watcher do by the clock:
 holidays are closed, half days end early. It keeps nothing of its own — the calendar is read
-and remembered by `poller.matrix_session`, the reader Matrix uses.
+and remembered by `market_session.matrix_session`, the reader Matrix uses too.
 
 `load()` reads the days around today (one call per month of calendar); the shared watcher
 does it every minute whichever path is on, and it costs nothing once the days are known. The
@@ -18,7 +18,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
-from . import poller
+from . import market_session
 
 log = logging.getLogger("edgelane.simmer.hours")
 ET = ZoneInfo("America/New_York")
@@ -35,7 +35,7 @@ _ahead: dict[str, Session] = {}
 
 def _known(day: date) -> bool:
     key = day.isoformat()
-    return day.weekday() >= 5 or key in poller._sessions or key in _ahead
+    return day.weekday() >= 5 or key in market_session._sessions or key in _ahead
 
 
 async def load(client: Any, now: Optional[datetime] = None) -> bool:
@@ -47,19 +47,19 @@ async def load(client: Any, now: Optional[datetime] = None) -> bool:
     for off in sorted(range(-AROUND, AROUND + 1), key=lambda i: (abs(i), i)):
         day = today + timedelta(days=off)
         key = day.isoformat()
-        if day.weekday() >= 5 or key in poller._sessions or (off and key in _ahead):
+        if day.weekday() >= 5 or key in market_session._sessions or (off and key in _ahead):
             continue
         reading = getattr(client, "reading", None)
         if reading is not None:                # the shared watcher: exits depend on this read
             with reading(priority="trade"):
-                await poller.matrix_session(client, day)
+                await market_session.matrix_session(client, day)
         else:
-            await poller.matrix_session(client, day)
-        if key in poller._sessions:
+            await market_session.matrix_session(client, day)
+        if key in market_session._sessions:
             if off:
-                _ahead[key] = poller._sessions.pop(key)
+                _ahead[key] = market_session._sessions.pop(key)
             else:
-                s = poller._sessions[key]
+                s = market_session._sessions[key]
                 log.info("[hours] %s: %s", key, f"{s[0]:%H:%M}-{s[1]:%H:%M}" if s else "closed")
         elif key not in _ahead:
             return False
@@ -70,9 +70,9 @@ def session(day: date) -> Session:
     key = day.isoformat()
     if day.weekday() >= 5:
         return None
-    if key in poller._sessions:
-        return poller._sessions[key]
-    return _ahead.get(key, poller._FALLBACK_SESSION)
+    if key in market_session._sessions:
+        return market_session._sessions[key]
+    return _ahead.get(key, market_session._FALLBACK_SESSION)
 
 
 def _et(now: Optional[datetime]) -> datetime:
@@ -82,7 +82,7 @@ def _et(now: Optional[datetime]) -> datetime:
 def status(now: Optional[datetime] = None) -> tuple[bool, str]:
     """(open, why) at `now`: the regular session of a trading day."""
     now = _et(now)
-    return poller.matrix_market_state(session(now.date()), now)
+    return market_session.matrix_market_state(session(now.date()), now)
 
 
 def before_close(now: Optional[datetime] = None, start: time = IMPORT_FROM) -> bool:

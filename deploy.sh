@@ -279,21 +279,12 @@ deploy_backend_local_container() {
              || die "CF_TUNNEL_TOKEN must be set in deploy/.env — create the named tunnel and route ${EDGELANE_API_BASE:-https://edge.facades.trade} to http://edgelane-backend:8789 (see deploy/.env.example)"
   fi
 
-  # Simmer split: never (re)start the backend as `all` next to facades-simmer-engine.
-  bash "$ROOT_DIR/ops/simmer_role_guard.sh" "$DEPLOY_ENV" || die "aborted — see the line above"
-
   info "Deploying backend -> local Docker container + Cloudflare tunnel"
   confirm "Build and (re)start the EdgeLane backend stack on this host?" || die "aborted"
-  # After the Simmer split the engine runs the same image: rebuild + recreate it
-  # too, so the two containers never run different code.
-  local _compose=$COMPOSE
-  docker ps -q -f name='^facades-simmer-engine$' 2>/dev/null | grep -q . && _compose="$COMPOSE --profile simmer"
-  run $_compose build
-  # Simmer runs only while it holds its Supabase lease (migration 0054): without
-  # it, this image would leave Simmer — live exits included — stopped.
-  run $COMPOSE run --rm --no-deps -T edgelane-backend python tools/simmer_engine_db.py lease-check \
-    || die "a Simmer migration (0054 or 0062, named above) is not in Supabase — run the DB push first (make db-push), then redeploy"
-  run $_compose up -d
+  # Matrix + Torque and the tunnel. Simmer is its own image, deployed on its own:
+  # make simmer-engine-restart.
+  run $COMPOSE build
+  run $COMPOSE up -d
   ok "backend stack up — API on http://127.0.0.1:${EDGELANE_PORT:-8789}, public via the Cloudflare tunnel"
 }
 
