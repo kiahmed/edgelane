@@ -7973,11 +7973,12 @@ and #8 (cheap, rare, large). #6 and #7 as small record-only watches alongside FL
 only if the above show a signal worth being seconds earlier for. Each one the FL-1 way:
 check a real past case, dry-run on history, record-only, then decide.
 
-### FL-3 Bitcoin and crypto: the developer venues, a shortlist without AI, and possible signals (owner, 2026-12-30) — ANALYSIS ONLY, NOT BUILT
+### FL-3 Bitcoin and crypto: the developer venues, a shortlist without AI, and possible signals (owner, 2026-12-30) — THE ANALYSIS; BUILT 2026-12-31, SEE "FL-3 (build)"
 
-Status: nothing here is built or scheduled. It is written down so it can be picked up
-later; the open item is in [open_items.md](open_items.md) ("Bitcoin and crypto
-tracking").
+Status: this is the analysis of 2026-12-30, kept as it was written. The owner had it
+built the next day: what exists is in "FL-3 (build)" below, which departs from the
+order proposed in section 4 here (signals were built before anything was measured). The
+open item is in [open_items.md](open_items.md) ("Bitcoin listener").
 
 **Why it came up.** 2026-12-30, 3:41 PM ET: a Bitcoin developer posted "Waystone
 Updates" on the Delving Bitcoin forum — a compromise between the two competing
@@ -8096,3 +8097,67 @@ night, with signals that are crypto-only, needs all of these, none of which exis
 Open questions for the owner, when it is taken up: which Bitcoin price source; alert
 only or a paper book; whether other coins' developer venues (Ethereum, Zcash — their
 GitHub is already watched) belong in it.
+
+### FL-3 (build) … Bitcoin, round the clock — BUILT, NOT MEASURED (owner, 2026-12-31)
+
+*The analysis this was built from is FL-3 above.*
+
+**What the owner asked.** A Bitcoin entry that is always on the Listeners page, after the
+tickers, laid out like one. It hears the developer forums, and what the market desk and
+the repo watch already hear about Bitcoin, without listening twice. "Stop listening" stops
+the round-the-clock listening only: market hours always stay on. It gives BUY or SELL on
+Bitcoin, from the news together with live price and volume.
+
+**Price and volume.** Every trade, streamed; no account and no key.
+
+| Source | Stream | Use |
+|---|---|---|
+| Coinbase Exchange | `wss://ws-feed.exchange.coinbase.com`, channel `matches`, BTC-USD | first |
+| Kraken | `wss://ws.kraken.com/v2`, channel `trade`, BTC/USD | takes over when Coinbase does not answer |
+| The same two, public one-minute bars | every 15 s | only while both streams are down |
+| CoinMarketCap | no stream on the free plan, prices about a minute old | not used |
+| Gemini | not checked closely enough to rely on | not used |
+
+Volume is one exchange's own, so bars and "normal volume" (the median for the same hour of
+the day over about twelve days) are never mixed between exchanges. A price over 60 s old
+is not live, and nothing passes on it. Checked on the real feeds 2026-12-31: both streams,
+both histories and both forums were read correctly.
+
+**What is heard.** Delving Bitcoin and the bitcoin-dev list, every 3 minutes, through the
+no-AI shortlist of FL-3; one AI read per picked thread, of its author's words only, and
+another (of the new words alone, at most 3 times) when the author writes again. Measured
+2026-12-31 on the forum's real topic list: 10 of 56 topics of 14 days were picked, under
+one a day. A post the desk judged to matter, or a repo
+watch verdict, that names Bitcoin is passed on with its read: no second fetch, no second
+AI call. The desk works in market hours only, so at night its X accounts are not heard.
+
+**The rule.** (1) Direction up or down for Bitcoin, materiality ≥ 0.5. (2) Within 60
+minutes the price moves ≥ 0.4% the same way since the news was heard, on ≥ 1.5× normal
+volume over the last 5 minutes, and at least half of that move falls in those same 5
+minutes (so heavy selling never confirms older good news). Newer news that says the
+opposite silences the older item. Then BUY or SELL. The same side is not repeated within an
+hour, nor by the same thread, unless the other side was given in between. An item whose
+price or normal volume could not be watched all the time ends as "error", never as "did not
+follow", so the later measurement is not spoiled. **These numbers are first guesses.** Nothing says yet that the signal has an edge.
+
+**What a signal does.** It is shown on the page. No order, no paper trade, no alert.
+
+**The switch.** Settings row `path_a_listen_btc` `{"round_the_clock": true|false}`, written
+by the page; no row = on. If it cannot be read, Bitcoin is heard in market hours only and
+the page says so. The rest is the `btc` key of `path_a_listen` (`BtcSettings`).
+
+**Rules this changes.** The AI may now be called outside the listening window for Bitcoin
+too: at most `btc.reads_daily` = 12 reads a day, inside the one daily spending limit. The
+repo watch stays record-only; the Bitcoin listener reads its saved verdicts.
+
+**Kept apart from the stocks.** Items are stored under `BTC-USD` (a US fund trades as
+`BTC`); that name is never watched, never asked of Tradier, and left out of the closeout,
+the report and the relation study, and refused on the customers' news route. No migration.
+
+**Limits.** A thread is read from the page the forum returns first (about 20 posts). A
+post by an author in a thread older than 24 hours is not heard. After a restart a desk or
+repo item still being checked is lost; a forum thread is read again.
+
+**Open.** Measure it: how often a signal was followed by a move, how large, after fees. The
+shortlist numbers are saved with each item for this. Then: whether a signal should alert
+or book a paper trade.
