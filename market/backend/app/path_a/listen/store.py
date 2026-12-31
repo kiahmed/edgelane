@@ -37,6 +37,7 @@ NAMES = "pa_ticker_state"          # one row per ticker: its name + last state (
 CLOSEOUT_STAGE = "listen_closeout"
 SETTINGS_TABLE = "simmer_engine_settings"
 EXCLUDE_SECTION = "path_a_listen_exclude"
+BTC_SECTION = "path_a_listen_btc"   # {"round_the_clock": bool} — the page's Bitcoin switch
 MAX_LIST = 500
 KEEP_DAYS = 90                    # the listeners' history (owner, 2026-12-23)
 PAGE = 1000                      # Supabase's per-response row cap
@@ -405,9 +406,13 @@ class ListenStore:
 
     async def has_item(self, item_id: str) -> bool:
         """True when a pa_listen_items row with this id exists. Failure → False."""
+        return bool(await self.item_known(item_id))
+
+    async def item_known(self, item_id: str) -> Optional[bool]:
+        """As ``has_item``, but a failed read is None, not "no"."""
         rows = await self._guard("has_item", lambda: self._c.select_many(
             ITEMS, select="id", filters={"id": _eq(item_id)}, limit=1), None)
-        return bool(rows)
+        return None if rows is None else bool(rows)
 
     async def items(self, *, ticker: Optional[str] = None, day: Optional[date] = None,
                     since_day: Optional[date] = None,
@@ -541,6 +546,31 @@ class ListenStore:
             ok = await self._guard("pace_write", lambda: self._c.upsert_row(
                 SETTINGS_TABLE, {"section": PACE_SECTION, "settings": new}, "section"), False)
             return new if ok else None
+
+    # ------------------------------------------------------ Bitcoin's switch --
+
+    async def btc_round_the_clock(self) -> Optional[bool]:
+        """Listen to Bitcoin outside market hours too? No row yet = yes (owner,
+        2026-12-31). None = the read failed or the row is malformed."""
+        rows = await self._guard("btc_read", lambda: self._c.select_many(
+            SETTINGS_TABLE, filters={"section": _eq(BTC_SECTION)}, limit=1), None)
+        if rows is None:
+            return None
+        if not rows:
+            return True
+        raw = rows[0].get("settings") if isinstance(rows[0], dict) else None
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                return None
+        on = raw.get("round_the_clock") if isinstance(raw, dict) else None
+        return on if isinstance(on, bool) else None
+
+    async def set_btc_round_the_clock(self, on: bool) -> bool:
+        return bool(await self._guard("btc_write", lambda: self._c.upsert_row(
+            SETTINGS_TABLE, {"section": BTC_SECTION,
+                             "settings": {"round_the_clock": bool(on)}}, "section"), False))
 
     async def set_excluded(self, ticker: str, excluded: bool) -> Optional[list[str]]:
         """Add / remove ``ticker`` in the exclude row (an upsert on section — the

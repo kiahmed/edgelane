@@ -23,8 +23,9 @@ Platform = Literal["x", "benzinga", "edgar", "wire", "ir", "rss", "stocktwits", 
                    "options"]
 #: "tape" and "options" are item-only platforms (the market itself — no pa_sources rows).
 PLATFORMS: tuple[str, ...] = ("x", "benzinga", "edgar", "wire", "ir", "rss", "stocktwits", "web",
-                              "github", "tape", "options")
+                              "github", "tape", "options", "delving", "bitcoindev")
 #: "github" = an organisation the repo watch follows (market desk only; repo_watch.py).
+#: "delving" / "bitcoindev" = Bitcoin's developer forum and mailing list (btc_forums.py).
 
 #: The steps of §18.5, in order.
 StepName = Literal["filter", "judge", "verdict", "stock", "options", "decision", "paper",
@@ -39,6 +40,9 @@ STEPS: tuple[str, ...] = ("filter", "judge", "verdict", "stock", "options", "dec
 
 #: The pseudo-ticker the market desk's items are filed under (pa_sources / pa_listen_items).
 DESK = "*"
+#: Bitcoin's own entry on the Listeners page (btc.py). Not "BTC": a US-listed fund trades
+#: under that ticker. Never on a watch list, never asked of Tradier.
+BTC = "BTC-USD"
 
 #: Where an item ended (matches pa_listen_items.outcome).
 Outcome = Literal["pending", "dropped", "repeat", "weak", "unconfirmed", "would_trade", "routed",

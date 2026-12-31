@@ -47,7 +47,7 @@ from typing import Any, Awaitable, Callable, Optional, Sequence
 from app.path_a import research
 from app.path_a.contracts import EventType
 from app.path_a.listen import prompts
-from app.path_a.listen.models import DESK, RawItem, Step, StoryLine, Verdict
+from app.path_a.listen.models import BTC, DESK, RawItem, Step, StoryLine, Verdict
 from app.path_a.listen.ports import WhyResult
 from app.path_a.listen.settings import ListenSettings
 from app.path_a.prompts import to_et
@@ -62,7 +62,9 @@ _ROUTED_STAGES = ("listen_judge", "listen_verdict", "listen_desk")
 CLOSED = "listening window closed"
 #: The repo watch's own allowance is used up for today.
 REPO_SPENT = "repo watch: today's reads are used up"
-#: True inside ``TieredLLM.repo_json``: that call is under its own allowance, so the
+#: … and the Bitcoin listener's.
+BTC_SPENT = "bitcoin: today's reads are used up"
+#: True inside ``TieredLLM.repo_json`` / ``btc_json``: that call is under its own allowance, so the
 #: listening window does not hold it. Task-local, so no other call is ever let through.
 _OWN_ALLOWANCE: ContextVar[bool] = ContextVar("listen_llm_own_allowance", default=False)
 
@@ -396,6 +398,9 @@ class TieredLLM:
         self._repo_day: Any = None
         self._repo_calls = 0
         self.repo_refused = 0
+        # … and the Bitcoin listener's (btc_json)
+        self._btc_day: Any = None
+        self._btc_calls = 0
 
     def _closed(self) -> Optional[str]:
         """"listening window closed" when no call may be sent now, else None. A call
@@ -1105,6 +1110,37 @@ class TieredLLM:
             return data, model, err, cost
         finally:
             _OWN_ALLOWANCE.reset(token)
+
+    def btc_calls_left(self) -> int:
+        """How many Bitcoin reads are left today (ET)."""
+        today = to_et(self._clock()).date()
+        if self._btc_day != today:
+            self._btc_day, self._btc_calls = today, 0
+        return max(0, int(self._s().btc.reads_daily) - self._btc_calls)
+
+    async def btc_json(self, system: str, user: str, schema: dict
+                       ) -> tuple[Optional[dict], str, Optional[str], float]:
+        """One read for the Bitcoin listener (FL-3) → (data|None, model, error|None,
+        cost). Bitcoin trades round the clock, so like the repo watch's calls these are
+        not held by the listening window (owner, 2026-12-31), under an allowance of
+        their own: ``btc.reads_daily`` per ET day, in memory. The daily cost cap, the
+        ledger and the pauses apply; a refusal by one of those uses up no read."""
+        if self.btc_calls_left() <= 0:
+            return None, "", BTC_SPENT, 0.0
+        self._btc_calls += 1
+        token = _OWN_ALLOWANCE.set(True)
+        try:
+            raw, err, cost, model = await self._gemini_extract(
+                f"{system}\n\n{user}", schema, ticker=BTC, stage="listen_btc", priority="low")
+        finally:
+            _OWN_ALLOWANCE.reset(token)
+        if err in ("no llm", "cost cap", "spend not seeded", GEMINI_PAUSED):
+            self._btc_calls -= 1
+        if err is None and isinstance(raw, str):
+            raw = decode_json(raw)
+        if err is None and not isinstance(raw, dict):
+            err = "bad llm output"
+        return (raw if err is None else None), model, err, cost
 
     def seed_spend(self, usd: Optional[float]) -> float:
         """Raise today's ledger spend to at least ``usd`` (the listen spend already in

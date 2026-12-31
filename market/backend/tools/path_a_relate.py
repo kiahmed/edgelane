@@ -645,6 +645,7 @@ async def main() -> int:
 
     span = {"day": f"gte.{d0}", "and": f"(day.lte.{d1})"}
     items = await read_all("pa_listen_items", "*", span, "heard_at.asc,id.asc")
+    items = [r for r in items if r.get("ticker") != "BTC-USD"]     # not a stock (btc.py)
     mrows = await read_all("pa_minute_data", "ticker,day,bars,options", span,
                            "day.asc,ticker.asc", page=20)
     close_of, unread = await closes(d0, d1)

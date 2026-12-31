@@ -13,6 +13,8 @@
     POST /simmer/path-a/listen/exclude         {ticker, excluded} — stop / resume
                                                listening to a ticker (the
                                                path_a_listen_exclude row)
+    POST /simmer/path-a/listen/btc             {round_the_clock} — Bitcoin outside
+                                               market hours (inside them it is always on)
 
 Gate (``require_listen_admin``): the server admin token (``app.auth``), or a
 signed-in Supabase user whose id is in ``SIMMER_ADMIN_USER_IDS``. That is the
@@ -31,7 +33,7 @@ from pydantic import BaseModel, Field
 
 from app.auth import get_current_user
 from app.config import get_settings
-from app.path_a.listen.models import DESK, PLATFORMS, SourceRow
+from app.path_a.listen.models import BTC, DESK, PLATFORMS, SourceRow
 
 PREFIX = "/simmer/path-a/listen"
 _ITEM_ID = re.compile(r"^[0-9a-f-]{8,64}$")
@@ -45,7 +47,7 @@ CIK_RE = re.compile(r"^\d{1,10}$")
 URL_RE = re.compile(r"^https://[^\s<>\"'`]{4,292}$")
 MAX_URL = 300
 #: Platforms a hand-added source may use (the tape is not a source).
-SOURCE_PLATFORMS = tuple(p for p in PLATFORMS if p not in ("tape", "options"))
+SOURCE_PLATFORMS = tuple(p for p in PLATFORMS if p not in ("tape", "options", "delving", "bitcoindev"))
 URL_PLATFORMS = frozenset({"ir", "rss", "web"})
 
 Getter = Callable[[Request], Any]
@@ -117,6 +119,8 @@ def _clean_ticker(t: str, platform: str = "") -> str:
         return u
     if not TICKER_RE.match(u):
         raise HTTPException(422, "bad ticker")
+    if u == BTC and platform:
+        raise HTTPException(422, "Bitcoin's sources are fixed: none can be added or changed")
     return u
 
 
@@ -194,6 +198,10 @@ def _patch(svc: Any, ticker: str, platform: str, handle: str, **kw: Any) -> None
 class ExcludeIn(BaseModel):
     ticker: str = Field(max_length=10)
     excluded: bool
+
+
+class BtcIn(BaseModel):
+    round_the_clock: bool
 
 
 class PaceIn(BaseModel):
@@ -363,12 +371,20 @@ def build_router(*, get_service: Getter = _state) -> APIRouter:
     async def listen_exclude(request: Request, body: ExcludeIn):
         svc = svc_or_503(request)
         ticker = _clean_ticker(body.ticker)
-        if ticker == DESK:
+        if ticker in (DESK, BTC):             # Bitcoin has its own switch (POST /btc)
             raise HTTPException(422, "bad ticker")
         new = await svc.set_excluded(ticker, body.excluded)
         if new is None:
             raise HTTPException(503, "could not save the exclude list")
         return {"ok": True, "ticker": ticker, "excluded": body.excluded, "exclude": new}
+
+    @router.post(f"{PREFIX}/btc", dependencies=[Depends(require_listen_admin)])
+    async def listen_btc(request: Request, body: BtcIn):
+        """Bitcoin outside market hours: on / off. Market hours always stay on."""
+        svc = svc_or_503(request)
+        if not await svc.set_btc_all_hours(body.round_the_clock):
+            raise HTTPException(503, "could not save the Bitcoin switch")
+        return {"ok": True, "round_the_clock": body.round_the_clock}
 
     @router.post(f"{PREFIX}/pace", dependencies=[Depends(require_listen_admin)])
     async def listen_pace(request: Request, body: PaceIn):

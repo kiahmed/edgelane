@@ -243,6 +243,9 @@ class DeskDeps:
     verify_symbols: Optional[VerifySymbols] = None   # → existing symbols (None = unknown)
     global_handles: Callable[[], frozenset] = lambda: frozenset()
     publisher: Any = None                        # MarketMoversPublisher
+    #: (item, triage) for each post that matters: the Bitcoin listener takes the read as
+    #: it is, so nothing is heard or judged twice. Must only enqueue.
+    on_read: Optional[Callable[[FlowItem, Triage], None]] = None
     clock: Callable[[], datetime] = _utcnow
 
 
@@ -465,6 +468,11 @@ class MarketDesk:
             await self._save(f)
             return f
         self._remember(item, f.id, tri.gist)
+        if self.d.on_read is not None:
+            try:
+                self.d.on_read(f, tri)
+            except Exception as e:                                # noqa: BLE001
+                log.warning("desk: on_read failed: %s", type(e).__name__)
 
         # 3. decision — route tickers, start on-demand analysts, publish
         routed = await self._route(f, item, tri, d, already)

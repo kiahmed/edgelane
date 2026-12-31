@@ -3,6 +3,8 @@
 	// heard, today's story per ticker, and each item's path through the steps
 	// filter → verdict (one LLM read) → stock → options → decision. Stage 2: a would-trade books paper trades → paper.
 	import { errorMessage } from '$lib/api';
+	import BtcPanel from '$lib/components/BtcPanel.svelte';
+	import { BTC, btcFaults, setBtcRoundTheClock } from '$lib/btc';
 	import ListenCosts from '$lib/components/ListenCosts.svelte';
 	import {
 		LISTENER_LABEL,
@@ -121,6 +123,8 @@
 	let repoOpen = $state<Record<string, boolean>>({}); // repo item id → its documents shown
 
 	const tickers = $derived(Object.keys(overview?.tickers ?? {}).sort());
+	const btc = $derived(overview?.btc ?? null); // always shown, after the tickers
+	const openable = $derived(btc ? [...tickers, BTC] : tickers);
 	const desk = $derived(overview?.desk ?? null);
 	const repos = $derived(overview?.repos ?? null);
 	const chips = $derived.by(() => {
@@ -137,8 +141,8 @@
 			error = null;
 			// a link from a dashboard alert names its ticker (?ticker=): open that panel
 			// … else the ticker opened last time, if it is still listened to; else the first
-			if (!selected && tickers.length)
-				selected = typeof window !== 'undefined' ? firstTicker(window.location.search, savedTicker(), tickers) : tickers[0];
+			if (!selected && openable.length)
+				selected = typeof window !== 'undefined' ? firstTicker(window.location.search, savedTicker(), openable) : openable[0];
 		} catch (e) {
 			error = errorMessage(e);
 		}
@@ -251,6 +255,20 @@
 			await loadOverview();
 		} catch (e) {
 			formMsg = errorMessage(e);
+		} finally {
+			busy = false;
+		}
+	}
+
+	let btcMsg = $state<string | null>(null);
+	async function switchBtc(on: boolean) {
+		busy = true;
+		btcMsg = null;
+		try {
+			await setBtcRoundTheClock(on);
+			await loadOverview();
+		} catch (e) {
+			btcMsg = `Not saved: ${errorMessage(e)}`;
 		} finally {
 			busy = false;
 		}
@@ -466,8 +484,8 @@
 		{#if error}<p class="text-sm text-rose-300">{error}</p>{/if}
 		{#if windowBanner(overview?.window)}
 			<p class="rounded border border-slate-700 bg-slate-800/60 px-3 py-2 text-sm text-slate-300"
-				title="listening runs 07:00–16:00 ET on trading days; outside it nothing is heard, polled, billed or sent to an LLM">
-				{windowBanner(overview?.window)}
+				title="listening runs 07:00–16:00 ET on trading days; outside it only the repo watch and, when switched on, Bitcoin are listened to">
+				{windowBanner(overview?.window, !!btc?.listening)}
 			</p>
 		{/if}
 
@@ -514,6 +532,14 @@
 			{:else}
 				<p class="text-sm text-slate-400">No watched tickers yet.</p>
 			{/each}
+			{#if btc}
+				<button type="button" class="sub-tab" class:active={selected === BTC} onclick={() => pick(BTC)}
+					title="Bitcoin — always listened to in market hours{btc.round_the_clock ? ', and 24/7' : ''}">
+					Bitcoin
+					{#if btc.signal}<span class="ml-1" class:text-emerald-300={btc.signal.side === 'buy'} class:text-rose-300={btc.signal.side === 'sell'}>{btc.signal.side.toUpperCase()}</span>{/if}
+					{#if btcFaults(btc).length}<span class="ml-1 font-bold text-amber-300">!</span>{/if}
+				</button>
+			{/if}
 		</div>
 		{#if overview?.excluded?.length}
 			<p class="flex flex-wrap items-center gap-1 text-xs text-slate-400"
@@ -530,7 +556,9 @@
 			</p>
 		{/if}
 
-		{#if selected}
+		{#if selected === BTC && btc}
+			<BtcPanel {btc} {detail} {detailError} {busy} message={btcMsg} bind:pane onswitch={switchBtc} />
+		{:else if selected}
 			{@const d = detail}
 			{@const reasons = moveReasons(d?.items)}
 			{#if detailError}

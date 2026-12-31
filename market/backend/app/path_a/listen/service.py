@@ -69,7 +69,7 @@ from zoneinfo import ZoneInfo
 from app.path_a.listen import costs as costs_mod
 from app.path_a.listen import coverage as coverage_mod
 from app.path_a.listen import settings as listen_settings
-from app.path_a.listen.models import DESK, RawItem, SourceRow, Targets, flow_id, result_of
+from app.path_a.listen.models import BTC, DESK, RawItem, SourceRow, Targets, flow_id, result_of
 from app.path_a.listen.etfs import BROAD_ETFS, INDEX_SYMBOLS, is_etf
 from app.path_a.listen.hours import CLOSEOUT_AFTER
 from app.path_a.listen.settings import FAIL_CLOSED, LISTENERS, ListenSettings
@@ -80,7 +80,7 @@ ET = ZoneInfo("America/New_York")
 TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 #: Index / data-only symbols are never watched by the listeners from the watchlist;
 #: ETFs (SPY, QQQ, SMH …) may still get an on-demand analyst from the desk.
-NOT_WATCHED = INDEX_SYMBOLS | BROAD_ETFS
+NOT_WATCHED = INDEX_SYMBOLS | BROAD_ETFS | {BTC}     # Bitcoin has its own listener (btc.py)
 MAX_TICKERS = 60
 RESTART_BACKOFF_S = (5.0, 15.0, 30.0, 60.0, 120.0)
 TEST_EXITS_KEY = "exits:test"       # the test ledger's exits loop (same rule)
@@ -88,6 +88,7 @@ MOVE_EXITS_KEY = "exits:move"       # the confirmed-move book's exits loop (§18
 TRIAL_EXITS_KEY = "exits:trial:"    # + label: each trial rule's own exits loop (§18.29)
 TEST_STATS_EVERY_S = 300.0          # the test ledger's totals are re-read this often
 REPOS_KEY = "repos"                 # the repo watch: round the clock while the lease is held
+BTC_KEY = "btc"                     # Bitcoin: market hours, and round the clock when switched on
 EXITS_KEY = "exits:paper"           # the news paper trades' exits loop (runs while the lease is held)
 CLOSEOUT_RETRY_S = 60.0
 STORED_ITEMS_HOLD_S = 60.0          # a ticker panel's stored rows are re-read after this
@@ -305,6 +306,7 @@ class Parts:
                                       # most one note check / lookup a minute; admin only
     repos: Any = None                 # repo_watch.RepoWatch: ``run()`` round the clock while
                                       # the lease is held (REPOS_KEY) — record only
+    btc: Any = None                   # btc.BtcListener: ``run()`` (BTC_KEY)
     x_parent: Any = None              # x_parent.ParentContext: ``enrich(item)`` (a thin
                                       # reply gets the post it answers), ``health()``
 
@@ -403,6 +405,9 @@ class ListenService:
         self._closed_days: set[date] = set()   # every ET day known closed out
         self.exclude_row: tuple[str, ...] = () # the path_a_listen_exclude row (last good)
         self.last_closeout: Optional[dict] = None
+        # Bitcoin outside market hours: None = its switch has not been read yet, and
+        # then it is not listened to there (a stop must survive a failed read)
+        self.btc_all_hours: Optional[bool] = None
         self._closeout_retry_at = 0.0
 
     # ------------------------------------------------------------ helpers --
@@ -437,6 +442,31 @@ class ListenService:
             return
         if got is not None:                    # None = failed / malformed: keep the last
             self.exclude_row = tuple(sorted(got))
+
+    async def refresh_btc(self) -> None:
+        fn = getattr(self.store, "btc_round_the_clock", None)
+        if self.parts.btc is None or fn is None:
+            return
+        try:
+            got = await fn()
+        except Exception as e:                                    # noqa: BLE001
+            self._err("btc_switch", e)
+            return
+        if got is not None:                    # None = failed / malformed: keep the last
+            self.btc_all_hours = got
+
+    async def set_btc_all_hours(self, on: bool) -> bool:
+        """Bitcoin's "stop listening" / "listen round the clock". Market hours are not
+        touched by it. → saved?"""
+        fn = getattr(self.store, "set_btc_round_the_clock", None)
+        if self.parts.btc is None or fn is None:
+            return False
+        async with self._lock:                 # never between a refresh's read and its use
+            if not await fn(on):
+                return False
+            self.btc_all_hours = bool(on)
+            await self._apply_btc()            # at once, not at the next step
+        return True
 
     # ---------------------------------------------------- listening window --
 
@@ -1267,6 +1297,66 @@ class ListenService:
         else:
             await self._cancel(REPOS_KEY)
 
+    def _btc_wanted(self) -> bool:
+        return bool(self.held and self.settings.enabled and self.settings.btc.enabled
+                    and (self.window_open or self.btc_all_hours is True))
+
+    async def _apply_btc(self) -> None:
+        """Bitcoin is listened to in market hours always, and outside them while its
+        round-the-clock switch is on (owner, 2026-12-31)."""
+        b = self.parts.btc
+        if b is None:
+            return
+        if self._btc_wanted():
+            self._spawn(BTC_KEY, b.run)
+        else:
+            await self._cancel(BTC_KEY)
+
+    def btc_block(self) -> Optional[dict]:
+        """Bitcoin's entry for the page: price, sources, its switch, its last signal."""
+        b = self.parts.btc
+        if b is None:
+            return None
+        out: dict = {"ticker": BTC, "company": "Bitcoin", "round_the_clock": self.btc_all_hours,
+                     "window_open": self.window_open, "listening": self._btc_wanted()}
+        try:
+            out.update(b.health())
+            rw = self.parts.repos
+            out["fed_by"] = [
+                {"key": "desk", "name": "Market desk (X accounts)",
+                 "state": "off" if self.parts.desk is None or not self.settings.desk.enabled
+                 else "on" if self.window_open else "market hours only"},
+                {"key": "repos", "name": "Repo watch (GitHub)",
+                 "state": "off" if rw is None else str(rw.health().get("state"))}]
+        except Exception as e:                                    # noqa: BLE001
+            self._err("btc", e)
+            return {**out, "fault": "Bitcoin's state could not be read."}
+        why = None
+        if not self.settings.enabled or not self.settings.btc.enabled:
+            why = "Bitcoin listening is switched off in the settings."
+        elif not self.held:
+            why = "This engine does not hold the run lock, so Bitcoin is not listened to here."
+        elif self.btc_all_hours is None:
+            why = ("Its round-the-clock switch could not be read, so it is listened to in "
+                   "market hours only.")
+        elif out["listening"] and not b.running:
+            why = "It is starting."
+        if not out["listening"]:                  # a price kept from before is not a live one
+            out["price"] = {**out["price"], "state": "off", "detail": "not listening now"}
+        return {**out, "fault": why}
+
+    async def _btc_detail(self) -> dict:
+        rows = await self.parts.btc.panel_rows()
+        story = [{"at": r["heard_at"], "platform": r.get("platform"), "live": True,
+                  "gist": (r.get("verdict") or {}).get("gist") or r.get("headline"),
+                  "direction": r.get("direction"), "item_id": r.get("id"),
+                  "materiality": (r.get("verdict") or {}).get("materiality"),
+                  **result_of(r.get("outcome"), r.get("steps"))}
+                 for r in reversed(rows) if r.get("outcome") not in ("weak", "error", "dropped")]
+        return {"ticker": BTC, "company": "Bitcoin", "watched": True, "sources": [],
+                "coverage": None, "pending": None, "repo_notes": [], "story": story,
+                "counts": {"items": len(rows)}, "items": rows, "btc": self.btc_block()}
+
     def nudge_repos(self) -> None:
         rw = self.parts.repos
         if rw is not None:
@@ -1417,7 +1507,14 @@ class ListenService:
             return {"state": "unknown"}
 
     async def _apply(self) -> None:
-        """Bring the running parts in line with held / enabled / the window / toggles."""
+        """Bring the running parts in line with held / enabled / the window / toggles.
+        Bitcoin comes last: it never holds up the stocks."""
+        try:
+            await self._apply_stocks()
+        finally:
+            await self._apply_btc()
+
+    async def _apply_stocks(self) -> None:
         await self._apply_exits()
         await self._apply_repos()
         run_ok = self.held and self.settings.enabled
@@ -1444,7 +1541,8 @@ class ListenService:
             self.active = False
             for key in [k for k in self._tasks
                         if k not in (EXITS_KEY, TEST_EXITS_KEY, MOVE_EXITS_KEY)  # exits outlive listening
-                        and k != REPOS_KEY                            # so does the repo watch
+                        # the repo watch and Bitcoin have their own hours (_apply_*)
+                        and k not in (REPOS_KEY, BTC_KEY)
                         and not k.startswith(TRIAL_EXITS_KEY)]:
                 await self._cancel(key)
             for t, a in self.analysts.items():
@@ -1621,6 +1719,7 @@ class ListenService:
         if items is None:
             retry()
             return None
+        items = [r for r in items if r.get("ticker") != BTC]      # not a stock's numbers
         summary = await self._day_summary(day, list(items))
         summary.update({"closed_pending": closed, "closed_cut_by_close": cut,
                         "grading_stopped": open_grades, "backfilled": not live,
@@ -1847,6 +1946,7 @@ class ListenService:
                 self._refresh_test_totals()
                 await self.refresh_settings()
                 await self.refresh_exclude()
+                await self.refresh_btc()
                 await self.refresh_registry()
                 self._state_watch()
                 await self._sync_analysts()
@@ -2283,6 +2383,7 @@ class ListenService:
                 "move_paper": self._move_paper_health(),
                 "trial": self._trial_health(),
                 "repos": self._repos_health(),
+                "btc": self.btc_block(),
                 "pending": self._pending_health(),
                 "promotion": self._promotion_health(),
                 "minute_data": self._archive_health(),
@@ -2454,6 +2555,8 @@ class ListenService:
 
     async def ticker_detail(self, ticker: str) -> Optional[dict]:
         t = ticker.upper()
+        if t == BTC and self.parts.btc is not None:
+            return await self._btc_detail()
         snap = self._analyst_snapshot(t)
         sources = [source_dict(s) for s in self._rows_of(t)]
         if snap is None and t not in self.tickers and not sources:
@@ -2609,6 +2712,7 @@ class ListenService:
             rows = None
         if rows is None:
             return {"ok": False, "error": "items unavailable", "days": days}
+        rows = [r for r in rows if r.get("ticker") != BTC]        # not a stock's numbers
         summarize = self.parts.summarize
         if summarize is None:
             return {"ok": True, "days": days, "items": len(rows)}
@@ -3132,6 +3236,13 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
         app_settings, llm, store,
         lambda: holder["svc"]._rows_of(DESK) if holder.get("svc") else [],
         get_settings)) if llm is not None else None
+    from app.path_a.listen.btc import build_btc
+    btc = _try("btc", lambda: build_btc(llm, store, get_settings)) if llm is not None else None
+    if btc is not None:                       # what others read, handed over as it is
+        if repos is not None:
+            repos.on_saved = btc.on_repo
+        if desk is not None:
+            desk.d.on_read = btc.on_desk
     from app.path_a.listen.pending import PendingWatch
     pending = _try("pending", lambda: PendingWatch(
         llm=llm, client=supabase, settings=lambda: get_settings().pending,
@@ -3147,7 +3258,7 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
                                 if holder.get("svc") else "error"),
         unsaved_trades=lambda: holder["svc"]._bar_unsaved() if holder.get("svc") else 0))
     parts = Parts(router=router, listeners=listeners, make_analyst=make_analyst, llm=llm,
-                  background=background, repos=repos, pending=pending, promotion=promotion,
+                  background=background, repos=repos, btc=btc, pending=pending, promotion=promotion,
                   target_sinks=[p for p in (options,) if p is not None],
                   source_map_tick=source_map_tick, summarize=summarize, stoppers=stoppers,
                   desk=desk, publisher=publisher, x_verify=x_verify, budget=budget,

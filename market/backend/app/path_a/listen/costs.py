@@ -80,6 +80,11 @@ SOURCES: tuple[Source, ...] = (
            "options_flow"),
     Source("repos", "Repository watch", "api.github.com", "poll",
            "free (a token only raises the hourly limit)", False, ()),
+    Source("btc", "Bitcoin price and volume", "ws-feed.exchange.coinbase.com (backup: ws.kraken.com)",
+           "stream", "free, no account", False, ()),
+    Source("btc_forums", "Bitcoin developer forums",
+           "delvingbitcoin.org and the bitcoin-dev list (gnusha.org)", "poll",
+           "free; the reads are part of Gemini's cost", False, ()),
 )
 MODEL_BACKENDS = ("gemini", "openrouter")
 

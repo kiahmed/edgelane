@@ -31,6 +31,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.auth import get_current_user
 from app.entitlements import ensure_tool
+from app.path_a.listen.models import BTC
 
 ET = ZoneInfo("America/New_York")
 PATH = "/simmer/news/{symbol}/today"
@@ -663,7 +664,7 @@ def build_router(*, get_service: Getter = _service, get_store: Getter = _default
     @router.get(PATH, dependencies=[Depends(require_news_access)])
     async def news_today(request: Request, symbol: str):
         sym = (symbol or "").strip().upper()
-        if not SYMBOL_RE.match(sym):
+        if not SYMBOL_RE.match(sym) or sym == BTC:        # Bitcoin is the admin page's alone
             raise HTTPException(422, "bad symbol")
         hit = cache.get(sym)
         t = monotonic()

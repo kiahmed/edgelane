@@ -139,6 +139,26 @@ class RepoSettings:
 
 
 @dataclass(frozen=True)
+class BtcSettings:
+    """The Bitcoin listener (spec "Future listeners", FL-3; owner 2026-12-31). The
+    thresholds are first guesses: nothing has been measured yet."""
+    enabled: bool = True
+    # model reads per ET day, counted apart (allowed outside the listening window);
+    # their cost counts toward the one daily spending limit
+    reads_daily: int = 12
+    check_s: int = 180              # seconds between looks at the forum and mailing list
+    max_age_h: float = 24.0         # a thread older than this is not read
+    min_materiality: float = 0.5
+    # the price check: this move the same way since the news was heard, on this many
+    # times the hour's normal volume over the last ``volume_min`` minutes
+    confirm_min: int = 60
+    move_pct: float = 0.4
+    volume_x: float = 1.5
+    volume_min: int = 5
+    quiet_min: int = 60             # no second signal the same way inside this
+
+
+@dataclass(frozen=True)
 class PromotionSettings:
     """The bar a test rule is judged by (spec §18.35). The verdicts are always counted
     and recorded; these say whether a rule that passed may act on it, and when a
@@ -291,6 +311,7 @@ class ListenSettings:
     desk: DeskSettings = DeskSettings()
     trial: TrialSettings = TrialSettings()
     repos: RepoSettings = RepoSettings()
+    btc: BtcSettings = BtcSettings()
     pending: PendingSettings = PendingSettings()
     promotion: PromotionSettings = PromotionSettings()
 
@@ -609,6 +630,40 @@ def _repos(v: Any, warn: list[str]) -> RepoSettings:
     return replace(d, **vals)
 
 
+_BTC_NUMS: dict[str, tuple[float, float]] = {
+    "reads_daily": (0, 200),
+    "check_s": (60, 3600),
+    "max_age_h": (1.0, 24.0),
+    "min_materiality": (0.0, 1.0),
+    "confirm_min": (5, 240),
+    "move_pct": (0.05, 10.0),
+    "volume_x": (1.0, 20.0),
+    "volume_min": (2, 30),
+    "quiet_min": (0, 1440),
+}
+
+
+def _btc(v: Any, warn: list[str]) -> BtcSettings:
+    d = BtcSettings()
+    if not isinstance(v, dict):
+        warn.append("btc: not an object — Bitcoin listener off")
+        return replace(d, enabled=False)
+    vals: dict[str, Any] = {}
+    for k, x in v.items():
+        if k == "enabled":
+            if isinstance(x, bool):
+                vals[k] = x
+            else:
+                warn.append(f"btc.enabled: not a bool ({x!r}) — off")
+                vals[k] = False
+        elif k in _BTC_NUMS:
+            n = _num(f"btc.{k}", x, getattr(d, k), _BTC_NUMS[k], warn)
+            vals[k] = int(n) if isinstance(getattr(d, k), int) else float(n)
+        else:
+            warn.append(f"btc.{k}: unknown key ignored")
+    return replace(d, **vals)
+
+
 _PENDING_NUMS: dict[str, tuple[float, float]] = {
     "lookup_days": (1, 60),
     "near_days": (0, 30),
@@ -754,6 +809,8 @@ def parse(raw: Any) -> tuple[ListenSettings, list[str]]:
             vals[k] = _trial(v, warn)
         elif k == "repos":
             vals[k] = _repos(v, warn)
+        elif k == "btc":
+            vals[k] = _btc(v, warn)
         elif k == "pending":
             vals[k] = _pending(v, warn)
         elif k == "promotion":

@@ -2,6 +2,7 @@
 // This page shows what was heard and how each item went through the steps. From Stage 2
 // (2026-12-22) a would-trade books paper trades (simulated) — its "paper" step.
 import { getJSON, postJSON } from './api';
+import type { BtcBlock } from './btc';
 
 export const STEP_ORDER = ['filter', 'judge', 'verdict', 'stock', 'options', 'decision', 'paper', 'test', 'trial', 'move_signal'] as const;
 /** Steps that exist only on some items: no gap box when they are absent. */
@@ -286,6 +287,7 @@ export interface ListenOverview {
 		daily_cap_units?: number | null;
 	};
 	desk?: DeskBlock | null;
+	btc?: BtcBlock | null; // Bitcoin's own entry (always shown, last)
 	/** the repo watch (null = not built) */
 	repos?: RepoWatch | null;
 	/** pending stories (null = not built): state, today's counts, tickers due today / tomorrow */
@@ -820,9 +822,9 @@ export const setListenExcluded = (row: { ticker: string; excluded: boolean }) =>
 	postJSON<{ ok: boolean; exclude: string[] }>('/simmer/path-a/listen/exclude', row);
 
 /** The banner shown while the listening window is closed (null while open). */
-export function windowBanner(w: ListenWindow | undefined | null): string | null {
+export function windowBanner(w: ListenWindow | undefined | null, btc = false): string | null {
 	if (!w || w.open) return null;
-	return `Listening ${w.label} (window ${w.start}–${w.end} ET, trading days). Nothing is heard, polled or sent to an LLM until then, except by the repo watch, which runs round the clock.`;
+	return `Listening ${w.label} (window ${w.start}–${w.end} ET, trading days). Nothing is heard, polled or sent to an LLM until then, except by the repo watch${btc ? ' and the Bitcoin listener, which run' : ', which runs'} round the clock.`;
 }
 
 /** One saved LLM call of a flow item: the prompt and the raw response, as plain text. */

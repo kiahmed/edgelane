@@ -19,7 +19,9 @@ and in the pane of every watched ticker its verdict names. Nothing is handed to 
 analyst, no alert is sent, no trade is booked, no market data is read. Because the items
 live under the market desk and never under a ticker, nothing that reads a ticker's items
 (the public News tab, the readiness day signal, the trial rules, the closeout's
-per-ticker numbers) sees them.
+per-ticker numbers) sees them. One reader is handed each saved item: the Bitcoin
+listener (btc.py), which takes the verdicts about Bitcoin instead of reading GitHub a
+second time. It places no trade and sends no alert either.
 
 What can go wrong, and what happens:
 - the memory cannot be read → nothing is checked (without it everything would look new);
@@ -242,6 +244,7 @@ class RepoWatch:
         self._sources, self._settings = sources, settings
         self._token = bool(token)
         self._clock, self._mono, self._sleep = clock, monotonic, sleep
+        self.on_saved: Optional[Callable[[FlowItem], None]] = None   # the Bitcoin listener
         self._seen: Optional[dict[str, dict]] = None        # the memory, once read
         self._items: list[dict] = []                         # recent saved items, newest first
         self._items_loaded = False
@@ -363,6 +366,11 @@ class RepoWatch:
             return False
         row = item_row(f)
         self._items = [row] + [r for r in self._items if r.get("id") != row["id"]]
+        if self.on_saved is not None:
+            try:
+                self.on_saved(f)
+            except Exception as e:                                # noqa: BLE001
+                log.warning("repo watch: on_saved failed: %s", type(e).__name__)
         return True
 
     def _trim(self, now: datetime, days: int) -> None:
