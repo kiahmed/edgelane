@@ -438,4 +438,14 @@ describe('a direction is an arrow only when the stock confirmed it', () => {
 		expect(yes?.confirmed).toBe(true);
 		expect(yes?.help).toBe('▲ story today: 1 line, latest news up, confirmed by the stock');
 	});
+	it("in a ticker's pane a row and a story line always carry their arrow, never the words", async () => {
+		const { arrowOf } = await import('./listen');
+		expect(arrowOf('up')).toBe('▲');
+		expect(arrowOf('down')).toBe('▼');
+		const pages = import.meta.glob('/src/routes/listen/+page.svelte', { query: '?raw', import: 'default', eager: true });
+		const page = String(Object.values(pages)[0]);
+		expect(page).toContain('{arrowOf(dm.direction)}'); // the row beside its stages
+		expect(page).toContain('{arrowOf(lm.direction)}'); // a line of Today's story
+		expect(page).not.toContain('${lm.text}'); // (the desk's pills still write theirs out)
+	});
 });

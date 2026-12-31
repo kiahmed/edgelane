@@ -51,6 +51,7 @@
 		storyNote,
 		lineMark,
 		directionMark,
+		arrowOf,
 		deskMark,
 		itemResult,
 		moveReasons,
@@ -629,9 +630,9 @@
 						{@const lm = lineMark(line)}
 						<div class="text-xs">
 							<span class="text-slate-400">{time(line.at)}</span>
-							{#if lm?.confirmed}<span class:text-emerald-300={lm.direction === 'up'} class:text-rose-300={lm.direction === 'down'} title={lm.help}>{lm.glyph}</span>{/if}
+							{#if lm}<span class:text-emerald-300={lm.direction === 'up'} class:text-rose-300={lm.direction === 'down'} title={lm.help}>{arrowOf(lm.direction)}</span>{/if}
 							<span class="text-slate-200">{line.gist}</span>
-							<span class="text-slate-400" title={lm && !lm.confirmed ? lm.help : undefined}>({line.platform}{lm && !lm.confirmed ? ` · ${lm.text}` : ''}{storyNote(line)})</span>
+							<span class="text-slate-400">({line.platform}{storyNote(line)})</span>
 						</div>
 					{:else}
 						{#if !reasons.length}<p class="text-xs text-slate-400">{d ? 'Nothing new today.' : detailError ? 'Not loaded.' : 'Loading…'}</p>{/if}
@@ -768,8 +769,7 @@
 								{/if}
 								{#if directionMark(it.direction)}
 									{@const dm = directionMark(it.direction, itemResult(it), { move: it.platform === 'tape' })}
-									{#if dm?.confirmed}<span class:text-emerald-300={dm.direction === 'up'} class:text-rose-300={dm.direction === 'down'} title={dm.help}>{dm.glyph}</span>
-									{:else if dm}<span class="text-slate-300" title={dm.help}>{dm.text}</span>{/if}
+									{#if dm}<span class:text-emerald-300={dm.direction === 'up'} class:text-rose-300={dm.direction === 'down'} title={dm.help}>{arrowOf(dm.direction)}</span>{/if}
 								{/if}
 							</div>
 							<div class="text-sm text-slate-200">

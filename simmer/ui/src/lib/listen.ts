@@ -125,6 +125,12 @@ const MOVE_STOPPED: Record<string, [string, string]> = {
 	options: ['options did not confirm', 'the options did not agree with the move']
 };
 
+/** The arrow of a direction: ▲ up, ▼ down. In a ticker's rows and story lines it is always
+ *  shown, green for up and red for down (owner, 2026-12-31). Whether it became a signal is
+ *  the row's own label; a story line has no label, so there it is in the arrow's hover.
+ *  The ticker pill and the desk pills colour an arrow only for a call. */
+export const arrowOf = (direction: 'up' | 'down'): string => (direction === 'up' ? '▲' : '▼');
+
 /**
  * A direction is what a headline SAYS (or which way a move went). It is drawn as a green
  * or red arrow only when the stock and options confirmed it; otherwise it is written

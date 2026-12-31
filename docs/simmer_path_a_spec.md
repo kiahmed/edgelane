@@ -7464,6 +7464,16 @@ at each ticker the stock check had failed (NVDA: volume 1.1× against 2.5×, mov
 against +0.4%) and the row ended "no signal". The arrow drew only what the headline
 said. Owner: "'news up, stock did not follow' — do that, replacing the green arrow."
 
+**Changed 2026-12-31 (owner).** The owner had meant the ticker's mark in the ticker row
+and the desk's pills, not the rows: "I don't like those textual sign move up, move down
+… let's go back to previous up arrow and down arrow. If up arrow that's green, down
+arrow is red." So in a ticker's pane — each row beside its stages, and each Today's story
+line — the direction is again always an arrow, green ▲ for up and red ▼ for down
+(`arrowOf`), and the words below are only its hover. Whether a row became a signal is
+the row's own label ("not confirmed", "no trade" …); a story line has no such label, so
+there a confirmed line and an unconfirmed one differ only in the hover. The ticker's mark
+in the ticker row and the desk's pills keep the rule below.
+
 **The rule (admin Listeners page; display only).** A direction is what a headline says,
 or which way a volume move went. It is drawn as a green ▲ / red ▼ **only when the item
 would trade** (the stock and options confirmed it). Otherwise it is written out with
