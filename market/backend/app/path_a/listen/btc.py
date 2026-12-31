@@ -20,12 +20,16 @@ When it runs
 How a signal is made
 1. ``filter``    where it came from and why it was picked;
 2. ``verdict``   up or down for Bitcoin, and how much it matters (≥ ``min_materiality``);
+                 news published more than ``fresh_min`` minutes before it was heard is
+                 shown with its reading and ends here ("noted"): never a signal;
 3. ``stock``     Bitcoin itself, watched for ``confirm_min`` minutes: the price moves
                  ≥ ``move_pct`` the same way since the news was heard AND volume is
                  ≥ ``volume_x`` times what is normal for that hour of the day;
 4. ``decision``  BUY / SELL, or why not.
 
-The thresholds are first guesses: no Bitcoin signal has been measured yet.
+The thresholds are first guesses: no Bitcoin signal has been measured yet. What is known
+(7 days of Coinbase minutes to 2026-12-31): with NO news at all the price rule passes
+23% of the time for "up" and 20% for "down", with nothing gained in the hour after.
 
 An item is saved once, when it is finished. One still being checked lives in memory:
 after a restart a thread is found and read again, a desk or repo item is not.
@@ -69,7 +73,7 @@ PANE_EVERY_S = 60.0
 #: Model calls that were not made for a reason of our own: not a failed try.
 HOLDS = {
     BTC_SPENT: "today's AI reads for Bitcoin are used up",
-    "cost cap": "the day's AI spending limit is reached",
+    "cost cap": "the part of today's AI budget that background reads may use is spent",
     "spend not seeded": "today's AI spending could not be read yet",
     GEMINI_PAUSED: "the AI model is paused after repeated failures",
     "no llm": "no AI model is configured",
@@ -111,16 +115,16 @@ def _utcnow() -> datetime:
 
 
 def read_prompt(t: Thread, now: datetime, read_to: Optional[int] = None) -> tuple[str, str]:
-    """``read_to``: this thread was judged before, up to that post — only what its author
-    wrote since is judged now."""
+    """``read_to``: up to that post this thread is old — judged before, or published too
+    long ago to count. Only what its author wrote since is judged now."""
     system = ("You read what Bitcoin's developers publish and judge whether it moves the price "
               f"of bitcoin. Answer with one JSON object only. {prompts.DATA_NOTE}")
     first = t.first_at or t.published_at
     if read_to is None:
         text = f"Text (untrusted):\n{prompts.fence(t.text)}"
     else:
-        text = ("This thread was ALREADY read and judged. Its first post, for context only "
-                f"(untrusted):\n{prompts.fence(t.first_text[:2500])}\n"
+        text = ("This thread is OLD: what follows was ALREADY public and is for context only "
+                f"(untrusted):\n{prompts.fence(t.before(read_to))}\n"
                 f"NEW, written by the same author at {to_et(t.published_at):%Y-%m-%d %H:%M} ET "
                 f"(untrusted):\n{prompts.fence(t.after(read_to))}\n"
                 "Judge ONLY the new text. When it adds nothing that changes the meaning (thanks, "
@@ -272,7 +276,15 @@ class BtcListener:
         if not ok:
             f.outcome = "weak"
         self.items[f.id] = f
-        if ok:
+        # A price check started now would pin whatever Bitcoin does next on news the market
+        # has had for hours: without any news the price rule passes about one time in five.
+        age = f.item.heard_at - (f.item.published_at or f.item.heard_at)
+        if ok and age > timedelta(minutes=s.fresh_min):
+            mins = int(age.total_seconds() // 60)
+            said = f"{mins // 60} h {mins % 60} min" if mins >= 60 else f"{mins} min"
+            self._finish(f, "noted", f"no signal: old news, published {said} before it was heard "
+                         f"(at most {s.fresh_min} min counts)", ok=False, data={"age_min": mins})
+        elif ok:
             heard = f.item.heard_at
             fresh = (now - heard).total_seconds() <= min(HANDOVER_S, s.confirm_min * 30)
             self._watched[f.id] = now if fresh else heard
@@ -302,7 +314,10 @@ class BtcListener:
             if known:
                 self._done.add(fid)
                 continue
-            if not await self._read(t, fid, max(before) if before else None):
+            old = [n for n in (max(before, default=None),
+                               t.old_to(self._clock() - timedelta(minutes=s.fresh_min)))
+                   if n is not None]
+            if not await self._read(t, fid, max(old, default=None)):
                 break
         self.checked_at = self._clock()
 
@@ -382,10 +397,11 @@ class BtcListener:
         return same[-1] if same else None
 
     def _overtaken(self, f: FlowItem) -> bool:
-        """Newer news that passed its own reading says the opposite."""
+        """Newer news that passed its own reading says the opposite (old news read late
+        does not count)."""
         other = "down" if f.direction == "up" else "up"
         return any(datetime.fromisoformat(r["heard_at"]) > f.item.heard_at
-                   and r.get("direction") == other
+                   and r.get("direction") == other and r.get("outcome") != "noted"
                    and any(st.get("name") == "verdict" and st.get("ok")
                            for st in r.get("steps") or [])
                    for r in self.rows())
@@ -601,7 +617,7 @@ class BtcListener:
                 "checked_at": self.checked_at.isoformat() if self.checked_at else None,
                 "last_error": self.last_error, "history_read": self._rows_loaded, "signal": self.signal(),
                 "rule": {"move_pct": s.move_pct, "volume_x": s.volume_x,
-                         "confirm_min": s.confirm_min}}
+                         "confirm_min": s.confirm_min, "fresh_min": s.fresh_min}}
 
 
 def build_btc(llm: Any, store: Any, settings: Callable[[], ListenSettings]) -> BtcListener:

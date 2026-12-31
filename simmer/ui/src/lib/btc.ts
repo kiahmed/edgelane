@@ -38,7 +38,7 @@ export interface BtcBlock {
 	last_error?: string | null;
 	history_read?: boolean; // false = the last 24 hours could not be read
 	signal?: BtcSignal | null;
-	rule?: { move_pct: number; volume_x: number; confirm_min: number };
+	rule?: { move_pct: number; volume_x: number; confirm_min: number; fresh_min: number };
 }
 
 /** On = market hours and after hours. Off = market hours only: those never stop. */
@@ -87,6 +87,7 @@ const OUTCOME: Record<string, [string, string]> = {
 	pending: ['checking the price', "the news has a direction; Bitcoin's price and volume are being watched"],
 	weak: ['not strong', 'no clear direction for Bitcoin, not new, or not important enough'],
 	repeat: ['same signal already given', 'price and volume followed, but this side was already given a short while ago'],
+	noted: ['old news', 'published too long before it was heard: shown with its reading, never a signal'],
 	unconfirmed: ['price did not follow', 'the price did not move that way on enough volume in time, or listening was stopped first'],
 	error: ['not checked', 'something failed: open the last step for the reason']
 };

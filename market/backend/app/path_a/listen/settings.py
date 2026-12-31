@@ -148,6 +148,7 @@ class BtcSettings:
     reads_daily: int = 12
     check_s: int = 180              # seconds between looks at the forum and mailing list
     max_age_h: float = 24.0         # a thread older than this is not read
+    fresh_min: int = 60             # published longer ago than this: shown, never a signal
     min_materiality: float = 0.5
     # the price check: this move the same way since the news was heard, on this many
     # times the hour's normal volume over the last ``volume_min`` minutes
@@ -634,6 +635,7 @@ _BTC_NUMS: dict[str, tuple[float, float]] = {
     "reads_daily": (0, 200),
     "check_s": (60, 3600),
     "max_age_h": (1.0, 24.0),
+    "fresh_min": (5, 1440),
     "min_materiality": (0.0, 1.0),
     "confirm_min": (5, 240),
     "move_pct": (0.05, 10.0),

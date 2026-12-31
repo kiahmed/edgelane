@@ -77,17 +77,30 @@ class Thread:
     title: str
     url: str
     author: str
-    published_at: datetime           # the newest thing its author wrote
+    published_at: datetime           # when the newest of what is read here was written
     text: str
     why: str                         # why it was picked, in plain words
     numbers: dict = field(default_factory=dict)
+    active_at: Optional[datetime] = None            # the newest answer by anyone (mailing list)
     first_at: Optional[datetime] = None             # when the thread itself was started
     first_text: str = ""
-    later: list[tuple[int, str]] = field(default_factory=list)   # (post number, text)
+    later: list[tuple[int, str, datetime]] = field(default_factory=list)   # (post number, text, when)
 
     def after(self, post: int) -> str:
         """What its author wrote after post number ``post``."""
-        return "\n\n".join(x for n, x in self.later if n > post)[-MAX_TEXT // 2:]
+        return "\n\n".join(x for n, x, _ in self.later if n > post)[-MAX_TEXT // 2:]
+
+    def before(self, post: int) -> str:
+        """Its first post, and what its author added up to post number ``post``."""
+        old = "\n\n".join(x for n, x, _ in self.later if n <= post)
+        return f"{self.first_text[:2500]}\n\n{old[-1500:]}".strip()
+
+    def old_to(self, since: datetime) -> Optional[int]:
+        """The author's last post from before ``since``, when a newer one follows it: an
+        old thread is not made new by a fresh word in it. None = all old, or all new."""
+        own = ([(1, self.first_at)] if self.first_at else []) + [(n, at) for n, _, at in self.later]
+        old = [n for n, at in own if at < since]
+        return max(old) if old and len(old) < len(own) else None
 
 
 def thread_of(key: Any) -> tuple[str, int]:
@@ -181,8 +194,9 @@ def topic_thread(t: Mapping, data: Any, why: str, nums: dict) -> Optional[Thread
     own = [p for p in posts if p.get("username") == author]
     last = own[-1]
     first_text = plain(own[0].get("cooked"))
-    numbered = [(_n(p.get("post_number")), plain(p.get("cooked"))) for p in own[1:]]
-    later = [x for _, x in numbered]
+    numbered = [(_n(p.get("post_number")), plain(p.get("cooked")), _when(p.get("created_at")))
+                for p in own[1:]]
+    later = [x for _, x, _ in numbered]
     text = first_text
     if later:                              # what is new matters most: it always fits
         tail = "\n\n".join(later)[-MAX_TEXT // 2:]
@@ -249,11 +263,10 @@ def pick_mail(rows: list[dict], on_forum: Iterable[str], now: datetime) -> list[
             continue
         if not first["text"]:
             continue
-        # an answer burst is fresh by its answers, not by the post it answers
-        at = first["at"] if starts and why != f"{len(fresh)} answers within the hour" else group[-1]["at"]
         out.append(Thread(place="bitcoindev", key=hashlib.sha1(key.encode()).hexdigest()[:20],
                           title=title[:300], url=first["url"], author=first["author"],
-                          published_at=at, text=first["text"][:MAX_TEXT], why=why,
+                          published_at=first["at"], text=first["text"][:MAX_TEXT], why=why,
+                          active_at=group[-1]["at"],
                           numbers={"messages_seen": len(group), "answers_last_hour": len(fresh)}))
     return out
 
@@ -379,7 +392,8 @@ class Forums:
         self.ok_at["bitcoindev"] = now
         self.counts["bitcoindev"] = len(rows)
         since = now - timedelta(hours=max_age_h)
-        return [t for t in pick_mail(rows, on_forum, now) if t.published_at >= since]
+        return [t for t in pick_mail(rows, on_forum, now)
+                if (t.active_at or t.published_at) >= since]
 
     async def check(self, max_age_h: float) -> list[Thread]:
         got = await self.forum(max_age_h)

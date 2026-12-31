@@ -661,10 +661,10 @@ def test_customers_never_see_bitcoin():
     assert c.get(A.PATH.replace("{symbol}", "NVDA")).status_code == 503   # past the gate: no store here
 
 
-def reply(n, text="Thanks!"):
+def reply(n, text="Thanks!", at=None):
     t = thread(f"5:{n}")
-    return replace(t, first_text="words", first_at=NOW, later=[(n, text)],
-                   published_at=NOW + timedelta(hours=2))
+    return replace(t, first_text="words", first_at=NOW, later=[(n, text, at or NOW + timedelta(hours=2))],
+                   published_at=at or NOW + timedelta(hours=2))
 
 
 async def test_a_reply_is_judged_alone_and_never_repeats_the_threads_signal():
@@ -683,8 +683,8 @@ async def test_a_reply_is_judged_alone_and_never_repeats_the_threads_signal():
     push(b.price, clock, 120, 100.6, 10.0)
     b.forums.t = [reply(9), thread("6")]
     await b.check_forums()
-    assert "ALREADY read" not in asked[0]                         # a new thread goes first
-    assert "ALREADY read" in asked[1] and "Thanks!" in asked[1].split("NEW, written")[1]
+    assert "ALREADY public" not in asked[0]                         # a new thread goes first
+    assert "ALREADY public" in asked[1] and "Thanks!" in asked[1].split("NEW, written")[1]
     push(b.price, clock, 3, 102.0, 30.0)
     b.items = {k: v for k, v in b.items.items() if v.item.item_key != "6"}
     b.settle()
@@ -942,3 +942,58 @@ async def test_saved_opposite_news_still_silences_the_older_item():
     await b._load_rows()
     push(b.price, clock, 5, 101.5, 60.0, b.settle)
     assert signal_of(b) == "sell"
+
+
+# ------------------------------------------------ old news (the owner's reviewer) --
+
+@pytest.mark.parametrize("age_min,want", [(18 * 60, None), (61, None), (60, "buy"), (5, "buy")])
+async def test_old_news_is_shown_and_never_signals(age_min, want):
+    clock = Clock(NOW)
+    t = replace(thread(), published_at=NOW - timedelta(minutes=age_min))
+    b = listener(clock, threads=[t])
+    await b.check_forums()
+    push(b.price, clock, 5, 101.0, 30.0, b.settle)
+    await b.save()
+    f, = b._store.saved
+    assert signal_of(b) == want and f.outcome == ("would_trade" if want else "noted")
+    if not want:
+        assert f.direction == "up" and "old news, published" in f.steps[-1].reason
+        assert not any(s.name == "stock" for s in f.steps)
+
+
+async def test_a_fresh_word_in_an_old_thread_is_judged_alone():
+    clock = Clock(NOW)
+    at = NOW - timedelta(minutes=5)
+    t = replace(reply(9, "Thanks!", at), first_at=NOW - timedelta(hours=20))
+    b = listener(clock, threads=[t])
+    asked = []
+    real = b._llm.btc_json
+
+    async def spy(system, user, schema):
+        asked.append(user)
+        return await real(system, user, schema)
+    b._llm.btc_json = spy
+    await b.check_forums()
+    old, new = asked[0].split("NEW, written")
+    assert "words" in old and "Thanks!" not in old and "Thanks!" in new
+    assert t.old_to(NOW - timedelta(minutes=1)) is None           # all old: read as a whole
+    assert replace(t, first_at=at).old_to(NOW - timedelta(hours=1)) is None
+
+
+async def test_old_opposite_news_does_not_silence_fresh_news():
+    clock = Clock(NOW)
+    b = listener(clock, threads=[thread("1")])
+    await b.check_forums()
+    push(b.price, clock, 1, 100.0, 10.0, b.settle)
+    b.forums.t = [replace(thread("2"), published_at=NOW - timedelta(hours=9))]
+    b._llm.answers = [{**ANSWER, "direction": "down"}]
+    await b.check_forums()
+    push(b.price, clock, 3, 101.0, 40.0, b.settle)
+    assert signal_of(b) == "buy"
+
+
+def test_answers_do_not_make_an_old_mail_new():
+    rows = [("Eve", "[bitcoindev] Old", NOW - timedelta(hours=20), "the news")] + [
+        ("X", "Re: [bitcoindev] Old", NOW - timedelta(minutes=i), "a") for i in range(4)]
+    t, = F.pick_mail(F.parse_feed(atom(rows)), [], NOW)
+    assert t.published_at == NOW - timedelta(hours=20) and t.active_at == NOW

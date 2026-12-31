@@ -106,7 +106,7 @@
 						<span class={p.state === 'failing' ? 'text-amber-300' : 'text-slate-400'}>— {p.state === 'off' ? 'off, so nothing comes from it' : p.state === 'failing' ? 'failing' : `${p.state}, passed on to Bitcoin`}</span></p>
 				{/each}
 				{#if btc.rule}
-					<p class="pt-1 text-slate-300">A signal needs clear news, then a move of {btc.rule.move_pct}% the same way on {btc.rule.volume_x}× normal volume within {btc.rule.confirm_min} minutes. These numbers are a first guess, not measured yet.</p>
+					<p class="pt-1 text-slate-300">A signal needs clear news, then a move of {btc.rule.move_pct}% the same way on {btc.rule.volume_x}× normal volume within {btc.rule.confirm_min} minutes. News published more than {btc.rule.fresh_min} minutes before it was heard never gives one. These numbers are first guesses: with no news at all, Bitcoin's price passes them about 1 time in 5 (one week measured), so a signal is a hint, not proof.</p>
 				{/if}
 				{#if btc.reads_left !== null && btc.reads_left !== undefined}<p class="text-slate-400">AI reads left today: {btc.reads_left} of {btc.reads_daily}</p>{/if}
 			</div>

@@ -8131,7 +8131,9 @@ one a day. A post the desk judged to matter, or a repo
 watch verdict, that names Bitcoin is passed on with its read: no second fetch, no second
 AI call. The desk works in market hours only, so at night its X accounts are not heard.
 
-**The rule.** (1) Direction up or down for Bitcoin, materiality ≥ 0.5. (2) Within 60
+**The rule.** (1) Direction up or down for Bitcoin, materiality ≥ 0.5, and published at
+most 60 minutes before it was heard: older news is shown with its reading ("old news") and
+never gives a signal, and a fresh word in an old thread is judged alone. (2) Within 60
 minutes the price moves ≥ 0.4% the same way since the news was heard, on ≥ 1.5× normal
 volume over the last 5 minutes, and at least half of that move falls in those same 5
 minutes (so heavy selling never confirms older good news). Newer news that says the
@@ -8140,6 +8142,12 @@ hour, nor by the same thread, unless the other side was given in between. An ite
 price or normal volume could not be watched all the time ends as "error", never as "did not
 follow", so the later measurement is not spoiled. **These numbers are first guesses.** Nothing says yet that the signal has an edge.
 
+*The price rule alone, with no news* (reviewer, 7 days of Coinbase minutes to 2026-12-31,
+10,199 bars, 1,007 overlapping start times; a base rate, not an edge test): it passes 23%
+of the time for "up" and 20% for "down", and the hour after a pass gained +0.009% on
+average before fees. With a larger move the chance falls: 0.6% → 13 / 11%, 0.8% → 9 / 5%,
+1.0% → 5 / 3%. A signal is worth something only if it beats these.
+
 **What a signal does.** It is shown on the page. No order, no paper trade, no alert.
 
 **The switch.** Settings row `path_a_listen_btc` `{"round_the_clock": true|false}`, written
@@ -8147,7 +8155,9 @@ by the page; no row = on. If it cannot be read, Bitcoin is heard in market hours
 the page says so. The rest is the `btc` key of `path_a_listen` (`BtcSettings`).
 
 **Rules this changes.** The AI may now be called outside the listening window for Bitcoin
-too: at most `btc.reads_daily` = 12 reads a day, inside the one daily spending limit. The
+too: at most `btc.reads_daily` = 12 reads a day, inside the one daily spending limit.
+(Owner, 2026-12-31: "yes, 12 reads a day is ok".) The count is kept in memory, so an engine
+restart starts it again; the spending limit is not reset by one. The
 repo watch stays record-only; the Bitcoin listener reads its saved verdicts.
 
 **Kept apart from the stocks.** Items are stored under `BTC-USD` (a US fund trades as
