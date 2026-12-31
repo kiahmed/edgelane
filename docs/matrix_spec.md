@@ -205,6 +205,11 @@ for the engine, so with the engine off Matrix goes quiet. There is no Matrix swi
 - **A crash looks the same:** if the engine dies mid-session, Matrix pauses and says so.
 - **Not affected:** Torque, Simmer and the stop guardian keep their own Tradier and
   database use. While the engine is off Simmer has no Matrix SPX bias to read.
+- **"Matrix is paused" note (2026-12-31):** a fixed note above the tabs and on the
+  sign-in card, pointing to Reflex and Simmer. On / off: `MATRIX_PAUSED_NOTICE` in
+  `deploy/.env`, applied by `make deploy-market_matrix`. It is baked into the page, not
+  read from the backend, so it shows even with the backend down; it is not linked to
+  the engine being on or off.
 - **Scope:** levels mode with `LEVEL_FEED_ENABLED=true` only. Engine mode and
   poll-anytime (dev / mock / `FORCE_POLL_WHEN_CLOSED`) poll as before.
 

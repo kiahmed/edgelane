@@ -690,6 +690,7 @@
           <li><strong>While it is off,</strong> Matrix fetches no prices and an open page causes no database checks. There is no pick, and any numbers on screen are from the last poll.</li>
           <li><strong>Starting mid-session is safe.</strong> The engine waits for fresh prices before its first call.</li>
           <li><strong>If you see <em>paused</em> and did not turn it off,</strong> the engine has stopped. Check it with <code>make levels-status</code>.</li>
+          <li><strong>The &ldquo;we've paused Matrix&rdquo; note</strong> is separate from the engine. Set <code>MATRIX_PAUSED_NOTICE</code> to <code>true</code> or <code>false</code> in <code>deploy/.env</code>, then run <code>make deploy-market_matrix</code>. Remember to turn it off when Matrix is back.</li>
           <li><strong>Market hours are still read</strong> once every weekday (and after a backend restart), so the backend knows holidays and half days either way.</li>
           <li><strong>Torque and Simmer keep running.</strong> Simmer only loses Matrix's SPX bias while the engine is off.</li>
         </ul>

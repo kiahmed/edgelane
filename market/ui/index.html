@@ -358,6 +358,15 @@
   <p class="text-[13px] italic text-slate-200">Cut the noise. Trade decisive multi-leg options edge: structural and optimized.</p>
   <p id="lastUpdate" class="text-xs text-slate-500 !mt-1"></p>
 
+  <!-- "Matrix is paused" note: MATRIX_PAUSED_NOTICE in deploy/.env, baked by deploy.sh.
+       Not from the backend, so it still shows when the backend is down. -->
+  <section data-paused-notice class="hidden card border-amber-500/40 bg-amber-900/30 p-3 text-amber-100 text-sm" role="status">
+      We've paused our Matrix tool and its backend engine until further notice. Thanks for checking in!
+      In the meantime, please use our other most active products:
+      <a href="https://reflex.facades.trade/" target="_blank" rel="noopener noreferrer" class="font-semibold underline text-amber-200 hover:text-white">Reflex</a> and
+      <a href="https://simmer.facades.trade/" target="_blank" rel="noopener noreferrer" class="font-semibold underline text-amber-200 hover:text-white">Simmer</a>.
+  </section>
+
   <!-- Feature 4: Tab strip (left) + social/share cluster (right) ----------- -->
   <div class="flex items-center justify-between gap-2 border-b border-slate-800 mb-2 flex-wrap">
     <div class="flex items-center gap-1">
@@ -694,6 +703,13 @@
       </div>
     </div>
 
+    <div data-paused-notice class="hidden mt-5 rounded-lg border border-amber-500/40 bg-amber-900/30 p-3 text-amber-100 text-sm" role="status">
+      We've paused our Matrix tool and its backend engine until further notice. Thanks for checking in!
+      In the meantime, please use our other most active products:
+      <a href="https://reflex.facades.trade/" target="_blank" rel="noopener noreferrer" class="font-semibold underline text-amber-200 hover:text-white">Reflex</a> and
+      <a href="https://simmer.facades.trade/" target="_blank" rel="noopener noreferrer" class="font-semibold underline text-amber-200 hover:text-white">Simmer</a>.
+    </div>
+
     <p id="gateEyebrow" class="gate-eyebrow mt-6">Welcome</p>
     <h2 id="gateTitle" class="mt-1 text-xl font-bold text-white">Sign in to unlock the full dashboard</h2>
     <p class="mt-1.5 text-sm text-slate-400">The top three signals are free. Sign in to reveal engine picks, all strategies, scoring, lookup &amp; live orders.</p>
@@ -751,6 +767,10 @@
      (the Cloudflare-tunnel URL). Absent/inert in local dev — the resolver below
      falls back to same-origin / 127.0.0.1. Loaded before the resolver runs. -->
 <script src="edgelane.config.js"></script>
+<script>
+  if (window.__EDGELANE_MATRIX_PAUSED__ === true)
+    document.querySelectorAll('[data-paused-notice]').forEach(el => el.classList.remove('hidden'));
+</script>
 
 <script>
 (() => {

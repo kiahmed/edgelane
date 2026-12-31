@@ -423,6 +423,14 @@ stage_frontend() {
   if [ -z "$EDGELANE_TURNSTILE_SITE_KEY" ]; then
     warn "EDGELANE_TURNSTILE_SITE_KEY unset — anonymous teaser session disabled (signed-in users unaffected)"
   fi
+  # "Matrix is paused" note at the top of the page and on the sign-in card.
+  local paused=false
+  case "$(printf '%s' "${MATRIX_PAUSED_NOTICE:-}" | tr '[:upper:]' '[:lower:]')" in
+    true|1|yes|on) paused=true ;;
+    ''|false|0|no|off) ;;
+    *) die "MATRIX_PAUSED_NOTICE must be true or false (deploy/.env)" ;;
+  esac
+  info "Matrix paused note: $($paused && echo ON || echo off)"
   _js() { [ -n "$1" ] && printf '"%s"' "$1" || printf 'null'; }
   if $DRY_RUN; then
     printf "${DIM}[dry-run]${NC} write %s (API base=%s, supabase=%s, turnstile=%s)\n" \
@@ -434,6 +442,7 @@ stage_frontend() {
       printf 'window.__EDGELANE_SUPABASE_URL__ = %s;\n'       "$(_js "$EDGELANE_SUPABASE_URL")"
       printf 'window.__EDGELANE_SUPABASE_ANON_KEY__ = %s;\n'  "$(_js "$EDGELANE_SUPABASE_ANON_KEY")"
       printf 'window.__EDGELANE_TURNSTILE_SITE_KEY__ = %s;\n' "$(_js "$EDGELANE_TURNSTILE_SITE_KEY")"
+      printf 'window.__EDGELANE_MATRIX_PAUSED__ = %s;\n'      "$paused"
     } > "$DIST_DIR/edgelane.config.js"
     ok "wrote dist/edgelane.config.js (API base: ${EDGELANE_API_BASE:-null}, auth: $([ -n "$EDGELANE_SUPABASE_URL" ] && echo configured || echo dev-bypass))"
   fi

@@ -14,3 +14,4 @@ window.__EDGELANE_API_BASE__          = null;  // e.g. "https://api.edgelane.exa
 window.__EDGELANE_SUPABASE_URL__      = null;  // e.g. "https://abcd1234.supabase.co"
 window.__EDGELANE_SUPABASE_ANON_KEY__ = null;  // Supabase project anon/public key
 window.__EDGELANE_TURNSTILE_SITE_KEY__= null;  // Cloudflare Turnstile SITE key (public)
+window.__EDGELANE_MATRIX_PAUSED__   = false; // true = "Matrix is paused" note (MATRIX_PAUSED_NOTICE in deploy/.env)
