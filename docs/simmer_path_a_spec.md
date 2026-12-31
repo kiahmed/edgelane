@@ -7972,3 +7972,127 @@ reuse what is built, and #3 gives the 07:00 start something real to open with. T
 and #8 (cheap, rare, large). #6 and #7 as small record-only watches alongside FL-1. #5
 only if the above show a signal worth being seconds earlier for. Each one the FL-1 way:
 check a real past case, dry-run on history, record-only, then decide.
+
+### FL-3 Bitcoin and crypto: the developer venues, a shortlist without AI, and possible signals (owner, 2026-12-30) — ANALYSIS ONLY, NOT BUILT
+
+Status: nothing here is built or scheduled. It is written down so it can be picked up
+later; the open item is in [open_items.md](open_items.md) ("Bitcoin and crypto
+tracking").
+
+**Why it came up.** 2026-12-30, 3:41 PM ET: a Bitcoin developer posted "Waystone
+Updates" on the Delving Bitcoin forum — a compromise between the two competing
+post-quantum upgrade proposals. By the owner's account Bitcoin rose about $3,000 from
+roughly half an hour later. Our side, checked that evening:
+
+- The only crypto-linked ticker listened to is MSTR. Bitcoin itself is not watched: the
+  system trades stock options and has no crypto price.
+- Nothing we listen to carried the post. MSTR's sources (Benzinga, a wire, the company's
+  news pages, five X accounts) heard nothing after 2:46 PM; the market desk heard two
+  posts after 3:30 PM, neither about Bitcoin; the repo watch covers Bitcoin's GitHub,
+  not the forum.
+- MSTR did not move before the close ($62.54 at 3:41 PM, $62.43 at the close) and
+  drifted to $62.79 by 4:25 PM on thin volume. A headline heard at 3:41 PM is still
+  read and checked (after 3:40 PM only volume and options items are dropped, and the
+  strongest tier may open a trade until 3:50 PM) — but the stock check needs the stock
+  to move, and it did not before the close; the listening day ends at 4:00 PM. So with
+  the forum as a source there would still have been nothing to trade that day.
+
+Two gaps, then: a **source** gap (small) and a **timing** gap (Bitcoin trades all night;
+we act in stock hours — large).
+
+#### 1. The sources
+
+Read without signing in, 2026-12-30 evening, with a plain client name:
+
+| Venue | What it is | Public feed | Volume |
+|---|---|---|---|
+| **Delving Bitcoin** (`delvingbitcoin.org`) | the developers' forum, where proposals are worked out; the 12-30 post was here | latest topics as JSON and RSS, latest posts as RSS, per topic as JSON; its rules for automated readers allow these (they bar search, admin and sign-in pages) | about 42 posts a day at present, 56 new topics in 14 days |
+| **bitcoin-dev mailing list** | where proposals are formally announced | a public archive with an Atom feed (`gnusha.org/pi/bitcoindev/`) | about 6 messages a day; the same thread was on it that evening |
+
+Already covered: the `bitcoin` GitHub organisation (repo watch, FL-1). Looked at and
+left out: Bitcointalk (general public chatter; refused an automated read) and Bitcoin
+Optech (a weekly digest — too slow to act on).
+
+They would be a new source kind of the repo watch (today it reads only GitHub
+organisations): it already runs round the clock, has its own daily AI allowance, shows
+on the Listeners page with add / pause / remove, and **records only** — no alert, no
+trade.
+
+#### 2. Which threads are worth reading — decided without AI (owner: "I don't want to watch every post")
+
+The forum's topic list gives, for 30 topics per request and at no AI cost: title,
+category, tags, when it was created and last answered, posts, views, likes, likes on the
+first post, and the author with a standing level (0 = new account … 4). So a shortlist
+can be made from numbers alone, and only what is on it gets an AI read.
+
+A candidate shortlist — a topic of the last two days is read when ANY of these holds:
+
+- **A — a known proposal, from a regular.** The title names a thread that is already
+  big (views ≥ 5,000 or posts ≥ 75 — on 12-30 that gave the names *Waystone* and
+  *Hashstone*) and the author's standing is 2 or more. Needs no waiting: it is true
+  the moment the topic appears.
+- **B — attention arriving fast.** 100 views an hour or more.
+- **C — the room agrees it matters.** 10 or more likes on the first post.
+
+Never read, whatever the numbers: authors of standing 0 with no likes (the newest topic
+that evening was spam), and the Meta and Philosophy categories.
+
+**Measured, not assumed** (the 120 most recently active topics, read 2026-12-30 evening):
+
+- Of the 56 topics created in the previous 14 days the shortlist picks **7** — between
+  three and four a week instead of four new topics a day. (Eight pass the numbers; one
+  of them, a Meta topic about AI-written posts with 10 likes, is left out by the
+  category rule.) Among the seven are all three big proposal threads and "Waystone
+  Updates" (which meets A, B and C).
+- Of the seven topics opened on 12-30, only "Waystone Updates" passes: 996 views and 35
+  first-post likes after five hours. The next busiest had 287 views and 3 likes; the
+  rest under 80 views and 0–1 likes.
+- What this does NOT show: the numbers are as they stood that evening, hours after the
+  fact. How many views and likes a topic has 10 or 30 minutes after it appears is not
+  known — and that is what matters for speed. On 12-30 the first reply came at +8
+  minutes and three by +32. Rule A does not wait; B and C may be too slow. The
+  thresholds above are a first guess from one evening.
+
+So the first step, before any AI read, is free: **record the topic list every few
+minutes for some weeks** (title, numbers, author standing — no post text), then set
+the thresholds from how the topics that mattered looked in their first half hour.
+
+What an AI read would take in, once a topic is on the shortlist: the first post and the
+later posts of the topic's own author — never the whole thread (the two big ones have
+276 and 295 posts). A thread already read is read again only when its author posts
+again, or when its replies come in a burst. One read answers what the repo watch's
+verdict already answers: what it changes, for which asset, which way, how sure.
+
+The mailing list has no views or likes. Its shortlist would be: the subject says it is
+a proposal ("[BIP Proposal]", "[BIP draft]", "Joint statement"), or the same subject is
+on the forum's shortlist, or the thread gets several answers within the hour.
+
+#### 3. Bitcoin itself, round the clock — the large part
+
+A verdict on a forum post is worth little without the price. Watching Bitcoin day and
+night, with signals that are crypto-only, needs all of these, none of which exists:
+
+1. **A price and volume feed** for Bitcoin that runs all night. Tradier has none. Free
+   public exchange feeds exist; none has been checked yet.
+2. **Its own confirmation rules.** No open, no close, no pre-market; a "normal volume"
+   for every hour of every day; and no options to confirm with — price and volume only.
+3. **Something for a signal to do.** Options on MSTR or on a Bitcoin fund trade only in
+   stock hours. Round the clock it is either an alert only, or a new kind of paper
+   trade on Bitcoin itself (a new book, its own exits, its own fees).
+4. **A change to a standing rule.** The owner's rule is that nothing calls the AI
+   outside the listening window except the repo watch's own allowance; crypto would
+   need its own allowance and its own share of the daily spending limit.
+5. **Its own place on the site**, so crypto signals are not mixed with the stock ones.
+
+#### 4. The order, if it is taken up
+
+1. Record the two venues' topic lists (no AI) and set the shortlist's thresholds from
+   what is recorded.
+2. Add the two venues to the repo watch with that shortlist — record only.
+3. Record Bitcoin's price beside them and measure: how often did a shortlisted post
+   come before a move, by how long, and what would a rule have made after fees.
+4. Design crypto signals only if step 3 shows an edge — as its own reviewed design.
+
+Open questions for the owner, when it is taken up: which Bitcoin price source; alert
+only or a paper book; whether other coins' developer venues (Ethereum, Zcash — their
+GitHub is already watched) belong in it.
