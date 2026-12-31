@@ -26,7 +26,9 @@ class Provider:
         return {"last": 600.0}
 
     async def expirations(self, sym):
-        return ["2026-12-22", "2026-12-24", "2026-12-31"]
+        # always coming: the test order reads the real clock and needs an expiry after today
+        day = datetime.now(ET).date()
+        return [(day + timedelta(days=n)).isoformat() for n in (1, 3, 10)]
 
     async def chain(self, sym, exp):
         return [{"strike": k, "side": "put", "bid": 0.1, "ask": 0.2}          # the provider's real shape
