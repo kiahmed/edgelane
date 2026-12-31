@@ -45,7 +45,7 @@ from typing import Any, Awaitable, Callable, Mapping, Optional
 from app.path_a.listen import prompts
 from app.path_a.listen.btc_forums import Forums, Thread, thread_of
 from app.path_a.listen.btc_price import BtcPrice, day_ago
-from app.path_a.listen.llm import BTC_SPENT, CURRENT_ITEM, GEMINI_PAUSED
+from app.path_a.listen.llm import BTC_SPENT, CURRENT_ITEM, GEMINI_PAUSED, READS_UNKNOWN
 from app.path_a.listen.models import (BTC, FlowItem, RawItem, Step, Verdict, flow_id, item_row)
 from app.path_a.listen.settings import BtcSettings, ListenSettings
 from app.path_a.prompts import to_et
@@ -73,6 +73,7 @@ PANE_EVERY_S = 60.0
 #: Model calls that were not made for a reason of our own: not a failed try.
 HOLDS = {
     BTC_SPENT: "today's AI reads for Bitcoin are used up",
+    READS_UNKNOWN: "how many of today's AI reads are used could not be looked up",
     "cost cap": "the part of today's AI budget that background reads may use is spent",
     "spend not seeded": "today's AI spending could not be read yet",
     GEMINI_PAUSED: "the AI model is paused after repeated failures",
@@ -300,6 +301,9 @@ class BtcListener:
         self.waiting = ""
         if not self._rows_loaded:            # what was read before is not known: read nothing
             self.waiting = "what was read before could not be looked up"
+            return
+        if not await self._llm.btc_ready():
+            self.waiting = HOLDS[READS_UNKNOWN] if threads else ""
             return
         # a thread nobody has read yet comes before one whose author wrote again
         for t, before in sorted(((t, self._read_before(t)) for t in threads),
@@ -609,7 +613,7 @@ class BtcListener:
                   for k, n in PLACES.items()]
         left = None
         try:
-            left = int(self._llm.btc_calls_left())
+            left = self._llm.btc_calls_left()
         except Exception:                                         # noqa: BLE001
             pass
         return {"price": self.price.public(), "places": places, "waiting": self.waiting,

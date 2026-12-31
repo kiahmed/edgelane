@@ -48,7 +48,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional, Sequence
 
 from app.path_a.listen import repos as R
-from app.path_a.listen.llm import CURRENT_ITEM, GEMINI_PAUSED, REPO_SPENT
+from app.path_a.listen.llm import CURRENT_ITEM, GEMINI_PAUSED, READS_UNKNOWN, REPO_SPENT
 from app.path_a.listen.models import (DESK, FlowItem, RawItem, SourceRow, Step, Verdict, flow_id,
                                       item_row)
 from app.path_a.listen.settings import ListenSettings, RepoSettings
@@ -77,6 +77,7 @@ MAX_RAW_BYTES = 200_000
 #: stopped by one of them waits; it is not a failed try.
 HOLDS = {
     REPO_SPENT: "today's AI reads for the repo watch are used up",
+    READS_UNKNOWN: "how many of today's AI reads are used could not be looked up",
     "cost cap": "the day's AI spending limit is reached",
     "spend not seeded": "today's AI spending could not be read yet",
     GEMINI_PAUSED: "the AI model is paused after repeated failures",
@@ -327,7 +328,7 @@ class RepoWatch:
         fn = getattr(self._llm, "repo_calls_left", None)
         if fn is not None:
             try:
-                left = int(fn())
+                left = fn()                           # None = not known yet
             except Exception:                                     # noqa: BLE001
                 left = None
         return {"state": state, "sources": len(orgs), "checked_at": _iso(self.checked_at),
@@ -405,6 +406,7 @@ class RepoWatch:
         for box in (self.faults, self.notes):
             for o in [o for o in box if o not in orgs]:
                 del box[o]
+        await self._llm.repo_ready()                # today's count, for the page too
         waiting = 0
         for org in orgs:
             try:

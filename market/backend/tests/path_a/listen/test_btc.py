@@ -298,8 +298,13 @@ class Model:
     def __init__(self, *answers):
         self.answers, self.calls = list(answers) or [ANSWER], 0
 
+    known = True
+
     def btc_calls_left(self):
-        return 9
+        return 9 if self.known else None
+
+    async def btc_ready(self):
+        return self.known
 
     async def btc_json(self, system, user, schema):
         self.calls += 1

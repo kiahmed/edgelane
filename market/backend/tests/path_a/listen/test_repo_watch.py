@@ -77,6 +77,9 @@ class Model:
     def repo_calls_left(self):
         return self.left
 
+    async def repo_ready(self):
+        return True
+
     async def repo_json(self, system, user, schema, *, stage, main=False):
         self.calls.append((stage, main))
         if self.left <= 0:

@@ -64,6 +64,8 @@ CLOSED = "listening window closed"
 REPO_SPENT = "repo watch: today's reads are used up"
 #: … and the Bitcoin listener's.
 BTC_SPENT = "bitcoin: today's reads are used up"
+#: How many of today's reads were used before this start is not known (yet).
+READS_UNKNOWN = "today's reads could not be looked up"
 #: True inside ``TieredLLM.repo_json`` / ``btc_json``: that call is under its own allowance, so the
 #: listening window does not hold it. Task-local, so no other call is ever let through.
 _OWN_ALLOWANCE: ContextVar[bool] = ContextVar("listen_llm_own_allowance", default=False)
@@ -324,6 +326,67 @@ def chunks(models: Sequence[str], n: int = FREE_CHUNK) -> list[list[str]]:
 
 # ================================================================== tiered LLM
 
+class Allowance:
+    """The reads one caller has used today (ET), under a daily limit of its own.
+
+    Every read that was sent is a saved call, so a restart counts today's on from there
+    (owner, 2026-12-31) instead of starting again at nothing. ``count(now)`` → how many
+    were saved today, None = could not be read; until it has answered once no read goes
+    out: a failed look-up never hands out a fresh allowance. A day that begins while the
+    engine runs begins at 0. ``count`` None = nothing is saved anywhere (tests)."""
+
+    def __init__(self, count: Optional[Callable[[datetime], Awaitable[Optional[int]]]] = None):
+        self._count = count
+        self.known = count is None
+        self._day: Optional[date] = None
+        self._used = 0
+        self._tried_at: Optional[float] = None
+        self._lock = asyncio.Lock()
+
+    def _roll(self, now: datetime) -> None:
+        today = to_et(now).date()
+        if self._day != today:
+            self._day, self._used = today, 0
+
+    async def ready(self, clock: Callable[[], datetime], mono: Callable[[], float]) -> bool:
+        """Is today's count known? Looks it up when it is not (at most every
+        ``SEED_RETRY_S``)."""
+        if self.known:
+            return True
+        async with self._lock:
+            if self.known:                       # a caller ahead of us read it
+                return True
+            if self._tried_at is not None and mono() - self._tried_at < SEED_RETRY_S:
+                return False
+            self._tried_at = mono()
+            now = clock()
+            try:
+                n = await asyncio.wait_for(self._count(now), SEED_WAIT_S)
+            except Exception:                                     # noqa: BLE001
+                n = None
+            if n is None:
+                return False
+            self._roll(now)
+            self._used = max(0, int(n))
+            self.known = True
+            return True
+
+    def left(self, limit: int, now: datetime) -> Optional[int]:
+        """Reads left today, None while it is not known."""
+        self._roll(now)
+        return max(0, int(limit) - self._used) if self.known else None
+
+    def take(self, now: datetime) -> date:
+        self._roll(now)
+        self._used += 1
+        return self._day
+
+    def give_back(self, day: date) -> None:
+        """The read taken on ``day`` was never sent."""
+        if day == self._day and self._used > 0:
+            self._used -= 1
+
+
 class TieredLLM:
     """``ports.JudgeLLM`` over OpenRouter (free/paid) with a Gemini fallback.
 
@@ -341,7 +404,8 @@ class TieredLLM:
                  monotonic: Callable[[], float] = _time.monotonic,
                  sleep=asyncio.sleep,
                  spend_reader: Optional[Callable[[datetime], Awaitable[Optional[float]]]] = None,
-                 window_open: Optional[Callable[[], bool]] = None):
+                 window_open: Optional[Callable[[], bool]] = None,
+                 calls_reader: Optional[Callable[[datetime, str], Awaitable[Optional[int]]]] = None):
         self._settings = settings
         # The listening window (owner, 2026-12-22): outside it no LLM call is sent at
         # all — desk, judge, verdict, why, source maps. Checked before every request.
@@ -394,13 +458,13 @@ class TieredLLM:
         self.last_fallback = False
         self.last_ok_at: Optional[float] = None
         self._paid_refused_at: Optional[float] = None
-        # the repo watch's own allowance (repo_json): calls today (ET), and refusals
-        self._repo_day: Any = None
-        self._repo_calls = 0
+        # the repo watch's own allowance (repo_json) and its refusals, and the Bitcoin
+        # listener's (btc_json); ``calls_reader(now, stage)`` counts today's saved calls
+        # of the stages that match
+        def saved(stage: str) -> Allowance:
+            return Allowance(None if calls_reader is None else lambda now: calls_reader(now, stage))
+        self._repo_reads, self._btc_reads = saved("repo_*"), saved("listen_btc")
         self.repo_refused = 0
-        # … and the Bitcoin listener's (btc_json)
-        self._btc_day: Any = None
-        self._btc_calls = 0
 
     def _closed(self) -> Optional[str]:
         """"listening window closed" when no call may be sent now, else None. A call
@@ -1065,15 +1129,13 @@ class TieredLLM:
 
     # ------------------------------------------------ the repo watch's allowance
 
-    def repo_calls_left(self) -> int:
-        """How many repo-watch calls are left today (ET)."""
-        self._repo_roll()
-        return max(0, int(self._s().repos.reads_daily) - self._repo_calls)
+    def repo_calls_left(self) -> Optional[int]:
+        """How many repo-watch calls are left today (ET); None = not known yet."""
+        return self._repo_reads.left(self._s().repos.reads_daily, self._clock())
 
-    def _repo_roll(self) -> None:
-        today = to_et(self._clock()).date()
-        if self._repo_day != today:
-            self._repo_day, self._repo_calls = today, 0
+    async def repo_ready(self) -> bool:
+        """Is it known how many repo-watch calls today has had?"""
+        return await self._repo_reads.ready(self._clock, self._mono)
 
     async def repo_json(self, system: str, user: str, schema: dict, *, stage: str,
                         main: bool = False
@@ -1083,18 +1145,20 @@ class TieredLLM:
 
         The repo watch runs round the clock, so its calls are the one exception to "no
         LLM call outside the listening window" (owner, 2026-12-27) — under an allowance
-        of their own, ``repos.reads_daily`` reads per ET day, counted here (in memory:
-        a restart starts the count again). A read is one call of this function; it can
-        make two model requests when the first model fails and the next one answers.
+        of their own, ``repos.reads_daily`` reads per ET day (``Allowance``). A read is
+        one call of this function; it can make more than one model request when the first
+        model fails and the next one answers. After a restart each saved request counts
+        as a read, so the count can come out high; low only when a call was not saved.
         Its failures leave the live calls' pauses and busy marks alone. Everything else still applies: the daily
         cost cap, the ledger, the pauses. ``main``: the main Gemini model (the
         verdict); else the desk's route (``desk_json``) — the cheap read model when one
         is configured, otherwise the free tier and then Gemini."""
-        self._repo_roll()
-        if self._repo_calls >= int(self._s().repos.reads_daily):
+        if not await self.repo_ready():
+            return None, "", READS_UNKNOWN, 0.0
+        if not self.repo_calls_left():
             self.repo_refused += 1
             return None, "", REPO_SPENT, 0.0
-        self._repo_calls += 1
+        self._repo_reads.take(self._clock())
         token = _OWN_ALLOWANCE.set(True)
         try:
             if main:
@@ -1111,23 +1175,26 @@ class TieredLLM:
         finally:
             _OWN_ALLOWANCE.reset(token)
 
-    def btc_calls_left(self) -> int:
-        """How many Bitcoin reads are left today (ET)."""
-        today = to_et(self._clock()).date()
-        if self._btc_day != today:
-            self._btc_day, self._btc_calls = today, 0
-        return max(0, int(self._s().btc.reads_daily) - self._btc_calls)
+    def btc_calls_left(self) -> Optional[int]:
+        """How many Bitcoin reads are left today (ET); None = not known yet."""
+        return self._btc_reads.left(self._s().btc.reads_daily, self._clock())
+
+    async def btc_ready(self) -> bool:
+        """Is it known how many Bitcoin reads today has had?"""
+        return await self._btc_reads.ready(self._clock, self._mono)
 
     async def btc_json(self, system: str, user: str, schema: dict
                        ) -> tuple[Optional[dict], str, Optional[str], float]:
         """One read for the Bitcoin listener (FL-3) → (data|None, model, error|None,
         cost). Bitcoin trades round the clock, so like the repo watch's calls these are
         not held by the listening window (owner, 2026-12-31), under an allowance of
-        their own: ``btc.reads_daily`` per ET day, in memory. The daily cost cap, the
+        their own: ``btc.reads_daily`` per ET day (``Allowance``). The daily cost cap, the
         ledger and the pauses apply; a refusal by one of those uses up no read."""
-        if self.btc_calls_left() <= 0:
+        if not await self.btc_ready():
+            return None, "", READS_UNKNOWN, 0.0
+        if not self.btc_calls_left():
             return None, "", BTC_SPENT, 0.0
-        self._btc_calls += 1
+        day = self._btc_reads.take(self._clock())
         token = _OWN_ALLOWANCE.set(True)
         try:
             raw, err, cost, model = await self._gemini_extract(
@@ -1135,7 +1202,7 @@ class TieredLLM:
         finally:
             _OWN_ALLOWANCE.reset(token)
         if err in ("no llm", "cost cap", "spend not seeded", GEMINI_PAUSED):
-            self._btc_calls -= 1
+            self._btc_reads.give_back(day)
         if err is None and isinstance(raw, str):
             raw = decode_json(raw)
         if err is None and not isinstance(raw, dict):

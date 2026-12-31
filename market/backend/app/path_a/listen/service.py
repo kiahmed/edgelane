@@ -2811,7 +2811,9 @@ def build_options(client: Any, get_settings: Callable[[], ListenSettings],
 def build_llm(app_settings: Any, get_settings: Callable[[], ListenSettings],
               record: Optional[Callable[[dict], Awaitable[Any]]] = None,
               spend_reader: Optional[Callable[[datetime], Awaitable[Optional[float]]]] = None,
-              window_open: Optional[Callable[[], bool]] = None) -> Any:
+              window_open: Optional[Callable[[], bool]] = None,
+              calls_reader: Optional[Callable[[datetime, str], Awaitable[Optional[int]]]] = None
+              ) -> Any:
     from app.path_a import research
     from app.path_a.listen.llm import TieredLLM
     try:
@@ -2827,7 +2829,7 @@ def build_llm(app_settings: Any, get_settings: Callable[[], ListenSettings],
                      openrouter_key=str(getattr(app_settings, "openrouter_api_key", "") or ""),
                      gemini=gemini, gemini_for=gemini_for, record=record,
                      spend_reader=spend_reader,
-                     window_open=window_open)
+                     window_open=window_open, calls_reader=calls_reader)
 
 
 def et_midnight(now: datetime) -> datetime:
@@ -3023,13 +3025,17 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
         # today's listen_* spend, so a restart never resets the daily cap (MED 3)
         return await store.listen_spend_since(et_midnight(now))
 
+    async def calls_today(now: datetime, stage: str) -> Optional[int]:
+        # today's reads of the repo watch / Bitcoin, so a restart never resets those either
+        return await store.calls_since(et_midnight(now), stage)
+
     def window_open() -> bool:
         # the listening window, read live (no LLM call, no analysis outside it)
         svc = holder.get("svc")
         return svc.in_window() if svc is not None else False
 
     llm = _try("llm", lambda: build_llm(app_settings, get_settings, ledger.save_llm_call,
-                                        listen_spend, window_open))
+                                        listen_spend, window_open, calls_today))
     grader = (_try("grader", lambda: build_grader(tape, store, get_settings, window_open))
               if tape else None)
     router = _try("router", build_router) or _NullRouter()

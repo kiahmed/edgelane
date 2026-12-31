@@ -257,6 +257,15 @@ class ListenStore:
             return None
         return out if out is not None and math.isfinite(out) else None
 
+    async def calls_since(self, ts: datetime, stage: str) -> Optional[int]:
+        """How many model calls of ``stage`` (``*`` = anything) were saved since ``ts``;
+        a failed call counts too. Up to 1,000. None = read failed."""
+        rows = await self._guard("calls_since", lambda: self._c.select_many(
+            LLM_CALLS, select="id", filters={"stage": f"like.{stage}",
+                                             "ts": f"gte.{ts.isoformat()}"},
+            limit=1000), None)
+        return len(rows) if isinstance(rows, list) else None
+
     async def stage_spend_since(self, ts: datetime, stage_like: str) -> Optional[float]:
         """Sum of pa_llm_calls.cost_usd for stages LIKE ``stage_like`` since ``ts``
         (e.g. the grounded source maps' daily budget). None = read failed."""

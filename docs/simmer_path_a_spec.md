@@ -7792,7 +7792,10 @@ watch's own allowance (`repo_json`): its own daily count (`repos.reads_daily`, 4
 only calls allowed outside the listening window, still inside the day's overall AI
 spending limit. Every other call in the engine stays held by the window, exactly as
 before. A read is one scan or one verdict; it can make two model requests when the first
-model fails and the next answers. The count is in memory: a restart starts it again.
+model fails and the next answers. The count survives an engine
+restart (since 2026-12-31): today's saved `repo_*` calls are counted at start, so a read that
+needed more than one request counts as that many from then on; a call that was not saved is
+not counted.
 A repo-watch call obeys a pause of the model but its own failures never count toward
 one and never mark the free tier busy — an awkward repository cannot hold back the
 reading of a live headline.
@@ -8166,8 +8169,12 @@ the page says so. The rest is the `btc` key of `path_a_listen` (`BtcSettings`).
 
 **Rules this changes.** The AI may now be called outside the listening window for Bitcoin
 too: at most `btc.reads_daily` = 12 reads a day, inside the one daily spending limit.
-(Owner, 2026-12-31: "yes, 12 reads a day is ok".) The count is kept in memory, so an engine
-restart starts it again; the spending limit is not reset by one. The
+(Owner, 2026-12-31: "yes, 12 reads a day is ok".) The count survives an engine
+restart, like the spending (owner, 2026-12-31: "it should behave the way daily x cost and
+total since launch cost works. next day it gets another 12"): at start today's saved
+`listen_btc` calls are counted and it goes on from there. While they cannot be looked up
+nothing is read and the page says so; it is tried again at every check. Midnight in New York
+starts a new count. A call that was refused before it was sent is not saved and uses no read. The
 repo watch stays record-only; the Bitcoin listener reads its saved verdicts.
 
 **Kept apart from the stocks.** Items are stored under `BTC-USD` (a US fund trades as
