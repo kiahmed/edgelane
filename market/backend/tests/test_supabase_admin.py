@@ -232,3 +232,45 @@ async def test_get_recent_torque_orders_filters_by_placed_at(monkeypatch):
     rows = await supabase_admin.get_recent_torque_orders()
     assert rows == [{"entry_order_id": "1", "status": "pending"}]
     assert seen["table"] == "torque_orders" and seen["filters"]["placed_at"].startswith("gte.")
+
+
+@pytest.mark.parametrize("call", ["insert_row", "insert_unique", "update_rows", "upsert_row"])
+async def test_a_refused_row_is_never_written_to_the_log(monkeypatch, caplog, call):
+    """Postgres repeats the whole row in `details`; a contact ticket's row is personal."""
+    monkeypatch.setattr(config_module, "_cached",
+                        Settings(supabase_url="https://db.test", supabase_service_key="k"))
+    said = {"code": "23502", "hint": None,
+            "message": 'null value in column "message" violates not-null constraint',
+            "details": "Failing row contains (1, Jane Doe, jane@example.com, call me, null)."}
+
+    class Client(_FakeAsyncClient):
+        async def patch(self, url, headers=None, params=None, json=None):
+            return _FakeResp(400, said)
+
+    monkeypatch.setattr(supabase_admin.httpx, "AsyncClient", lambda **kw: Client([], 400, said))
+    row = {"email": "jane@example.com"}
+    args = {"insert_row": (row,), "insert_unique": (row,), "update_rows": ({"id": "eq.1"}, row),
+            "upsert_row": (row, "id")}[call]
+    try:
+        assert not await getattr(supabase_admin, call)("contact_tickets", *args)
+    except supabase_admin.RowRefused as e:
+        assert "Jane" not in str(e)
+    assert "23502" in caplog.text and "not-null" in caplog.text
+    assert "jane@" not in caplog.text and "Jane" not in caplog.text
+
+
+def test_the_sign_in_service_keeps_its_reason():
+    assert supabase_admin._why(_FakeResp(404, {"code": 404, "msg": "User not found"})) == "404 User not found"
+
+
+async def test_a_failed_upload_does_not_log_the_file_name(monkeypatch, caplog):
+    monkeypatch.setattr(config_module, "_cached",
+                        Settings(supabase_url="https://db.test", supabase_service_key="k"))
+
+    class Client(_FakeAsyncClient):
+        async def post(self, url, **kw):
+            return _FakeResp(400, {"error": "Bad", "message": "too large"})
+
+    monkeypatch.setattr(supabase_admin.httpx, "AsyncClient", lambda **kw: Client([], 400, {}))
+    assert not await supabase_admin.upload_object("contact-attachments", "T-1/Jane Doe.pdf", b"x", "application/pdf")
+    assert "T-1" in caplog.text and "too large" in caplog.text and "Jane" not in caplog.text

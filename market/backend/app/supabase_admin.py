@@ -7,7 +7,7 @@ Used to read a user's plan (profiles) and their own broker credentials
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 
@@ -25,6 +25,19 @@ def _rest(settings):
     return base, headers
 
 
+def _why(r: Any) -> str:
+    """Why the database refused, for a log: its code, message and hint. Never `details`:
+    on a refused write that repeats the row itself (a contact ticket's name, email, text)."""
+    try:
+        err = r.json()
+    except Exception:
+        err = None
+    if not isinstance(err, dict):
+        return r.text[:200]                     # a proxy's page, not the database
+    return " ".join(str(err[k]) for k in ("code", "message", "msg", "error_description", "error", "hint")
+                    if err.get(k))[:200] or "no reason given"
+
+
 async def _rpc(fn: str, payload: dict) -> Optional[list]:
     """Call a Postgres function via PostgREST RPC using the service_role key."""
     settings = get_settings()
@@ -37,7 +50,7 @@ async def _rpc(fn: str, payload: dict) -> Optional[list]:
         async with httpx.AsyncClient(timeout=15) as c:
             r = await c.post(f"{base}/rpc/{fn}", headers=headers, json=payload)
             if r.status_code != 200:
-                log.error("[supabase] rpc %s failed (%s): %s", fn, r.status_code, r.text[:200])
+                log.error("[supabase] rpc %s failed (%s): %s", fn, r.status_code, _why(r))
                 return None
             return r.json()
     except Exception as exc:
@@ -56,7 +69,7 @@ async def _select_one(table: str, key: str, value: str, select: str) -> Optional
         async with httpx.AsyncClient(timeout=15) as c:
             r = await c.get(f"{base}/{table}", headers=headers, params=params)
             if r.status_code != 200:
-                log.error("[supabase] %s read failed (%s): %s", table, r.status_code, r.text[:200])
+                log.error("[supabase] %s read failed (%s): %s", table, r.status_code, _why(r))
                 return None
             rows = r.json()
             return rows[0] if rows else None
@@ -88,7 +101,7 @@ async def get_user_email(user_id: str) -> Optional[str]:
             r = await c.get(url, headers=headers)
             if r.status_code != 200:
                 log.error("[supabase] admin user read failed (%s): %s",
-                          r.status_code, r.text[:200])
+                          r.status_code, _why(r))
                 return None
             email = (r.json() or {}).get("email")
             return email or None
@@ -126,7 +139,7 @@ async def get_users_with_tool(tool: str) -> list[str]:
             r = await c.get(f"{base}/profiles", headers=headers, params=params)
             if r.status_code != 200:
                 log.error("[supabase] profiles-by-tool query failed (%s): %s",
-                          r.status_code, r.text[:200])
+                          r.status_code, _why(r))
                 return []
             rows = r.json()
             return [str(row["id"]) for row in rows if row.get("id")]
@@ -156,7 +169,7 @@ async def grant_user_tools(user_id: str, tools: list[str]) -> bool:
             r = await c.patch(f"{base}/profiles", headers=headers, params=params,
                               json={"tools_enabled": merged})
             if r.status_code >= 300:
-                log.error("[supabase] grant tools failed (%s): %s", r.status_code, r.text[:200])
+                log.error("[supabase] grant tools failed (%s): %s", r.status_code, _why(r))
                 return False
             return True
     except Exception as exc:
@@ -176,7 +189,7 @@ async def insert_row(table: str, row: dict) -> bool:
         async with httpx.AsyncClient(timeout=15) as c:
             r = await c.post(f"{base}/{table}", headers=headers, json=row)
             if r.status_code >= 300:
-                log.error("[supabase] insert %s failed (%s): %s", table, r.status_code, r.text[:200])
+                log.error("[supabase] insert %s failed (%s): %s", table, r.status_code, _why(r))
                 return False
             return True
     except Exception as exc:
@@ -200,7 +213,7 @@ async def insert_row_ignore_duplicates(table: str, row: dict, on_conflict: str) 
             r = await c.post(f"{base}/{table}", headers=headers, json=row,
                              params={"on_conflict": on_conflict})
             if r.status_code >= 300:
-                log.error("[supabase] insert %s failed (%s): %s", table, r.status_code, r.text[:200])
+                log.error("[supabase] insert %s failed (%s): %s", table, r.status_code, _why(r))
                 return False
             return True
     except Exception as exc:
@@ -235,7 +248,7 @@ async def insert_row_report_created(table: str, row: dict, on_conflict: str) -> 
             r = await c.post(f"{base}/{table}", headers=headers, json=row,
                              params={"on_conflict": on_conflict})
             if r.status_code >= 300:
-                log.error("[supabase] insert %s failed (%s): %s", table, r.status_code, r.text[:200])
+                log.error("[supabase] insert %s failed (%s): %s", table, r.status_code, _why(r))
                 return None
             try:
                 body = r.json()
@@ -253,7 +266,7 @@ async def upload_object(bucket: str, path: str, content: bytes, content_type: st
     """Upload bytes to a Supabase Storage bucket via the service_role key."""
     settings = get_settings()
     if not (settings.supabase_url and settings.supabase_service_key):
-        log.warning("[supabase] URL/service key not configured; cannot upload %s", path)
+        log.warning("[supabase] URL/service key not configured; cannot upload %s", path.partition("/")[0])
         return False
     url = f"{settings.supabase_url.rstrip('/')}/storage/v1/object/{bucket}/{path}"
     headers = {
@@ -266,11 +279,11 @@ async def upload_object(bucket: str, path: str, content: bytes, content_type: st
         async with httpx.AsyncClient(timeout=30) as c:
             r = await c.post(url, headers=headers, content=content)
             if r.status_code >= 300:
-                log.error("[supabase] upload %s failed (%s): %s", path, r.status_code, r.text[:200])
+                log.error("[supabase] upload %s failed (%s): %s", path.partition("/")[0], r.status_code, _why(r))
                 return False
             return True
     except Exception as exc:
-        log.error("[supabase] upload %s error: %s", path, exc)
+        log.error("[supabase] upload %s error: %s", path.partition("/")[0], exc)
         return False
 
 
@@ -306,7 +319,7 @@ async def select_many(table: str, select: str = "*",
         async with httpx.AsyncClient(timeout=15) as c:
             r = await c.get(f"{base}/{table}", headers=headers, params=params)
             if r.status_code != 200:
-                log.error("[supabase] %s list failed (%s): %s", table, r.status_code, r.text[:200])
+                log.error("[supabase] %s list failed (%s): %s", table, r.status_code, _why(r))
                 return None
             rows = r.json()
             return rows if isinstance(rows, list) else None
@@ -333,7 +346,7 @@ async def update_rows(table: str, filters: dict, values: dict) -> bool:
         async with httpx.AsyncClient(timeout=15) as c:
             r = await c.patch(f"{base}/{table}", headers=headers, params=filters, json=values)
             if r.status_code >= 300:
-                last_write_error = f"update {table} failed ({r.status_code}): {r.text[:200]}"
+                last_write_error = f"update {table} failed ({r.status_code}): {_why(r)}"
                 log.error("[supabase] %s", last_write_error)
                 return False
             return True
@@ -369,7 +382,7 @@ async def insert_unique(table: str, row: dict) -> Optional[bool]:
             return True
         if r.status_code == 409 and "23505" in r.text:      # unique_violation (not an FK error)
             return False
-        last_write_error = f"insert {table} failed ({r.status_code}): {r.text[:200]}"
+        last_write_error = f"insert {table} failed ({r.status_code}): {_why(r)}"
         if r.status_code in (400, 409, 413, 422):
             log.error("[supabase] %s", last_write_error)
             raise RowRefused(last_write_error)
@@ -397,7 +410,7 @@ async def delete_rows(table: str, filters: dict) -> bool:
             r = await c.delete(f"{base}/{table}", headers=headers, params=filters)
         if r.status_code in (200, 204):
             return True
-        log.error("[supabase] %s delete failed (%s): %s", table, r.status_code, r.text[:300])
+        log.error("[supabase] %s delete failed (%s): %s", table, r.status_code, _why(r))
     except Exception as e:
         log.error("[supabase] %s delete error: %s", table, e)
     return False
@@ -417,7 +430,7 @@ async def upsert_row(table: str, row: dict, on_conflict: str) -> bool:
             r = await c.post(f"{base}/{table}", headers=headers,
                              params={"on_conflict": on_conflict}, json=row)
             if r.status_code >= 300:
-                log.error("[supabase] upsert %s failed (%s): %s", table, r.status_code, r.text[:200])
+                log.error("[supabase] upsert %s failed (%s): %s", table, r.status_code, _why(r))
                 return False
             return True
     except Exception as exc:
@@ -450,7 +463,7 @@ async def claim_reflex_signal(source_event_id: str, row: Optional[dict] = None) 
                 return True
             if r.status_code == 409:
                 return False   # already claimed — expected, not an error
-            log.error("[supabase] claim_reflex_signal failed (%s): %s", r.status_code, r.text[:200])
+            log.error("[supabase] claim_reflex_signal failed (%s): %s", r.status_code, _why(r))
             return False
     except Exception as exc:
         log.error("[supabase] claim_reflex_signal error: %s", exc)
