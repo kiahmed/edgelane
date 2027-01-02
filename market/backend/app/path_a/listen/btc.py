@@ -960,9 +960,17 @@ class BtcListener:
         return same[-1] if same else None
 
     def _overtaken(self, f: FlowItem) -> bool:
-        """Newer news that passed its own reading says the opposite (old news read late
-        does not count)."""
+        """All the news, weighed again since, now says the opposite. The sides are weighed in
+        the case and nowhere else (owner, 2027-01-02): a post against it that waits for its
+        case, got none or had a weak one stops nothing. (Without cases: newer news that
+        passed its reading; old news read late does not count.)"""
         other = "down" if f.direction == "up" else "up"
+        if self.cases:
+            mine = max((st.at for st in f.steps if st.name == "case" and st.ok), default=None)
+            return mine is not None and any(
+                r.get("direction") == other and st.get("name") == "case" and st.get("ok")
+                and datetime.fromisoformat(st["at"]) > mine
+                for r in self.rows() for st in r.get("steps") or [])
         return any(datetime.fromisoformat(r["heard_at"]) > f.item.heard_at
                    and r.get("direction") == other and r.get("outcome") != "noted"
                    and any(st.get("name") == "verdict" and st.get("ok")
@@ -1075,7 +1083,7 @@ class BtcListener:
                 f.steps.append(Step("stock", False, f"after {s.confirm_min} min the price was "
                                     f"{r.move_pct:+.2f}% ({s.move_pct:g}% needed), {vol} "
                                     f"({s.volume_x:g}x needed)", now, data=data))
-                self._finish(f, "unconfirmed", "no signal: newer news said the opposite"
+                self._finish(f, "unconfirmed", "no signal: the news, weighed again, now says the opposite"
                              if self._overtaken(f) else
                              "no signal: price and volume did not follow", ok=False)
 

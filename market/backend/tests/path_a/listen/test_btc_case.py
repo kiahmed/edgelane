@@ -1054,3 +1054,67 @@ def test_the_background_ages():
     got, warn = parse({"btc": {"background": "a  b", "background_on": "2027-02-31"}}), None
     got = got[0] if isinstance(got, tuple) else got
     assert got.btc.background == "a b" and got.btc.background_on == BtcSettings().background_on
+
+
+async def against(clock, b, answer, judged=True):
+    """A post the other way, heard after the first one's case."""
+    push(b.price, clock, 6, 100.0, 10.0, b.settle)
+    b._llm.post = {**POST, "direction": "up"}
+    b._llm.case = answer
+    b.on_post(post(clock, "other", "saylor"))
+    assert await b.read_posts()
+    if judged:
+        await b.judge_next()
+    return next(x for x in b.items.values() if x.item.item_key == "other")
+
+
+@pytest.mark.parametrize("answer,judged", [
+    (None, False),                                                 # waiting for its case
+    ("gemini error: timeout", True),                               # its case failed
+    (case(direction="up", conviction=0.5), True),                  # weighed: too weak
+    (case(direction="none", conviction=0.0), True)])
+async def test_one_post_against_it_never_stops_a_signal(answer, judged):
+    clock = Clock(NOW)
+    b, f = await ready(clock)
+    await against(clock, b, answer or case(), judged)
+    push(b.price, clock, 4, 99.0, 40.0, b.settle)
+    assert signal_of(b) == "sell" and f.outcome == "would_trade"
+
+
+def turned():
+    """A strong case for "up", from two pages."""
+    e = {**case()["evidence"][0], "direction": "up"}
+    return {**case(direction="up", conviction=0.9), "evidence": [e, {**e, "url": "https://other.example/b"}]}
+
+
+@pytest.mark.parametrize("price,want", [(99.0, None), (101.0, "buy")])
+async def test_when_all_the_news_weighed_again_turns_the_newest_weighing_counts(price, want):
+    clock = Clock(NOW)
+    b, f = await ready(clock)
+    o = await against(clock, b, turned())
+    assert next(s for s in o.steps if s.name == "case").ok
+    push(b.price, clock, 4, price, 40.0, b.settle)
+    assert signal_of(b) == want
+    push(b.price, clock, 60, price, 10.0, b.settle)
+    assert f.outcome == "unconfirmed" and f.steps[-1].reason.endswith("now says the opposite")
+
+
+async def test_no_older_signal_after_the_newer_opposite_one():
+    clock = Clock(NOW)
+    b, f = await ready(clock)
+    await against(clock, b, turned())
+    push(b.price, clock, 4, 101.0, 40.0, b.settle)
+    push(b.price, clock, 6, 98.0, 60.0, b.settle)
+    assert signal_of(b) == "buy" and f.outcome != "would_trade"
+
+
+async def test_a_case_that_failed_for_good_stops_nothing():
+    clock = Clock(NOW)
+    b, f = await ready(clock)
+    o = await against(clock, b, "gemini error: timeout", judged=False)
+    for _ in range(B.MAX_TRIES):
+        b._cases_from = clock()
+        b._case_next.clear()
+        await b.judge_next()
+    push(b.price, clock, 4, 99.0, 40.0, b.settle)
+    assert o.outcome == "error" and signal_of(b) == "sell"

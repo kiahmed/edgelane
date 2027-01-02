@@ -8150,8 +8150,10 @@ most 60 minutes before it was heard: older news is shown with its reading ("old 
 never gives a signal, and a fresh word in an old thread is judged alone. (2) Within 60
 minutes the price moves ≥ 0.4% the same way since the news was heard, on ≥ 1.5× normal
 volume over the last 5 minutes, and at least half of that move falls in those same 5
-minutes (so heavy selling never confirms older good news). Newer news that says the
-opposite silences the older item. Then BUY or SELL. The same side is not repeated within an
+minutes (so heavy selling never confirms older good news). The two sides
+are weighed in the case and nowhere else (owner, 2027-01-02): a post against it stops nothing by
+itself; only when all the news, weighed again in a newer case that passes, says the opposite is the
+older one dropped. Then BUY or SELL. The same side is not repeated within an
 hour, nor by the same thread, unless the other side was given in between. An item whose
 price or normal volume could not be watched all the time ends as "error", never as "did not
 follow", so the later measurement is not spoiled. **These numbers are first guesses.** Nothing says yet that the signal has an edge.

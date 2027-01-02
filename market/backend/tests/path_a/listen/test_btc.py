@@ -863,7 +863,7 @@ async def test_a_selloff_never_confirms_older_good_news():
     assert signal_of(b) == "sell"
     push(b.price, clock, 20, 102.5, 10.0, b.settle)
     assert next(f for f in b.items.values() if f.item.item_key == "1"
-                ).steps[-1].reason.endswith("newer news said the opposite")
+                ).steps[-1].reason.endswith("now says the opposite")
 
 
 async def test_a_thread_may_repeat_its_side_after_the_opposite():
