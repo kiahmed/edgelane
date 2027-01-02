@@ -64,18 +64,24 @@ async def place_alert(db: Any, row: dict, now: datetime, *, mail: Optional[Calla
                       unsure: Optional[Callable[[dict], Any]] = None,
                       same: Optional[dict] = None) -> tuple[bool, Optional[str]]:
     """Insert ``row`` in place of its user's current alerts of the same state on the same
-    symbol (``same``: a narrower filter) and mail it if they want that → (written, fault)."""
+    symbol (``same``: a narrower filter) and mail it if they want that → (written, fault).
+    A ``row`` with an ``id`` of its own may be handed in again: it is written once."""
     mine = {"user_id": f"eq.{row['user_id']}", "symbol": f"eq.{row['symbol']}",
             "state": f"eq.{row['state']}", "replaced_at": "is.null", **(same or {})}
     current = await db.select_many(TABLE, "id", mine, order="created_at.desc")
     if current is None:
         return False, "the alert table could not be read"
+    row = {**row, "id": str(row.get("id") or uuid4())}
     ids = [str(r["id"]) for r in current if r.get("id")]
-    row = {**row, "id": str(uuid4())}
-    made = await db.insert_unique(TABLE, {**row, "replaces": ids[0]} if ids else row)
-    if made is False and ids:
-        # that alert was already replaced (two at once): a plain new alert
-        made = await db.insert_unique(TABLE, row)
+    made: Optional[bool] = row["id"] in ids          # an earlier try that gave no answer
+    ids = [i for i in ids if i != row["id"]]
+    if not made:
+        made = await db.insert_unique(TABLE, {**row, "replaces": ids[0]} if ids else row)
+        if made is False and ids:
+            # that alert was already replaced (two at once): a plain new alert
+            made = await db.insert_unique(TABLE, row)
+    if made is None and await db.select_many(TABLE, "id", {"id": f"eq.{row['id']}"}, limit=1):
+        made = True                          # it is there: only the answer was lost
     if not made:
         if made is None and unsure is not None:
             unsure(row)                      # no answer: it may be there all the same

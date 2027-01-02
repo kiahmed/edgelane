@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import re
 import smtplib
 import time
 from email.message import EmailMessage
@@ -83,8 +84,22 @@ async def send_email(
     if provider == "brevo":
         return await _send_brevo(settings, to_email, subject, html, reply_to, attachment, sender)
     log.warning("[email] no transport configured (set SMTP_HOST or BREVO_API_KEY) — "
-                "would email %s: %s", to_email, subject)
+                "would email %s: %s", _masked(to_email), subject)
     return False
+
+
+def _masked(to_email: str) -> str:
+    """The address for a log: first letter and domain."""
+    name, _, domain = to_email.partition("@")
+    return f"{name[:1]}***@{domain}"
+
+
+def _said(text: object, *addresses: Optional[str]) -> str:
+    """A mail server's words for a log; they may name who it was for or the reply address."""
+    out = str(text)
+    for a in filter(None, (parseaddr(x or "")[1] or x for x in addresses)):
+        out = re.sub(re.escape(a), lambda _, short=_masked(a): short, out, flags=re.I)
+    return out
 
 
 def _send_smtp(settings, to_email, subject, html, reply_to, attachment, sender) -> Optional[bool]:
@@ -124,7 +139,7 @@ def _send_smtp(settings, to_email, subject, html, reply_to, attachment, sender) 
         if taken:                                # only the goodbye failed
             return True
         log.error("[email] SMTP send error for %s via %s:%s: %s",
-                  to_email, settings.smtp_host, settings.smtp_port, exc)
+                  _masked(to_email), settings.smtp_host, settings.smtp_port, _said(exc, to_email, reply_to))
         # (every smtplib error is an OSError too: a refusal is an answer)
         silent = isinstance(exc, smtplib.SMTPServerDisconnected) or (
             isinstance(exc, OSError) and not isinstance(exc, smtplib.SMTPException))
@@ -157,11 +172,11 @@ async def _send_brevo(settings, to_email, subject, html, reply_to, attachment, s
             )
         # Brevo answers 201 + {"messageId": …} on success, not 200.
         if r.status_code >= 300:
-            log.error("[email] Brevo failed (%s): %s", r.status_code, r.text[:300])
+            log.error("[email] Brevo failed (%s): %s", r.status_code, _said(r.text, to_email, reply_to)[:300])
             return False
         return True
     except Exception as exc:
-        log.error("[email] Brevo send error for %s: %s", to_email, exc)
+        log.error("[email] Brevo send error for %s: %s", _masked(to_email), _said(exc, to_email, reply_to))
         return None if isinstance(exc, (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError)) else False
 
 

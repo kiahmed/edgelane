@@ -269,3 +269,36 @@ def test_only_known_boxes_are_saved():
     for bad in ({}, {"email": {"stocks": True}}, {"email": {"crypto": "no"}}, "x", {"email": None}):
         with pytest.raises(HTTPException):
             sanitize_settings({"prefs": bad})
+
+
+def test_no_log_names_the_whole_address(monkeypatch, caplog):
+    import asyncio
+    import smtplib
+    from types import SimpleNamespace
+    who, back = "Jane.Doe@example.com", "Cus.Tomer@example.org"
+
+    def refuse(*a, **kw):
+        raise smtplib.SMTPRecipientsRefused({who.lower(): (550, f"no such user, {back}".encode())})
+    monkeypatch.setattr(smtplib, "SMTP", refuse)
+    st = SimpleNamespace(smtp_host="h", smtp_port=1, smtp_use_ssl=False, smtp_starttls=False, smtp_user="",
+                         smtp_password="", brevo_api_key="k", contact_from_email="X <x@y.z>")
+    assert emailer._send_smtp(st, who, "s", "h", f"Cus <{back}>", None, "X <x@y.z>") is False
+
+    class Http:
+        def __init__(self, *a, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        async def post(self, *a, **kw): return SimpleNamespace(status_code=400, text=f"{who} or {back} is not valid")
+    monkeypatch.setattr(emailer.httpx, "AsyncClient", Http)
+    assert asyncio.run(emailer._send_brevo(st, who, "s", "h", f"Cus <{back}>", None, "X <x@y.z>")) is False
+
+    async def broken(*a, **kw):
+        raise RuntimeError(f"for {who}, {back}")
+    Http.post = broken
+    assert asyncio.run(emailer._send_brevo(st, who, "s", "h", f"Cus <{back}>", None, "X <x@y.z>")) is False
+    monkeypatch.setattr(emailer, "get_settings", lambda: st)
+    monkeypatch.setattr(emailer, "_provider", lambda s: "")
+    assert asyncio.run(emailer.send_email(who, "s", "h")) is False
+    said = caplog.text.lower()
+    assert said.count("c***@example.org") == 3 and "cus.tomer" not in said
+    assert said.count("j***@example.com") >= 5 and "jane.doe" not in said

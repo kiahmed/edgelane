@@ -523,6 +523,8 @@ class Db:
         self.rows, self.down = [], False
 
     async def select_many(self, table, select="*", filters=None, **kw):
+        if "id" in filters:
+            return None if self.down else [r for r in self.rows if f"eq.{r['id']}" == filters["id"]]
         kind = filters["payload->>kind"][3:]
         return None if self.down else [r for r in self.rows if f"eq.{r['user_id']}" == filters["user_id"]
                                        and r["payload"]["kind"] == kind and not r.get("replaced_at")]
@@ -530,7 +532,9 @@ class Db:
     async def insert_unique(self, table, row):
         if self.down:
             return None
-        self.rows.append({**row, "id": str(len(self.rows) + 1)})
+        if row["id"] in {r["id"] for r in self.rows}:
+            return False                                           # the table's primary key
+        self.rows.append(dict(row))
         return True
 
     async def update_rows(self, table, filters, patch):
@@ -1118,3 +1122,33 @@ async def test_a_case_that_failed_for_good_stops_nothing():
         await b.judge_next()
     push(b.price, clock, 4, 99.0, 40.0, b.settle)
     assert o.outcome == "error" and signal_of(b) == "sell"
+
+
+@pytest.mark.parametrize("looked_up", [True, False])
+async def test_an_alert_whose_answer_was_lost_is_one_row_and_one_mail(looked_up):
+    clock, db, mailed = Clock(NOW), Db(), []
+    b = await rig(clock)
+    b._alerts = BtcAlerts(db, lambda: ["u1"], mail=mailed.append)
+    b._tell("signal", "OLD", "t", side="sell")
+    await b.send_alerts()
+    write, look, lost = db.insert_unique, db.select_many, []
+
+    async def no_answer(table, row):
+        assert await write(table, row)
+        lost.append(row["id"])
+        return None
+
+    async def down(table, select="*", filters=None, **kw):
+        return None if lost and "id" in (filters or {}) else await look(table, select, filters, **kw)
+    db.insert_unique = no_answer
+    if not looked_up:
+        db.select_many = down
+    b._tell("signal", "BUY", "t", side="buy")
+    await b.send_alerts()
+    assert len(mailed) == (2 if looked_up else 1)                  # known at once, or at the next try
+    db.insert_unique, db.select_many = write, look
+    await b.send_alerts()
+    await b.send_alerts()
+    assert [m["payload"]["title"] for m in mailed] == ["OLD", "BUY"] and not b._untold
+    assert [r["payload"]["title"] for r in db.rows] == ["OLD", "BUY"] and len(lost) == 1
+    assert [bool(r.get("replaced_at")) for r in db.rows] == [True, False]

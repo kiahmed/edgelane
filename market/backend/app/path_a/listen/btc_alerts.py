@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Optional
+from uuid import NAMESPACE_URL, uuid5
 
 from app.path_a.listen.trial_alerts import place_alert
 from app.path_a.prompts import to_et
@@ -40,7 +41,9 @@ class BtcAlerts:
         for uid in who:
             if uid in told:
                 continue
-            row = {"user_id": uid, "symbol": SYMBOL, "expiration": to_et(at).date().isoformat(),
+            # the same id at every try: one whose answer was lost is found, not written twice
+            row = {"id": str(uuid5(NAMESPACE_URL, f"{uid}|{at.isoformat()}|{alert['kind']}|{alert.get('title')}")),
+                   "user_id": uid, "symbol": SYMBOL, "expiration": to_et(at).date().isoformat(),
                    "score": round(float(alert.get("score") or 0), 2), "state": STATE, "structure": None,
                    "payload": {"path": "bitcoin", "fired_at": at.astimezone(timezone.utc).isoformat(),
                                **{k: alert.get(k) for k in ("kind", "title", "text", "side", "price")}}}
