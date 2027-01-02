@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from uuid import uuid4
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Callable, Iterable, Optional
 
@@ -59,12 +60,47 @@ def alert_row(user_id: str, label: str, ticker: str, direction: Optional[str], r
     }
 
 
+async def place_alert(db: Any, row: dict, now: datetime, *, mail: Optional[Callable[[dict], Any]] = None,
+                      unsure: Optional[Callable[[dict], Any]] = None,
+                      same: Optional[dict] = None) -> tuple[bool, Optional[str]]:
+    """Insert ``row`` in place of its user's current alerts of the same state on the same
+    symbol (``same``: a narrower filter) and mail it if they want that → (written, fault)."""
+    mine = {"user_id": f"eq.{row['user_id']}", "symbol": f"eq.{row['symbol']}",
+            "state": f"eq.{row['state']}", "replaced_at": "is.null", **(same or {})}
+    current = await db.select_many(TABLE, "id", mine, order="created_at.desc")
+    if current is None:
+        return False, "the alert table could not be read"
+    ids = [str(r["id"]) for r in current if r.get("id")]
+    row = {**row, "id": str(uuid4())}
+    made = await db.insert_unique(TABLE, {**row, "replaces": ids[0]} if ids else row)
+    if made is False and ids:
+        # that alert was already replaced (two at once): a plain new alert
+        made = await db.insert_unique(TABLE, row)
+    if not made:
+        if made is None and unsure is not None:
+            unsure(row)                      # no answer: it may be there all the same
+        return False, "the alert could not be written"
+    if mail is not None:
+        mail(row)
+    if ids and not await db.update_rows(
+            TABLE, {"id": f"in.({','.join(ids)})", "state": f"eq.{row['state']}",
+                    "replaced_at": "is.null"},
+            {"replaced_at": now.astimezone(timezone.utc).isoformat()}):
+        # the feed still hides it (the new row's ``replaces``); say so anyway
+        return True, "the earlier alert could not be marked replaced"
+    return True, None
+
+
 class TrialAlerts:
     """Writes, replaces and clears the admin's ``trial`` alerts. Never raises."""
 
     def __init__(self, db: Any, admins: Callable[[], Iterable[str]], *,
                  enabled: Callable[[], bool] = lambda: True,
-                 clock: Callable[[], datetime] = utcnow):
+                 clock: Callable[[], datetime] = utcnow,
+                 mail: Optional[Callable[[dict], Any]] = None,
+                 unsure: Optional[Callable[[dict], Any]] = None):
+        self._unsure = unsure                       # alert_mail.mail_if_written
+        self._mail = mail                           # alert_mail.mail_soon: the user's own setting
         self.db, self._admins, self._enabled, self._clock = db, admins, enabled, clock
         self.sent = 0
         self.failed = 0
@@ -143,29 +179,11 @@ class TrialAlerts:
 
     async def _place(self, row: dict) -> bool:
         """Insert ``row`` in place of this user's current trial alert(s) on the ticker."""
-        mine = {"user_id": f"eq.{row['user_id']}", "symbol": f"eq.{row['symbol']}",
-                "state": f"eq.{ALERT_STATE}", "replaced_at": "is.null"}
-        current = await self.db.select_many(TABLE, "id", mine, order="created_at.desc")
-        if current is None:
-            self._fail("the alert table could not be read")
-            return False
-        ids = [str(r["id"]) for r in current if r.get("id")]
-        made = await self.db.insert_unique(TABLE, {**row, "replaces": ids[0]} if ids else row)
-        if made is False and ids:
-            # that alert was already replaced (two trades at once): a plain new alert
-            made = await self.db.insert_unique(TABLE, row)
-        if not made:
-            self._fail("the alert could not be written")
-            return False
-        if ids:
-            ok = await self.db.update_rows(
-                TABLE, {"id": f"in.({','.join(ids)})", "state": f"eq.{ALERT_STATE}",
-                        "replaced_at": "is.null"},
-                {"replaced_at": self._clock().astimezone(timezone.utc).isoformat()})
-            if not ok:
-                # the feed still hides it (the new row's ``replaces``); say so anyway
-                self._fail("the earlier alert could not be marked replaced")
-        return True
+        new, fault = await place_alert(self.db, row, self._clock(), mail=self._mail,
+                                       unsure=self._unsure)
+        if fault:
+            self._fail(fault)
+        return new
 
     def clear_due(self, today: date) -> bool:
         """Yesterday's alerts are still to be cleared, and it is time to try (again)."""

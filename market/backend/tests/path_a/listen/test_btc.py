@@ -76,7 +76,7 @@ def price_at(clock, *, base=100.0, minutes=400, vol=10.0):
     m0 = int(clock().timestamp()) // 60 * 60
     for i in range(minutes, -1, -1):
         p.bars[m0 - i * 60] = P.Bar(m0 - i * 60, base, base, base, base, vol)
-    p.last = P.Trade(clock(), base, 0.0)
+    p.last, p.how = P.Trade(clock(), base, 0.0), "stream"
     p.normal = {h: 10.0 for h in range(24)}
     return p
 

@@ -43,6 +43,7 @@ from ..auth import get_current_user, require_admin
 from ..config import get_settings
 from ..earnings_engine import build_earnings_analyzer
 from ..entitlements import ensure_tool
+from .. import alert_mail
 from .. import simmer_config
 from .. import simmer_news
 from .. import simmer_overnight as overnight
@@ -1076,6 +1077,14 @@ def sanitize_settings(payload: dict) -> dict:
         out["risk_profile"] = rp
     if payload.get("notify_email") is not None:
         out["notify_email"] = bool(payload["notify_email"])
+    # which alerts are emailed while notify_email is on: {"email": {kind: bool}}. Nothing else
+    # is kept in ``prefs``, and it is saved whole.
+    if payload.get("prefs") is not None:
+        boxes = payload["prefs"].get("email") if isinstance(payload["prefs"], dict) else None
+        if not isinstance(boxes, dict) or not set(boxes) <= set(alert_mail.KINDS) \
+                or not all(isinstance(v, bool) for v in boxes.values()):
+            raise HTTPException(422, f"prefs must be {{email: {{kind: true|false}}}}, kinds {list(alert_mail.KINDS)}")
+        out["prefs"] = {"email": dict(boxes)}
     if payload.get("notify_overnight") is not None:
         out["notify_overnight"] = bool(payload["notify_overnight"])
     # Overnight-movers toggles (docs/simmer_path_b_spec.md §C).
@@ -1127,7 +1136,7 @@ async def get_settings_endpoint(user: dict = Depends(require_simmer_access)):
         "short_delta_max,notify_email,notify_overnight,risk_profile,structures_enabled,"
         "gate_overrides,regime_strictness,max_concurrent,sweep_interval,prefs,"
         "import_rq_overnight,overnight_analyze_all")
-    return {"settings": row or {}, "defaults": {
+    return {"settings": row or {}, "email_fault": alert_mail.fault_of(str(user["id"])), "defaults": {
         "min_score": simmer_config.decision_bands()["ready"],
         "structures_enabled": list(STRUCTURES),
         "regime_strictness": "balanced",

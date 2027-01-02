@@ -7,6 +7,9 @@
 	// the already-analyzed result, and only tighten (never loosen) the floors.
 	import { settingsStore, PRESETS, type Preset } from '$lib/stores/settings.svelte';
 	import { toast } from '$lib/stores/toast.svelte';
+	import { onMount } from 'svelte';
+	import { EMAIL_KINDS, emailBox, emailPatch, type EmailKind } from '$lib/alertEmail';
+	import { getListenAccess } from '$lib/listen';
 	import MarketBiasSettings from './MarketBiasSettings.svelte';
 
 	const s = $derived(settingsStore.settings);
@@ -30,6 +33,15 @@
 	async function toggleNotify(on: boolean) {
 		const err = await settingsStore.save({ notify_email: on });
 		toast(err ?? (on ? 'Email alerts on' : 'Email alerts off'));
+	}
+
+	// Bitcoin is on the Listeners page, which only an admin can open
+	let bitcoin = $state(false);
+	onMount(() => void getListenAccess().then((r) => (bitcoin = r.admin === true)).catch(() => {}));
+
+	async function toggleEmailKind(k: EmailKind, label: string, on: boolean) {
+		const err = await settingsStore.save(emailPatch(s, k, on));
+		toast(err ?? `${label}: email ${on ? 'on' : 'off'}`);
 	}
 
 	async function toggleOvernightAlert(on: boolean) {
@@ -133,7 +145,7 @@
 	<div class="card p-4">
 		<h2 class="mb-2 text-[0.7rem] font-bold tracking-wider text-slate-400 uppercase">Notifications</h2>
 		<label class="toggle-row cursor-pointer">
-			<span>Email on readiness alerts</span>
+			<span>Email my alerts</span>
 			<input
 				type="checkbox"
 				checked={s.notify_email ?? false}
@@ -141,6 +153,20 @@
 				onchange={(e) => toggleNotify((e.currentTarget as HTMLInputElement).checked)}
 			/>
 		</label>
+		{#each EMAIL_KINDS.filter((k) => bitcoin || k.key !== 'crypto') as k (k.key)}
+			<label class="toggle-row cursor-pointer pl-4" title={k.help}>
+				<span>{k.label}</span>
+				<input
+					type="checkbox"
+					checked={emailBox(s, k.key)}
+					disabled={settingsStore.saving || !s.notify_email}
+					onchange={(e) => toggleEmailKind(k.key, k.label, (e.currentTarget as HTMLInputElement).checked)}
+				/>
+			</label>
+		{/each}
+		{#if settingsStore.emailFault}
+			<p class="text-xs text-amber-300">! Your last alert was not emailed: {settingsStore.emailFault}.</p>
+		{/if}
 		<label class="toggle-row mt-2 cursor-pointer">
 			<span>Overnight play alerts (confidence ≥70)</span>
 			<input

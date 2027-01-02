@@ -64,11 +64,12 @@ async def send_email(
     reply_to: Optional[str] = None,
     attachment: Optional[tuple[str, bytes]] = None,
     from_email: Optional[str] = None,
-) -> bool:
+) -> Optional[bool]:
     """Send one email. attachment = (filename, raw_bytes) or None.
     from_email overrides the default contact sender (e.g. the product-specific
     Simmer alert sender); it must stay on the authenticated sending domain.
-    Returns True on success, False on any failure / missing config (logged)."""
+    Returns True on success, False on any failure / missing config (logged), None when it
+    was handed over and no answer came: it may have arrived, so do not send it again."""
     settings = get_settings()
     if not to_email:
         log.warning("[email] no recipient (SUPPORT_EMAIL unset) — skipping: %s", subject)
@@ -86,7 +87,7 @@ async def send_email(
     return False
 
 
-def _send_smtp(settings, to_email, subject, html, reply_to, attachment, sender) -> bool:
+def _send_smtp(settings, to_email, subject, html, reply_to, attachment, sender) -> Optional[bool]:
     """Blocking SMTP send via stdlib smtplib (run in a thread)."""
     msg = EmailMessage()
     msg["From"] = sender
@@ -102,6 +103,7 @@ def _send_smtp(settings, to_email, subject, html, reply_to, attachment, sender) 
                            filename=filename)
     # envelope sender = the bare address out of "Name <addr>"
     envelope_from = parseaddr(sender)[1] or settings.smtp_user
+    handed = taken = False
     try:
         if settings.smtp_use_ssl:
             server = smtplib.SMTP_SSL(settings.smtp_host, settings.smtp_port, timeout=20)
@@ -114,15 +116,22 @@ def _send_smtp(settings, to_email, subject, html, reply_to, attachment, sender) 
                 server.ehlo()
             if settings.smtp_user and settings.smtp_password:
                 server.login(settings.smtp_user, settings.smtp_password)
+            handed = True
             server.send_message(msg, from_addr=envelope_from, to_addrs=[to_email])
+            taken = True
         return True
     except Exception as exc:
+        if taken:                                # only the goodbye failed
+            return True
         log.error("[email] SMTP send error for %s via %s:%s: %s",
                   to_email, settings.smtp_host, settings.smtp_port, exc)
-        return False
+        # (every smtplib error is an OSError too: a refusal is an answer)
+        silent = isinstance(exc, smtplib.SMTPServerDisconnected) or (
+            isinstance(exc, OSError) and not isinstance(exc, smtplib.SMTPException))
+        return None if handed and silent else False
 
 
-async def _send_brevo(settings, to_email, subject, html, reply_to, attachment, sender) -> bool:
+async def _send_brevo(settings, to_email, subject, html, reply_to, attachment, sender) -> Optional[bool]:
     payload: dict = {
         "sender": _address(sender),
         "to": [{"email": to_email}],
@@ -153,7 +162,7 @@ async def _send_brevo(settings, to_email, subject, html, reply_to, attachment, s
         return True
     except Exception as exc:
         log.error("[email] Brevo send error for %s: %s", to_email, exc)
-        return False
+        return None if isinstance(exc, (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError)) else False
 
 
 _ADMIN_EMAIL_EVERY_SEC = 3600.0          # one per hour: an outage must not flood the inbox

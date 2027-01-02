@@ -68,8 +68,8 @@ class Db:
         if rep and any(r.get("replaces") == rep for r in self.rows):
             return False                              # the unique index on ``replaces``
         self.n += 1
-        self.rows.append({"id": f"t{self.n}", "acknowledged": False, "replaces": None,
-                          "replaced_at": None, **row,
+        self.rows.append({"acknowledged": False, "replaces": None,
+                          "replaced_at": None, **row, "id": f"t{self.n}",
                           "created_at": self.clock().astimezone(timezone.utc)
                           .strftime("%Y-%m-%dT%H:%M:%SZ") + f"{self.n:04d}"})
         return True

@@ -8142,7 +8142,8 @@ another (of the new words alone, at most 3 times) when the author writes again. 
 2026-12-31 on the forum's real topic list: 10 of 56 topics of 14 days were picked, under
 one a day. A post the desk judged to matter, or a repo
 watch verdict, that names Bitcoin is passed on with its read: no second fetch, no second
-AI call. The desk works in market hours only, so at night its X accounts are not heard.
+AI call. The desk works in market hours only; at night Bitcoin reads the desk's accounts itself
+(part 2 below).
 
 **The rule.** (1) Direction up or down for Bitcoin, materiality ≥ 0.5, and published at
 most 60 minutes before it was heard: older news is shown with its reading ("old news") and
@@ -8161,7 +8162,8 @@ of the time for "up" and 20% for "down", and the hour after a pass gained +0.009
 average before fees. With a larger move the chance falls: 0.6% → 13 / 11%, 0.8% → 9 / 5%,
 1.0% → 5 / 3%. A signal is worth something only if it beats these.
 
-**What a signal does.** It is shown on the page. No order, no paper trade, no alert.
+**What a signal does.** It is shown on the page, an alert (emailed by the user's setting) and booked as a test trade (part 2).
+No order.
 
 **The switch.** Settings row `path_a_listen_btc` `{"round_the_clock": true|false}`, written
 by the page; no row = on. If it cannot be read, Bitcoin is heard in market hours only and
@@ -8186,5 +8188,111 @@ post by an author in a thread older than 24 hours is not heard. After a restart 
 repo item still being checked is lost; a forum thread is read again.
 
 **Open.** Measure it: how often a signal was followed by a move, how large, after fees. The
-shortlist numbers are saved with each item for this. Then: whether a signal should alert
-or book a paper trade.
+shortlist numbers are saved with each item for this. The test trades of part 2 do it.
+
+### FL-3 (build), part 2 … clues, a case, and someone is told (owner, 2027-01-01) — BUILT, NOT MEASURED
+
+**What the owner asked.** Key figures' X accounts round the clock; detect a shift in
+sentiment and news, look for related news instead of hanging on to one headline, build a
+conviction, then check it against volume and price; say so, and trade it on test.
+
+**What was wrong.** 2026-12-31 to 2027-01-01 Bitcoin fell from about $51,000 to $46,346. The
+desk heard the yield and Fed news that morning and passed none of it on (only posts naming
+Bitcoin were), nothing was heard at night, and nobody was told.
+
+**More ears, at any hour it listens** (each one's state and fault is on the page):
+
+| Source | What | Cost |
+|---|---|---|
+| X, 21 accounts (`btc.x_handles`) | Bitcoin developer Matt Corallo (his post started the rally of 2026-12-30); heads of Binance, Coinbase, Gemini (@tyler, @cameron), Kraken, Tether, Circle; Strategy; ETF analysts; SEC, CFTC; newsrooms | $0.005 a post, about 90 posts a day |
+| X, the desk's accounts | outside the stocks' hours read for Bitcoin alone | about 60 posts a day |
+| Benzinga | headlines tagged with the coin | none |
+| Cointelegraph, The Block, Decrypt | their own feeds, every 2 min | none |
+| Market desk | market-wide news too, from materiality 0.7 | none |
+| Bitcoin's price | a move of 1% in 15 min, at most one in 2 h: a warning alert and the question "why" | none |
+| The crowd (CoinMarketCap fear and greed; OKX funding, open bets, forced closes) | context for the case, never a clue | none |
+
+X and Benzinga stay the same ONE connection each: at the close the stocks' accounts leave
+the rules, at the open they come back. Outside the stocks' hours nothing they hear reaches
+an analyst or the desk. @GeminiApp is Google's product, not the exchange.
+
+**From clue to case** (`btc_case.py`). The posts that wait are read together in one call of a
+free OpenRouter model, or of the cheap Gemini model when no free one gives a usable answer, each with a verdict of its own: at once after a quiet time, else 5 minutes after the
+last call (simulated at 60 to 250 posts a day; 60 calls a day made them wait up to 40 minutes). A
+clue from materiality 0.5, or small ones of 3 different voices the same way within 3 hours,
+gets a case: everything heard in 24 hours side by side, one web search for news for AND
+against, then direction, conviction, thesis, and what would prove it wrong. Code then lowers
+the model's number: one voice alone ≤ 0.55; one event told by several ≤ 0.55 unless it
+matters 0.8; as many against as for ≤ 0.5. A page found by the search counts as a
+voice only when code read its publish time, an X link never does (X is heard, not searched),
+and accounts and sites of one house are one voice. From 0.7 it goes on to the price check; below, it stays a clue for the next case. The same
+direction is not judged again within 30 minutes unless the clue matters 0.8.
+
+**What the market is trading on** (`btc.background`, dated by `btc.background_on`) goes with every post
+and case; it stands on the page, and 30 days after its date it is no longer used and the page says so. Without it the models called Corallo's post (12-30) and OpenAI and Anthropic's
+statement (12-05) minor (0.3 to 0.4): they cannot know that fear of broken signatures drove December.
+
+**Why 70%.** One number for the whole case, after the rules above, not one per part. It is the
+bar the overnight alerts use and a first guess: nothing is measured yet. On 2027-01-01's fall
+the strongest case reached 65%.
+
+**May be late: a hint, never a veto** (owner, 2027-01-01: "I would be cautious to lose any good
+signal just because you thought the move is over"). A signal that price and volume confirm is
+always given. With it goes how far along the move is (`BtcListener._hint`): the busiest five
+minutes from half an hour before the news was published until now, against the last five; and the
+move since it was published against what the case says such news is worth (`expected_move_pct`).
+"May be late" when the burst was at least 3 times normal, 15 minutes or longer ago, and at least 3
+times today's pace now, or when half of the expected move has happened. The numbers are kept with the signal,
+so the hint can be judged after 30 test trades. Over a year (1,984 moments the price rule
+passed) neither the size of the run nor the volume traded said anything about what came next:
+a reason not to block on it.
+
+**Live data only.** A signal needs the exchange's own trade stream and a trade at most 10 seconds
+old. Measured 2027-01-01 over 75 s: Coinbase 608 trades, median delay 0.02 s, worst 0.2 s;
+Kraken (the backup) 0.07 s. When both streams are down the price is still shown, no signal is given.
+
+**A signal, and a warning,** is an alert like any other (`btc_alerts.py`, state `bitcoin`, for the
+admins: they alone see Bitcoin) and is mailed by the user's own setting (below). A signal is booked
+as a $1,000 test trade, long or short, at the live price (`btc_book.py`, `pa_paper_trades`,
+account `listen_trial_btc`): closed at a 2% stop, after 24 hours, or by the opposite signal;
+0.2% is taken off for costs. One at a time. A trade whose price was not watched for 10 minutes
+is marked `unwatched`. Under 30 closed trades the page says it is too few to judge.
+
+**Limits on the AI**: 120 calls for posts (`listen_btc_post`, up to 15 posts each) and 12 cases
+(`listen_btc_case`) a day; when 40 of the 120 are left they are spread over the day. Both are
+counted like the 12 thread reads, inside the one daily spending limit.
+
+**Email of alerts** (owner, 2027-01-01: "any alert for that user would send an email as well if
+user selected email notification"). `app/alert_mail.py` is the one place: whoever writes a row
+into `simmer_alerts` hands it over. It is mailed when "Email my alerts" (`notify_email`) is on and
+the box of its kind is ticked: watch-list tickers, overnight RQ movers, Bitcoin / crypto
+(`simmer_settings.prefs.email`; one never touched counts as ticked). A failed mail is tried twice
+more and its reason stands under the switch; one the mail service took without an answer is not sent
+twice. The box for watch-list tickers covers an admin's test trades too. Waiting mails live in
+memory: a restart within those minutes loses the mail, not the alert. The operator's fault mails (SUPPORT_EMAIL) are not
+alerts and stay as they are.
+
+**The big moves of 2026-11-20 to 12-31 and their news** (14 one-hour moves on at least twice the
+normal volume). Four had a story published before the price moved: the NSA warning (12-02, hour not found; the
+fall came overnight), Nvidia's chief about to return (11-23, 2.4 h before), Anthropic's notes on
+GitHub (12-22, about 1.5 h) and Corallo's post (12-30, hours before the sharpest part). One came
+in the same minutes: OpenAI and Anthropic's calming statement (12-05). For the other nine no dated
+story of their own was found: forced selling, falling stocks, or a bounce. 9 of the 14 turned
+back within the next hour. Benzinga carried almost none of it in time: no headline tagged with the coin, the calming
+statement 21 hours late. Seen afterwards and picked by hand: it shows the sources needed, not
+what the rule earns.
+
+**Measured** (365 days of 5-minute Coinbase bars, before costs): following a sharp move on
+heavy volume earned about nothing after 1 to 24 hours; only after a 24-hour move of 4% a
+faint drift went on (+0.55% in the next day, t 2.4, n 275, the best of many variants, so weak).
+That is why a sharp move is a warning and never a signal. Real models on real headlines,
+2027-01-01: slogans, adverts and price reports were read as no direction; a case takes about
+20 s and $0.07. Two cases on the same evening from different triggers came out "down, 65%"
+and "no direction": the judgement varies, which is one more reason to count results first.
+
+**CoinMarketCap** (owner asked, 2027-01-01): the "why is it up / down" notes on its chart are
+in the API for Enterprise customers only and about an hour old; its news list needs the $299
+plan; the bullish / bearish votes are not in the API. Used: fear and greed, free.
+
+**Open.** Results after 30 closed test trades. Trading it through IBIT or MSTR options only
+if they earn something after costs. Which accounts are worth their cost.

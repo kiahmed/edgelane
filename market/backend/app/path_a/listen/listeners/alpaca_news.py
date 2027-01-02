@@ -20,7 +20,7 @@ from typing import Any, Awaitable, Callable, Iterable, Optional, Protocol
 
 from app.path_a.listen.listeners.base import (Emit, Health, SeenSet, clean_line, parse_iso,
                                               utcnow)
-from app.path_a.listen.models import MAX_HEADLINE, RawItem, Targets
+from app.path_a.listen.models import COIN_SYMBOLS, MAX_HEADLINE, RawItem, Targets
 
 log = logging.getLogger("edgelane.path_a.listen.alpaca_news")
 
@@ -155,7 +155,11 @@ class AlpacaNewsListener:
 
     def set_targets(self, targets: Targets) -> None:
         try:
-            self._watched = frozenset(s.upper() for s in targets.symbols)
+            now = frozenset(s.upper() for s in targets.symbols)
+            if now and not self._watched:      # the stocks' hours begin: what Bitcoin alone
+                # heard at night is new to them (Bitcoin knows its own)
+                self._seen = SeenSet(self._seen.cap)
+            self._watched = now
         except Exception:                                         # noqa: BLE001
             pass
 
@@ -270,10 +274,10 @@ class AlpacaNewsListener:
         # dedupe on the story id: an updated story re-sends the same id
         if f"bz-{msg['id']}" in self._seen:
             return
-        item = parse_news(msg, self._watched, self._clock())
-        self._seen.add(f"bz-{msg['id']}")
+        item = parse_news(msg, self._watched | COIN_SYMBOLS, self._clock())
         if item is None:
-            return
+            return                     # not ours now; an update in market hours may be
+        self._seen.add(f"bz-{msg['id']}")
         self._health.item(item.heard_at)
         try:
             await emit(item)

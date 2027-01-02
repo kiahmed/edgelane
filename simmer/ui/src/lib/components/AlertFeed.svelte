@@ -10,6 +10,7 @@
 	import { resolve } from '$app/paths';
 	import { getJSON, postJSON } from '$lib/api';
 	import { isTrialAlert, trialAlertHref, trialAlertText } from '$lib/listen';
+	import { btcAlert, isBtcAlert } from '$lib/btc';
 	import AlertDetailModal from './AlertDetailModal.svelte';
 	import { ago, money, scoreClass, structureName } from '$lib/fmt';
 	import { toast } from '$lib/stores/toast.svelte';
@@ -188,6 +189,7 @@
 	// straight from one sell side to the other.
 	const isWarning = (a: SimmerAlert) =>
 		a.state === 'exit' ||
+		(isBtcAlert(a) && a.payload?.kind === 'warning') ||
 		!!(a.payload?.changed as { from_structure?: string } | undefined)?.from_structure?.startsWith('sell_');
 
 	/** The call on the row. An exit reads "Bull Put → Wait", so the change is visible unclicked. */
@@ -262,14 +264,23 @@
 				<button
 					class="alert-row flex w-full cursor-pointer items-center gap-2 text-left text-sm"
 					type="button"
-					title={isTrialAlert(a)
+					title={isBtcAlert(a)
+						? String(a.payload?.text ?? 'Click to open Bitcoin on Listeners')
+						: isTrialAlert(a)
 						? 'A trial rule booked a trade in the test ledger — not a signal. Click to open this ticker on Listeners'
 						: 'Click to see what this alert means and what to do'}
-					onclick={() => (isTrialAlert(a) ? openTrial(a) : (selected = a))}
+					onclick={() => (isTrialAlert(a) || isBtcAlert(a) ? openTrial(a) : (selected = a))}
 				>
-					<span class="pill {stateClass(a.state)}">{a.state}</span>
-					<span class="font-bold">{a.symbol}</span>
-					<span class="text-[0.7rem] text-slate-300">{a.expiration}</span>
+					{#if isBtcAlert(a)}
+						{@const b = btcAlert(a)}
+						<span class="pill {b.tone}">{b.pill}</span>
+						<span class="text-[0.7rem] text-slate-200">{b.text}</span>
+						<span class="ml-auto text-[0.7rem] text-slate-300">{ago(a.created_at)}</span>
+					{:else}
+						<span class="pill {stateClass(a.state)}">{a.state}</span>
+						<span class="font-bold">{a.symbol}</span>
+						<span class="text-[0.7rem] text-slate-300">{a.expiration}</span>
+					{/if}
 					{#if isTrialAlert(a)}
 						<span class="text-[0.7rem] text-slate-300">
 							{trialAlertText(a)}{#if a.replaces}
@@ -308,7 +319,7 @@
 					<!-- Snapshot at fire time. The card beside it shows the CURRENT score,
 					     which drifts away within minutes — an alert that fired at 70 sitting
 					     next to a card reading 55 is the engine working, not a mismatch. -->
-					{#if !isTrialAlert(a)}
+					{#if !isTrialAlert(a) && !isBtcAlert(a)}
 						<span
 							class="ml-auto font-mono text-xs {scoreClass(a.score)}"
 							title="Score when this alert fired — the card shows the current score, which moves"

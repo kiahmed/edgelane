@@ -401,7 +401,8 @@ class FakeDB:
             return None
         if row.get("replaces") and row["replaces"] in {r.get("replaces") for r in self.rows}:
             return False                                          # the unique index
-        self.rows.append({"id": f"a{len(self.rows)}", "acknowledged": False, **row})
+        assert row["id"]                                          # an id of its own, made here
+        self.rows.append({"acknowledged": False, **row, "id": f"a{len(self.rows)}"})
         return True
 
     async def update_rows(self, table, filters, values):

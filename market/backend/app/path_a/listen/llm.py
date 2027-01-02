@@ -115,6 +115,8 @@ GEMINI_FAILS_TO_PAUSE = 3
 GEMINI_PAUSE_S = 60.0
 GEMINI_PAUSE_MAX_S = 600.0
 GEMINI_PAUSED = "gemini error: paused after repeated failures"
+#: A call refused with one of these never went out: it uses up no allowance.
+NOT_SENT = frozenset({"no llm", "cost cap", "spend not seeded", GEMINI_PAUSED})
 MAX_CONCURRENT = 4
 MAX_GIST_WORDS = 20
 EVENT_TYPES = frozenset(e.value for e in EventType)
@@ -443,6 +445,7 @@ class TieredLLM:
         # a trial rule's searches go one at a time across ALL tickers: they never hold
         # more than one of the slots above, however many moves come at once (§18.29)
         self._trial_sem = asyncio.Semaphore(1)
+        self._btc_sem = asyncio.Semaphore(2)       # Bitcoin never fills the shared slots
         self._calls_day: Optional[date] = None
         self.calls_today = 0
         self.errors = 0
@@ -464,6 +467,7 @@ class TieredLLM:
         def saved(stage: str) -> Allowance:
             return Allowance(None if calls_reader is None else lambda now: calls_reader(now, stage))
         self._repo_reads, self._btc_reads = saved("repo_*"), saved("listen_btc")
+        self._btc_posts, self._btc_cases = saved("listen_btc_post"), saved("listen_btc_case")
         self.repo_refused = 0
 
     def _closed(self) -> Optional[str]:
@@ -1197,17 +1201,73 @@ class TieredLLM:
         day = self._btc_reads.take(self._clock())
         token = _OWN_ALLOWANCE.set(True)
         try:
-            raw, err, cost, model = await self._gemini_extract(
-                f"{system}\n\n{user}", schema, ticker=BTC, stage="listen_btc", priority="low")
+            async with self._btc_sem:
+                raw, err, cost, model = await self._gemini_extract(
+                    f"{system}\n\n{user}", schema, ticker=BTC, stage="listen_btc", priority="low")
         finally:
             _OWN_ALLOWANCE.reset(token)
-        if err in ("no llm", "cost cap", "spend not seeded", GEMINI_PAUSED):
+        if err in NOT_SENT:
             self._btc_reads.give_back(day)
         if err is None and isinstance(raw, str):
             raw = decode_json(raw)
         if err is None and not isinstance(raw, dict):
             err = "bad llm output"
         return (raw if err is None else None), model, err, cost
+
+    async def btc_post_json(self, system: str, user: str, schema: dict,
+                            usable: Callable[[dict], bool] = bool) -> tuple[Optional[dict], str, Optional[str], float]:
+        """One call that reads the posts waiting for Bitcoin, by a free model (owner,
+        2027-01-01), else, when none answers with something ``usable``, by the cheap one (the
+        desk's route; its own stage: after a restart only what was paid for is counted), at any hour, ``btc.posts_daily`` a day → (data|None, model, error|None, cost)."""
+        day, err = await self._btc_take(self._btc_posts, self._s().btc.posts_daily)
+        if err is not None:
+            return None, "", err, 0.0
+        token = _OWN_ALLOWANCE.set(True)
+        try:
+            async with self._btc_sem:
+                data, err, model = await self.free_json(
+                    BTC, system, user, stage="listen_btc_post_free", max_tokens=3000)
+                cost = 0.0
+                if data is None or not usable(data):
+                    data, err, model, _tier, cost = await self.desk_json(
+                        BTC, system, user, schema, stage="listen_btc_post", max_tokens=3000)
+        finally:
+            _OWN_ALLOWANCE.reset(token)
+        if err in NOT_SENT and not cost:           # (the cheap model may have been asked first)
+            self._btc_posts.give_back(day)
+        return data, model, err, cost
+
+    async def btc_case_json(self, prompt: str,
+                            extract_of: Callable[[str, Sequence[tuple[str, str]]], str],
+                            schema: dict) -> tuple[Optional[dict], Optional[str], float]:
+        """One case for Bitcoin: a web search, then the answer as JSON, at any hour,
+        ``btc.cases_daily`` a day → (data|None, error|None, cost)."""
+        day, err = await self._btc_take(self._btc_cases, self._s().btc.cases_daily)
+        if err is not None:
+            return None, err, 0.0
+        token = _OWN_ALLOWANCE.set(True)
+        try:
+            async with self._btc_sem:
+                data, err, cost, _ = await self.grounded_json(
+                    BTC, prompt, extract_of, schema, stage="listen_btc_case", priority="low")
+        finally:
+            _OWN_ALLOWANCE.reset(token)
+        if err in NOT_SENT or (err is not None and err.startswith("gemini error") and not cost):
+            self._btc_cases.give_back(day)         # refused before anything was billed
+        return data, err, cost
+
+    async def _btc_take(self, a: Allowance, limit: int) -> tuple[Optional[date], Optional[str]]:
+        if not await a.ready(self._clock, self._mono):
+            return None, READS_UNKNOWN
+        if not a.left(limit, self._clock()):
+            return None, BTC_SPENT
+        return a.take(self._clock()), None
+
+    def btc_left(self) -> dict:
+        """Posts and cases left today; None = not known yet."""
+        s, now = self._s().btc, self._clock()
+        return {"posts": self._btc_posts.left(s.posts_daily, now),
+                "cases": self._btc_cases.left(s.cases_daily, now)}
 
     def seed_spend(self, usd: Optional[float]) -> float:
         """Raise today's ledger spend to at least ``usd`` (the listen spend already in

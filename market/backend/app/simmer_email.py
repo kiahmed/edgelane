@@ -5,7 +5,9 @@ returns (subject, html)."""
 from __future__ import annotations
 
 import html
+from datetime import datetime
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 
 def _esc(x: Any) -> str:
@@ -170,9 +172,75 @@ def render_readiness_email(env: dict, app_url: str = "") -> tuple[str, str]:
     </div>
   </div>
   <div style="max-width:520px;margin:14px auto 0;color:#475569;font-size:11px;line-height:1.5;">
-    You're receiving this because readiness-alert email is on in your Simmer settings.
+    You're receiving this because email for your alerts is on in your Simmer settings.
     Simmer decides WHEN a name is conditioned to sell premium; it is not trade advice —
     size and manage your own risk.
   </div>
 </div>"""
     return subject, html
+
+
+_CALLS = {"sell_bull_put": "sell a bull put", "sell_bear_call": "sell a bear call",
+          "iron_condor": "sell an iron condor", "wait": "wait", "skip": "skip"}
+
+
+def _call_name(s: Any) -> str:
+    return _CALLS.get(str(s or "")) or (_structure_name(str(s)) if s else "no call")
+
+
+def _alert_words(row: dict) -> tuple[str, list[str]]:
+    """(title, lines) of an alert that is not a fresh readiness call."""
+    p = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+    sym = str(row.get("symbol") or "?").upper()
+    state = str(row.get("state") or "")
+    if p.get("title") or p.get("text"):                   # the alert brings its own words
+        title = str(p.get("title") or sym)
+        return title, [x for x in str(p.get("text") or "").split("\n")]
+    change = p.get("exit") or p.get("changed")
+    change = change if isinstance(change, dict) else {}
+    why = [str(change["reason"])] if change.get("reason") else []
+    score = _num(row.get("score"))
+    if state == "exit":
+        was = change.get("from_structure") or row.get("structure")
+        return (f"{sym}: {_call_name(was)} is off",
+                [*why, f"Expiry {row.get('expiration')}.",
+                 "If you took it, this is your cue to manage or close."])
+    if state == "overnight":
+        about = [str(p[k]) for k in ("one_liner", "why_moved") if p.get(k)]
+        return (f"{sym} overnight: {_call_name(row.get('structure'))}"
+                + (f" ({score:.0f}/100)" if score is not None else ""),
+                [*why, *about, f"Expiry {row.get('expiration')}."])
+    if state == "trial":
+        strike = f" {_strike(p.get('strike'))}" if _num(p.get("strike")) is not None else ""
+        at = f" at {_money(p.get('entry'))}" if _num(p.get("entry")) is not None else ""
+        side = "put" if p.get("side") == "put" or p.get("direction") == "down" else "call"
+        return (f"{sym} test trade: long {side}{strike}{at}",
+                [f"Expiry {row.get('expiration')}.", "Test ledger only: not a signal, no order."])
+    return f"{sym}: {state}", [*why, f"Expiry {row.get('expiration')}."]
+
+
+def render_alert_email(row: dict, app_url: str = "") -> tuple[str, str]:
+    """(subject, html) for any row of ``simmer_alerts``."""
+    try:                                     # a retried mail can come late: say when it was
+        at = datetime.fromisoformat(str(row.get("created_at"))).astimezone(ZoneInfo("America/New_York"))
+        when = f"Alert of {at:%a %b %d, %I:%M %p} ET. "
+    except ValueError:
+        when = ""
+    if row.get("state") == "ready":
+        subject, body = render_readiness_email(row.get("payload") or {}, app_url=app_url)
+        return subject, body.replace("You're receiving this", f"{when}You're receiving this", 1)
+    title, lines = _alert_words(row)
+    body = "".join(f'<div style="margin-top:8px;">{_esc(x) or "&nbsp;"}</div>' for x in lines)
+    link = (f'<p style="margin-top:20px;"><a href="{_esc(app_url)}" style="color:#34d399;">'
+            f'Open in Simmer →</a></p>' if app_url else "")
+    return f"Simmer · {' '.join(title.split())}", f"""\
+<div style="background:#0f172a;padding:24px;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;">
+  <div style="max-width:520px;margin:0 auto;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:18px 20px;color:#e2e8f0;font-size:14px;line-height:1.5;">
+    <div style="color:#f1f5f9;font-size:18px;font-weight:700;">{_esc(title)}</div>
+    {body}{link}
+  </div>
+  <div style="max-width:520px;margin:14px auto 0;color:#94a3b8;font-size:11px;line-height:1.5;">
+    {when}You're receiving this because email for your alerts is on in your Simmer settings.
+    Not trade advice: size and manage your own risk.
+  </div>
+</div>"""

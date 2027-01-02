@@ -38,6 +38,7 @@ class SettingsStore {
 	loading = $state(false);
 	saving = $state(false);
 	error = $state<string | null>(null);
+	emailFault = $state<string | null>(null);
 
 	get clamps(): Record<string, [number, number]> {
 		return this.config?.user_clamps ?? {};
@@ -67,6 +68,7 @@ class SettingsStore {
 			this.config = cfg;
 			this.settings = st.settings ?? {};
 			this.defaults = st.defaults ?? null;
+			this.emailFault = st.email_fault ?? null;
 			this.error = null;
 		} catch (e) {
 			this.error = errorMessage(e);

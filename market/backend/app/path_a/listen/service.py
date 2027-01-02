@@ -61,7 +61,7 @@ import inspect
 import logging
 import re
 import time as _time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
@@ -69,7 +69,7 @@ from zoneinfo import ZoneInfo
 from app.path_a.listen import costs as costs_mod
 from app.path_a.listen import coverage as coverage_mod
 from app.path_a.listen import settings as listen_settings
-from app.path_a.listen.models import BTC, DESK, RawItem, SourceRow, Targets, flow_id, result_of
+from app.path_a.listen.models import BTC, COIN_SYMBOLS, DESK, RawItem, SourceRow, Targets, flow_id, result_of
 from app.path_a.listen.etfs import BROAD_ETFS, INDEX_SYMBOLS, is_etf
 from app.path_a.listen.hours import CLOSEOUT_AFTER
 from app.path_a.listen.settings import FAIL_CLOSED, LISTENERS, ListenSettings
@@ -88,6 +88,7 @@ MOVE_EXITS_KEY = "exits:move"       # the confirmed-move book's exits loop (§18
 TRIAL_EXITS_KEY = "exits:trial:"    # + label: each trial rule's own exits loop (§18.29)
 TEST_STATS_EVERY_S = 300.0          # the test ledger's totals are re-read this often
 REPOS_KEY = "repos"                 # the repo watch: round the clock while the lease is held
+BTC_EARS = ("x", "benzinga")         # the stocks' listeners Bitcoin keeps open at night
 BTC_KEY = "btc"                     # Bitcoin: market hours, and round the clock when switched on
 EXITS_KEY = "exits:paper"           # the news paper trades' exits loop (runs while the lease is held)
 CLOSEOUT_RETRY_S = 60.0
@@ -165,12 +166,14 @@ def _x_rank(s: SourceRow) -> tuple:
 
 def build_targets(symbols: Iterable[str], sources: Sequence[SourceRow],
                   movers: Any = None, *, max_x_handles: Optional[int] = None,
-                  dropped: Optional[list] = None) -> Targets:
+                  dropped: Optional[list] = None,
+                  btc: frozenset[str] = frozenset()) -> Targets:
     """Watched symbols + enabled registry rows + the movers map → ``Targets``.
 
     Only rows for watched tickers count, plus the market desk's global rows
     (ticker ``'*'``, X only) → ``global_handles``. X handles are lower case with
-    no @, at most ``max_x_handles`` distinct (the rest go to ``dropped``). EDGAR
+    no @, at most ``max_x_handles`` distinct (the rest go to ``dropped``), Bitcoin's own
+    accounts (``btc``) counted once with them. EDGAR
     handles that are CIK digits are zero-padded to 10. Aliases come from the
     movers map (``aliases_for``); without one, the ticker has no aliases."""
     syms = frozenset(s for s in symbols if s and s != DESK)
@@ -183,8 +186,8 @@ def build_targets(symbols: Iterable[str], sources: Sequence[SourceRow],
         h = s.handle.strip().lstrip("@").lower()
         if not h:
             continue
-        if (max_x_handles is not None and h not in x and h not in glob
-                and len(set(x) | glob) >= max_x_handles):
+        if (max_x_handles is not None and h not in x and h not in glob and h not in btc
+                and len(set(x) | glob | btc) >= max_x_handles):
             if dropped is not None:
                 dropped.append(f"{s.ticker}:@{h}")
             continue
@@ -211,7 +214,7 @@ def build_targets(symbols: Iterable[str], sources: Sequence[SourceRow],
             if a:
                 aliases[t] = a
     return Targets(symbols=syms, x_handles={h: frozenset(ts) for h, ts in x.items()},
-                   aliases=aliases, ciks=ciks, global_handles=frozenset(glob))
+                   aliases=aliases, ciks=ciks, global_handles=frozenset(glob), btc_handles=btc)
 
 
 def company_for(ticker: str, movers: Any = None) -> str:
@@ -408,6 +411,7 @@ class ListenService:
         # Bitcoin outside market hours: None = its switch has not been read yet, and
         # then it is not listened to there (a stop must survive a failed read)
         self.btc_all_hours: Optional[bool] = None
+        self._targets_mode: Any = None            # for which hours the targets were made
         self._closeout_retry_at = 0.0
 
     # ------------------------------------------------------------ helpers --
@@ -465,6 +469,7 @@ class ListenService:
             if not await fn(on):
                 return False
             self.btc_all_hours = bool(on)
+            self.push_targets()                # who is followed, before anything connects
             await self._apply_btc()            # at once, not at the next step
         return True
 
@@ -731,22 +736,29 @@ class ListenService:
         """Rebuild ``Targets`` (watched + on-demand tickers, usable sources) and hand
         it to every sink."""
         dropped: list[str] = []
+        btc = frozenset(self.settings.btc.x_handles) if self._btc_wanted() else frozenset()
         cap = self.settings.x_max_handles
         self.targets = build_targets([*self.tickers.keys(), *self.on_demand.keys()],
                                      self._usable_sources(), self._movers_cache,
                                      max_x_handles=None if cap is None else int(cap),
-                                     dropped=dropped)
+                                     dropped=dropped, btc=btc)
         if dropped and dropped != self.dropped_handles:
             log.warning("path_a.listen: %d X handles over the %s-handle cap are not followed",
                         len(dropped), cap)
         self.dropped_handles = dropped
+        self._targets_mode = (self.window_open, self._btc_wanted())
         sinks = [self.parts.router, *self.parts.listeners.values(), *self.parts.target_sinks]
         for sink in sinks:
             fn = getattr(sink, "set_targets", None)
             if fn is None:
                 continue
+            t = self.targets
+            if not self.window_open and self._btc_wanted() and any(sink is self.parts.listeners.get(k) for k in BTC_EARS):
+                # the stocks' hours are over: only Bitcoin is listened to (the desk's
+                # accounts too, which are then read for Bitcoin alone — ``emit``)
+                t = replace(t, symbols=frozenset(), x_handles={})
             try:
-                fn(self.targets)
+                fn(t)
             except Exception as e:                                # noqa: BLE001
                 self._err(f"set_targets:{type(sink).__name__}", e)
 
@@ -1191,6 +1203,20 @@ class ListenService:
     async def emit(self, item: RawItem) -> None:
         """A listener heard ``item``: route it to the analysts. Never raises."""
         self.emitted += 1
+        b = self.parts.btc
+        if b is not None and item.platform in ("x", "benzinga"):
+            who = str(item.author or "").lstrip("@").lower()
+            tg = self.targets
+            if not self.active:                   # only Bitcoin listens now
+                b.on_post(item)
+                return
+            coin = any(x in COIN_SYMBOLS for x in item.symbols)
+            own = (item.platform == "x" and who in tg.btc_handles
+                   and who not in tg.global_handles)
+            if coin or own:
+                b.on_post(item)
+            if own and who not in tg.x_handles:
+                return
         xp = getattr(self.parts, "x_parent", None)
         if xp is not None and item.platform == "x":
             item = await xp.enrich(item)          # never raises; a thin reply gets its parent
@@ -1298,7 +1324,8 @@ class ListenService:
             await self._cancel(REPOS_KEY)
 
     def _btc_wanted(self) -> bool:
-        return bool(self.held and self.settings.enabled and self.settings.btc.enabled
+        return bool(self.parts.btc is not None and self.held and self.settings.enabled
+                    and self.settings.btc.enabled
                     and (self.window_open or self.btc_all_hours is True))
 
     async def _apply_btc(self) -> None:
@@ -1307,10 +1334,32 @@ class ListenService:
         b = self.parts.btc
         if b is None:
             return
-        if self._btc_wanted():
+        wanted = self._btc_wanted()
+        if wanted:
             self._spawn(BTC_KEY, b.run)
         else:
             await self._cancel(BTC_KEY)
+        if self.active:
+            return                                 # the stocks run X and Benzinga themselves
+        for key in BTC_EARS:                       # the same ONE connection, kept or opened
+            lst = self.parts.listeners.get(key)
+            if lst is not None and wanted and self.listener_enabled(key):
+                self._spawn(f"listener:{key}", lambda run=lst.run: run(self.emit))
+            else:
+                await self._cancel(f"listener:{key}")
+
+    def _btc_ear(self, key: str) -> dict:
+        """X or Benzinga as Bitcoin hears it: its true state at any hour."""
+        name = {"x": "X accounts", "benzinga": "Benzinga headlines"}[key]
+        lst = self.parts.listeners.get(key)
+        if lst is None or not self.listener_enabled(key):
+            return {"key": key, "name": name, "state": "off", "fault": "It is switched off."}
+        if not self._btc_wanted():
+            return {"key": key, "name": name, "state": "closed"}
+        h = lst.health()
+        st = str(h.get("state") or "unknown")
+        return {"key": key, "name": name, "state": "on" if st == "up" else st,
+                "fault": None if st in ("up", "starting") else str(h.get("detail") or st)}
 
     def btc_block(self) -> Optional[dict]:
         """Bitcoin's entry for the page: price, sources, its switch, its last signal."""
@@ -1323,7 +1372,8 @@ class ListenService:
             out.update(b.health())
             rw = self.parts.repos
             out["fed_by"] = [
-                {"key": "desk", "name": "Market desk (X accounts)",
+                *(self._btc_ear(k) for k in BTC_EARS),
+                {"key": "desk", "name": "Market desk",
                  "state": "off" if self.parts.desk is None or not self.settings.desk.enabled
                  else "on" if self.window_open else "market hours only"},
                 {"key": "repos", "name": "Repo watch (GitHub)",
@@ -1510,6 +1560,9 @@ class ListenService:
         """Bring the running parts in line with held / enabled / the window / toggles.
         Bitcoin comes last: it never holds up the stocks."""
         try:
+            if self.parts.btc is not None and self._targets_mode != (
+                    self.window_open, self._btc_wanted()):
+                self.push_targets()               # who is followed changes with the hour
             await self._apply_stocks()
         finally:
             await self._apply_btc()
@@ -1543,6 +1596,9 @@ class ListenService:
                         if k not in (EXITS_KEY, TEST_EXITS_KEY, MOVE_EXITS_KEY)  # exits outlive listening
                         # the repo watch and Bitcoin have their own hours (_apply_*)
                         and k not in (REPOS_KEY, BTC_KEY)
+                        # X and Benzinga stay connected when Bitcoin listens on
+                        and not (self._btc_wanted() and self.parts.btc is not None
+                                 and k in {f"listener:{x}" for x in BTC_EARS})
                         and not k.startswith(TRIAL_EXITS_KEY)]:
                 await self._cancel(key)
             for t, a in self.analysts.items():
@@ -3096,14 +3152,18 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
             if t is not None:
                 trial_traders[label] = t
 
-    # a booked trial trade → an alert on the admin's dashboard (never anyone else's)
+    # a booked trial trade, a Bitcoin signal → an alert on the admin's dashboard (never anyone
+    # else's), mailed when their own email setting is on
+    from app.alert_mail import mail_if_written, mail_soon
+
+    def admins() -> list[str]:
+        return (getattr(app_settings, "simmer_admin_user_ids", "") or "").split(",")
     trial_alerts = None
     if trial_traders:
         from app.path_a.listen.trial_alerts import TrialAlerts, alerting
         trial_alerts = TrialAlerts(
-            supabase,
-            lambda: (getattr(app_settings, "simmer_admin_user_ids", "") or "").split(","),
-            enabled=lambda: bool(get_settings().trial.alerts))
+            supabase, admins, enabled=lambda: bool(get_settings().trial.alerts), mail=mail_soon,
+            unsure=mail_if_written)
 
     async def on_trial(label: str, ticker: str, direction: Optional[str], **kw: Any) -> dict:
         t = trial_traders.get(label)
@@ -3243,7 +3303,11 @@ def build_listen(app_settings: Any, client: Any, *, may_act: Callable[[], bool],
         lambda: holder["svc"]._rows_of(DESK) if holder.get("svc") else [],
         get_settings)) if llm is not None else None
     from app.path_a.listen.btc import build_btc
-    btc = _try("btc", lambda: build_btc(llm, store, get_settings)) if llm is not None else None
+    from app.path_a.listen.btc_alerts import BtcAlerts
+    from app.path_a.store import PathAStore
+    btc = _try("btc", lambda: build_btc(
+        llm, store, get_settings, trades=PathAStore(supabase),
+        alerts=BtcAlerts(supabase, admins, mail=mail_soon))) if llm is not None else None
     if btc is not None:                       # what others read, handed over as it is
         if repos is not None:
             repos.on_saved = btc.on_repo

@@ -329,10 +329,13 @@ export interface SimmerSettings {
 	/** Overnight movers (docs/simmer_path_b_spec.md §C). */
 	import_rq_overnight?: boolean;
 	overnight_analyze_all?: boolean;
-	prefs?: Record<string, unknown>;
+	/** which alerts are emailed while notify_email is on (lib/alertEmail.ts) */
+	prefs?: { email?: Record<string, boolean> };
 }
 export interface SettingsResponse {
 	settings: SimmerSettings;
+	/** why the last alert email did not go out */
+	email_fault?: string | null;
 	defaults: {
 		min_score: number;
 		structures_enabled: string[];

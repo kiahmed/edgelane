@@ -55,13 +55,14 @@ import json
 import logging
 import re
 import time
+import uuid
 from datetime import date, datetime, time as time_of_day, timezone
 from typing import Any, Sequence
 from zoneinfo import ZoneInfo
 
 from . import emailer
 from . import simmer_config
-from . import simmer_email
+from . import alert_mail
 from . import simmer_engine
 from . import simmer_events
 from . import simmer_hours
@@ -1461,6 +1462,7 @@ async def _place_alert(row: dict, replacing: Sequence[str] = ()) -> bool | None:
     One alert can be replaced exactly once (unique `replaces`), so if a write fails half
     way the next check finds the replacement already there and only finishes the marking."""
     ids = [str(i) for i in replacing]
+    row = {**row, "id": str(uuid.uuid4())}
     supabase_admin.last_write_error = ""            # the notice must carry THIS failure
     refused = False
     try:
@@ -1468,6 +1470,10 @@ async def _place_alert(row: dict, replacing: Sequence[str] = ()) -> bool | None:
             "simmer_alerts", {**row, "replaces": ids[0]} if ids else row)
     except supabase_admin.RowRefused:
         created, refused = False, True
+    if created:
+        alert_mail.mail_soon(row)               # one email per new alert, if the user wants them
+    elif created is None:
+        alert_mail.mail_if_written(row)         # no answer: it may be there all the same
     marked = not refused
     if created is not None and ids and not refused:
         marked = await _mark_replaced({"id": f"in.({','.join(ids)})"})
@@ -1519,27 +1525,6 @@ async def _has_open_alert(user_id: str, symbol: str, expiration: str | None,
     return bool(rows)
 
 
-async def _email_readiness_alert(user_id: str, env: dict) -> bool:
-    """Best-effort readiness email to one opted-in user. Never raises — an email
-    outage must not break the alert fan-out. Returns True only if actually sent."""
-    try:
-        email = await supabase_admin.get_user_email(user_id)
-        if not email:
-            log.info("[alert-email] no email for user %s — skipping", user_id)
-            return False
-        settings = get_settings()
-        subject, html = simmer_email.render_readiness_email(
-            env, app_url=settings.simmer_app_url)
-        sent = await emailer.send_email(
-            email, subject, html, from_email=settings.simmer_alert_from_email)
-        if sent:
-            log.info("[alert-email] sent %s readiness to %s", env.get("symbol"), user_id)
-        return sent
-    except Exception:
-        log.exception("[alert-email] failed for user %s", user_id)
-        return False
-
-
 async def fanout_alert(env: dict, regime: dict | None,
                        done: set[str] | None = None) -> int | None:
     """Write `simmer_alerts` rows via the service-role key (deliberately no RLS
@@ -1579,7 +1564,7 @@ async def fanout_alert(env: dict, regime: dict | None,
             continue
         settings_row = await supabase_admin._select_one(
             "simmer_settings", "user_id", str(uid),
-            "min_score,structures_enabled,regime_strictness,gate_overrides,notify_email") or {}
+            "min_score,structures_enabled,regime_strictness,gate_overrides") or {}
         if not _passes_user_filters(env, settings_row, regime):
             continue
         # Durable one-per-open-alert dedup. update_alert_state's hysteresis fires
@@ -1611,11 +1596,6 @@ async def fanout_alert(env: dict, regime: dict | None,
             return None
         written += 1 if ok else 0
         done.add(str(uid))
-        # Opt-in per user (notify_email), best-effort — never let it break fanout.
-        # Dedup is inherited from the open-alert guard above: exactly one email per
-        # outstanding alert, even if the user never acknowledges.
-        if ok and settings_row.get("notify_email"):
-            await _email_readiness_alert(str(uid), env)
     state.alerts_fired += 1
     return written
 

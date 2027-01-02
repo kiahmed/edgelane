@@ -23,9 +23,10 @@ Platform = Literal["x", "benzinga", "edgar", "wire", "ir", "rss", "stocktwits", 
                    "options"]
 #: "tape" and "options" are item-only platforms (the market itself — no pa_sources rows).
 PLATFORMS: tuple[str, ...] = ("x", "benzinga", "edgar", "wire", "ir", "rss", "stocktwits", "web",
-                              "github", "tape", "options", "delving", "bitcoindev")
+                              "github", "tape", "options", "delving", "bitcoindev", "news", "price")
 #: "github" = an organisation the repo watch follows (market desk only; repo_watch.py).
-#: "delving" / "bitcoindev" = Bitcoin's developer forum and mailing list (btc_forums.py).
+#: "delving" / "bitcoindev" = Bitcoin's developer forum and mailing list (btc_forums.py);
+#: "news" = the crypto newsrooms' feeds (btc_feeds.py); "price" = Bitcoin's own sharp move.
 
 #: The steps of §18.5, in order.
 StepName = Literal["filter", "judge", "verdict", "stock", "options", "decision", "paper",
@@ -61,6 +62,11 @@ ListenerState = Literal["off", "starting", "up", "down", "no_key", "key_rejected
 
 MAX_TEXT = 2000          # item text kept in memory / sent to the LLM, chars
 MAX_HEADLINE = 400
+
+
+#: Benzinga's tags for the coin itself: always let through, for the Bitcoin listener only
+#: (they are on no watch list, so no stock analyst ever gets one).
+COIN_SYMBOLS = frozenset({"BTCUSD", "BTC/USD", "BTC"})
 
 
 @dataclass(frozen=True)
@@ -132,6 +138,8 @@ class Targets:
     aliases: dict[str, tuple[str, ...]] = field(default_factory=dict)
     ciks: dict[str, str] = field(default_factory=dict)
     global_handles: frozenset[str] = frozenset()
+    #: X usernames (lower) followed for Bitcoin, at any hour it is listened to (btc.py)
+    btc_handles: frozenset[str] = frozenset()
 
 
 @dataclass

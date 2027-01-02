@@ -44,6 +44,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timezone
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
 log = logging.getLogger("edgelane.path_a.listen.settings")
@@ -142,6 +143,44 @@ class RepoSettings:
 class BtcSettings:
     """The Bitcoin listener (spec "Future listeners", FL-3; owner 2026-12-31). The
     thresholds are first guesses: nothing has been measured yet."""
+    # X accounts read for Bitcoin round the clock. Each was looked up on X on 2027-01-01
+    # (@GeminiApp is Google's, not the exchange: its founders are tyler and cameron)
+    x_handles: tuple[str, ...] = (
+        "cz_binance", "_richardteng", "heyibinance", "brian_armstrong", "tyler", "cameron",
+        "arjunsethi", "paoloardoino", "jerallaire", "saylor", "vitalikbuterin",
+        "ericbalchunas", "jseyff", "senlummis", "secpaulsatkins", "cftc", "thebluematt",
+        "tier10k", "watcherguru", "coindesk", "lookonchain")
+    # what Bitcoin has been moving on lately, told to the model with every post and case: it
+    # cannot know it. It ages: ``background_days`` after ``background_on`` it is no longer
+    # used and the page says so, until a new text with its date is set here
+    background: str = ("In December 2026 the fear that AI or quantum computers break bitcoin's "
+                       "signatures was the main worry behind its sharp fall. Credible news that made "
+                       "that fear smaller came with sharp rises. How far and how long bitcoin moves "
+                       "is different every time.")
+    background_on: str = "2027-01-01"
+    background_days: int = 30
+    # calls per ET day that read X posts and headlines: one call reads all that wait,
+    # at once after a quiet time, else this many minutes after the last
+    posts_daily: int = 120
+    posts_gap_min: int = 5
+    cases_daily: int = 12           # … and cases built (one web search each)
+    case_min: float = 0.7          # a case this strong goes on to the price check
+    case_gap_min: int = 30          # the same direction is not judged again sooner …
+    strong_clue: float = 0.8        # … unless the new clue matters this much
+    gather_min: int = 180           # small clues from ``gather_voices`` different voices
+    gather_voices: int = 3          # within this time are worth a case
+    # a signal says "may be late" (it is never held back for it): the volume burst was this
+    # many times normal and as many times today's pace now, this long ago …
+    burst_x: float = 3.0
+    burst_min: int = 15
+    # … or this part of what such news should be worth has happened
+    spent_share: float = 0.5
+    alarm_pct: float = 1.0          # the price moves this much …
+    alarm_min: int = 15             # … within this time: a warning, and a case
+    alarm_gap_min: int = 120
+    hold_h: int = 24                # a test trade: its time, its stop, what it costs
+    stop_pct: float = 2.0
+    trade_cost_pct: float = 0.2
     enabled: bool = True
     # model reads per ET day, counted apart (allowed outside the listening window);
     # their cost counts toward the one daily spending limit
@@ -157,6 +196,14 @@ class BtcSettings:
     volume_x: float = 1.5
     volume_min: int = 5
     quiet_min: int = 60             # no second signal the same way inside this
+
+    def background_at(self, now: datetime) -> str:
+        """The background while it is recent, else ""."""
+        try:
+            age = (now - datetime.fromisoformat(self.background_on).replace(tzinfo=timezone.utc)).days
+        except ValueError:
+            return ""
+        return self.background if age <= self.background_days else ""
 
 
 @dataclass(frozen=True)
@@ -636,6 +683,11 @@ _BTC_NUMS: dict[str, tuple[float, float]] = {
     "check_s": (60, 3600),
     "max_age_h": (1.0, 24.0),
     "fresh_min": (5, 1440),
+    "posts_daily": (0, 2000), "posts_gap_min": (1, 45), "background_days": (1, 365), "cases_daily": (0, 100), "case_min": (0.0, 1.0),
+    "case_gap_min": (0, 1440), "strong_clue": (0.0, 1.0), "gather_min": (10, 1440),
+    "gather_voices": (2, 20), "burst_x": (1.5, 50.0), "burst_min": (5, 240), "spent_share": (0.1, 1.0), "alarm_pct": (0.2, 20.0),
+    "alarm_min": (5, 240), "alarm_gap_min": (15, 1440),
+    "hold_h": (1, 240), "stop_pct": (0.2, 50.0), "trade_cost_pct": (0.0, 5.0),
     "min_materiality": (0.0, 1.0),
     "confirm_min": (5, 240),
     "move_pct": (0.05, 10.0),
@@ -658,6 +710,21 @@ def _btc(v: Any, warn: list[str]) -> BtcSettings:
             else:
                 warn.append(f"btc.enabled: not a bool ({x!r}) — off")
                 vals[k] = False
+        elif k == "background":
+            if isinstance(x, str) and len(x) <= 600:
+                vals[k] = " ".join(x.split())
+            else:
+                warn.append("btc.background: not a text of at most 600 characters — the built-in one is used")
+        elif k == "background_on":
+            try:
+                vals[k] = date.fromisoformat(x).isoformat()
+            except (TypeError, ValueError):
+                warn.append("btc.background_on: not a date (YYYY-MM-DD) — the built-in one is used")
+        elif k == "x_handles":
+            if isinstance(x, list) and all(isinstance(h, str) for h in x):
+                vals[k] = tuple(dict.fromkeys(h.strip().lstrip("@").lower() for h in x if h.strip()))
+            else:
+                warn.append("btc.x_handles: not a list of names — the built-in list is used")
         elif k in _BTC_NUMS:
             n = _num(f"btc.{k}", x, getattr(d, k), _BTC_NUMS[k], warn)
             vals[k] = int(n) if isinstance(getattr(d, k), int) else float(n)

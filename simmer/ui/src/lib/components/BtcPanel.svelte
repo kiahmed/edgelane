@@ -1,7 +1,7 @@
 <script lang="ts">
 	// Bitcoin's panel on the Listeners page: the same two columns as any other ticker
 	// (today's story | heard, sources), with its own price, switch and signal.
-	import { btcFaults, btcOutcome, btcPlace, btcSide, btcState, btcSteps, btcSwitch, usd, type BtcBlock } from '$lib/btc';
+	import { btcCase, btcEvidence, btcFaults, btcOutcome, btcPlace, btcSide, btcState, btcSteps, btcSwitch, btcTally, usd, type BtcBlock } from '$lib/btc';
 	import { fmtLag, leadSeconds, type FlowItem, type PaneKey, type TickerDetail } from '$lib/listen';
 
 	let {
@@ -28,7 +28,7 @@
 	const sw = $derived(btcSwitch(btc));
 	const faults = $derived(btcFaults(btc));
 	const chg = $derived(btc.price?.change_24h_pct ?? null);
-	const sourceFault = $derived(btc.listening && ((btc.places ?? []).some((p) => p.fault) || btc.price?.state === 'down' || !!btc.price?.problem));
+	const sourceFault = $derived(btc.listening && ((btc.places ?? []).some((p) => p.fault) || (btc.fed_by ?? []).some((p) => p.fault) || btc.price?.state === 'down' || !!btc.price?.problem));
 	const unread = $derived(btc.history_read === false);
 	const none = $derived(unread ? 'The last 24 hours could not be read.' : 'Nothing heard about Bitcoin in the last 24 hours.');
 
@@ -66,11 +66,37 @@
 			{:else}<span class="text-xs text-slate-300">{btc.price?.detail ?? ''}</span>{/if}
 		</div>
 		{#if btc.signal}
-			<p class="text-sm" title="the newest signal of the last 24 hours. A signal only: no order and no paper trade">
+			<p class="text-sm" title="the newest signal of the last 24 hours. It is also an alert on the dashboard (emailed when your settings say so), and booked as a test trade unless one that way is open. No order">
 				<span class="font-semibold" class:text-emerald-300={btc.signal.side === 'buy'} class:text-rose-300={btc.signal.side === 'sell'}>{btc.signal.side.toUpperCase()}</span>
 				<span class="text-slate-300">at {usd(btc.signal.price)} · {when(btc.signal.at)} ET</span>
+				{#if btc.signal.late}<span class="text-amber-300" title="the volume burst was a while ago, or half of what such news is worth had happened">may be late</span>{/if}
 			</p>
 		{/if}
+		{#if btc.alarm}
+			<p class="text-xs text-amber-300" title="a warning, not a signal: over a year such moves went on and turned back about equally often">
+				Sharp move {btc.alarm.move_pct > 0 ? '+' : ''}{btc.alarm.move_pct.toFixed(1)}% at {when(btc.alarm.at)} ET
+			</p>
+		{/if}
+		{#if btc.case}
+			{@const c = btc.case}
+			<div class="space-y-1 text-xs">
+				<h4 class="tracking-wide text-slate-400 uppercase" title="everything heard in a day and a search for other news, for and against. A signal also needs price and volume to follow">The case, {when(c.at)} ET</h4>
+				<p class="font-semibold" class:text-emerald-300={c.passed && c.direction === 'up'} class:text-rose-300={c.passed && c.direction === 'down'} class:text-slate-200={!c.passed}>{btcCase(c, btc.case_min)}</p>
+				<p class="text-slate-200">{c.thesis}</p>
+				{#if c.voices.length}<p class="text-slate-300">For: {c.voices.join(', ')}</p>{/if}
+				{#if c.against.length}<p class="text-slate-300">Against: {c.against.join(', ')}</p>{/if}
+				{#if c.limits.length}<p class="text-slate-300">Held down: {c.limits.join('; ')}</p>{/if}
+				{#if c.expected_pct && c.direction !== 'none'}<p class="text-slate-300" title="the AI's estimate from similar news">Worth about {c.expected_pct}% in all{c.priced_in ? '. The market may know it already' : ''}</p>{/if}
+				{#if c.wrong_if}<p class="text-slate-300">Wrong if: {c.wrong_if}</p>{/if}
+				{#each c.evidence as e, i (i)}<p><a href={e.url} target="_blank" rel="noopener noreferrer" class="text-slate-300 hover:text-emerald-300">{btcEvidence(e, c)}</a></p>{/each}
+			</div>
+		{/if}
+		{#if btc.book}
+			<p class="text-xs text-slate-300" title="each signal is booked as if $1,000 of Bitcoin were traded; closed at a stop, after its time, or by the opposite signal. No order is sent">
+				Test trades: {btcTally(btc.book)}{#if btc.book.open}<br />Open: {btc.book.open.side.toUpperCase()} at {usd(btc.book.open.entry)}{btc.book.open.now_pct === null ? '' : `, now ${btc.book.open.now_pct > 0 ? '+' : ''}${btc.book.open.now_pct.toFixed(2)}%`}{/if}
+			</p>
+		{/if}
+		{#if btc.crowd}<p class="text-xs text-slate-300" title="how the crowd is placed: context for the case, never a signal">{btc.crowd}</p>{/if}
 		<h4 class="text-xs tracking-wide text-slate-400 uppercase" title="what was heard about Bitcoin in the last 24 hours and had a direction">Today's story</h4>
 		{#each story as it (it.id)}
 			{@const side = btcSide(it)}
@@ -102,13 +128,18 @@
 						{:else}<span class="text-slate-400">— {p.ok_at ? `last read ${when(p.ok_at)} ET` : 'not read yet'}</span>{/if}</p>
 				{/each}
 				{#each btc.fed_by ?? [] as p (p.key)}
-					<p class="text-slate-200" title="already read there; what it says about Bitcoin is passed on, not listened to again">{p.name}
-						<span class={p.state === 'failing' ? 'text-amber-300' : 'text-slate-400'}>— {p.state === 'off' ? 'off, so nothing comes from it' : p.state === 'failing' ? 'failing' : `${p.state}, passed on to Bitcoin`}</span></p>
+					<p class="text-slate-200" title={p.key === 'x' || p.key === 'benzinga' ? 'the same one connection the stocks use; outside their hours it is kept open for Bitcoin alone' : 'already read there; what it says about Bitcoin is passed on, not listened to again'}>{p.name}
+						{#if p.fault}<span class="text-amber-300">! {p.fault}</span>{:else}<span class={p.state === 'failing' ? 'text-amber-300' : 'text-slate-400'}>— {p.state === 'off' ? 'off, so nothing comes from it' : p.state === 'failing' ? 'failing' : p.state === 'closed' ? 'not listening now' : p.key === 'x' || p.key === 'benzinga' ? p.state : `${p.state}, passed on to Bitcoin`}</span>{/if}</p>
 				{/each}
-				{#if btc.rule}
-					<p class="pt-1 text-slate-300">A signal needs clear news, then a move of {btc.rule.move_pct}% the same way on {btc.rule.volume_x}× normal volume within {btc.rule.confirm_min} minutes. News published more than {btc.rule.fresh_min} minutes before it was heard never gives one. These numbers are first guesses: with no news at all, Bitcoin's price passes them about 1 time in 5 (one week measured), so a signal is a hint, not proof.</p>
+				{#if btc.accounts?.length}<p class="text-slate-300">X accounts read for Bitcoin: {btc.accounts.map((a) => `@${a}`).join(', ')}</p>{/if}
+				{#if btc.background?.text}
+					{#if btc.background.used}<p class="text-slate-300">What the AI is told Bitcoin has been moving on (written {btc.background.on}): {btc.background.text}</p>
+					{:else}<p class="text-amber-300">! The note telling the AI what Bitcoin has been moving on is from {btc.background.on}: too old, so it is not used. It needs a new one.</p>{/if}
 				{/if}
-				{#if btc.reads_left !== null && btc.reads_left !== undefined}<p class="text-slate-400">AI reads left today: {btc.reads_left} of {btc.reads_daily}</p>{/if}
+				{#if btc.rule}
+					<p class="pt-1 text-slate-300">A signal needs a case that is {Math.round((btc.case_min ?? 0) * 100)}% sure, built from more than one source, then a move of {btc.rule.move_pct}% the same way on {btc.rule.volume_x}× normal volume within {btc.rule.confirm_min} minutes, seen on the live trade stream. A signal says "may be late" when the volume burst was a while ago and little is traded now, or when half of what such news is worth has happened; it is given all the same. News published more than {btc.rule.fresh_min} minutes before it was heard never gives one. These numbers are first guesses: with no news at all, Bitcoin's price passes them about 1 time in 5 (one week measured), so a signal is a hint, not proof. Over the last year a sharp move alone went on and turned back about equally often.</p>
+				{/if}
+				{#if btc.reads_left !== null && btc.reads_left !== undefined}<p class="text-slate-400">AI reads left today: {btc.reads_left} of {btc.reads_daily} threads{#if btc.posts}, {btc.posts.left ?? '?'} of {btc.posts.daily} calls for posts{/if}{#if btc.cases}, {btc.cases.left ?? '?'} of {btc.cases.daily} cases{/if}</p>{/if}
 			</div>
 		{:else}
 			{#each items as it (it.id)}

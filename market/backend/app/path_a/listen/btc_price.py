@@ -34,6 +34,9 @@ KEEP_MINUTES = 26 * 60
 SILENT_S = 45.0
 #: A price older than this is not live: no check passes on it.
 STALE_S = 60.0
+#: … and a signal needs more: the live stream, and a trade this recent (Coinbase trades about
+#: 8 times a second and reaches us 0.02 s later, 0.2 s at worst; measured 2027-01-01).
+FRESH_S = 10.0
 POLL_S = 15.0                 # both streams down: ask the public pages this often …
 POLL_FOR_S = 180.0            # … for this long, then try the streams again
 HISTORY_EVERY_S = 300.0       # minutes a stream missed are filled in from the exchange
@@ -211,6 +214,15 @@ class Reading:
     recent_pct: float = 0.0          # the move over those same minutes
 
 
+@dataclass(frozen=True)
+class Burst:
+    """The busiest five minutes around a piece of news, against the last five."""
+    peak_x: float                    # times normal volume
+    peak_at: datetime                # when those five minutes ended
+    now_x: float
+    quiet_min: int                   # minutes since five minutes last traded half the peak
+
+
 class BtcPrice:
     def __init__(self, *, get: Optional[Get] = None, connect: Any = default_connect,
                  clock: Callable[[], datetime] = utcnow,
@@ -236,6 +248,31 @@ class BtcPrice:
         return (self.last is not None
                 and (self._clock() - self.last.at).total_seconds() <= STALE_S)
 
+    def fresh(self) -> bool:
+        """Live enough to act on: streamed trade by trade, the last one seconds ago."""
+        return (self.how == "stream" and self.last is not None
+                and (self._clock() - self.last.at).total_seconds() <= FRESH_S)
+
+    def burst(self, since: datetime) -> Optional[Burst]:
+        """From ``since`` to now. None when those minutes or their normal are not known."""
+        now_m = int(self._clock().timestamp()) // 60 * 60
+        first = int(since.timestamp()) // 60 * 60
+        x: list[tuple[int, float]] = []
+        for end in range(now_m, first - 60, -60):
+            span = range(end - 240, end + 60, 60)
+            base = self.normal.get(end // 3600 % 24)
+            if not base or any(m not in self.bars for m in span if m != now_m):
+                return None
+            # (the minute that is running has traded only for a part of itself)
+            part = 4 + (self._clock().timestamp() - now_m) / 60 if end == now_m else 5
+            x.append((end, sum(self.bars[m].volume for m in span if m in self.bars) / (base * part)))
+        if not x:
+            return None
+        end, peak = max(x, key=lambda e: e[1])
+        loud = max(e for e, v in x if v >= peak / 2)
+        return Burst(round(peak, 1), datetime.fromtimestamp(end + 60, timezone.utc),
+                     round(x[0][1], 1), (now_m - loud) // 60)
+
     def reading(self, since: datetime, vol_min: int = 5) -> Optional[Reading]:
         """What price and volume did after ``since``. None when the price is not live or
         the minute of ``since`` is not covered — never a guess.
@@ -256,7 +293,7 @@ class BtcPrice:
         base = self.normal.get(now_m // 3600 % 24)
         # the running minute may have no trade yet; an earlier hole is a gap in what we
         # know, and a gap is not "no volume"
-        if base and all(m in self.bars for m in span if m != now_m):
+        if base and len(span) and all(m in self.bars for m in span if m != now_m):
             vol = sum(self.bars[m].volume for m in span if m in self.bars)
             x = round(vol / (base * len(span)), 2)
         then = next((self.bars[m] for m in range(start - 60, start - 360, -60)
@@ -289,7 +326,10 @@ class BtcPrice:
             return "Bitcoin's normal volume for this hour is not known, so no signal can be given."
         if self.how == "polling":
             return (f"The live price streams do not answer; {self.venue.name} is asked every "
-                    f"{POLL_S:.0f} s instead.")
+                    f"{POLL_S:.0f} s instead. No signal is given until a stream is back.")
+        if self.how == "stream" and not self.fresh():
+            return ("The last Bitcoin trade is more than "
+                    f"{FRESH_S:.0f} s old (or this computer's clock is off): no signal is given meanwhile.")
         return None
 
     def public(self) -> dict:
@@ -353,6 +393,7 @@ class BtcPrice:
             if live_from_poll:
                 # The bar's own time says how fresh it is: an old one is never "now".
                 n = got[-1]
+                self.how = "polling"         # before the price: it never passes as streamed
                 self.last = Trade(min(now, datetime.fromtimestamp(n.start + 60, timezone.utc)),
                                   n.close, 0.0)
         if self._normal_at is None or self._mono() - self._normal_at >= NORMAL_EVERY_S:

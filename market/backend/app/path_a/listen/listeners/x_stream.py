@@ -435,14 +435,16 @@ class XStreamListener:
     def set_targets(self, targets: Targets) -> None:
         try:
             handles = frozenset(normalize_handles(
-                [*targets.x_handles.keys(), *(targets.global_handles or ())]))
+                [*targets.x_handles.keys(), *(targets.global_handles or ()),
+                 *(targets.btc_handles or ())]))
         except Exception:                                         # noqa: BLE001
             return
         cap = self._max_handles()
         if cap is not None and len(handles) > cap:
             # the service orders rows manual-first; here we only enforce the count
             keep = [h for h in normalize_handles(
-                [*(targets.global_handles or ()), *targets.x_handles.keys()])][:cap]
+                [*(targets.global_handles or ()), *(targets.btc_handles or ()),
+                 *targets.x_handles.keys()])][:cap]
             self.dropped_handles = len(handles) - len(keep)
             handles = frozenset(keep)
         else:
